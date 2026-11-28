@@ -778,7 +778,9 @@ fn push_note(
             let flat = 1.2 + (0.0001 - 1.2) * Easing::EASE_IN.at(progress);
             let cycle = (t / theme.instrumental_oscillation_s).rem_euclid(1.0);
             let toward_low = 1.0 - (2.0 * Easing::EASE_IN_OUT.at(cycle) - 1.0).abs();
-            (1.0, rise, flat, toward_low)
+            // The fill fades in as it starts (`--blyrics-instrumental-fill-fade-duration`).
+            let shown = theme.instrumental_fill_fade_easing.at(t / theme.instrumental_fill_fade_s);
+            (shown, rise, flat, toward_low)
         }
         Phase::Live => {
             let progress = ((t + 2.0) / span).clamp(0.0, 1.0);

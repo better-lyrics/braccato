@@ -391,6 +391,7 @@ pub struct Theme {
     pub wave_glow: f32,
 
     pub instrumental_fill_fade_s: f32,
+    pub instrumental_fill_fade_easing: Easing,
     pub instrumental_oscillation_s: f32,
 
     pub richsync_offset_s: f32,
@@ -970,6 +971,7 @@ impl Theme {
             wave_glow: num("--blyrics-letter-wave-glow", 0.0).max(0.0),
 
             instrumental_fill_fade_s: secs("--blyrics-instrumental-fill-fade-duration", 0.15),
+            instrumental_fill_fade_easing: ease("--blyrics-instrumental-fill-fade-easing", Easing::EASE),
             instrumental_oscillation_s: secs("--blyrics-instrumental-wave-oscillation-duration", 1.25),
 
             richsync_offset_s: parse_seconds(&raw("--blyrics-richsync-timing-offset")).unwrap_or(0.150),

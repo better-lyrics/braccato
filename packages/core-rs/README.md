@@ -248,6 +248,9 @@ take these instead:
   --blyrics-instrumental-pulse-opacity: 0.6;
   /* the icon's opacity while its break is not playing, easing to 1 as it starts (default 1) */
   --blyrics-instrumental-idle-opacity: 0;
+  /* how the note's fill fades in as the break starts */
+  --blyrics-instrumental-fill-fade-duration: 150ms;
+  --blyrics-instrumental-fill-fade-easing: ease;
   /* in place of the host's message when there are no lyrics, and text drawn above it */
   --blyrics-no-lyrics-text: "No lyrics found";
   --blyrics-no-lyrics-icon: "♫";
