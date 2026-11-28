@@ -268,6 +268,25 @@ The glow peak brightens a glow up to its colour fully opaque, so it shows on a t
 colour such as the default. A word's text-shadow moves with the word, but not with each letter's
 wave.
 
+Some of what a stylesheet says to the DOM renderer's elements is read back and drawn:
+
+- **Romanization box:** the background a theme gives `.blyrics--romanized` fills the box, and
+  `background: none` takes the box away. `--blyrics-romanized-bg-color` wins over both. A gradient
+  keeps the default box.
+- **Alignment:** a line's `text-align` (`left`, `right`, `center`, `start`, `end`) is the theme's
+  to change at any specificity. Lines scale about the side their text is aligned to.
+- **Translations and romanizations:** each keeps its own colour, and their `opacity` is drawn.
+  `display: none` drops them.
+- **Spacing:** a theme's padding and margins on lines and translations apply as they did in the DOM
+  renderer.
+- **Instrumental note:** a `.blyrics--instrumental-icon` rule sizes it, as it sized the DOM
+  renderer's icon.
+- **Glow colour:** a glow colour set on a word's `::after`, where the DOM renderer drew the glow,
+  is read, so `.blyrics--word[data-long-word]::after { --blyrics-glow-color: … }` still makes only
+  held words glow.
+- **Credits:** their colour can follow `[data-credits-focused]` on the container, as their opacity
+  does, and eases with it.
+
 ## How it works
 
 The lines are laid out by the browser in an invisible copy of `@braccato/core`'s markup, inside the

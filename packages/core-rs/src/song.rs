@@ -96,15 +96,6 @@ impl Line {
         self.start_s + self.duration_s
     }
 
-    pub fn align(&self) -> Align {
-        match self.agent.as_deref() {
-            Some("v2") | Some("v3") => Align::Right,
-            Some("v1000") => Align::Center,
-            _ if self.rtl => Align::Right,
-            _ => Align::Left,
-        }
-    }
-
     pub fn has_text(&self) -> bool {
         !self.instrumental && !self.blank
     }

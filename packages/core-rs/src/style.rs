@@ -72,9 +72,10 @@ pub const CSS: &str = r#"
   filter: none !important;
 }
 
-/* The canvas draws all of this; the DOM keeps the boxes and the text, but paints none of it. */
-.brs-layout > .blyrics--line,
-.brs-layout > .blyrics--line *,
+/* The canvas draws all of this; the DOM keeps the boxes and the text, but paints none of it. The
+   probe (see Theme::read) keeps the page's paint, so the renderer can read what a theme set. */
+.brs-layout > .blyrics--line:not(.brs-probe),
+.brs-layout > .blyrics--line:not(.brs-probe) *,
 .brs-layout > .blyrics-credits > .blyrics-credits__text,
 .brs-layout > .blyrics-credits > .blyrics-credits__text * {
   -webkit-text-fill-color: transparent !important;
@@ -102,10 +103,17 @@ pub const CSS: &str = r#"
   background-color: rgb(255 255 255 / 0.25);
 }
 
+/* The DOM renderer's spacing, at its specificity, so a theme rule that changed it then does now. */
+:where(.brs-layout) > .blyrics--line {
+  padding: var(--blyrics-padding, 2rem) 0.25em !important;
+}
+
+:where(.brs-layout > .blyrics--line) {
+  margin: 0;
+}
+
 .brs-layout > .blyrics--line {
   box-sizing: border-box;
-  padding: var(--blyrics-padding, 2rem) 0.25em !important;
-  margin: 0 !important;
   cursor: pointer;
   max-width: 100%;
   /* Not inherited, so set again here: the instrumental note fills with the line's lit colour. */
@@ -116,7 +124,7 @@ pub const CSS: &str = r#"
   font-family: var(--blyrics-font-family, var(--blyrics-default-font-family));
 }
 
-.brs-layout > .blyrics--line.blyrics--active,
+.brs-layout > .blyrics--line.brs-sung,
 .brs-layout[data-sync="none"] > .blyrics--line {
   cursor: default;
 }
@@ -196,11 +204,16 @@ pub const CSS: &str = r#"
   font-weight: 500;
 }
 
+/* A translation's or romanization's opacity is the theme's: the renderer draws it (see layout.rs). */
+.brs-layout .blyrics--word,
+.brs-layout .blyrics-credits {
+  opacity: 1 !important;
+}
+
 .brs-layout .blyrics--word,
 .brs-layout .blyrics--translated,
 .brs-layout .blyrics--romanized,
 .brs-layout .blyrics-credits {
-  opacity: 1 !important;
   pointer-events: auto !important;
 }
 
@@ -212,8 +225,7 @@ pub const CSS: &str = r#"
   caret-color: var(--blyrics-glow-color, var(--blyrics-highlight-color, rgb(255 255 255 / 0.5)));
 }
 
-.brs-layout .blyrics--translated,
-.brs-layout .blyrics--romanized {
+:where(.brs-layout .blyrics--translated, .brs-layout .blyrics--romanized) {
   color: var(--blyrics-translated-color, rgb(255 255 255 / 0.6));
   display: block;
   font-family: var(--blyrics-translated-font-family, var(--blyrics-font-family, var(--blyrics-default-font-family)));
@@ -236,6 +248,12 @@ pub const CSS: &str = r#"
   width: fit-content;
 }
 
+/* The DOM renderer's background, which the probe reads as the default (DEFAULT_ROMANIZATION_BACKGROUND)
+   when nothing else sets one. */
+:where(.brs-layout > .brs-probe .blyrics--romanized) {
+  background: rgba(255, 255, 255, 0.05);
+}
+
 /* The box's shape, which a theme's own .blyrics--romanized rule replaces whatever its specificity. */
 :where(.brs-layout .blyrics--romanized) {
   border-radius: 1rem;
@@ -246,23 +264,25 @@ pub const CSS: &str = r#"
   direction: rtl;
 }
 
-.brs-layout > .blyrics--line[data-direction="rtl"],
-.brs-layout > .blyrics--line[data-agent="v2"],
-.brs-layout > .blyrics--line[data-agent="v3"] {
+/* The default alignment, which any theme rule replaces: the renderer scales and places each line
+   by its computed text-align. */
+:where(.brs-layout > .blyrics--line[data-direction="rtl"]),
+:where(.brs-layout > .blyrics--line[data-agent="v2"]),
+:where(.brs-layout > .blyrics--line[data-agent="v3"]) {
   text-align: right;
 }
 
-.brs-layout > .blyrics--line[data-agent="v1000"] {
+:where(.brs-layout > .blyrics--line[data-agent="v1000"]) {
   text-align: center;
 }
 
-.brs-layout > .blyrics--line[data-agent="v2"] .blyrics--romanized,
-.brs-layout > .blyrics--line[data-agent="v3"] .blyrics--romanized,
-.brs-layout > .blyrics--line[data-direction="rtl"] .blyrics--romanized {
+:where(.brs-layout > .blyrics--line[data-agent="v2"] .blyrics--romanized),
+:where(.brs-layout > .blyrics--line[data-agent="v3"] .blyrics--romanized),
+:where(.brs-layout > .blyrics--line[data-direction="rtl"] .blyrics--romanized) {
   margin-left: auto;
 }
 
-.brs-layout > .blyrics--line[data-agent="v1000"] .blyrics--romanized {
+:where(.brs-layout > .blyrics--line[data-agent="v1000"] .blyrics--romanized) {
   margin-left: auto;
   margin-right: auto;
 }
@@ -296,22 +316,29 @@ pub const CSS: &str = r#"
   line-height: 1.2;
 }
 
-.brs-layout .brs-note {
-  display: inline-block;
+/* The note's box, which a theme's .blyrics--instrumental-icon rule resizes as it did the DOM
+   renderer's icon. Themes hid that icon to draw their own in its place, which the renderer does
+   from --blyrics-instrumental-icon, so the box stays: `:is()` with two ids outranks their
+   `!important` rules. */
+:is(.brs-layout, #brs-pin#brs-pin) .brs-note {
+  display: inline-block !important;
+}
+
+:where(.brs-layout .brs-note) {
   height: var(--blyrics-font-size, 3rem);
   width: calc(var(--blyrics-font-size, 3rem) * 4 / 3);
   margin-left: calc(var(--blyrics-font-size, 3rem) / -3);
   vertical-align: baseline;
 }
 
-.brs-layout .blyrics-rtl .brs-note,
-.brs-layout > .blyrics--line[data-agent="v2"] .brs-note,
-.brs-layout > .blyrics--line[data-agent="v3"] .brs-note {
+:where(.brs-layout .blyrics-rtl .brs-note),
+:where(.brs-layout > .blyrics--line[data-agent="v2"] .brs-note),
+:where(.brs-layout > .blyrics--line[data-agent="v3"] .brs-note) {
   margin-left: 0;
   margin-right: calc(var(--blyrics-font-size, 3rem) / -3);
 }
 
-.brs-layout > .blyrics--line[data-agent="v1000"] .brs-note {
+:where(.brs-layout > .blyrics--line[data-agent="v1000"] .brs-note) {
   margin: 0;
 }
 
@@ -320,8 +347,11 @@ pub const CSS: &str = r#"
   cursor: default;
   margin: 0 !important;
   padding: var(--blyrics-padding, 2rem) 0.25em !important;
-  color: var(--blyrics-ui-text-color, var(--blyrics-text-color, rgb(255 255 255)));
   opacity: 1 !important;
+}
+
+:where(.brs-layout > .blyrics-credits) {
+  color: var(--blyrics-ui-text-color, var(--blyrics-text-color, rgb(255 255 255)));
   text-align: left;
 }
 

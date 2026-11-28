@@ -658,6 +658,7 @@ pub fn paint_line(
             Owner::Pill | Owner::Translation | Owner::Romanization | Owner::Credits | Owner::Icon => {
                 let color = match slot.owner {
                     Owner::Pill => layout.pill_color,
+                    Owner::Romanization => layout.romanization_color,
                     _ => layout.static_color,
                 };
                 // Decorations fade in and settle from 0.4em above when they first appear.

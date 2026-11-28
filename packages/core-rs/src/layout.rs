@@ -11,9 +11,9 @@
 //! glow on its own), the quads cut out of them, and how the sweep maps across each quad.
 
 use crate::dom::{self, append, element, set_attr, text_node};
-use crate::song::{Line, RowKind, Song};
+use crate::song::{Align, Line, RowKind, Song};
 use crate::text;
-use crate::theme::{self, InstrumentalIcon, Motion, TextShadow, Theme};
+use crate::theme::{self, InstrumentalIcon, Motion, RomanizationBackground, TextShadow, Theme};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -244,7 +244,10 @@ pub struct LineLayout {
     pub groups: Vec<Rect>,
     pub inactive: Rgba,
     pub active: Rgba,
+    /// The colour of the line's untimed text: its translation, or the credits or the no-lyrics icon.
     pub static_color: Rgba,
+    /// The colour of a plain romanization, which can differ from the translation's.
+    pub romanization_color: Rgba,
     pub pill_color: Rgba,
     pub font_px: f32,
     /// Font size of the line's decorations, which their entry slide is measured in.
@@ -405,7 +408,8 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
     if line.instrumental {
         el.class_list().add_1("blyrics--instrumental").ok();
         set_attr(&el, "data-instrumental", "true");
-        let note = element(doc, "span", "brs-note");
+        // The DOM renderer's icon class, so a theme's rule sizes the note as it sized the icon.
+        let note = element(doc, "span", "brs-note blyrics--instrumental-icon");
         append(&el, &note);
         dom.note = Some(note);
         return dom;
@@ -797,6 +801,40 @@ fn element_style(el: &Element) -> ElementStyle {
     }
 }
 
+/// A glow colour a theme set on the word's `::after`, where the DOM renderer drew the glow, as
+/// `.blyrics--word[data-long-word]::after { --blyrics-glow-color: … }`. None when the pseudo-element
+/// only inherits the word's own.
+fn after_glow(word: &Element) -> Option<Rgba> {
+    let after = dom::win_of(word).get_computed_style_with_pseudo_elt(word, "::after").ok().flatten()?;
+    let value = after.get_property_value("--blyrics-glow-color").unwrap_or_default();
+    let own = dom::computed_value(word, "--blyrics-glow-color");
+    let value = value.trim();
+    if value.is_empty() || value == own {
+        return None;
+    }
+    read_color(&dom::doc_of(word), value)
+}
+
+/// The element's own `opacity`, which the renderer draws for the text it holds.
+pub fn own_opacity(el: &Element) -> f32 {
+    dom::computed_value(el, "opacity").parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0)
+}
+
+/// Which way the line's `text-align` puts its text, which its scale and the instrumental dots follow:
+/// `start` and `justify` are the left unless the line reads right to left (`rtl`), and `end` the other side.
+fn computed_align(el: &Element, rtl: bool) -> Align {
+    let style = dom::computed(el);
+    let rtl = rtl || style.get_property_value("direction").unwrap_or_default() == "rtl";
+    let (start, end) = if rtl { (Align::Right, Align::Left) } else { (Align::Left, Align::Right) };
+    match style.get_property_value("text-align").unwrap_or_default().trim() {
+        "center" | "-webkit-center" => Align::Center,
+        "right" | "-webkit-right" => Align::Right,
+        "left" | "-webkit-left" => Align::Left,
+        "end" => end,
+        _ => start,
+    }
+}
+
 fn range(node: &Node) -> Range {
     dom::doc_of(node).create_range().expect("range")
 }
@@ -950,11 +988,11 @@ fn measure_line(
     let bounds = line_box(&dom_.element, container_origin);
     let origin = (container_origin.0 + bounds.x, container_origin.1 + bounds.y);
     let line_style = element_style(&dom_.element);
-    let align = line.align();
+    let align = computed_align(&dom_.element, line.rtl);
     let origin_x = match align {
-        crate::song::Align::Left => 0.0,
-        crate::song::Align::Right => bounds.w,
-        crate::song::Align::Center => bounds.w / 2.0,
+        Align::Left => 0.0,
+        Align::Right => bounds.w,
+        Align::Center => bounds.w / 2.0,
     };
     let mut layout = LineLayout {
         top: bounds.y,
@@ -969,6 +1007,7 @@ fn measure_line(
         inactive: line_style.color,
         active: line_style.active,
         static_color: container_style.color,
+        romanization_color: container_style.color,
         pill_color: [1.0, 1.0, 1.0, 0.145],
         font_px: line_style.font_px,
         static_em: line_style.font_px,
@@ -995,10 +1034,10 @@ fn measure_line(
                 let (dot, gap) = (0.36 * side, 0.32 * side);
                 let width = 3.0 * dot + 2.0 * gap;
                 let text_start = rect.x + side / 3.0;
-                let x = match line.align() {
-                    crate::song::Align::Left => text_start,
-                    crate::song::Align::Right => rect.right() - side / 3.0 - width,
-                    crate::song::Align::Center => square.x + (side - width) / 2.0,
+                let x = match align {
+                    Align::Left => text_start,
+                    Align::Right => rect.right() - side / 3.0 - width,
+                    Align::Center => square.x + (side - width) / 2.0,
                 };
                 (Ink::Dots, Rect { x, y: square.y + (side - dot) / 2.0, w: width, h: dot })
             }
@@ -1042,11 +1081,12 @@ fn measure_line(
         let row = &line.rows[part.row];
         let atomic = !row.bidi_sensitive && !group.long;
         let letters = &dom_.letters[index];
-        let halo = glows && style.glow[3] >= 0.5 / 255.0;
+        let glow = after_glow(word).unwrap_or(style.glow);
+        let halo = glows && glow[3] >= 0.5 / 255.0;
         layout.parts.push(PartStyle {
             inactive: style.color,
             active: style.active,
-            glow: style.glow,
+            glow,
             em: style.font_px,
             letters: letters.len().max(1) as u16,
             atomic,
@@ -1197,13 +1237,20 @@ fn measure_line(
         layout.scroll_height = layout.height.max(words_bottom + 2.0 * root_px);
     }
 
-    // The theme's pill colour, filled solid, or the legacy translucent pill when it sets none.
+    // The theme's pill colour, filled solid: `--blyrics-romanized-bg-color`, or else the background
+    // its stylesheet gives romanizations. The default background is the legacy translucent pill.
     let pill_color = dom_.romanization.as_ref().map(|pill| {
         let doc = dom::doc_of(pill);
-        match read_color(&doc, &dom::computed_value(pill, "--blyrics-romanized-bg-color")) {
+        let (color, solid) = match read_color(&doc, &dom::computed_value(pill, "--blyrics-romanized-bg-color")) {
             Some(color) => (color, true),
-            None => (parse_color(&doc, "rgb(255 255 255 / 0.145)"), false),
-        }
+            None => match &theme.romanization_background {
+                RomanizationBackground::Default => (parse_color(&doc, "rgb(255 255 255 / 0.145)"), false),
+                RomanizationBackground::None => ([0.0; 4], true),
+                RomanizationBackground::Color(css) => (parse_color(&doc, css), true),
+            },
+        };
+        // The box fades with the romanization, as the DOM's background did with its element.
+        ([color[0], color[1], color[2], color[3] * own_opacity(pill)], solid)
     });
     // A transparent pill (`--blyrics-romanized-bg-color: transparent`) is not drawn at all.
     if let (Some(pill), Some((color, solid))) = (&dom_.romanization, pill_color.filter(|(color, _)| color[3] > 0.0)) {
@@ -1264,7 +1311,13 @@ fn push_static_text(layout: &mut LineLayout, el: &HtmlElement, origin: (f32, f32
     let shadows = if owner == Owner::Credits { Vec::new() } else { style.shadows(root_px) };
     let shadow_reach = reach(&shadows);
     layout.hover_shadows |= owner != Owner::Credits && style.hover_shadow();
-    layout.static_color = style.color;
+    let [r, g, b, a] = style.color;
+    let color = [r, g, b, a * own_opacity(el)];
+    if owner == Owner::Romanization {
+        layout.romanization_color = color;
+    } else {
+        layout.static_color = color;
+    }
     layout.static_em = style.font_px;
     let base_ascent = ascent(&style.doc, &style.font);
     let lines = baselines(el, origin);
@@ -1318,6 +1371,7 @@ fn measure_credits(p: &HtmlElement, container_origin: (f32, f32), root_px: f32) 
         inactive: style.color,
         active: style.color,
         static_color: style.color,
+        romanization_color: style.color,
         pill_color: [0.0; 4],
         font_px: style.font_px,
         static_em: style.font_px,
