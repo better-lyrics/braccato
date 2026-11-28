@@ -157,22 +157,35 @@ impl Rider {
 
 /// Where the lines being sung are, as a range of line indices that moves smoothly from one set to
 /// the next, so a theme's distance effects follow the scroll rather than jump.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Focus {
     from: (f32, f32),
     to: (f32, f32),
     start_ms: f64,
     /// Zero until the first lines are followed.
     duration_ms: f64,
+    easing: crate::easing::Easing,
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        Focus {
+            from: (0.0, 0.0),
+            to: (0.0, 0.0),
+            start_ms: 0.0,
+            duration_ms: 0.0,
+            easing: crate::easing::Easing::Linear,
+        }
+    }
 }
 
 impl Focus {
-    fn at(&self, now_ms: f64, easing: crate::easing::Easing) -> (f32, f32) {
+    fn at(&self, now_ms: f64) -> (f32, f32) {
         // Settled once done, as the scroll it follows is.
         if !self.moving(now_ms) {
             return self.to;
         }
-        let t = easing.at((((now_ms - self.start_ms) / self.duration_ms) as f32).clamp(0.0, 1.0));
+        let t = self.easing.at((((now_ms - self.start_ms) / self.duration_ms) as f32).clamp(0.0, 1.0));
         (self.from.0 + (self.to.0 - self.from.0) * t, self.from.1 + (self.to.1 - self.from.1) * t)
     }
 
@@ -181,9 +194,6 @@ impl Focus {
     }
 }
 
-/// How long the distance effects take to follow the sung lines to their next place: the scroll's own
-/// glide, which they move with.
-const FOCUS_MS: f64 = 750.0;
 /// How long the distance effects take to ease out while a reader scrolls, and back.
 const EFFECTS_FADE_MS: f64 = 300.0;
 
@@ -1819,8 +1829,7 @@ impl View {
                             scroll_top,
                             self.viewport.height,
                             now_ms,
-                            self.theme.scroll_easing,
-                            !self.theme.reduced_motion,
+                            &self.theme.line_scroll,
                         );
                         self.credits_curves = curves.pop().unwrap_or_default();
                         for (state, line_curves) in self.lines.iter_mut().zip(curves) {
@@ -1835,9 +1844,10 @@ impl View {
         if let Some((first, last)) = self.autoscroll.followed_range() {
             let to = (first as f32, last as f32);
             if to != self.focus.to {
-                let from =
-                    if self.focus.duration_ms > 0.0 { self.focus.at(now_ms, self.theme.scroll_easing) } else { to };
-                self.focus = Focus { from, to, start_ms: now_ms, duration_ms: FOCUS_MS };
+                let from = if self.focus.duration_ms > 0.0 { self.focus.at(now_ms) } else { to };
+                // They follow the sung lines to their next place as the sung line's glide does.
+                let (duration_ms, easing) = self.theme.line_scroll.at(scroll::Side::Active, 0);
+                self.focus = Focus { from, to, start_ms: now_ms, duration_ms, easing };
             }
         }
         let wanted = if following { 1.0 } else { 0.0 };
@@ -1902,7 +1912,7 @@ impl View {
             };
             let mut look = LineLook::PLAIN;
             if effects_on {
-                let (first, last) = self.focus.at(now_ms, self.theme.scroll_easing);
+                let (first, last) = self.focus.at(now_ms);
                 let at = index as f32;
                 let distance = if at < first {
                     at - first

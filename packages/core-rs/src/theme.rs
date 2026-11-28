@@ -9,6 +9,7 @@
 use crate::dom;
 use crate::easing::Easing;
 use crate::layout::{read_color, Rgba};
+use crate::scroll::{LineScrollTimings, Side, TIMED_DISTANCE};
 use web_sys::Element;
 
 /// A 2D transform made of translations and scales only, which is all the word and letter keyframes
@@ -190,6 +191,8 @@ pub struct CommentSettings {
     pub passive_bottom_pause_s: f32,
     pub passive_reset_s: f32,
     pub passive_top_pause_s: f32,
+    /// The `blyrics-line-scroll-*` settings the theme sets, as written (see [`LINE_SCROLL_SETTINGS`]).
+    pub line_scroll: Vec<(String, String)>,
 }
 
 impl Default for CommentSettings {
@@ -213,6 +216,7 @@ impl Default for CommentSettings {
             passive_bottom_pause_s: 1.5,
             passive_reset_s: 0.6,
             passive_top_pause_s: 0.8,
+            line_scroll: Vec::new(),
         }
     }
 }
@@ -263,6 +267,10 @@ impl CommentSettings {
             "blyrics-passive-scroll-bottom-pause-s" => self.passive_bottom_pause_s = float(1.5),
             "blyrics-passive-scroll-reset-duration-s" => self.passive_reset_s = float(0.6),
             "blyrics-passive-scroll-top-pause-s" => self.passive_top_pause_s = float(0.8),
+            _ if LINE_SCROLL_SETTINGS.iter().any(|(name, _)| *name == key) => {
+                self.line_scroll.retain(|(name, _)| name != key);
+                self.line_scroll.push((key.to_string(), value.to_string()));
+            }
             _ => {}
         }
     }
@@ -349,6 +357,8 @@ pub struct Theme {
     pub line_offset_s: f32,
     pub scroll_offset_s: f32,
     pub scroll_easing: Easing,
+    /// How long each line's autoscroll glide takes, and its easing.
+    pub line_scroll: LineScrollTimings,
 
     pub credits_opacity: f32,
     pub credits_focused_opacity: f32,
@@ -702,6 +712,96 @@ pub fn parse_list(value: &str, root_font_px: f32) -> Vec<f32> {
     out
 }
 
+/// What the DOM renderer's lines took a glide's duration and easing from, with the value each
+/// holds when the theme's comments leave it out. The defaults are formulas over the line's
+/// distance from the lead line, so the browser works them out. An empty one is left to the
+/// stylesheet, where a custom property of that name can set it.
+pub const LINE_SCROLL_SETTINGS: [(&str, &str); 9] = [
+    ("blyrics-line-scroll-duration", TRAILING_DURATION),
+    (
+        "blyrics-line-scroll-above-duration",
+        "calc(750ms + min(var(--blyrics-line-scroll-abs-relative-index), 6) * 20ms)",
+    ),
+    ("blyrics-line-scroll-active-duration", ""),
+    ("blyrics-line-scroll-below-duration", TRAILING_DURATION),
+    ("blyrics-line-scroll-timing-function", "var(--blyrics-lyric-scroll-timing-function)"),
+    ("blyrics-line-scroll-start-easing", "var(--blyrics-line-scroll-timing-function)"),
+    ("blyrics-line-scroll-above-start-easing", ""),
+    ("blyrics-line-scroll-active-start-easing", ""),
+    ("blyrics-line-scroll-below-start-easing", ""),
+];
+
+const TRAILING_DURATION: &str = "calc(750ms + log(var(--blyrics-line-scroll-abs-relative-index) + 2, 2.71828) * 80ms + (var(--blyrics-line-scroll-abs-relative-index) + 1) * 20ms)";
+
+/// Each side's glide timings, resolved the way the DOM renderer resolved them: on an element in
+/// the container that carries the settings and the line's side and distance as custom properties,
+/// read back as its computed `transition-duration` and `transition-timing-function`. A side's own
+/// setting wins over the shared one only with `differential` (no reduced motion).
+fn read_line_scroll(
+    container: &Element,
+    settings: &CommentSettings,
+    differential: bool,
+    lyric_easing: &str,
+    fallback: Easing,
+) -> LineScrollTimings {
+    let doc = dom::doc_of(container);
+    let probes = dom::element(&doc, "div", "brs-scroll-probe");
+    dom::set_style(&probes, "display", "none");
+    let mut cells = Vec::new();
+    for side in Side::ALL {
+        let distances = if side == Side::Active { 0..=0 } else { 1..=TIMED_DISTANCE };
+        for distance in distances {
+            let cell = dom::element(&doc, "div", "");
+            for (name, default) in LINE_SCROLL_SETTINGS {
+                let set = settings.line_scroll.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+                let value = set.unwrap_or(default);
+                if !value.is_empty() {
+                    dom::set_style(&cell, &format!("--{name}"), value);
+                }
+            }
+            let signed = if side == Side::Above { -(distance as i64) } else { distance as i64 };
+            dom::set_style(&cell, "--blyrics-line-scroll-side", side.name());
+            dom::set_style(&cell, "--blyrics-line-scroll-relative-index", &signed.to_string());
+            dom::set_style(&cell, "--blyrics-line-scroll-abs-relative-index", &distance.to_string());
+            let own = |what: &str, shared: String| {
+                if differential {
+                    format!("var(--blyrics-line-scroll-{}-{what}, {shared})", side.name())
+                } else {
+                    shared
+                }
+            };
+            let duration = own("duration", "var(--blyrics-line-scroll-duration, 750ms)".into());
+            let easing = own(
+                "start-easing",
+                format!("var(--blyrics-line-scroll-start-easing, var(--blyrics-line-scroll-timing-function, {lyric_easing}))"),
+            );
+            dom::set_style(&cell, "transition-duration", &duration);
+            dom::set_style(&cell, "transition-timing-function", &easing);
+            dom::append(&probes, &cell);
+            cells.push(((side, distance), cell));
+        }
+    }
+    dom::append(container, &probes);
+    let read: Vec<((Side, usize), (f64, Easing))> = cells
+        .iter()
+        .map(|(key, cell)| {
+            let style = dom::computed(cell);
+            let first = |property: &str| {
+                let value = style.get_property_value(property).unwrap_or_default();
+                split_top_level(&value, ',').first().map(|v| v.to_string()).unwrap_or_default()
+            };
+            // As the DOM renderer did: a missing, invalid or nonpositive duration is 750ms.
+            let ms = parse_seconds(&first("transition-duration")).map(|s| s as f64 * 1000.0).filter(|ms| *ms > 0.0);
+            let easing = first("transition-timing-function");
+            (*key, (ms.unwrap_or(750.0), if easing.is_empty() { fallback } else { Easing::parse(&easing) }))
+        })
+        .collect();
+    probes.remove();
+    LineScrollTimings::from_fn(|side, distance| {
+        read.iter().find(|(key, _)| *key == (side, distance)).map(|(_, timing)| *timing).unwrap_or((750.0, fallback))
+    })
+}
+
 impl Theme {
     /// Reads every knob off `container`'s computed style.
     pub fn read(container: &Element, settings: CommentSettings, root_font_px: f32) -> Theme {
@@ -748,6 +848,7 @@ impl Theme {
             .map(|query| query.matches())
             .unwrap_or(false);
 
+        let scroll_easing = ease("--blyrics-lyric-scroll-timing-function", Easing::Bezier(0.86, 0.0, 0.2, 1.0));
         let target_override = raw("--blyrics-target-scroll-pos-ratio").parse::<f32>().ok().filter(|v| v.is_finite());
         let glow_to = raw("--blyrics-highlight-glow-radius-to");
         let glow_rests_invisible = glow_to.is_empty() || length_px("--blyrics-highlight-glow-radius-to", 0.0) == 0.0;
@@ -827,7 +928,19 @@ impl Theme {
             richsync_offset_s: parse_seconds(&raw("--blyrics-richsync-timing-offset")).unwrap_or(0.150),
             line_offset_s: parse_seconds(&raw("--blyrics-timing-offset")).unwrap_or(0.115),
             scroll_offset_s: parse_seconds(&raw("--blyrics-scroll-timing-offset")).unwrap_or(0.5),
-            scroll_easing: ease("--blyrics-lyric-scroll-timing-function", Easing::Bezier(0.86, 0.0, 0.2, 1.0)),
+            scroll_easing,
+            line_scroll: if settings.line_scroll.is_empty()
+                && LINE_SCROLL_SETTINGS
+                    .iter()
+                    .all(|(name, default)| !default.is_empty() || raw(&format!("--{name}")).is_empty())
+            {
+                LineScrollTimings::defaults(scroll_easing, !reduced_motion)
+            } else {
+                let lyric_easing = raw("--blyrics-lyric-scroll-timing-function");
+                let lyric_easing =
+                    if lyric_easing.is_empty() { "cubic-bezier(0.86, 0, 0.2, 1)" } else { &lyric_easing };
+                read_line_scroll(container, &settings, !reduced_motion, lyric_easing, scroll_easing)
+            },
 
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
@@ -977,6 +1090,14 @@ mod tests {
         assert_eq!(s.letter_wave, LetterWave::Off);
         let s = CommentSettings::parse("/* blyrics-letter-wave = long; blyrics-long-word-max-letters = 8; */");
         assert_eq!((s.letter_wave, s.long_word_max_letters), (LetterWave::Long, 8));
+        let s = CommentSettings::parse(
+            "/* blyrics-line-scroll-duration = 600ms; blyrics-line-scroll-duration = 700ms;
+                blyrics-line-scroll-above-start-easing = linear; blyrics-line-scroll-translate-y-end = 4px; */",
+        );
+        let set = |key: &str| s.line_scroll.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(set("blyrics-line-scroll-duration"), Some("700ms"), "the last one wins");
+        assert_eq!(set("blyrics-line-scroll-above-start-easing"), Some("linear"));
+        assert_eq!(s.line_scroll.len(), 2, "translates are not read");
     }
 
     #[test]

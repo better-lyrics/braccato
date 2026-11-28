@@ -129,7 +129,29 @@ Sustain do with chains of sibling selectors, is instead two lists:
 `--blyrics-line-opacity` and `--blyrics-line-blur` apply to both sides, and `-before` / `-after`
 replace one side: lines already sung, or still to come. Values between whole lines are interpolated,
 the last value holds past the end, and blurs are the standard deviation, as CSS `blur()` takes it.
-The distance follows the scroll smoothly, and the effects ease off while the reader scrolls.
+The distance follows the scroll smoothly, over the sung line's glide (see the line-scroll settings
+below), and the effects ease off while the reader scrolls.
+
+Autoscroll's glide takes the line-scroll comment settings the DOM renderer took:
+`blyrics-line-scroll-duration` and its `-above-`, `-active-` and `-below-` versions,
+`blyrics-line-scroll-timing-function`, and `blyrics-line-scroll-start-easing` and its side versions.
+Lines ahead of the motion are `above`, the line the scroll is for is `active`, and lines behind it
+are `below`. By default `above` lines move a little faster than the active one and `below` lines a
+little slower, so the lines spread apart and settle. Under reduced motion the side versions are
+ignored. As before, a duration can be a `calc()` of `--blyrics-line-scroll-abs-relative-index`,
+`--blyrics-line-scroll-relative-index` and `--blyrics-line-scroll-side`. The settings are worked out
+once per theme for lines up to 32 away from the active one, and lines further away take the 32nd
+line's timing. Giving every side the same duration makes the lines move together:
+
+```css
+/* blyrics-line-scroll-duration = 750ms;
+   blyrics-line-scroll-above-duration = 750ms;
+   blyrics-line-scroll-below-duration = 750ms;
+   blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1); */
+```
+
+The `translate-y` and `end-easing` settings, and `--blyrics-line-scroll-index`, `-active-index`,
+`-delta-px` and `-distance-px`, are not read.
 
 The line under the mouse can look different, as a `:hover` rule made it in the DOM renderer. Each
 value the theme sets replaces the line's own while the pointer is on it, and leaving it unset keeps
