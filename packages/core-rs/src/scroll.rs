@@ -194,20 +194,76 @@ impl AutoScroll {
     }
 }
 
-/// How long line `index` takes to settle, counted from the lead line. Lines ahead of the motion move
-/// a little faster than the lead, lines behind it a little slower, so they drift apart and settle.
-pub fn line_duration_ms(index: usize, lead: usize, delta: f32, differential: bool) -> f64 {
-    let r = index as i64 - lead as i64;
-    let k = r.unsigned_abs() as f64;
-    let shared = |k: f64| 750.0 + (k + 2.0).ln() * 80.0 + (k + 1.0) * 20.0;
-    if r == 0 || !differential {
-        return shared(k);
+/// Where a line sits against the scroll's motion, as the DOM renderer's `--blyrics-line-scroll-side`
+/// names it: lines ahead of the motion are `above`, the lead line is `active`, the rest `below`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Above,
+    Active,
+    Below,
+}
+
+impl Side {
+    pub const ALL: [Side; 3] = [Side::Above, Side::Active, Side::Below];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Above => "above",
+            Side::Active => "active",
+            Side::Below => "below",
+        }
     }
-    let ahead = (r < 0) == (delta > 0.0);
-    if ahead {
-        750.0 + k.min(6.0) * 20.0
-    } else {
-        shared(k)
+
+    /// The side of line `index` when the lead is `lead` and the lines glide from `delta` px.
+    pub fn of(index: usize, lead: usize, delta: f32) -> Side {
+        if index == lead {
+            Side::Active
+        } else if (index < lead) == (delta > 0.0) {
+            Side::Above
+        } else {
+            Side::Below
+        }
+    }
+}
+
+/// How far from the lead line the timings are kept for; lines further away take the last one.
+pub const TIMED_DISTANCE: usize = 32;
+
+/// Each line's glide duration (ms) and easing, by side and distance from the lead line, as the
+/// theme's `blyrics-line-scroll-*` settings resolve. Index 0 of every side is the lead line's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineScrollTimings {
+    rows: [Vec<(f64, Easing)>; 3],
+}
+
+impl LineScrollTimings {
+    /// The DOM renderer's defaults: lines ahead of the motion move a little faster than the lead,
+    /// lines behind it a little slower, so they drift apart and settle. Without `differential`
+    /// (reduced motion) both sides take the slower timing.
+    pub fn defaults(easing: Easing, differential: bool) -> LineScrollTimings {
+        let trailing = |k: f64| 750.0 + (k + 2.0).ln() * 80.0 + (k + 1.0) * 20.0;
+        let row = |duration: &dyn Fn(f64) -> f64| {
+            (0..=TIMED_DISTANCE).map(|k| (if k == 0 { trailing(0.0) } else { duration(k as f64) }, easing)).collect()
+        };
+        let above = if differential { row(&|k| 750.0 + k.min(6.0) * 20.0) } else { row(&trailing) };
+        LineScrollTimings { rows: [above, row(&trailing), row(&trailing)] }
+    }
+
+    /// From resolved timings: `at(side, distance)` for every side and distance up to
+    /// [`TIMED_DISTANCE`] (the distance is 0 for `Side::Active` only).
+    pub fn from_fn(mut at: impl FnMut(Side, usize) -> (f64, Easing)) -> LineScrollTimings {
+        let lead = at(Side::Active, 0);
+        let row = |side: Side, at: &mut dyn FnMut(Side, usize) -> (f64, Easing)| {
+            std::iter::once(lead).chain((1..=TIMED_DISTANCE).map(|k| at(side, k))).collect()
+        };
+        let above = row(Side::Above, &mut at);
+        let below = row(Side::Below, &mut at);
+        LineScrollTimings { rows: [above, vec![lead], below] }
+    }
+
+    pub fn at(&self, side: Side, distance: usize) -> (f64, Easing) {
+        let row = &self.rows[side as usize];
+        row[distance.min(row.len() - 1)]
     }
 }
 
@@ -229,13 +285,12 @@ pub fn start_glides(
     from: f32,
     view_height: f32,
     now_ms: f64,
-    easing: Easing,
-    differential: bool,
+    timings: &LineScrollTimings,
 ) {
     let delta = plan.to - from;
     let band_top = from.min(plan.to);
     let band_bottom = from.max(plan.to) + view_height;
-    let active = line_duration_ms(plan.lead, plan.lead, delta, differential);
+    let (active, _) = timings.at(Side::Active, 0);
     // A big jump squeezes every duration toward the lead's so lines do not overtake each other.
     let squeeze = if plan.continues {
         1.0
@@ -255,7 +310,7 @@ pub fn start_glides(
         if top + height < band_top || *top > band_bottom {
             continue;
         }
-        let own = line_duration_ms(index, plan.lead, delta, differential);
+        let (own, easing) = timings.at(Side::of(index, plan.lead, delta), index.abs_diff(plan.lead));
         let duration = active + (own - active) * squeeze;
         let from = delta + shifts.get(index).copied().unwrap_or(0.0);
         curves[index].push(Curve { from, start_ms: now_ms, duration_ms: duration.max(1.0), easing });
@@ -283,7 +338,16 @@ mod tests {
         assert!(shift.abs() > 0.1, "the case moves against the grid");
         let plan = Plan { to: after, lead: 0, continues: false };
         let mut curves = vec![Vec::new()];
-        start_glides(&mut curves, &[(top, 50.0)], &[shift], &plan, before, 600.0, 0.0, Easing::EASE, true);
+        start_glides(
+            &mut curves,
+            &[(top, 50.0)],
+            &[shift],
+            &plan,
+            before,
+            600.0,
+            0.0,
+            &LineScrollTimings::defaults(Easing::EASE, true),
+        );
         let curve = curves[0][0];
         assert!((drawn(after, curve.value(0.0)) - drawn(before, 0.0)).abs() < 1e-3, "no step as it starts");
         let end = drawn(after, curve.value(curve.duration_ms - 1e-3));
@@ -293,10 +357,14 @@ mod tests {
 
     #[test]
     fn durations_match_the_dom_renderer() {
-        assert!((line_duration_ms(5, 5, 100.0, true) - 825.45).abs() < 0.01);
-        assert!((line_duration_ms(6, 5, 100.0, true) - 877.89).abs() < 0.01);
-        assert_eq!(line_duration_ms(4, 5, 100.0, true), 770.0);
-        assert_eq!(line_duration_ms(0, 8, 100.0, true), 870.0);
+        let timings = LineScrollTimings::defaults(Easing::EASE, true);
+        let ms = |index: usize, lead: usize| timings.at(Side::of(index, lead, 100.0), index.abs_diff(lead)).0;
+        assert!((ms(5, 5) - 825.45).abs() < 0.01);
+        assert!((ms(6, 5) - 877.89).abs() < 0.01);
+        assert_eq!(ms(4, 5), 770.0);
+        assert_eq!(ms(0, 8), 870.0);
+        // Scrolling back up, the lines below the lead are ahead of the motion.
+        assert_eq!(timings.at(Side::of(6, 5, -100.0), 1).0, 770.0);
     }
 
     #[test]
