@@ -317,9 +317,11 @@ pub const CSS: &str = r#"
 }
 
 /* The note's box, which a theme's .blyrics--instrumental-icon rule resizes as it did the DOM
-   renderer's icon. */
-.brs-layout .brs-note {
-  display: inline-block;
+   renderer's icon. Themes hid that icon to draw their own in its place, which the renderer does
+   from --blyrics-instrumental-icon, so the box stays: `:is()` with two ids outranks their
+   `!important` rules. */
+:is(.brs-layout, #brs-pin#brs-pin) .brs-note {
+  display: inline-block !important;
 }
 
 :where(.brs-layout .brs-note) {
