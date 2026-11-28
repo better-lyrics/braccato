@@ -391,6 +391,7 @@ pub struct Theme {
     pub wave_glow: f32,
 
     pub instrumental_fill_fade_s: f32,
+    pub instrumental_fill_fade_easing: Easing,
     pub instrumental_oscillation_s: f32,
 
     pub richsync_offset_s: f32,
@@ -426,7 +427,12 @@ pub struct Theme {
     /// while the instrumental plays: the scale it swells to (1 for none) and its period.
     pub instrumental_icon: InstrumentalIcon,
     pub instrumental_pulse_scale: f32,
+    /// The note's opacity at the pulse's swell (`--blyrics-instrumental-pulse-opacity`), 1 for none.
+    pub instrumental_pulse_opacity: f32,
     pub instrumental_pulse_s: f32,
+    /// The note's opacity while its break is not playing (`--blyrics-instrumental-idle-opacity`),
+    /// easing to 1 as it starts on the line scale's timing.
+    pub instrumental_idle_opacity: f32,
 
     /// The message shown when there are no lyrics, in place of the host's
     /// (`--blyrics-no-lyrics-text`), and text drawn above it (`--blyrics-no-lyrics-icon`).
@@ -965,6 +971,7 @@ impl Theme {
             wave_glow: num("--blyrics-letter-wave-glow", 0.0).max(0.0),
 
             instrumental_fill_fade_s: secs("--blyrics-instrumental-fill-fade-duration", 0.15),
+            instrumental_fill_fade_easing: ease("--blyrics-instrumental-fill-fade-easing", Easing::EASE),
             instrumental_oscillation_s: secs("--blyrics-instrumental-wave-oscillation-duration", 1.25),
 
             richsync_offset_s: parse_seconds(&raw("--blyrics-richsync-timing-offset")).unwrap_or(0.150),
@@ -1028,7 +1035,9 @@ impl Theme {
             word_rise_easing: ease("--blyrics-word-rise-easing", Easing::EASE),
             instrumental_icon: InstrumentalIcon::parse(&raw("--blyrics-instrumental-icon")),
             instrumental_pulse_scale: num("--blyrics-instrumental-pulse-scale", 1.0).max(0.0),
+            instrumental_pulse_opacity: num("--blyrics-instrumental-pulse-opacity", 1.0).clamp(0.0, 1.0),
             instrumental_pulse_s: secs("--blyrics-instrumental-pulse-duration", 1.5),
+            instrumental_idle_opacity: num("--blyrics-instrumental-idle-opacity", 1.0).clamp(0.0, 1.0),
             no_lyrics_text: css_string(&raw("--blyrics-no-lyrics-text")),
             no_lyrics_icon: css_string(&raw("--blyrics-no-lyrics-icon")).filter(|t| !t.trim().is_empty()),
             settings,

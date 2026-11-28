@@ -248,6 +248,11 @@ pub struct LineLayout {
     pub static_color: Rgba,
     /// The colour of a plain romanization, which can differ from the translation's.
     pub romanization_color: Rgba,
+    /// What the translation's and the romanization's colours ease to while the line is sung
+    /// (`--blyrics-translated-active-color`, and `--blyrics-romanized-active-color`, which falls
+    /// back to it), when the theme sets them.
+    pub static_active: Option<Rgba>,
+    pub romanization_active: Option<Rgba>,
     pub pill_color: Rgba,
     pub font_px: f32,
     /// Font size of the line's decorations, which their entry slide is measured in.
@@ -267,6 +272,10 @@ pub struct LineLayout {
 pub struct LineBox {
     pub fill: Rgba,
     pub border: Rgba,
+    /// What the fill and border ease to while the line is sung (`--blyrics-line-active-bg-color`
+    /// and `--blyrics-line-active-border-color`), when the theme sets them.
+    pub active_fill: Option<Rgba>,
+    pub active_border: Option<Rgba>,
     pub border_px: f32,
     pub radius: f32,
 }
@@ -971,6 +980,8 @@ fn line_box_style(line: &HtmlElement, em_px: f32, root_px: f32) -> LineBox {
     LineBox {
         fill: read_color(&doc, &get("--blyrics-line-bg-color")).unwrap_or_default(),
         border: read_color(&doc, &get("--blyrics-line-border-color")).unwrap_or_default(),
+        active_fill: read_color(&doc, &get("--blyrics-line-active-bg-color")),
+        active_border: read_color(&doc, &get("--blyrics-line-active-border-color")),
         border_px: if width.trim().is_empty() { 1.0 } else { theme::length_px(&width, em_px, root_px).max(0.0) },
         radius: dom::px(&get("border-top-left-radius")),
     }
@@ -1008,6 +1019,8 @@ fn measure_line(
         active: line_style.active,
         static_color: container_style.color,
         romanization_color: container_style.color,
+        static_active: None,
+        romanization_active: None,
         pill_color: [1.0, 1.0, 1.0, 0.145],
         font_px: line_style.font_px,
         static_em: line_style.font_px,
@@ -1311,12 +1324,21 @@ fn push_static_text(layout: &mut LineLayout, el: &HtmlElement, origin: (f32, f32
     let shadows = if owner == Owner::Credits { Vec::new() } else { style.shadows(root_px) };
     let shadow_reach = reach(&shadows);
     layout.hover_shadows |= owner != Owner::Credits && style.hover_shadow();
-    let [r, g, b, a] = style.color;
-    let color = [r, g, b, a * own_opacity(el)];
-    if owner == Owner::Romanization {
-        layout.romanization_color = color;
-    } else {
-        layout.static_color = color;
+    let opacity = own_opacity(el);
+    let faded = |[r, g, b, a]: Rgba| [r, g, b, a * opacity];
+    let color = faded(style.color);
+    let active = |name: &str| read_color(&style.doc, &dom::computed_value(el, name)).map(faded);
+    match owner {
+        Owner::Romanization => {
+            layout.romanization_color = color;
+            layout.romanization_active =
+                active("--blyrics-romanized-active-color").or_else(|| active("--blyrics-translated-active-color"));
+        }
+        Owner::Translation => {
+            layout.static_color = color;
+            layout.static_active = active("--blyrics-translated-active-color");
+        }
+        _ => layout.static_color = color,
     }
     layout.static_em = style.font_px;
     let base_ascent = ascent(&style.doc, &style.font);
@@ -1372,6 +1394,8 @@ fn measure_credits(p: &HtmlElement, container_origin: (f32, f32), root_px: f32) 
         active: style.color,
         static_color: style.color,
         romanization_color: style.color,
+        static_active: None,
+        romanization_active: None,
         pill_color: [0.0; 4],
         font_px: style.font_px,
         static_em: style.font_px,

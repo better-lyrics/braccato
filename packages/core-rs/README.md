@@ -206,9 +206,25 @@ A few more properties stand in for rules that styled lines and words by state:
   /* a border inside the box's edge */
   --blyrics-line-border-color: rgb(255 255 255 / 0.1);
   --blyrics-line-border-width: 1px;
+  /* what the box eases to while the line is sung, over its scale transition */
+  --blyrics-line-active-bg-color: rgb(255 255 255 / 0.12);
+  --blyrics-line-active-border-color: rgb(255 255 255 / 0.2);
   border-radius: 1rem;
 }
+
+.blyrics--translated {
+  /* the translation's colour while its line is sung; the romanization's falls back to it */
+  --blyrics-translated-active-color: rgb(255 255 255 / 0.85);
+}
+
+.blyrics--romanized {
+  --blyrics-romanized-active-color: rgb(255 255 255 / 0.7);
+}
 ```
+
+The sung looks stand in for rules on `.blyrics--active`, which the renderer never sets: the box
+goes from its own colours to the sung ones and then to the hovered ones, and the translation and
+romanization ease to theirs on the line scale's timing.
 
 The shadows, the box, the past opacity and the rest pose are read from each element, so selectors
 scope them as they do colours: `[data-layout="stage"] > .blyrics--line` gives only the stage view's
@@ -228,6 +244,13 @@ take these instead:
   /* swells to this scale and back once a period while the instrumental plays */
   --blyrics-instrumental-pulse-scale: 1.14;
   --blyrics-instrumental-pulse-duration: 3s;
+  /* the icon's opacity at the swell, which breathes with it (1, the default, for none) */
+  --blyrics-instrumental-pulse-opacity: 0.6;
+  /* the icon's opacity while its break is not playing, easing to 1 as it starts (default 1) */
+  --blyrics-instrumental-idle-opacity: 0;
+  /* how the note's fill fades in as the break starts */
+  --blyrics-instrumental-fill-fade-duration: 150ms;
+  --blyrics-instrumental-fill-fade-easing: ease;
   /* in place of the host's message when there are no lyrics, and text drawn above it */
   --blyrics-no-lyrics-text: "No lyrics found";
   --blyrics-no-lyrics-icon: "♫";

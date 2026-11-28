@@ -178,27 +178,38 @@ fn active_share(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32
 }
 
 /// The box behind the line, under everything else of it, when it has one this moment.
-fn push_line_box(under: &mut Vec<Quad>, layout: &LineLayout, affine: Affine, placement: &Placement, theme: &Theme) {
+/// `active` is how far the line has eased into being sung.
+fn push_line_box(
+    under: &mut Vec<Quad>,
+    layout: &LineLayout,
+    affine: Affine,
+    placement: &Placement,
+    theme: &Theme,
+    active: f32,
+) {
     let line_box = layout.line_box;
     let hover = &theme.line_hover;
     if line_box.fill[3] <= 0.0
         && line_box.border[3] <= 0.0
         && (placement.hovered <= 0.0 || (hover.bg, hover.border) == (None, None))
+        && (active <= 0.0 || (line_box.active_fill, line_box.active_border) == (None, None))
     {
         return;
     }
-    let color = |own: Rgba, hover: Option<Rgba>| {
-        let own = premultiply(filtered(own, placement), 1.0);
-        match hover {
-            Some(to) if placement.hovered > 0.0 => {
-                let to = premultiply(filtered(to, placement), 1.0);
-                [0, 1, 2, 3].map(|i| own[i] + (to[i] - own[i]) * placement.hovered)
-            }
-            _ => own,
+    // The line's own box, eased to its sung look, and that to its hovered look.
+    let toward = |from: Rgba, to: Option<Rgba>, share: f32| match to {
+        Some(to) if share > 0.0 => {
+            let to = premultiply(filtered(to, placement), 1.0);
+            [0, 1, 2, 3].map(|i| from[i] + (to[i] - from[i]) * share)
         }
+        _ => from,
     };
-    let fill = color(line_box.fill, hover.bg);
-    let border = color(line_box.border, hover.border);
+    let color = |own: Rgba, sung: Option<Rgba>, hover: Option<Rgba>| {
+        let own = premultiply(filtered(own, placement), 1.0);
+        toward(toward(own, sung, active), hover, placement.hovered)
+    };
+    let fill = color(line_box.fill, line_box.active_fill, hover.bg);
+    let border = color(line_box.border, line_box.active_border, hover.border);
     if fill[3] <= 0.0 && border[3] <= 0.0 {
         return;
     }
@@ -554,10 +565,16 @@ pub fn paint_line(
         placement.y = (placement.y * dpr).round() / dpr;
     }
     let fade = theme.swipe_fade();
-    push_line_box(under, layout, line_affine, &placement, theme);
+    let line_box = layout.line_box;
+    let sung_looks = layout.state_shadows
+        || line_box.active_fill.is_some()
+        || line_box.active_border.is_some()
+        || layout.static_active.is_some()
+        || layout.romanization_active.is_some();
+    let active = if sung_looks { active_share(line, phase, moment, theme) } else { 0.0 };
+    push_line_box(under, layout, line_affine, &placement, theme, active);
     // What goes under the line's text but over its box.
     let floor = under.len();
-    let active = if layout.state_shadows { active_share(line, phase, moment, theme) } else { 0.0 };
 
     for slot in &layout.slots {
         let (shadow, shadow_share) = match slot.ink {
@@ -645,8 +662,17 @@ pub fn paint_line(
                 }
             }
             Owner::Note => {
-                let pulse = Affine::scale_about(centre(&slot.rect), pulse(line, phase, moment, theme));
+                let swell = swell(line, phase, moment, theme);
+                let pulse =
+                    Affine::scale_about(centre(&slot.rect), 1.0 + (theme.instrumental_pulse_scale - 1.0) * swell);
                 let affine = line_affine.then(pulse);
+                let idle = theme.instrumental_idle_opacity;
+                let shown =
+                    if idle < 1.0 { idle + (1.0 - idle) * active_share(line, phase, moment, theme) } else { 1.0 };
+                let placement = Placement {
+                    opacity: placement.opacity * shown * (1.0 + (theme.instrumental_pulse_opacity - 1.0) * swell),
+                    ..placement
+                };
                 if slot.ink == Ink::Dots {
                     push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme);
                 } else {
@@ -656,9 +682,14 @@ pub fn paint_line(
             // Drawn by `push_note`, with the note it fills.
             Owner::NoteImage => {}
             Owner::Pill | Owner::Translation | Owner::Romanization | Owner::Credits | Owner::Icon => {
+                let sung = |rest: Rgba, to: Option<Rgba>| match to {
+                    Some(to) if active > 0.0 => mix(rest, to, active),
+                    _ => rest,
+                };
                 let color = match slot.owner {
                     Owner::Pill => layout.pill_color,
-                    Owner::Romanization => layout.romanization_color,
+                    Owner::Romanization => sung(layout.romanization_color, layout.romanization_active),
+                    Owner::Translation => sung(layout.static_color, layout.static_active),
                     _ => layout.static_color,
                 };
                 // Decorations fade in and settle from 0.4em above when they first appear.
@@ -747,7 +778,9 @@ fn push_note(
             let flat = 1.2 + (0.0001 - 1.2) * Easing::EASE_IN.at(progress);
             let cycle = (t / theme.instrumental_oscillation_s).rem_euclid(1.0);
             let toward_low = 1.0 - (2.0 * Easing::EASE_IN_OUT.at(cycle) - 1.0).abs();
-            (1.0, rise, flat, toward_low)
+            // The fill fades in as it starts (`--blyrics-instrumental-fill-fade-duration`).
+            let shown = theme.instrumental_fill_fade_easing.at(t / theme.instrumental_fill_fade_s);
+            (shown, rise, flat, toward_low)
         }
         Phase::Live => {
             let progress = ((t + 2.0) / span).clamp(0.0, 1.0);
@@ -801,25 +834,26 @@ fn push_note(
     out.push(fill);
 }
 
-/// The scale the instrumental icon beats to (`--blyrics-instrumental-pulse-scale`), swelling and
-/// settling once a period while the instrumental plays, and back to 1 as it ends.
-fn pulse(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    let to = theme.instrumental_pulse_scale;
-    if to == 1.0 || theme.reduced_motion || !theme.animate_instrumental {
-        return 1.0;
+/// How far the instrumental icon's beat has swelled, 0 to 1: it swells and settles once a period
+/// (`--blyrics-instrumental-pulse-duration`) while the instrumental plays, and back to 0 as it ends.
+/// The icon's scale goes toward `--blyrics-instrumental-pulse-scale` and its opacity toward
+/// `--blyrics-instrumental-pulse-opacity` with it.
+fn swell(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
+    let still = theme.instrumental_pulse_scale == 1.0 && theme.instrumental_pulse_opacity == 1.0;
+    if still || theme.reduced_motion || !theme.animate_instrumental {
+        return 0.0;
     }
     let at = |lyric: f32| {
         let t = lyric - line.start_s;
         if t < 0.0 {
-            return 1.0;
+            return 0.0;
         }
-        let swell = 0.5 - 0.5 * (std::f32::consts::TAU * t / theme.instrumental_pulse_s).cos();
-        1.0 + (to - 1.0) * swell
+        0.5 - 0.5 * (std::f32::consts::TAU * t / theme.instrumental_pulse_s).cos()
     };
     match phase {
-        Phase::Idle => 1.0,
+        Phase::Idle => 0.0,
         Phase::Live => at(moment.lyric),
-        Phase::Exiting { since_ms, lyric_s } => 1.0 + (at(lyric_s) - 1.0) * (1.0 - exit_fade(since_ms, moment, theme)),
+        Phase::Exiting { since_ms, lyric_s } => at(lyric_s) * (1.0 - exit_fade(since_ms, moment, theme)),
     }
 }
 
