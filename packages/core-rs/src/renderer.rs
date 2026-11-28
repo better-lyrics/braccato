@@ -84,6 +84,8 @@ struct LineState {
     /// How far the line has eased to the theme's browsing opacity, 0 to 1: toward 1 while the
     /// pointer is over the lyrics or a reader scrolls, unless the line is being sung.
     browse: Tween,
+    /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
+    sung: bool,
 }
 
 /// A value easing from `from` to `to` since `since_ms`.
@@ -266,6 +268,8 @@ pub struct View {
     lines: Vec<LineState>,
     credits_texture: Option<LineTexture>,
     credits_focus: (bool, f64),
+    /// The credits' colour before the focus last changed, which they ease from.
+    credits_color_from: layout::Rgba,
     /// Scroll glides running on the credits, which move with the lines.
     credits_curves: Vec<Curve>,
     /// The host elements the renderer moves with the credits, and where it last put them.
@@ -408,6 +412,7 @@ impl View {
             lines: Vec::new(),
             credits_texture: None,
             credits_focus: (false, 0.0),
+            credits_color_from: [0.0; 4],
             credits_curves: Vec::new(),
             riders: Vec::new(),
             settling_until: 0.0,
@@ -1714,6 +1719,13 @@ impl View {
             if matches!(state.phase, Phase::Exiting { .. }) {
                 moving = true;
             }
+            let sung = state.phase == Phase::Live && lyric >= line.start_s;
+            if sung != state.sung {
+                state.sung = sung;
+                if let Some(line_dom) = self.dom.as_ref().and_then(|d| d.lines.get(index)) {
+                    let _ = line_dom.element.class_list().toggle_with_force("brs-sung", sung);
+                }
+            }
         }
 
         // Credits take the focus once the last line is over.
@@ -1725,6 +1737,17 @@ impl View {
                 let _ = self.container.set_attribute("data-credits-focused", "true");
             } else {
                 let _ = self.container.remove_attribute("data-credits-focused");
+            }
+            // A theme can colour the credits by the focus, as it does their opacity.
+            let text = self.dom.as_ref().and_then(|d| d.credits.as_ref()).and_then(|c| c.first_element_child());
+            if let (Some(text), Some(credits)) = (text, self.measured.as_mut().and_then(|m| m.credits.as_mut())) {
+                let color = layout::parse_color(&self.doc, &dom::computed_value(&text, "color"));
+                let opacity = layout::own_opacity(&text);
+                self.credits_color_from = credits.static_color;
+                credits.static_color = [color[0], color[1], color[2], color[3] * opacity];
+            } else {
+                // Nothing drawn yet to ease from.
+                self.credits_focus.1 = 0.0;
             }
         }
 
@@ -2079,7 +2102,10 @@ impl View {
                     (self.theme.credits_focused_opacity, self.theme.credits_opacity)
                 };
                 let t = ((now_ms - self.credits_focus.1) / 350.0) as f32;
-                let opacity = if self.credits_focus.1 == 0.0 { to } else { from + (to - from) * DECORATION_EASE.at(t) };
+                let eased = if self.credits_focus.1 == 0.0 { 1.0 } else { DECORATION_EASE.at(t) };
+                let opacity = from + (to - from) * eased;
+                let (a, b) = (self.credits_color_from, credits.static_color);
+                let color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * eased);
                 if t < 1.0 && self.credits_focus.1 != 0.0 {
                     moving = true;
                 }
@@ -2099,7 +2125,7 @@ impl View {
                         brightness: 1.0,
                         snap: false,
                     };
-                    paint_static(&mut self.quads, credits, placement, self.theme.rest_scale);
+                    paint_static(&mut self.quads, credits, color, placement, self.theme.rest_scale);
                     texture.place(&mut self.quads[first..]);
                 }
             }
@@ -2370,8 +2396,7 @@ fn decoration_entry(decorated_ms: f64, now_ms: f64, theme: &Theme) -> f32 {
 }
 
 /// Credits: static text at the resting line scale.
-fn paint_static(out: &mut Vec<Quad>, layout: &LineLayout, placement: Placement, scale: f32) {
-    let color = layout.static_color;
+fn paint_static(out: &mut Vec<Quad>, layout: &LineLayout, color: layout::Rgba, placement: Placement, scale: f32) {
     let alpha = color[3] * placement.opacity;
     let flat = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
     let cy = layout.height / 2.0;

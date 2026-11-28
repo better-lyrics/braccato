@@ -276,6 +276,46 @@ impl CommentSettings {
     }
 }
 
+/// What a theme's stylesheet does to the romanization's box, when it sets no
+/// `--blyrics-romanized-bg-color`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RomanizationBackground {
+    /// Leaves the DOM renderer's faint box alone.
+    Default,
+    /// Takes it away (`background: none`).
+    None,
+    /// Fills it with a colour, as CSS writes it.
+    Color(String),
+}
+
+/// The DOM renderer's romanization background, which `style.rs` gives the probe too, so an
+/// untouched one reads as the default whether or not the page loads that stylesheet.
+pub const DEFAULT_ROMANIZATION_BACKGROUND: &str = "rgba(255, 255, 255, 0.05)";
+
+/// What the theme's stylesheet paints behind romanizations. The renderer's own boxes paint nothing,
+/// so this reads a probe line in the container that keeps the page's paint, and takes it out again.
+fn read_romanization_background(container: &Element) -> RomanizationBackground {
+    let doc = dom::doc_of(container);
+    let line = dom::element(&doc, "div", "blyrics--line brs-probe");
+    dom::set_style(&line, "position", "absolute");
+    dom::set_style(&line, "visibility", "hidden");
+    let pill = dom::element(&doc, "span", "blyrics--romanized");
+    dom::append(&line, &pill);
+    dom::append(container, &line);
+    let style = dom::computed(&pill);
+    let get = |name: &str| style.get_property_value(name).unwrap_or_default().trim().to_string();
+    let (color, image) = (get("background-color"), get("background-image"));
+    line.remove();
+    let clear = read_color(&doc, &color).is_none_or(|c| c[3] <= 0.0);
+    if color == DEFAULT_ROMANIZATION_BACKGROUND || (clear && image != "none" && !image.is_empty()) {
+        RomanizationBackground::Default
+    } else if clear {
+        RomanizationBackground::None
+    } else {
+        RomanizationBackground::Color(color)
+    }
+}
+
 /// The animation knobs, read from custom properties on the layout container.
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -359,6 +399,8 @@ pub struct Theme {
     pub scroll_easing: Easing,
     /// How long each line's autoscroll glide takes, and its easing.
     pub line_scroll: LineScrollTimings,
+    /// What the stylesheet paints behind romanizations.
+    pub romanization_background: RomanizationBackground,
 
     pub credits_opacity: f32,
     pub credits_focused_opacity: f32,
@@ -941,6 +983,7 @@ impl Theme {
                     if lyric_easing.is_empty() { "cubic-bezier(0.86, 0, 0.2, 1)" } else { &lyric_easing };
                 read_line_scroll(container, &settings, !reduced_motion, lyric_easing, scroll_easing)
             },
+            romanization_background: read_romanization_background(container),
 
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
