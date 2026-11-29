@@ -179,6 +179,42 @@ window.selfScrolling = async ({ seconds, line, early = false }) => {
   const box = element.querySelector('.blyrics--line[data-line-number="' + line + '"]')?.getBoundingClientRect();
   return { scrolled: element.scrollTop, top: box?.top ?? null, bottom: box?.bottom ?? null };
 };
+// A stage whose host clips it to the box it reports, as Better Lyrics rounds its plate that way, along
+// the bottom of the window. The stage is hidden, the room it has shrinks so that the clip is left
+// below the window, and it is shown again: a window taken to a smaller screen while out of
+// fullscreen. Answers the room it was given then and, once it has settled, the canvas's height and
+// the bottom of the box it last reported.
+window.stageClip = async () => {
+  clearInterval(ticker);
+  view?.destroy();
+  view = null;
+  document.getElementById("scroller").outerHTML =
+    '<div id="scroller"><div id="stage" style="position:fixed;left:0;right:0;bottom:0;height:800px">' +
+    '<div id="mount" style="position:absolute;inset:0"></div></div></div>';
+  scroller = document.getElementById("scroller");
+  const stage = document.getElementById("stage");
+  const mount = document.getElementById("mount");
+  let box = null;
+  view = core.createLyricsRenderer({ document, window, mount, layout: "stage", host: { onStageLayout: reported => {
+    box = reported;
+    mount.style.clipPath = box ? "xywh(" + box.x + "px " + box.y + "px " + box.width + "px " + box.height + "px)" : "";
+  } } });
+  view.setLyrics(Array.from({ length: 40 }, (_, i) => ({ startTimeMs: i * ${STEP_S * 1000}, durationMs: ${STEP_S * 1000},
+    words: "line number " + i + " of the song" })), { mount, songKey: "stage" });
+  const started = now();
+  const tick = () => view.tick(24 + (now() - started) / 1000, { isPlaying: true, eventCreationTime: Date.now() });
+  tick();
+  ticker = setInterval(tick, 20);
+  const wait = ms => new Promise(done => setTimeout(done, ms));
+  await wait(1500);
+  const before = box && box.y + box.height;
+  stage.style.display = "none";
+  await wait(300);
+  stage.style.height = "200px";
+  stage.style.display = "";
+  await wait(2000);
+  return { before, room: stage.clientHeight, canvas: mount.querySelector("canvas")?.clientHeight ?? null, bottom: box && box.y + box.height };
+};
 window.scrollByReader = px => { scroller.scrollTop += px };
 window.hideButton = () => { button = false };
 window.relayout = () => view.relayout();

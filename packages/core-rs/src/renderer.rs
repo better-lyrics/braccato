@@ -324,6 +324,8 @@ pub struct View {
     host_top_in_scroll: f32,
     /// When `host_top_in_scroll` was last read.
     host_checked_ms: f64,
+    /// When a stage counted off the page last looked where its container is (see `stage_on_screen`).
+    stage_checked_ms: f64,
     viewport: Viewport,
     canvas_size: (f32, f32),
     bleed_left: f32,
@@ -442,6 +444,7 @@ impl View {
             user_paused_until: 0.0,
             host_top_in_scroll: 0.0,
             host_checked_ms: 0.0,
+            stage_checked_ms: f64::NEG_INFINITY,
             viewport: Viewport::default(),
             canvas_size: (0.0, 0.0),
             bleed_left: 0.0,
@@ -887,6 +890,37 @@ impl View {
         if !on_page {
             self.pointer = None;
         }
+    }
+
+    /// Whether a stage the intersection observer counts off the page is on the screen after all. A host
+    /// can clip the element to the box the stage reports (Better Lyrics rounds its plate that way), and
+    /// the observer counts that clip. When the room the stage has changes while it is hidden, as when a
+    /// window goes to a smaller or more scaled screen out of fullscreen, the clip is left where the old
+    /// box was, which can be outside the window: the stage counts as off the page, and off the page it
+    /// never reports the box that would move the clip. Coming back clipped out is no change to the
+    /// observer, so it does not say so either. A few times a second, then, the stage looks at where its
+    /// container is, clips aside.
+    fn stage_on_screen(&mut self, now_ms: f64) -> bool {
+        if !self.stage || now_ms - self.stage_checked_ms < HOST_RECHECK_MS {
+            return false;
+        }
+        self.stage_checked_ms = now_ms;
+        if self.container.get_client_rects().length() == 0 {
+            return false;
+        }
+        let rect = self.container.get_bounding_client_rect();
+        let size = |value: Result<JsValue, JsValue>| value.ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (width, height) = (size(self.win.inner_width()), size(self.win.inner_height()));
+        let on_screen = rect.width() > 0.0
+            && rect.height() > 0.0
+            && rect.right() > 0.0
+            && rect.bottom() > 0.0
+            && rect.left() < width
+            && rect.top() < height;
+        if on_screen {
+            self.set_on_page(true);
+        }
+        on_screen
     }
 
     /// The song from the lyrics on hand, with the theme's no-lyrics message and icon in place of
@@ -1637,7 +1671,7 @@ impl View {
         self.settling_frames = self.settling_frames.saturating_sub(1);
         // Off the screen nothing is drawn or measured, and above all the scroll element is not
         // written: the page may be showing something else in it.
-        if self.hidden || !self.on_page {
+        if self.hidden || (!self.on_page && !self.stage_on_screen(now_ms)) {
             return false;
         }
         if self.needs_build {
