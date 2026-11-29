@@ -1865,7 +1865,16 @@ impl View {
 
         // The distance effects follow the lines being sung, and give way while a reader scrolls.
         if let Some(followed) = self.autoscroll.followed_range() {
-            let (first, last) = effects_range(followed, self.lines.iter().map(|state| state.sung));
+            let times = self.lines.iter().zip(&song.lines).map(|(state, line)| {
+                if state.sung {
+                    LineTime::Sung
+                } else if lyric < line.start_s {
+                    LineTime::Before
+                } else {
+                    LineTime::Over
+                }
+            });
+            let (first, last) = if animating { effects_range(followed, times) } else { followed };
             let to = (first as f32, last as f32);
             if to != self.focus.to {
                 let from = if self.focus.duration_ms > 0.0 { self.focus.at(now_ms) } else { to };
@@ -2150,11 +2159,24 @@ impl View {
     }
 }
 
-/// The lines the distance effects hold at distance 0: the ones autoscroll follows, and before them any
-/// still being sung, since the scroll runs `--blyrics-scroll-timing-offset` ahead of the audio.
-fn effects_range(followed: (usize, usize), sung: impl Iterator<Item = bool>) -> (usize, usize) {
-    let first_sung = sung.take(followed.0).position(|sung| sung).unwrap_or(followed.0);
-    (first_sung, followed.1)
+/// Where the audio is against a line: not reached yet, being sung, or past its live window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LineTime {
+    Before,
+    Sung,
+    Over,
+}
+
+/// The lines the distance effects hold at distance 0: the ones autoscroll follows, minus those already
+/// over, and before them any still being sung, since the scroll runs `--blyrics-scroll-timing-offset`
+/// ahead of the audio.
+fn effects_range(followed: (usize, usize), times: impl Iterator<Item = LineTime>) -> (usize, usize) {
+    let first = times
+        .take(followed.1)
+        .enumerate()
+        .position(|(index, time)| time == LineTime::Sung || (index >= followed.0 && time == LineTime::Before))
+        .unwrap_or(followed.1);
+    (first, followed.1)
 }
 
 /// How strongly the distance effects apply at `now_ms`: easing between `effects.0` and `effects.1`
@@ -2516,9 +2538,22 @@ mod tests {
 
     #[test]
     fn regression_a_line_still_sung_after_the_scroll_moves_on_stays_at_distance_0() {
+        use super::LineTime::{Before, Over, Sung};
         // The scroll runs ahead of the audio, so it follows line 4 while line 3 is still sung.
-        assert_eq!(effects_range((4, 4), [false, false, false, true, true, false].into_iter()), (3, 4));
-        assert_eq!(effects_range((4, 4), [false, false, false, false, true, false].into_iter()), (4, 4));
+        assert_eq!(effects_range((4, 4), [Over, Over, Over, Sung, Before, Before].into_iter()), (3, 4));
+        assert_eq!(effects_range((4, 4), [Over, Over, Over, Over, Sung, Before].into_iter()), (4, 4));
+    }
+
+    #[test]
+    fn regression_a_followed_line_lets_go_once_it_ends() {
+        use super::LineTime::{Before, Over, Sung};
+        // Line 3's background vocals end after line 4 starts, so the scroll followed both.
+        assert_eq!(effects_range((3, 4), [Over, Over, Over, Sung, Sung, Before].into_iter()), (3, 4));
+        assert_eq!(effects_range((3, 4), [Over, Over, Over, Over, Sung, Before].into_iter()), (4, 4));
+        assert_eq!(effects_range((3, 4), [Over, Over, Over, Over, Over, Before].into_iter()), (4, 4));
+        // A followed line that has not started yet stays, even with nothing sung.
+        assert_eq!(effects_range((3, 4), [Over, Over, Over, Over, Before, Before].into_iter()), (4, 4));
+        assert_eq!(effects_range((3, 5), [Over, Over, Over, Over, Before, Before].into_iter()), (4, 5));
     }
 
     #[test]
