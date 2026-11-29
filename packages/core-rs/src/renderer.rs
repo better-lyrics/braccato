@@ -1864,7 +1864,8 @@ impl View {
         }
 
         // The distance effects follow the lines being sung, and give way while a reader scrolls.
-        if let Some((first, last)) = self.autoscroll.followed_range() {
+        if let Some(followed) = self.autoscroll.followed_range() {
+            let (first, last) = effects_range(followed, self.lines.iter().map(|state| state.sung));
             let to = (first as f32, last as f32);
             if to != self.focus.to {
                 let from = if self.focus.duration_ms > 0.0 { self.focus.at(now_ms) } else { to };
@@ -2147,6 +2148,13 @@ impl View {
 
         (playing && animating) || moving || self.gpu.needs_page_reset()
     }
+}
+
+/// The lines the distance effects hold at distance 0: the ones autoscroll follows, and before them any
+/// still being sung, since the scroll runs `--blyrics-scroll-timing-offset` ahead of the audio.
+fn effects_range(followed: (usize, usize), sung: impl Iterator<Item = bool>) -> (usize, usize) {
+    let first_sung = sung.take(followed.0).position(|sung| sung).unwrap_or(followed.0);
+    (first_sung, followed.1)
 }
 
 /// How strongly the distance effects apply at `now_ms`: easing between `effects.0` and `effects.1`
@@ -2503,8 +2511,15 @@ pub fn event_detail(event: &Event) -> (&'static str, JsValue) {
 
 #[cfg(test)]
 mod tests {
-    use super::{seek_time, Tween};
+    use super::{effects_range, seek_time, Tween};
     use crate::easing::Easing;
+
+    #[test]
+    fn regression_a_line_still_sung_after_the_scroll_moves_on_stays_at_distance_0() {
+        // The scroll runs ahead of the audio, so it follows line 4 while line 3 is still sung.
+        assert_eq!(effects_range((4, 4), [false, false, false, true, true, false].into_iter()), (3, 4));
+        assert_eq!(effects_range((4, 4), [false, false, false, false, true, false].into_iter()), (4, 4));
+    }
 
     #[test]
     fn a_hover_reversed_midway_eases_back_from_where_it_was() {
