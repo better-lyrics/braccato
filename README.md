@@ -414,6 +414,10 @@ braccato/
 with tsc, and the manifest beside it names those files. The emit fails if a subpath the manifest
 promises is not a file it produced.
 
+## Third-party ports
+
+- [braccato-kotlin](https://github.com/KiyoshiTheDevil/braccato-kotlin): Kotlin port by [@KiyoshiTheDevil](https://github.com/KiyoshiTheDevil)
+
 ## Acknowledgments
 
 Inspired by [apple-music-web-components](https://github.com/binimum/apple-music-web-components) by [@binimum](https://github.com/binimum).
