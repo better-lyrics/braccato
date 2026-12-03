@@ -1,6 +1,6 @@
 # @braccato/insync
 
-The lyric model behind [Composer](https://composer.betterlyrics.org): lines, tracks, syllables, background vocals, timing edits, and TTML read and write. Composer is its first consumer.
+The lyric model that [Composer](https://composer.betterlyrics.org) runs on. It holds lines, background vocals and word and syllable timing, the edits Composer makes to them, and the code that reads and writes TTML.
 
 ## Install
 
@@ -10,7 +10,7 @@ npm i @braccato/insync
 
 ## Usage
 
-There is no root entry. Every source file is its own subpath, so you import the file that owns the concept:
+The package has no main entry point. Import each module by its path:
 
 ```typescript
 import { parseTtml } from "@braccato/insync/ttml/read";
@@ -21,8 +21,8 @@ const { lines, metadata, agents, groups } = parseTtml(ttmlString, "|");
 const firstLine = lineText(lines[0], "|");
 ```
 
-The second argument is the split character that marks syllable breaks inside a word.
+`parseTtml` and `lineText` take the split character as their second argument. It marks where a word breaks into syllables (`"|"` above).
 
 ## Versioning
 
-The package is on 0.x. A minor release can break an import path or a signature; a patch never does. Pin a minor range (`~0.1.0`) if you depend on it outside Composer.
+Until 1.0, a minor release may rename a module or change a function signature. A patch release never does. Pin a minor range such as `~0.1.0`.
