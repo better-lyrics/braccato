@@ -7,13 +7,13 @@ import { withMainTrack, withTrackText } from "./line-track-writes";
 // branches of textToLyricLines route through here so they cannot drift apart and clear timing on lines the
 // user never touched.
 function reconcileMatchedTiming(
-  line: LyricLine,
-  cleanedText: string,
-  splitChar: string,
-  limit = Number.POSITIVE_INFINITY,
+	line: LyricLine,
+	cleanedText: string,
+	splitChar: string,
+	limit = Number.POSITIVE_INFINITY,
 ): LyricLine {
-  if (trackText(mainTrack(line), splitChar) === cleanedText) return line;
-  return withMainTrack(line, withTrackText(mainTrack(line), cleanedText, splitChar, limit));
+	if (trackText(mainTrack(line), splitChar) === cleanedText) return line;
+	return withMainTrack(line, withTrackText(mainTrack(line), cleanedText, splitChar, limit));
 }
 
 export { reconcileMatchedTiming };

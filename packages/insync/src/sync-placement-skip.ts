@@ -5,23 +5,23 @@ import type { LyricLine } from "./line";
 // -- Interfaces ---------------------------------------------------------------
 
 interface PlacementSkip {
-  seekTo: number;
-  end: number;
+	seekTo: number;
+	end: number;
 }
 
 // -- Functions ----------------------------------------------------------------
 
 function placementSkipTarget(
-  lines: ReadonlyArray<LyricLine>,
-  groupId: string,
-  instanceIdx: number,
-  tapTime: number,
-  preroll: number,
+	lines: ReadonlyArray<LyricLine>,
+	groupId: string,
+	instanceIdx: number,
+	tapTime: number,
+	preroll: number,
 ): PlacementSkip | null {
-  const bounds = instanceBounds(linesOfInstance(lines, groupId, instanceIdx));
-  if (!bounds) return null;
-  const seekTo = bounds.end - preroll;
-  return seekTo > tapTime ? { seekTo, end: bounds.end } : null;
+	const bounds = instanceBounds(linesOfInstance(lines, groupId, instanceIdx));
+	if (!bounds) return null;
+	const seekTo = bounds.end - preroll;
+	return seekTo > tapTime ? { seekTo, end: bounds.end } : null;
 }
 
 // -- Exports ------------------------------------------------------------------

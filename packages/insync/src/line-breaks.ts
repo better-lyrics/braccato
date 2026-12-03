@@ -6,7 +6,7 @@ const CARRIAGE_RETURN = /\r\n?/g;
 
 // Windows and classic Mac line breaks become `\n`, as an XML parser reads them.
 function withUnixLineBreaks(text: string): string {
-  return text.replace(CARRIAGE_RETURN, "\n");
+	return text.replace(CARRIAGE_RETURN, "\n");
 }
 
 // -- Exports ------------------------------------------------------------------

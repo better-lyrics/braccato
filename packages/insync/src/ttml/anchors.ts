@@ -1,6 +1,6 @@
-import type { XmlReadElement, XmlReadNode } from "./xml-read-tree";
 import type { LyricLine } from "../line";
-import { elementRole, isLyricTextElement, isTimedWordSpan, LYRIC_ROLES } from "./modelled";
+import { LYRIC_ROLES, elementRole, isLyricTextElement, isTimedWordSpan } from "./modelled";
+import type { XmlReadElement, XmlReadNode } from "./xml-read-tree";
 
 // -- Types --------------------------------------------------------------------
 
@@ -23,8 +23,8 @@ const noAnchors: AnchorOf = () => undefined;
 const asElement = (child: XmlReadNode) => (child.kind === "element" ? child : null);
 
 const rootAnchors: AnchorOf = (child) => {
-  const tagName = asElement(child)?.tagName;
-  return tagName === HEAD_ANCHOR || tagName === BODY_ANCHOR ? tagName : undefined;
+	const tagName = asElement(child)?.tagName;
+	return tagName === HEAD_ANCHOR || tagName === BODY_ANCHOR ? tagName : undefined;
 };
 
 // The one `<metadata>` Composer writes; later blocks are kept elements of the head.
@@ -32,55 +32,55 @@ const headAnchors: AnchorOf = (child) => (asElement(child)?.tagName === METADATA
 
 // Lines and the sections holding them stand for the line written last in them.
 function sectionAnchors(lineByParagraph: ReadonlyMap<XmlReadElement, LyricLine>): AnchorOf {
-  return (child) => {
-    const element = asElement(child);
-    if (element?.tagName === "p") return lineByParagraph.get(element)?.id;
-    if (element?.tagName !== "div") return undefined;
-    const paragraphs = element.getElementsByTagName("p");
-    for (let index = paragraphs.length - 1; index >= 0; index--) {
-      const line = lineByParagraph.get(paragraphs[index]);
-      if (line) return line.id;
-    }
-    return undefined;
-  };
+	return (child) => {
+		const element = asElement(child);
+		if (element?.tagName === "p") return lineByParagraph.get(element)?.id;
+		if (element?.tagName !== "div") return undefined;
+		const paragraphs = element.getElementsByTagName("p");
+		for (let index = paragraphs.length - 1; index >= 0; index--) {
+			const line = lineByParagraph.get(paragraphs[index]);
+			if (line) return line.id;
+		}
+		return undefined;
+	};
 }
 
 // Timed spans stand for the syllables read from them; each piece of untimed lyric text stands for the untimed
 // syllable it reaches into (`untimed`), else, without timed spans, for the track as a whole.
 function trackAnchors(
-  container: XmlReadElement,
-  timed: readonly { id: string }[],
-  holdsBackground: boolean,
-  untimed: ReadonlyMap<XmlReadNode, string>,
+	container: XmlReadElement,
+	timed: readonly { id: string }[],
+	holdsBackground: boolean,
+	untimed: ReadonlyMap<XmlReadNode, string>,
 ): AnchorOf {
-  const spans = Array.from(container.children).filter(isTimedWordSpan);
-  const syllableOf = new Map(spans.length === timed.length ? spans.map((span, index) => [span, timed[index].id]) : []);
-  const wholeTrack = spans.length === 0 ? TEXT_ANCHOR : undefined;
-  return (child) => {
-    const element = asElement(child);
-    if (!element)
-      return ("text" in child ? child.text : "").trim() !== "" ? (untimed.get(child) ?? wholeTrack) : undefined;
-    const role = elementRole(element);
-    if (holdsBackground && role === BACKGROUND_ANCHOR) return BACKGROUND_ANCHOR;
-    if (spans.length > 0) return syllableOf.get(element) ?? untimed.get(element);
-    return isLyricTextElement(element) && !LYRIC_ROLES.has(role ?? "")
-      ? (untimed.get(element) ?? TEXT_ANCHOR)
-      : undefined;
-  };
+	const spans = Array.from(container.children).filter(isTimedWordSpan);
+	const syllableOf = new Map(spans.length === timed.length ? spans.map((span, index) => [span, timed[index].id]) : []);
+	const wholeTrack = spans.length === 0 ? TEXT_ANCHOR : undefined;
+	return (child) => {
+		const element = asElement(child);
+		if (!element)
+			return ("text" in child ? child.text : "").trim() !== "" ? (untimed.get(child) ?? wholeTrack) : undefined;
+		const role = elementRole(element);
+		if (holdsBackground && role === BACKGROUND_ANCHOR) return BACKGROUND_ANCHOR;
+		if (spans.length > 0) return syllableOf.get(element) ?? untimed.get(element);
+		return isLyricTextElement(element) && !LYRIC_ROLES.has(role ?? "")
+			? (untimed.get(element) ?? TEXT_ANCHOR)
+			: undefined;
+	};
 }
 
 // -- Exports ------------------------------------------------------------------
 
 export type { AnchorOf };
 export {
-  BACKGROUND_ANCHOR,
-  BODY_ANCHOR,
-  HEAD_ANCHOR,
-  headAnchors,
-  METADATA_ANCHOR,
-  noAnchors,
-  rootAnchors,
-  sectionAnchors,
-  TEXT_ANCHOR,
-  trackAnchors,
+	BACKGROUND_ANCHOR,
+	BODY_ANCHOR,
+	HEAD_ANCHOR,
+	headAnchors,
+	METADATA_ANCHOR,
+	noAnchors,
+	rootAnchors,
+	sectionAnchors,
+	TEXT_ANCHOR,
+	trackAnchors,
 };

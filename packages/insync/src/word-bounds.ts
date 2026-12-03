@@ -3,18 +3,18 @@ import type { WordTiming } from "./word-timing";
 // -- Types --------------------------------------------------------------------
 
 interface Bounds {
-  begin: number;
-  end: number;
+	begin: number;
+	end: number;
 }
 
 // -- Functions ----------------------------------------------------------------
 
 function firstBegin(words: ReadonlyArray<WordTiming>): number {
-  return words[0].begin;
+	return words[0].begin;
 }
 
 function lastEnd(words: ReadonlyArray<WordTiming>): number {
-  return words[words.length - 1].end;
+	return words[words.length - 1].end;
 }
 
 // -- Exports ------------------------------------------------------------------

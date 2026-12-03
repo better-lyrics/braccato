@@ -8,13 +8,13 @@ import type { LyricLine } from "./line";
 // - Source and target share the same group AND instanceIdx: allowed (within-instance reorder)
 // - Any other combination: refused
 function wouldDropCrossInstance(source: LyricLine, target: LyricLine): boolean {
-  const sourceGrouped = source.groupId !== undefined;
-  const targetGrouped = target.groupId !== undefined;
-  if (!sourceGrouped && !targetGrouped) return false;
-  if (sourceGrouped !== targetGrouped) return true;
-  if (source.groupId !== target.groupId) return true;
-  if (source.instanceIdx !== target.instanceIdx) return true;
-  return false;
+	const sourceGrouped = source.groupId !== undefined;
+	const targetGrouped = target.groupId !== undefined;
+	if (!sourceGrouped && !targetGrouped) return false;
+	if (sourceGrouped !== targetGrouped) return true;
+	if (source.groupId !== target.groupId) return true;
+	if (source.instanceIdx !== target.instanceIdx) return true;
+	return false;
 }
 
 // -- Exports ------------------------------------------------------------------

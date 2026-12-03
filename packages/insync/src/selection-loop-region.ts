@@ -4,7 +4,7 @@ import type { Bounds } from "./word-bounds";
 // -- Types --------------------------------------------------------------------
 
 interface LoopRegion extends Bounds {
-  loops: boolean;
+	loops: boolean;
 }
 
 // -- Constants ----------------------------------------------------------------
@@ -14,14 +14,14 @@ const MIN_LOOP_REGION_SECONDS = 0.05;
 // -- Functions ----------------------------------------------------------------
 
 function loopRegionBetween(anchor: number, pointer: number, duration: number): Bounds | null {
-  const song = wholeSongRange(duration);
-  const begin = Math.max(song.min, Math.min(anchor, pointer));
-  const end = Math.min(song.max, Math.max(anchor, pointer));
-  return end - begin >= MIN_LOOP_REGION_SECONDS ? { begin, end } : null;
+	const song = wholeSongRange(duration);
+	const begin = Math.max(song.min, Math.min(anchor, pointer));
+	const end = Math.min(song.max, Math.max(anchor, pointer));
+	return end - begin >= MIN_LOOP_REGION_SECONDS ? { begin, end } : null;
 }
 
 function overlapsLoopRegion(span: Bounds, region: Bounds): boolean {
-  return span.end > region.begin && span.begin < region.end;
+	return span.end > region.begin && span.begin < region.end;
 }
 
 // -- Exports ------------------------------------------------------------------

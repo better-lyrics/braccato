@@ -1,12 +1,41 @@
 {
-  "name": "insync",
-  "private": true,
-  "version": "0.0.0",
-  "type": "module",
-  "exports": {
-    "./*": "./src/*.ts"
-  },
-  "dependencies": {
-    "fast-xml-parser": "^5.10.1"
-  }
+	"name": "@braccato/insync",
+	"version": "0.0.0",
+	"description": "Lyric model for synced lyrics: lines, tracks, syllables, edits and TTML read and write",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/better-lyrics/braccato",
+		"directory": "packages/insync"
+	},
+	"homepage": "https://braccato.boidu.dev",
+	"bugs": "https://github.com/better-lyrics/braccato/issues",
+	"keywords": ["lyrics", "ttml", "syllable", "karaoke"],
+	"sideEffects": false,
+	"exports": {
+		"./*": {
+			"types": "./dist/*.d.ts",
+			"import": "./dist/*.js"
+		}
+	},
+	"files": ["dist"],
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"build": "vite build",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"test:watch": "vitest"
+	},
+	"dependencies": {
+		"fast-xml-parser": "^5.10.1"
+	},
+	"devDependencies": {
+		"typescript": "^5.7.3",
+		"vite": "^6.0.7",
+		"vite-plugin-dts": "^4.3.0",
+		"vitest": "^3.0.4"
+	}
 }

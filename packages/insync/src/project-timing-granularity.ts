@@ -11,11 +11,11 @@ type TimingGranularity = "line" | "word";
 
 // A line-synced main sets the line's granularity; background words only count on a line whose main is untimed.
 function isWordTimedLine(line: LyricLine): boolean {
-  return isWordSynced(line) || (mainBounds(line) === null && timedSyllables(backgroundTrack(line)).length > 0);
+	return isWordSynced(line) || (mainBounds(line) === null && timedSyllables(backgroundTrack(line)).length > 0);
 }
 
 function timingGranularityOf(lines: readonly LyricLine[]): TimingGranularity {
-  return lines.some(isWordTimedLine) ? "word" : "line";
+	return lines.some(isWordTimedLine) ? "word" : "line";
 }
 
 // -- Exports ------------------------------------------------------------------

@@ -8,11 +8,11 @@ import type { DocPassthrough } from "./passthrough";
 
 // The song body with its group templates and instances, and everything its lines point at.
 interface Doc extends LyricDoc {
-  readonly groups: readonly LinkGroup[];
-  readonly agents: readonly Agent[];
-  readonly parts: readonly Part[];
-  readonly metadata?: ProjectMetadata;
-  readonly passthrough: DocPassthrough;
+	readonly groups: readonly LinkGroup[];
+	readonly agents: readonly Agent[];
+	readonly parts: readonly Part[];
+	readonly metadata?: ProjectMetadata;
+	readonly passthrough: DocPassthrough;
 }
 
 // -- Exports ------------------------------------------------------------------

@@ -23,41 +23,41 @@ import type { WordTiming } from "./word-timing";
 // -- Types --------------------------------------------------------------------
 
 interface BracketedSynthesisInput {
-  text: string;
-  sep: string;
-  begin: number;
-  end: number;
-  joinsNext: boolean;
-  explicit?: boolean;
+	text: string;
+	sep: string;
+	begin: number;
+	end: number;
+	joinsNext: boolean;
+	explicit?: boolean;
 }
 
 interface SubPartition {
-  text: string;
-  begin: number;
-  end: number;
+	text: string;
+	begin: number;
+	end: number;
 }
 
 // -- Factories ----------------------------------------------------------------
 
 function cloneWord(source: WordTiming, overrides: Partial<WordTiming>): WordTiming {
-  return { ...source, ...overrides };
+	return { ...source, ...overrides };
 }
 
 function synthesizeBracketedWord(input: BracketedSynthesisInput): WordTiming {
-  const { text, sep, begin, end, joinsNext, explicit } = input;
-  return { id: newWordId(), text, sep, begin, end, joinsNext, ...(explicit && { explicit: true }) };
+	const { text, sep, begin, end, joinsNext, explicit } = input;
+	return { id: newWordId(), text, sep, begin, end, joinsNext, ...(explicit && { explicit: true }) };
 }
 
 function splitSourceWord(source: WordTiming, subPartitions: SubPartition[]): WordTiming[] {
-  return withSplitIds(
-    subPartitions.map((sub, index) => ({
-      ...source,
-      ...splitTrailingWhitespace(sub.text),
-      begin: sub.begin,
-      end: sub.end,
-      ...(index < subPartitions.length - 1 && { joinsNext: true }),
-    })),
-  );
+	return withSplitIds(
+		subPartitions.map((sub, index) => ({
+			...source,
+			...splitTrailingWhitespace(sub.text),
+			begin: sub.begin,
+			end: sub.end,
+			...(index < subPartitions.length - 1 && { joinsNext: true }),
+		})),
+	);
 }
 
 // -- Exports ------------------------------------------------------------------

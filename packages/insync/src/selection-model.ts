@@ -4,9 +4,9 @@ import type { WordTrack } from "./line-track";
 
 // Names one word for as long as it exists: indexes go stale when words split, merge or move.
 interface SyllableAddress {
-  lineId: string;
-  type: WordTrack;
-  syllableId: string;
+	lineId: string;
+	type: WordTrack;
+	syllableId: string;
 }
 
 // -- Exports ------------------------------------------------------------------
