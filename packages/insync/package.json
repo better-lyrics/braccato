@@ -1,6 +1,6 @@
 {
 	"name": "@braccato/insync",
-	"version": "0.0.0",
+	"version": "0.1.0",
 	"description": "Lyric model for synced lyrics: lines, tracks, syllables, edits and TTML read and write",
 	"type": "module",
 	"license": "MIT",
