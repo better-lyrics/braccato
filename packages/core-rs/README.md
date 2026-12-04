@@ -160,8 +160,15 @@ the sung line, and the sung lines fade by line.
 ```
 
 A time step has no transition of its own: the look is worked out from the lyric clock each frame, so
-it moves as smoothly as the list's values and step make it, holds while paused, and lands at once on
-a seek. A list counting lines moves with the followed lines over the sung line's glide.
+it moves as its values, step and easing make it, holds while paused, and lands at once on a seek. A
+list counting lines moves with the followed lines over the sung line's glide.
+
+Between two values a list goes in a straight line unless it has an easing, any CSS timing function,
+taken like its step from `--blyrics-line-blur-after-easing`, `--blyrics-line-blur-easing` or
+`--blyrics-line-effects-easing`. The easing runs from each value to the next in the order the song
+reaches them: toward the sung line on the `-after` side, and away from it on the `-before` side. With
+the lists above, `--blyrics-line-blur-after-easing: ease-out` sharpens an upcoming line quickly at the
+start of each second and settles into the next value.
 
 Autoscroll's glide takes the line-scroll comment settings the DOM renderer took:
 `blyrics-line-scroll-duration` and its `-above-`, `-active-` and `-below-` versions,

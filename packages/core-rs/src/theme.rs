@@ -591,12 +591,16 @@ pub struct Effect {
     pub after: EffectList,
 }
 
-/// One list: a value for each step away, starting at 0, and what a step is.
+/// One list: a value for each step away, starting at 0, what a step is, and how one value goes
+/// to the next.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectList {
     pub values: Vec<f32>,
     /// Seconds of song per step, or `None` for a step of one line from the followed lines.
     pub step_s: Option<f32>,
+    /// From each value to the next in the order the song reaches them: toward the sung line on the
+    /// after side, away from it on the before side.
+    pub easing: Easing,
 }
 
 /// Where a line is from being sung, in both measures a list can count in.
@@ -643,9 +647,12 @@ impl Effect {
     /// its own count from 0, so the two lists may count differently.
     pub fn at(&self, distance: LineDistance) -> Option<f32> {
         let before = self.before.steps(distance);
-        let (list, steps) =
-            if before < 0.0 { (&self.before, -before) } else { (&self.after, self.after.steps(distance).max(0.0)) };
-        (!list.values.is_empty()).then(|| sample(&list.values, steps))
+        let (list, steps, toward_sung) = if before < 0.0 {
+            (&self.before, -before, false)
+        } else {
+            (&self.after, self.after.steps(distance).max(0.0), true)
+        };
+        (!list.values.is_empty()).then(|| sample(&list.values, steps, list.easing, toward_sung))
     }
 }
 
@@ -696,15 +703,18 @@ impl LineEffects {
     }
 }
 
-/// `values` at `d`, between whole indices linearly, the last value past the end. Not empty.
-fn sample(values: &[f32], d: f32) -> f32 {
+/// `values` at `d`, the last value past the end. Between whole indices `easing` runs from one value
+/// to the next as the song plays: from the higher index down when `toward_sung`, else up. Not empty.
+fn sample(values: &[f32], d: f32, easing: Easing, toward_sung: bool) -> f32 {
     let last = values[values.len() - 1];
     let i = d.floor() as usize;
     if i + 1 >= values.len() {
         return last;
     }
     let t = d - i as f32;
-    values[i] + (values[i + 1] - values[i]) * t
+    let (from, to, progress) =
+        if toward_sung { (values[i + 1], values[i], 1.0 - t) } else { (values[i], values[i + 1], t) };
+    from + (to - from) * easing.at(progress)
 }
 
 /// A number or a percentage, as an opacity: `0.5` or `50%`, clamped to 0 to 1. `None` when unset or
@@ -835,6 +845,11 @@ pub fn resolve_step(settings: &[&str]) -> Option<f32> {
         }
     }
     None
+}
+
+/// A list's easing from its settings, most specific first: the first that is set, else `linear`.
+pub fn resolve_easing(settings: &[&str]) -> Easing {
+    settings.iter().map(|s| s.trim()).find(|s| !s.is_empty()).map(Easing::parse).unwrap_or(Easing::Linear)
 }
 
 /// What the DOM renderer's lines took a glide's duration and easing from, with the value each
@@ -1084,7 +1099,8 @@ impl Theme {
             line_effects: {
                 // `--blyrics-line-blur` (and `-opacity`, `-saturate`, `-brightness`, `-scale`) holds
                 // for both sides; a `-before` or `-after` variant replaces one side. A list's step
-                // comes from its own `-step`, then its effect's, then `--blyrics-line-effects-step`.
+                // comes from its own `-step`, then its effect's, then `--blyrics-line-effects-step`, and
+                // its `-easing` the same way.
                 let list = |effect: &str, side: &str| {
                     let own = parse_list(&raw(&format!("--blyrics-line-{effect}-{side}")), root_font_px);
                     EffectList {
@@ -1097,6 +1113,11 @@ impl Theme {
                             &raw(&format!("--blyrics-line-{effect}-{side}-step")),
                             &raw(&format!("--blyrics-line-{effect}-step")),
                             &raw("--blyrics-line-effects-step"),
+                        ]),
+                        easing: resolve_easing(&[
+                            &raw(&format!("--blyrics-line-{effect}-{side}-easing")),
+                            &raw(&format!("--blyrics-line-{effect}-easing")),
+                            &raw("--blyrics-line-effects-easing"),
                         ]),
                     }
                 };
@@ -1177,11 +1198,11 @@ mod tests {
     }
 
     fn lines(values: &[f32]) -> EffectList {
-        EffectList { values: values.to_vec(), step_s: None }
+        EffectList { values: values.to_vec(), step_s: None, easing: Easing::Linear }
     }
 
     fn timed(values: &[f32], step_s: f32) -> EffectList {
-        EffectList { values: values.to_vec(), step_s: Some(step_s) }
+        EffectList { values: values.to_vec(), step_s: Some(step_s), easing: Easing::Linear }
     }
 
     fn after(list: EffectList) -> Effect {
@@ -1236,6 +1257,27 @@ mod tests {
         assert_eq!(resolve_step(&["", "bogus", "500ms"]), Some(0.5), "unreadable ones are passed over");
         assert_eq!(resolve_step(&["0s", "", "1s"]), Some(1.0), "a step must be longer than nothing");
         assert_eq!(resolve_step(&["", "", ""]), None);
+    }
+
+    #[test]
+    fn easing_runs_from_value_to_value_as_the_song_plays() {
+        let ease_in = Easing::EASE_IN;
+        // After: a line 1.5 steps away moves from 8 toward 4 as its start nears, so ease-in has
+        // barely left 8 at the start of that step and changes fastest as it lands on 4.
+        let blur = after(EffectList { easing: ease_in, ..timed(&[0.0, 4.0, 8.0], 1.0) });
+        let early = blur.at(away(1.9)).unwrap();
+        let late = blur.at(away(1.1)).unwrap();
+        assert!(early > 7.9 && (late - 4.0) > 0.0, "{early} {late}");
+        assert!((8.0 - early) < (late - 4.0), "slow out of 8, fast into 4");
+        assert_eq!(blur.at(away(1.0)), Some(4.0), "whole steps land on their values");
+        // Before: the same curve runs away from the sung line.
+        let fade = Effect { before: EffectList { easing: ease_in, ..lines(&[1.0, 0.0]) }, ..Default::default() };
+        assert!(fade.at(away(-0.2)).unwrap() > 0.9, "ease-in leaves the sung value slower than linear (0.8)");
+        assert_eq!(fade.at(away(-1.0)), Some(0.0));
+        // Unset is linear, and the most specific easing set wins.
+        assert_eq!(resolve_easing(&["", "", ""]), Easing::Linear);
+        assert_eq!(resolve_easing(&["", "ease-out", "ease-in"]), Easing::EASE_OUT);
+        assert_eq!(resolve_easing(&["linear", "", "ease-in"]), Easing::Linear);
     }
 
     #[test]
