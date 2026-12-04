@@ -415,6 +415,10 @@ export function createLyricsRenderer(rendererOptions) {
 		}
 		rust.setHidden(false);
 		syncScrollElement();
+		// As core: unsynced lyrics hold their drift while the host shows its loader (a better source
+		// still on its way). The host slides the lyrics down under it, and a drift would carry the
+		// loader out of view and the canvas's top edge into it.
+		resolved.passiveScrollEnabled &&= !host.isLoaderActive();
 		const key = JSON.stringify([
 			resolved.smoothScroll,
 			resolved.globalLyricOffset,
