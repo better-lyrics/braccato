@@ -407,9 +407,10 @@ pub struct Theme {
     pub credits_focused_opacity: f32,
 
     /// How lines look by their distance from the lines being sung, before them (sung already) and
-    /// after them (still to come): an opacity and a blur (standard deviation, CSS pixels) for each
-    /// whole line away, starting at 0. Between whole lines the values are interpolated; past the
-    /// last, the last holds. Empty when the theme sets none.
+    /// after them (still to come): an opacity, a blur (standard deviation, CSS pixels) and so on for
+    /// each step away, starting at 0. A step is a whole line, or a stretch of song time when the
+    /// theme sets one. Between whole steps the values are interpolated; past the last, the last
+    /// holds. Empty when the theme sets none.
     pub line_effects: LineEffects,
 
     /// What the line under the pointer eases to.
@@ -574,14 +575,78 @@ impl LineHover {
 /// A theme's distance curves (see `Theme::line_effects`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineEffects {
-    pub opacity_before: Vec<f32>,
-    pub opacity_after: Vec<f32>,
-    pub blur_before: Vec<f32>,
-    pub blur_after: Vec<f32>,
-    pub saturate_before: Vec<f32>,
-    pub saturate_after: Vec<f32>,
-    pub brightness_before: Vec<f32>,
-    pub brightness_after: Vec<f32>,
+    pub opacity: Effect,
+    /// Standard deviation, CSS pixels.
+    pub blur: Effect,
+    pub saturate: Effect,
+    pub brightness: Effect,
+    /// The line's scale where it is not being sung, in place of `--blyrics-scale`.
+    pub scale: Effect,
+}
+
+/// One effect's lists: for lines already sung, and for lines still to come.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Effect {
+    pub before: EffectList,
+    pub after: EffectList,
+}
+
+/// One list: a value for each step away, starting at 0, and what a step is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EffectList {
+    pub values: Vec<f32>,
+    /// Seconds of song per step, or `None` for a step of one line from the followed lines.
+    pub step_s: Option<f32>,
+}
+
+/// Where a line is from being sung, in both measures a list can count in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineDistance {
+    /// Lines from the ones autoscroll follows: negative before them, positive after.
+    pub lines: f32,
+    /// Seconds until the line starts (positive), since it stopped being sung (negative), or 0 while
+    /// it is sung.
+    pub seconds: f32,
+}
+
+impl LineDistance {
+    /// A line `lines` from the followed ones, sung from `start_s` until `end_s`, at lyric time `lyric`.
+    pub fn new(lines: f32, start_s: f32, end_s: f32, lyric: f32) -> LineDistance {
+        let seconds = if lyric < start_s {
+            start_s - lyric
+        } else if lyric < end_s {
+            0.0
+        } else {
+            end_s - lyric
+        };
+        LineDistance { lines, seconds }
+    }
+}
+
+impl EffectList {
+    /// How many steps from being sung `distance` is, by this list's step: negative before.
+    fn steps(&self, distance: LineDistance) -> f32 {
+        match self.step_s {
+            Some(step) => distance.seconds / step,
+            None => distance.lines,
+        }
+    }
+}
+
+impl Effect {
+    pub fn is_empty(&self) -> bool {
+        self.before.values.is_empty() && self.after.values.is_empty()
+    }
+
+    /// The value at `distance`, or `None` where the list that applies is empty. The before list
+    /// applies to a line that is before by its own count, and the after list to every other line, by
+    /// its own count from 0, so the two lists may count differently.
+    pub fn at(&self, distance: LineDistance) -> Option<f32> {
+        let before = self.before.steps(distance);
+        let (list, steps) =
+            if before < 0.0 { (&self.before, -before) } else { (&self.after, self.after.steps(distance).max(0.0)) };
+        (!list.values.is_empty()).then(|| sample(&list.values, steps))
+    }
 }
 
 /// What the distance curves give one line.
@@ -611,37 +676,29 @@ impl LineLook {
 
 impl LineEffects {
     pub fn is_empty(&self) -> bool {
-        [
-            &self.opacity_before,
-            &self.opacity_after,
-            &self.blur_before,
-            &self.blur_after,
-            &self.saturate_before,
-            &self.saturate_after,
-            &self.brightness_before,
-            &self.brightness_after,
-        ]
-        .iter()
-        .all(|list| list.is_empty())
+        [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale].iter().all(|e| e.is_empty())
     }
 
-    /// The look at `distance` lines away, before (negative) or after (positive).
-    pub fn at(&self, distance: f32) -> LineLook {
-        let before = distance < 0.0;
-        let d = distance.abs();
-        let at = |b: &[f32], a: &[f32], empty: f32| sample(if before { b } else { a }, d, empty);
+    /// The look at `distance`.
+    pub fn at(&self, distance: LineDistance) -> LineLook {
         LineLook {
-            opacity: at(&self.opacity_before, &self.opacity_after, 1.0),
-            blur: at(&self.blur_before, &self.blur_after, 0.0),
-            saturate: at(&self.saturate_before, &self.saturate_after, 1.0),
-            brightness: at(&self.brightness_before, &self.brightness_after, 1.0),
+            opacity: self.opacity.at(distance).unwrap_or(1.0),
+            blur: self.blur.at(distance).unwrap_or(0.0),
+            saturate: self.saturate.at(distance).unwrap_or(1.0),
+            brightness: self.brightness.at(distance).unwrap_or(1.0),
         }
+    }
+
+    /// The resting scale at `distance`, or `None` where no scale list applies and the line keeps the
+    /// theme's `--blyrics-scale`.
+    pub fn scale_at(&self, distance: LineDistance) -> Option<f32> {
+        self.scale.at(distance).map(|scale| scale.max(0.0))
     }
 }
 
-/// `values` at `d`, between whole indices linearly, the last value past the end, `empty` with none.
-fn sample(values: &[f32], d: f32, empty: f32) -> f32 {
-    let Some(&last) = values.last() else { return empty };
+/// `values` at `d`, between whole indices linearly, the last value past the end. Not empty.
+fn sample(values: &[f32], d: f32) -> f32 {
+    let last = values[values.len() - 1];
     let i = d.floor() as usize;
     if i + 1 >= values.len() {
         return last;
@@ -763,6 +820,21 @@ pub fn parse_list(value: &str, root_font_px: f32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// A list's step from its settings, most specific first: the first that is `none` (count lines) or a
+/// positive time (count that much song time) decides, and unset or unreadable ones are passed over.
+pub fn resolve_step(settings: &[&str]) -> Option<f32> {
+    for setting in settings {
+        let setting = setting.trim();
+        if setting == "none" {
+            return None;
+        }
+        if let Some(step) = parse_seconds(setting).filter(|s| s.is_finite() && *s > 0.0) {
+            return Some(step);
+        }
+    }
+    None
 }
 
 /// What the DOM renderer's lines took a glide's duration and easing from, with the value each
@@ -1010,26 +1082,31 @@ impl Theme {
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
             line_effects: {
-                // `--blyrics-line-opacity`, `-blur`, `-saturate` and `-brightness` hold for both
-                // sides; a `-before` or `-after` variant replaces one side.
-                let list = |name: &str| parse_list(&raw(name), root_font_px);
-                let side = |both: &str, one: &str| {
-                    let own = list(one);
-                    if own.is_empty() {
-                        list(both)
-                    } else {
-                        own
+                // `--blyrics-line-blur` (and `-opacity`, `-saturate`, `-brightness`, `-scale`) holds
+                // for both sides; a `-before` or `-after` variant replaces one side. A list's step
+                // comes from its own `-step`, then its effect's, then `--blyrics-line-effects-step`.
+                let list = |effect: &str, side: &str| {
+                    let own = parse_list(&raw(&format!("--blyrics-line-{effect}-{side}")), root_font_px);
+                    EffectList {
+                        values: if own.is_empty() {
+                            parse_list(&raw(&format!("--blyrics-line-{effect}")), root_font_px)
+                        } else {
+                            own
+                        },
+                        step_s: resolve_step(&[
+                            &raw(&format!("--blyrics-line-{effect}-{side}-step")),
+                            &raw(&format!("--blyrics-line-{effect}-step")),
+                            &raw("--blyrics-line-effects-step"),
+                        ]),
                     }
                 };
+                let effect = |name: &str| Effect { before: list(name, "before"), after: list(name, "after") };
                 LineEffects {
-                    opacity_before: side("--blyrics-line-opacity", "--blyrics-line-opacity-before"),
-                    opacity_after: side("--blyrics-line-opacity", "--blyrics-line-opacity-after"),
-                    blur_before: side("--blyrics-line-blur", "--blyrics-line-blur-before"),
-                    blur_after: side("--blyrics-line-blur", "--blyrics-line-blur-after"),
-                    saturate_before: side("--blyrics-line-saturate", "--blyrics-line-saturate-before"),
-                    saturate_after: side("--blyrics-line-saturate", "--blyrics-line-saturate-after"),
-                    brightness_before: side("--blyrics-line-brightness", "--blyrics-line-brightness-before"),
-                    brightness_after: side("--blyrics-line-brightness", "--blyrics-line-brightness-after"),
+                    opacity: effect("opacity"),
+                    blur: effect("blur"),
+                    saturate: effect("saturate"),
+                    brightness: effect("brightness"),
+                    scale: effect("scale"),
                 }
             },
             line_hover: LineHover {
@@ -1076,21 +1153,98 @@ mod tests {
         assert_eq!(parse_list("1 0.88, 0.72 0.52", 16.0), vec![1.0, 0.88, 0.72, 0.52]);
         assert_eq!(parse_list("0 1.125px 0.25rem", 16.0), vec![0.0, 1.125, 4.0]);
         assert!(parse_list("", 16.0).is_empty());
-        let effects =
-            LineEffects { opacity_after: vec![1.0, 0.5, 0.0], blur_after: vec![0.0, 2.0], ..Default::default() };
+        let effects = LineEffects {
+            opacity: after(lines(&[1.0, 0.5, 0.0])),
+            blur: after(lines(&[0.0, 2.0])),
+            ..Default::default()
+        };
         let pair = |look: LineLook| (look.opacity, look.blur);
-        assert_eq!(pair(effects.at(0.0)), (1.0, 0.0));
-        assert_eq!(pair(effects.at(0.5)), (0.75, 1.0));
-        assert_eq!(pair(effects.at(5.0)), (0.0, 2.0));
+        assert_eq!(pair(effects.at(away(0.0))), (1.0, 0.0));
+        assert_eq!(pair(effects.at(away(0.5))), (0.75, 1.0));
+        assert_eq!(pair(effects.at(away(5.0))), (0.0, 2.0));
         // Nothing set for lines before: untouched.
-        assert_eq!(effects.at(-3.0), LineLook::PLAIN);
-        let filters =
-            LineEffects { saturate_before: vec![1.0, 0.8], brightness_after: vec![1.0, 1.2], ..Default::default() };
-        assert_eq!(filters.at(-2.0).saturate, 0.8);
-        assert_eq!(filters.at(2.0).saturate, 1.0);
-        assert!((filters.at(0.5).brightness - 1.1).abs() < 1e-6);
+        assert_eq!(effects.at(away(-3.0)), LineLook::PLAIN);
+        let filters = LineEffects {
+            saturate: Effect { before: lines(&[1.0, 0.8]), ..Default::default() },
+            brightness: after(lines(&[1.0, 1.2])),
+            ..Default::default()
+        };
+        assert_eq!(filters.at(away(-2.0)).saturate, 0.8);
+        assert_eq!(filters.at(away(2.0)).saturate, 1.0);
+        assert!((filters.at(away(0.5)).brightness - 1.1).abs() < 1e-6);
         // A reader scrolling eases every value back to plain.
-        assert_eq!(effects.at(5.0).scaled(0.0), LineLook::PLAIN);
+        assert_eq!(effects.at(away(5.0)).scaled(0.0), LineLook::PLAIN);
+    }
+
+    fn lines(values: &[f32]) -> EffectList {
+        EffectList { values: values.to_vec(), step_s: None }
+    }
+
+    fn timed(values: &[f32], step_s: f32) -> EffectList {
+        EffectList { values: values.to_vec(), step_s: Some(step_s) }
+    }
+
+    fn after(list: EffectList) -> Effect {
+        Effect { after: list, ..Default::default() }
+    }
+
+    /// `lines` from the followed lines, and as many seconds.
+    fn away(lines: f32) -> LineDistance {
+        LineDistance { lines, seconds: lines }
+    }
+
+    #[test]
+    fn a_line_is_measured_in_lines_and_in_its_own_time() {
+        // A line sung from 10s until 12s.
+        assert_eq!(LineDistance::new(3.0, 10.0, 12.0, 9.0), LineDistance { lines: 3.0, seconds: 1.0 });
+        assert_eq!(LineDistance::new(3.0, 10.0, 12.0, 11.0).seconds, 0.0, "0 while sung, wherever the scroll is");
+        assert_eq!(LineDistance::new(-1.0, 10.0, 12.0, 13.5).seconds, -1.5);
+        let blur = after(timed(&[0.0, 2.0], 0.5));
+        assert_eq!(blur.at(LineDistance { lines: 0.0, seconds: 0.25 }), Some(1.0), "half a step to go");
+        assert_eq!(blur.at(LineDistance { lines: 9.0, seconds: 0.0 }), Some(0.0), "sung, the scroll far away");
+    }
+
+    #[test]
+    fn each_list_counts_in_its_own_steps() {
+        // Blur fades in by time ahead and out by lines behind; opacity counts lines on both sides.
+        let effects = LineEffects {
+            blur: Effect { before: lines(&[0.0, 4.0]), after: timed(&[0.0, 8.0], 2.0) },
+            opacity: Effect { before: lines(&[1.0, 0.5]), after: lines(&[1.0, 0.5]) },
+            ..Default::default()
+        };
+        // Next in line by the scroll, but 1s from its start.
+        let next = LineDistance { lines: 1.0, seconds: 1.0 };
+        assert_eq!((effects.at(next).blur, effects.at(next).opacity), (4.0, 0.5));
+        // Followed by the scroll already, still 1s away: blurred by time, at full opacity by lines.
+        let reached = LineDistance { lines: 0.0, seconds: 1.0 };
+        assert_eq!((effects.at(reached).blur, effects.at(reached).opacity), (4.0, 1.0));
+        // Over, and the scroll has moved on a line: the before lists, in lines.
+        let over = LineDistance { lines: -1.0, seconds: -3.0 };
+        assert_eq!((effects.at(over).blur, effects.at(over).opacity), (4.0, 0.5));
+        // A before list in time and an after list in lines: a line still sung that the scroll has
+        // left behind is not before by time, so it takes the after list's first value.
+        let mixed = Effect { before: timed(&[0.0, 3.0], 1.0), after: lines(&[0.0, 6.0]) };
+        assert_eq!(mixed.at(LineDistance { lines: -1.0, seconds: 0.0 }), Some(0.0));
+        assert_eq!(mixed.at(LineDistance { lines: 0.0, seconds: -0.5 }), Some(1.5));
+        assert_eq!(mixed.at(LineDistance { lines: 2.0, seconds: 5.0 }), Some(6.0));
+    }
+
+    #[test]
+    fn a_list_takes_the_most_specific_step_set() {
+        assert_eq!(resolve_step(&["", "1s", "none"]), Some(1.0), "the effect's step over the shared one");
+        assert_eq!(resolve_step(&["none", "2s", "1s"]), None, "none counts lines whatever is shared");
+        assert_eq!(resolve_step(&["", "bogus", "500ms"]), Some(0.5), "unreadable ones are passed over");
+        assert_eq!(resolve_step(&["0s", "", "1s"]), Some(1.0), "a step must be longer than nothing");
+        assert_eq!(resolve_step(&["", "", ""]), None);
+    }
+
+    #[test]
+    fn scale_lists_replace_the_resting_scale_on_their_side() {
+        let effects = LineEffects { scale: after(lines(&[1.0, 0.9, 0.8])), ..Default::default() };
+        assert_eq!(effects.scale_at(away(1.5)), Some(0.85));
+        assert_eq!(effects.scale_at(away(9.0)), Some(0.8));
+        assert_eq!(effects.scale_at(away(-1.0)), None, "no list before: the theme's resting scale");
+        assert!(!effects.is_empty());
     }
 
     #[test]
