@@ -5,8 +5,9 @@ use std::cell::RefCell;
 /// A `linear()` curve's (input, output) stops.
 type Stops = Box<[(f32, f32)]>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Easing {
+    #[default]
     Linear,
     /// `cubic-bezier(x1, y1, x2, y2)`.
     Bezier(f32, f32, f32, f32),
