@@ -372,20 +372,27 @@ impl Renderer {
         self.shared.media_listeners.borrow_mut().clear();
         if let Some(media) = &media {
             let target: web_sys::EventTarget = media.clone().into();
-            let listeners = ["play", "pause", "seeking", "seeked", "ratechange", "timeupdate", "loadedmetadata"]
-                .into_iter()
-                .map(|name| {
-                    listen(&self.shared, &target, name, true, move |shared, _| {
-                        if name == "play" {
-                            shared.view.borrow_mut().resume_autoscroll();
-                        }
-                        shared.request_frame();
+            let listeners =
+                ["play", "pause", "ended", "seeking", "seeked", "ratechange", "timeupdate", "loadedmetadata"]
+                    .into_iter()
+                    .map(|name| {
+                        listen(&self.shared, &target, name, true, move |shared, _| {
+                            let mut view = shared.view.borrow_mut();
+                            view.media_changed();
+                            if name == "play" {
+                                view.resume_autoscroll();
+                            }
+                            drop(view);
+                            shared.request_frame();
+                        })
                     })
-                })
-                .collect();
+                    .collect();
             *self.shared.media_listeners.borrow_mut() = listeners;
         }
-        self.shared.view.borrow_mut().media = media;
+        let mut view = self.shared.view.borrow_mut();
+        view.media = media;
+        view.media_changed();
+        drop(view);
         self.shared.request_frame();
     }
 
@@ -510,6 +517,7 @@ impl Renderer {
         let out = js_sys::Object::new();
         dom::set(&out, "frames", &JsValue::from(view.stats.frames as f64));
         dom::set(&out, "cpuMs", &JsValue::from(view.stats.cpu_ms));
+        dom::set(&out, "drawnFrames", &JsValue::from(view.gpu.drawn as f64));
         dom::set(&out, "maxCpuMs", &JsValue::from(max_cpu_ms));
         dom::set(&out, "gpuMs", &view.gpu_ms().map(JsValue::from).unwrap_or(JsValue::NULL));
         dom::set(&out, "quads", &JsValue::from(view.stats.quads as u32));
@@ -690,6 +698,7 @@ impl Renderer {
     /// is drawn and copied in one go, while the drawing buffer still holds it.
     pub fn snapshot(&self) -> Option<HtmlCanvasElement> {
         let now = self.shared.now.ms();
+        self.shared.view.borrow_mut().gpu.redraw();
         self.shared.view.borrow_mut().frame(now);
         let view = self.shared.view.borrow();
         let source = &view.canvas;

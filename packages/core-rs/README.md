@@ -234,6 +234,23 @@ line, has no box. The browsing opacity and the distance lists are read from the 
 Each shadow is drawn once with the line and cross-fades with its state, so a sung or hovered shadow
 eases in and out rather than moving from one offset to another.
 
+The lyrics can fade out towards the view's top and bottom edges, as a `mask-image` gradient over the
+view would make them, without the cost of one: a mask has the browser draw everything under it again
+on every frame the lyrics move, where the renderer draws the fade as it draws the lyrics.
+
+```css
+.blyrics-container {
+  /* how far in from each edge the fade reaches: a length, or a percentage of the view's height */
+  --blyrics-fade-top: 50px;
+  --blyrics-fade-bottom: 10%;
+  /* or both at once */
+  --blyrics-fade: 50px;
+}
+```
+
+Both are 0 by default, for no fade. They are read from the container, so a page can set them on any
+element around the lyrics.
+
 Instrumental lines and the no-lyrics message, which themes restyled with `::before` and `::after`,
 take these instead:
 
@@ -331,15 +348,19 @@ blurred is drawn with the same quads into an atlas, scaled down so its standard 
 to 3 texels and reading the matching mip level, blurred across and then down with an instanced pass
 each, and drawn back onto the canvas as one quad among the rest. Six glowing words cost about 0.1 ms
 of GPU time. However many lines are on screen, a frame is four draws at most: the blur jobs, the two
-blur passes, and the canvas.
+blur passes, and the canvas. The atlas is only drawn and blurred again when what it blurs changes,
+and a frame whose quads are the ones the canvas already shows draws nothing: the canvas keeps its
+picture. Lines at rest are not painted again either, only moved with the scroll.
 
 The shader is written in WGSL. `build.rs` parses and validates it with naga, a build-dependency
 only, and writes GLSL ES 3.00 for WebGL2, so a shader mistake fails `cargo build` with naga's report
 rather than showing up as a compile log in the browser. naga renames the uniform buffer and the
 textures, and the build script writes those names out as Rust constants for `gpu.rs` to bind by.
-The two quad draws each have an instance buffer whose attributes are set up once, so a frame only
-uploads quads and draws. Texture sizes come from `textureDimensions` in the shader, and the one
-uniform buffer is written when the canvas resizes.
+Every draw reads its instances from its own section of one buffer, with attributes set up once, so
+a frame uploads once and draws, and it makes only the WebGL calls that change something: on a slow
+machine a call costs more than most of the work it asks for. Texture sizes come from
+`textureDimensions` in the shader, and the small uniform buffers are written when the canvas
+resizes or its fade changes.
 
 | File | What it holds |
 | ---- | ------------- |

@@ -39,7 +39,7 @@ pub struct Moment {
 }
 
 /// Where a line sits on the canvas this frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     /// The line box's top-left on the canvas, CSS pixels, before scaling.
     pub x: f32,
@@ -534,6 +534,7 @@ fn sweep_ramp(slot: &Slot, glyph: &Glyph, edge: f32, fade: f32, dpr: f32) -> [f3
 
 /// Something drawn blurred: quads from the line's texture, and the blur's standard deviation in CSS
 /// pixels. The renderer blurs them on the GPU and draws the result under the line.
+#[derive(Clone)]
 pub struct Blur {
     pub quads: Vec<Quad>,
     pub sigma: f32,

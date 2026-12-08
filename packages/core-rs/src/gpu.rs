@@ -25,14 +25,19 @@
 //! Sampled that finely the blur has nothing to ripple, and at that scale it costs a few texel reads
 //! per covered pixel.
 //!
-//! The atlas's quads and the canvas's each have an instance buffer of their own, with the vertex
-//! attributes pointed at it once, so a frame sets no vertex state: it uploads the quads and draws.
-//! Texture unit 0 holds the line pages and unit 1 the blur atlas.
+//! Every instance a frame draws is in one buffer, a section for the canvas's quads, one for the
+//! jobs' and one for the regions, each read by a vertex array pointed at it once: a frame uploads
+//! once and sets no vertex state. Texture unit 0 holds the line pages and unit 1 the blur atlas.
+//!
+//! A WebGL call costs far more than the work behind most of them, so a frame makes only the calls
+//! that change something (see `Bound`), and makes none at all when its instances are the ones the
+//! canvas was last drawn with. The canvas then keeps showing its last picture. Likewise the atlas
+//! is only drawn and blurred again when its jobs change.
 //!
 //! The shaders are written in WGSL (`src/shaders/`). build.rs validates them with naga and translates
 //! them to GLSL ES 3.00 at build time, so a shader error fails the build. Their only uniform is a
-//! small buffer holding the size of what is drawn into, one for the canvas and one for the atlas,
-//! written when that size changes.
+//! small buffer holding the size of what is drawn into and two numbers more, written when they
+//! change: the canvas's fade at its top and bottom edges, or for the blur its direction.
 
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -83,7 +88,7 @@ const FLOATS_PER_QUAD: usize = std::mem::size_of::<Quad>() / 4;
 pub struct BlurRegion {
     /// x, y, width, height in atlas texels, rows counted from the bottom as the framebuffer has them.
     pub rect: [f32; 4],
-    /// Standard deviation in texels, then the direction (filled in per pass), then padding.
+    /// Standard deviation in texels, then padding. The direction comes from the pass's `Globals`.
     pub params: [f32; 4],
 }
 
@@ -103,7 +108,8 @@ mod blur_shader {
     pub const FRAGMENT: &str = include_str!(concat!(env!("OUT_DIR"), "/blur.frag.glsl"));
 }
 
-/// `Globals` in the shaders: the target's size, padded to std140's 16 bytes.
+/// `Globals` in the shaders: the target's size, then two numbers that depend on the shader: the
+/// canvas's fade at the top and bottom for quads, the direction for the blur.
 const GLOBALS_FLOATS: usize = 4;
 
 /// The texture units: the line pages, and the blur atlas.
@@ -140,6 +146,11 @@ pub struct LineTexture {
 }
 
 impl LineTexture {
+    /// Where it is, for telling one placement from another.
+    pub fn spot(&self) -> (u32, u32, u32, u32) {
+        (self.layer, self.x, self.y, self.generation)
+    }
+
     /// Moves quads painted in the line's own texel coordinates onto its place in the pages, and
     /// marks which layer and kind of texel they read.
     pub fn place(&self, quads: &mut [Quad]) {
@@ -266,10 +277,10 @@ struct Atlas {
 /// The largest the atlas grows to, on each side. Regions that do not fit are drawn unblurred.
 pub const MAX_ATLAS: u32 = 2048;
 
-/// A uniform buffer holding one target's `Globals`, and the size it was last written with.
+/// A uniform buffer holding one target's `Globals`, and what it was last written with.
 struct Globals {
     buffer: WebGlBuffer,
-    size: (f32, f32),
+    data: [f32; GLOBALS_FLOATS],
 }
 
 /// A `Float32Array` over all of wasm memory, so an upload passes an offset into it rather than
@@ -317,24 +328,46 @@ fn upload_f32(gl: &Gl, memory: &mut MemoryView, target: u32, data: &[f32]) {
     );
 }
 
-/// An instance buffer with a vertex array pointing the quad attributes at it, once.
-struct InstanceStream {
-    vao: WebGlVertexArrayObject,
+/// The one instance buffer every draw reads, in three sections: the canvas's quads, the blur jobs'
+/// quads, and the blur regions. Each section has a vertex array pointing at its start, so a frame
+/// uploads once however many draws it makes. `staging` mirrors the buffer: it holds what was last
+/// uploaded, which a frame compares its instances with to tell whether anything changed.
+struct Instances {
     buffer: WebGlBuffer,
-    capacity: usize,
+    /// Canvas, jobs, blur.
+    vaos: [WebGlVertexArrayObject; 3],
+    /// Each section's room, in instances, and how many it holds now.
+    capacity: [usize; 3],
+    len: [usize; 3],
+    staging: Vec<f32>,
+}
+
+/// The floats per instance in each section, and the least room each has.
+const SECTION_FLOATS: [usize; 3] = [FLOATS_PER_QUAD, FLOATS_PER_QUAD, FLOATS_PER_REGION];
+const SECTION_MIN: [usize; 3] = [256, 64, 64];
+
+impl Instances {
+    /// Where each section starts, in floats.
+    fn offsets(&self) -> [usize; 3] {
+        let jobs = self.capacity[0] * SECTION_FLOATS[0];
+        [0, jobs, jobs + self.capacity[1] * SECTION_FLOATS[1]]
+    }
+
+    fn total_floats(&self) -> usize {
+        self.offsets()[2] + self.capacity[2] * SECTION_FLOATS[2]
+    }
 }
 
 pub struct Gpu {
     pub gl: Gl,
     program: WebGlProgram,
-    jobs: InstanceStream,
-    canvas: InstanceStream,
     blur_program: WebGlProgram,
-    blur_vao: WebGlVertexArrayObject,
-    blur_instances: WebGlBuffer,
-    blur_capacity: usize,
+    instances: Instances,
     canvas_globals: Globals,
+    /// The atlas's size: for the blur jobs, and with the direction for the blur across and down.
     atlas_globals: Globals,
+    across_globals: Globals,
+    down_globals: Globals,
     /// The canvas's size in device pixels, for the viewport.
     canvas_px: (i32, i32),
     pages: Option<Pages>,
@@ -350,6 +383,63 @@ pub struct Gpu {
     max_texture_size: u32,
     memory: MemoryView,
     timer: Option<Timer>,
+    /// What is bound now, so a frame makes only the calls that change something.
+    bound: Bound,
+    /// The atlas's size when last drawn.
+    shown_atlas: Option<(u32, u32)>,
+    /// Whether the line pages have changed since the last frame drawn, which then draws the atlas
+    /// and the canvas even with the same instances; and the same for the canvas's size or fade.
+    pages_changed: bool,
+    canvas_changed: bool,
+    /// How far in from the canvas's top and bottom edges it fades in, each in CSS pixels plus a
+    /// fraction of its height.
+    fade: [(f32, f32); 2],
+    /// Frames drawn, as opposed to skipped for being the same as the last.
+    pub drawn: u64,
+}
+
+/// GL state a frame sets, as far as it is known: `None` where something other than the frame (a
+/// line's upload, a new texture) may have changed it.
+#[derive(Default)]
+struct Bound {
+    framebuffer: Option<Target>,
+    viewport: Option<(i32, i32)>,
+    program: Option<Program>,
+    vao: Option<Stream>,
+    globals: Option<Uniforms>,
+    /// The texture in the blur unit, which is the active one between frames.
+    blur_unit: Option<Target>,
+    pages_unit: bool,
+    blend: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Canvas,
+    Atlas(usize),
+    Empty,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Program {
+    Quads,
+    Blur,
+}
+
+/// A section of the instance buffer, by its index there.
+#[derive(Clone, Copy, PartialEq)]
+enum Stream {
+    Canvas = 0,
+    Jobs = 1,
+    Blur = 2,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Uniforms {
+    Canvas,
+    Atlas,
+    Across,
+    Down,
 }
 
 /// GPU time per frame, from `EXT_disjoint_timer_query_webgl2`, when profiling is on. Results arrive
@@ -357,12 +447,16 @@ pub struct Gpu {
 struct Timer {
     pending: std::collections::VecDeque<web_sys::WebGlQuery>,
     active: Option<web_sys::WebGlQuery>,
+    /// Queries read and ready to time another frame.
+    spare: Vec<web_sys::WebGlQuery>,
     /// Exponential average of GPU milliseconds per frame.
     pub average_ms: f64,
     /// Each frame's GPU milliseconds, until taken.
     samples: Vec<f32>,
 }
 
+/// How many frames' timings wait to be read together.
+const TIMER_BATCH: usize = 16;
 const TIME_ELAPSED_EXT: u32 = 0x88BF;
 const GPU_DISJOINT_EXT: u32 = 0x8FBB;
 const RGBA16F: i32 = 0x881A;
@@ -406,8 +500,11 @@ impl Gpu {
             blur_shader::GLOBALS_BLOCKS,
             blur_shader::GLOBALS_BINDING,
         );
-        let canvas_globals = Globals { buffer: uniform_buffer(&gl)?, size: (0.0, 0.0) };
-        let atlas_globals = Globals { buffer: uniform_buffer(&gl)?, size: (0.0, 0.0) };
+        let globals = || -> Result<Globals, String> { Ok(Globals { buffer: uniform_buffer(&gl)?, data: [0.0; 4] }) };
+        let canvas_globals = globals()?;
+        let atlas_globals = globals()?;
+        let across_globals = globals()?;
+        let down_globals = globals()?;
 
         let corners = gl.create_buffer().ok_or("no buffer")?;
         gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&corners));
@@ -435,18 +532,16 @@ impl Gpu {
             }
         };
         let quad_layout: [(u32, i32); 6] = [(1, 0), (2, 4), (3, 8), (4, 12), (5, 16), (6, 20)];
-        let instance_stream = || -> Result<InstanceStream, String> {
-            let buffer = gl.create_buffer().ok_or("no buffer")?;
-            let vao = vertex_array(&buffer)?;
+        let buffer = gl.create_buffer().ok_or("no buffer")?;
+        let vaos = [vertex_array(&buffer)?, vertex_array(&buffer)?, vertex_array(&buffer)?];
+        for vao in &vaos[..2] {
+            gl.bind_vertex_array(Some(vao));
             instance_attributes(FLOATS_PER_QUAD, &quad_layout);
-            Ok(InstanceStream { vao, buffer, capacity: 0 })
-        };
-        let jobs = instance_stream()?;
-        let canvas_stream = instance_stream()?;
-        let blur_instances = gl.create_buffer().ok_or("no buffer")?;
-        let blur_vao = vertex_array(&blur_instances)?;
+        }
+        gl.bind_vertex_array(Some(&vaos[2]));
         instance_attributes(FLOATS_PER_REGION, &[(1, 0), (2, 4)]);
         gl.bind_vertex_array(None);
+        let instances = Instances { buffer, vaos, capacity: [0; 3], len: [0; 3], staging: Vec::new() };
 
         gl.disable(Gl::DEPTH_TEST);
         gl.enable(Gl::BLEND);
@@ -475,14 +570,12 @@ impl Gpu {
         Ok(Gpu {
             gl,
             program,
-            jobs,
-            canvas: canvas_stream,
             blur_program,
-            blur_vao,
-            blur_instances,
-            blur_capacity: 0,
+            instances,
             canvas_globals,
             atlas_globals,
+            across_globals,
+            down_globals,
             canvas_px: (1, 1),
             pages: None,
             pages_wanted: None,
@@ -493,6 +586,12 @@ impl Gpu {
             max_texture_size,
             memory: MemoryView::default(),
             timer: None,
+            bound: Bound::default(),
+            shown_atlas: None,
+            pages_changed: true,
+            canvas_changed: true,
+            fade: [(0.0, 0.0); 2],
+            drawn: 0,
         })
     }
 
@@ -505,8 +604,25 @@ impl Gpu {
         if canvas.height() != height {
             canvas.set_height(height);
         }
-        self.canvas_px = (width as i32, height as i32);
-        write_globals(&self.gl, &mut self.canvas_globals, (css_width.max(1.0), css_height.max(1.0)));
+        if self.canvas_px != (width as i32, height as i32) {
+            // A canvas given a new size is cleared, and must be drawn again.
+            self.canvas_px = (width as i32, height as i32);
+            self.canvas_changed = true;
+        }
+        self.write_canvas_globals((css_width.max(1.0), css_height.max(1.0)));
+    }
+
+    /// Fades the canvas out towards its top and bottom edges, each over CSS pixels plus a fraction
+    /// of its height.
+    pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32)) {
+        self.fade = [top, bottom];
+        let data = self.canvas_globals.data;
+        self.write_canvas_globals((data[0], data[1]));
+    }
+
+    fn write_canvas_globals(&mut self, size: (f32, f32)) {
+        let [top, bottom] = self.fade.map(|(px, fraction)| (px + fraction * size.1).max(0.0));
+        self.canvas_changed |= write_globals(&self.gl, &mut self.canvas_globals, size, (top, bottom));
     }
 
     /// Copies a rasterized line into the pages. None when it does not fit: too large for the pages,
@@ -566,6 +682,8 @@ impl Gpu {
         .ok()?;
         // Read when the line is drawn into the blur atlas at a fraction of its size.
         gl.generate_mipmap(Gl::TEXTURE_2D_ARRAY);
+        self.bound = Bound::default();
+        self.pages_changed = true;
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height })
     }
 
@@ -586,6 +704,8 @@ impl Gpu {
             self.gl.delete_texture(Some(&pages.texture));
             self.gl.delete_framebuffer(Some(&pages.framebuffer));
         }
+        self.bound = Bound::default();
+        self.pages_changed = true;
     }
 
     /// The bytes the line pages take, mip levels included.
@@ -600,6 +720,7 @@ impl Gpu {
     fn page_texture(&self, width: u32, height: u32, layers: u32) -> Option<WebGlTexture> {
         let gl = &self.gl;
         let texture = gl.create_texture()?;
+        // Leaves the pages unit active; `upload_line`, which this is called from, resets `bound`.
         gl.active_texture(Gl::TEXTURE0 + PAGES_UNIT);
         gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&texture));
         gl.tex_storage_3d(Gl::TEXTURE_2D_ARRAY, PAGE_LEVELS, Gl::RGBA8, width as i32, height as i32, layers as i32);
@@ -649,8 +770,13 @@ impl Gpu {
         }
         let supported = self.gl.get_extension("EXT_disjoint_timer_query_webgl2").ok().flatten().is_some();
         if supported && self.timer.is_none() {
-            self.timer =
-                Some(Timer { pending: Default::default(), active: None, average_ms: 0.0, samples: Vec::new() });
+            self.timer = Some(Timer {
+                pending: Default::default(),
+                active: None,
+                spare: Vec::new(),
+                average_ms: 0.0,
+                samples: Vec::new(),
+            });
         }
         supported
     }
@@ -665,16 +791,23 @@ impl Gpu {
         self.timer.as_ref().map(|t| t.average_ms)
     }
 
+    /// Reads the timings that have landed, and starts timing this frame. They are read a batch at a
+    /// time, as reading whether the GPU's clock jumped waits on the GPU process, which would weigh on
+    /// every frame being timed.
     fn poll_timer(&mut self) {
         let gl = &self.gl;
         let Some(timer) = self.timer.as_mut() else { return };
-        let disjoint = gl.get_parameter(GPU_DISJOINT_EXT).ok().and_then(|v| v.as_bool()).unwrap_or(false);
-        while let Some(query) = timer.pending.front() {
+        let mut disjoint = None;
+        let batch = timer.pending.len() >= TIMER_BATCH;
+        while let Some(query) = timer.pending.front().filter(|_| batch) {
             let ready = gl.get_query_parameter(query, Gl::QUERY_RESULT_AVAILABLE).as_bool().unwrap_or(false);
             if !ready {
                 break;
             }
             let query = timer.pending.pop_front().unwrap();
+            let disjoint = *disjoint.get_or_insert_with(|| {
+                gl.get_parameter(GPU_DISJOINT_EXT).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+            });
             if !disjoint {
                 let ns = gl.get_query_parameter(&query, Gl::QUERY_RESULT).as_f64().unwrap_or(0.0);
                 timer.average_ms = timer.average_ms * 0.9 + ns / 1e6 * 0.1;
@@ -682,23 +815,17 @@ impl Gpu {
                     timer.samples.push((ns / 1e6) as f32);
                 }
             }
-            gl.delete_query(Some(&query));
+            timer.spare.push(query);
         }
-        if timer.pending.len() < 8 {
-            if let Some(query) = gl.create_query() {
+        if timer.pending.len() < 2 * TIMER_BATCH {
+            if let Some(query) = timer.spare.pop().or_else(|| gl.create_query()) {
                 gl.begin_query(TIME_ELAPSED_EXT, &query);
                 timer.active = Some(query);
             }
         }
     }
 
-    /// Starts a frame.
-    pub fn begin(&mut self) {
-        self.poll_timer();
-    }
-
-    /// Ends the frame's GPU timing, if any.
-    pub fn end(&mut self) {
+    fn end_timer(&mut self) {
         if let Some(timer) = self.timer.as_mut() {
             if let Some(query) = timer.active.take() {
                 self.gl.end_query(TIME_ELAPSED_EXT);
@@ -713,12 +840,103 @@ impl Gpu {
         (w0.max(width.next_power_of_two()).min(MAX_ATLAS), h0.max(height.next_power_of_two()).min(MAX_ATLAS))
     }
 
-    /// Draws the blur jobs' quads into the atlas, sized at least `size`, and blurs `regions` of it.
-    pub fn draw_jobs(&mut self, quads: &[Quad], regions: &mut [BlurRegion], size: (u32, u32)) {
-        if quads.is_empty() || regions.is_empty() || self.pages.is_none() {
+    /// Draws a frame: `jobs` into the atlas, sized at least `atlas_used`, `regions` of it blurred,
+    /// and `canvas` onto the canvas. What would come out the same as last time is not drawn again:
+    /// the atlas keeps its blur, and the canvas keeps its picture, with no GL call at all.
+    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurRegion], atlas_used: (u32, u32)) {
+        let blurring = !jobs.is_empty() && !regions.is_empty() && self.pages.is_some();
+        let atlas_size = blurring.then(|| self.atlas_size_for(atlas_used.0, atlas_used.1));
+        let (jobs, regions) = if blurring { (jobs, regions) } else { (&[][..], &[][..]) };
+        let pages_changed = std::mem::take(&mut self.pages_changed);
+        let canvas_changed = std::mem::take(&mut self.canvas_changed) || pages_changed;
+        let regrown = self.make_room([canvas.len(), jobs.len(), regions.len()]);
+        let same_jobs = self.stage(1, as_floats(jobs)) & self.stage(2, as_floats(regions))
+            && atlas_size == self.shown_atlas
+            && !pages_changed
+            && !regrown;
+        let same_canvas = self.stage(0, as_floats(canvas)) && same_jobs && !canvas_changed;
+        self.shown_atlas = atlas_size;
+        if same_canvas {
             return;
         }
-        let (width, height) = self.atlas_size_for(size.0, size.1);
+        self.drawn += 1;
+        self.poll_timer();
+        let draw_jobs = atlas_size.filter(|_| !same_jobs);
+        self.upload(draw_jobs.is_some());
+        if let Some(size) = draw_jobs {
+            self.draw_jobs(jobs.len(), regions.len(), size);
+        }
+        self.draw_canvas(canvas.len());
+        self.end_timer();
+    }
+
+    /// Draws the next frame even if it is the same as the last, for a copy of the drawing buffer.
+    pub fn redraw(&mut self) {
+        self.canvas_changed = true;
+    }
+
+    /// Grows the instance buffer if a section is too small for this frame. Returns whether it grew,
+    /// which loses what it held.
+    fn make_room(&mut self, wanted: [usize; 3]) -> bool {
+        let instances = &mut self.instances;
+        if (0..3).all(|i| wanted[i] <= instances.capacity[i]) {
+            return false;
+        }
+        for i in 0..3 {
+            instances.capacity[i] = instances.capacity[i].max(wanted[i].next_power_of_two()).max(SECTION_MIN[i]);
+        }
+        instances.len = [0; 3];
+        instances.staging = vec![0.0; instances.total_floats()];
+        let gl = &self.gl;
+        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&instances.buffer));
+        gl.buffer_data_with_i32(Gl::ARRAY_BUFFER, (instances.total_floats() * 4) as i32, Gl::DYNAMIC_DRAW);
+        // Each vertex array reads its section from its new start.
+        let offsets = instances.offsets();
+        for (i, vao) in instances.vaos.iter().enumerate() {
+            gl.bind_vertex_array(Some(vao));
+            let stride = (SECTION_FLOATS[i] * 4) as i32;
+            for (attribute, location) in (1..=(SECTION_FLOATS[i] / 4) as u32).enumerate() {
+                let at = ((offsets[i] + attribute * 4) * 4) as i32;
+                gl.vertex_attrib_pointer_with_i32(location, 4, Gl::FLOAT, false, stride, at);
+            }
+        }
+        self.bound.vao = None;
+        true
+    }
+
+    /// Puts a section's instances in the staging copy. Returns whether they were there already.
+    fn stage(&mut self, section: usize, data: &[f32]) -> bool {
+        let instances = &mut self.instances;
+        let at = instances.offsets()[section];
+        let count = data.len() / SECTION_FLOATS[section];
+        let held = &mut instances.staging[at..at + data.len()];
+        if instances.len[section] == count && same_bits(held, data) {
+            return true;
+        }
+        held.copy_from_slice(data);
+        instances.len[section] = count;
+        false
+    }
+
+    /// Uploads the staged instances: the canvas's, and with `jobs` the jobs' and regions' as well.
+    fn upload(&mut self, jobs: bool) {
+        let instances = &self.instances;
+        let floats = if jobs {
+            instances.offsets()[2] + instances.len[2] * SECTION_FLOATS[2]
+        } else {
+            instances.len[0] * SECTION_FLOATS[0]
+        };
+        if floats == 0 {
+            return;
+        }
+        // The array buffer is not vertex array state, and nothing else binds another.
+        self.gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&instances.buffer));
+        upload_f32(&self.gl, &mut self.memory, Gl::ARRAY_BUFFER, &instances.staging[..floats]);
+    }
+
+    /// Draws the jobs into the atlas, `size`, and blurs `regions` of it across and then down, back
+    /// into the first texture, where the canvas reads it.
+    fn draw_jobs(&mut self, jobs: usize, regions: usize, (width, height): (u32, u32)) {
         if self.atlas.as_ref().is_none_or(|a| a.width != width || a.height != height) {
             if let Some(old) = self.atlas.take() {
                 for t in &old.textures {
@@ -728,26 +946,38 @@ impl Gpu {
                     self.gl.delete_framebuffer(Some(f));
                 }
             }
-            match self.create_atlas(width, height) {
-                Some(atlas) => self.atlas = Some(atlas),
-                None => return,
-            }
+            self.atlas = self.create_atlas(width, height);
+            self.bound = Bound::default();
+            let size = (width as f32, height as f32);
+            write_globals(&self.gl, &mut self.atlas_globals, size, (0.0, 0.0));
+            write_globals(&self.gl, &mut self.across_globals, size, (1.0, 0.0));
+            write_globals(&self.gl, &mut self.down_globals, size, (0.0, 1.0));
         }
-        let gl = &self.gl;
-        let atlas = self.atlas.as_ref().unwrap();
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&atlas.framebuffers[0]));
-        gl.viewport(0, 0, width as i32, height as i32);
-        write_globals(gl, &mut self.atlas_globals, (width as f32, height as f32));
-        gl.bind_buffer_base(Gl::UNIFORM_BUFFER, quad_shader::GLOBALS_BINDING, Some(&self.atlas_globals.buffer));
-        gl.clear_color(0.0, 0.0, 0.0, 0.0);
-        gl.clear(Gl::COLOR_BUFFER_BIT);
-        gl.use_program(Some(&self.program));
-        gl.bind_vertex_array(Some(&self.jobs.vao));
-        upload_quads(gl, &mut self.memory, &mut self.jobs, quads);
-        // The blur unit must not hold the texture being drawn into, though no job reads it.
-        bind_units(gl, self.pages.as_ref().map(|p| &p.texture), &atlas.textures[1]);
-        gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, quads.len() as i32);
-        self.blur(regions);
+        if self.atlas.is_none() {
+            return;
+        }
+        // The jobs. The blur unit must not hold the texture being drawn into, though no job reads it.
+        self.bind_framebuffer(Target::Atlas(0), (width as i32, height as i32));
+        self.bind_globals(Uniforms::Atlas);
+        self.gl.clear(Gl::COLOR_BUFFER_BIT);
+        self.use_program(Program::Quads);
+        self.bind_pages();
+        self.bind_blur_unit(Target::Atlas(1));
+        self.bind_vao(Stream::Jobs);
+        self.gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, jobs as i32);
+
+        // Across into the second texture, then down back into the first. Each pass writes every
+        // texel the next reads, so it replaces what was there rather than blending over it.
+        self.use_program(Program::Blur);
+        self.bind_vao(Stream::Blur);
+        self.set_blend(false);
+        for (from, to, globals) in [(0, 1, Uniforms::Across), (1, 0, Uniforms::Down)] {
+            self.bind_globals(globals);
+            self.bind_framebuffer(Target::Atlas(to), (width as i32, height as i32));
+            self.bind_blur_unit(Target::Atlas(from));
+            self.gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, regions as i32);
+        }
+        self.set_blend(true);
     }
 
     fn create_atlas(&self, width: u32, height: u32) -> Option<Atlas> {
@@ -784,79 +1014,116 @@ impl Gpu {
         Some(Atlas { textures: [t0, t1], framebuffers: [f0, f1], width, height })
     }
 
-    /// Blurs every region of the atlas across, then down. The result is back in the first texture,
-    /// where the canvas reads it.
-    fn blur(&mut self, regions: &mut [BlurRegion]) {
-        let Some(atlas) = self.atlas.as_ref() else { return };
-        let gl = &self.gl;
-        gl.use_program(Some(&self.blur_program));
-        gl.bind_vertex_array(Some(&self.blur_vao));
-        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.blur_instances));
-        if regions.len() > self.blur_capacity {
-            self.blur_capacity = regions.len().next_power_of_two().max(32);
-            gl.buffer_data_with_i32(
-                Gl::ARRAY_BUFFER,
-                (self.blur_capacity * FLOATS_PER_REGION * 4) as i32,
-                Gl::DYNAMIC_DRAW,
-            );
-        }
-        gl.disable(Gl::BLEND);
-        gl.active_texture(Gl::TEXTURE0 + BLUR_UNIT);
-        for ((from, to), dir) in [((0usize, 1usize), (1.0, 0.0)), ((1, 0), (0.0, 1.0))] {
-            for region in regions.iter_mut() {
-                region.params[1] = dir.0;
-                region.params[2] = dir.1;
-            }
-            // SAFETY: BlurRegion is repr(C) and made only of f32s.
-            let data = unsafe {
-                std::slice::from_raw_parts(regions.as_ptr() as *const f32, regions.len() * FLOATS_PER_REGION)
-            };
-            upload_f32(gl, &mut self.memory, Gl::ARRAY_BUFFER, data);
-            gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&atlas.framebuffers[to]));
-            gl.bind_texture(Gl::TEXTURE_2D, Some(&atlas.textures[from]));
-            gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, regions.len() as i32);
-        }
-        gl.enable(Gl::BLEND);
-    }
-
-    /// Clears the canvas and draws `quads` onto it.
-    pub fn draw_canvas(&mut self, quads: &[Quad]) {
-        let gl = &self.gl;
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
-        gl.viewport(0, 0, self.canvas_px.0, self.canvas_px.1);
-        gl.clear_color(0.0, 0.0, 0.0, 0.0);
-        gl.clear(Gl::COLOR_BUFFER_BIT);
-        let Some(pages) = self.pages.as_ref() else { return };
-        if quads.is_empty() {
+    /// Draws `quads` of the staged canvas instances onto the canvas, cleared.
+    fn draw_canvas(&mut self, quads: usize) {
+        self.bind_framebuffer(Target::Canvas, self.canvas_px);
+        self.gl.clear(Gl::COLOR_BUFFER_BIT);
+        if self.pages.is_none() || quads == 0 {
             return;
         }
-        gl.bind_buffer_base(Gl::UNIFORM_BUFFER, quad_shader::GLOBALS_BINDING, Some(&self.canvas_globals.buffer));
-        gl.use_program(Some(&self.program));
-        gl.bind_vertex_array(Some(&self.canvas.vao));
-        upload_quads(gl, &mut self.memory, &mut self.canvas, quads);
-        bind_units(gl, Some(&pages.texture), self.atlas.as_ref().map(|a| &a.textures[0]).unwrap_or(&self.empty));
-        gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, quads.len() as i32);
+        self.bind_globals(Uniforms::Canvas);
+        self.use_program(Program::Quads);
+        self.bind_pages();
+        self.bind_blur_unit(if self.atlas.is_some() { Target::Atlas(0) } else { Target::Empty });
+        self.bind_vao(Stream::Canvas);
+        self.gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, quads as i32);
+    }
+
+    fn bind_framebuffer(&mut self, target: Target, viewport: (i32, i32)) {
+        if self.bound.framebuffer != Some(target) {
+            let framebuffer = match target {
+                Target::Atlas(i) => self.atlas.as_ref().map(|a| &a.framebuffers[i]),
+                _ => None,
+            };
+            self.gl.bind_framebuffer(Gl::FRAMEBUFFER, framebuffer);
+            self.bound.framebuffer = Some(target);
+        }
+        if self.bound.viewport != Some(viewport) {
+            self.gl.viewport(0, 0, viewport.0, viewport.1);
+            self.bound.viewport = Some(viewport);
+        }
+    }
+
+    fn bind_globals(&mut self, which: Uniforms) {
+        if self.bound.globals != Some(which) {
+            let globals = match which {
+                Uniforms::Canvas => &self.canvas_globals,
+                Uniforms::Atlas => &self.atlas_globals,
+                Uniforms::Across => &self.across_globals,
+                Uniforms::Down => &self.down_globals,
+            };
+            self.gl.bind_buffer_base(Gl::UNIFORM_BUFFER, quad_shader::GLOBALS_BINDING, Some(&globals.buffer));
+            self.bound.globals = Some(which);
+        }
+    }
+
+    fn use_program(&mut self, program: Program) {
+        if self.bound.program != Some(program) {
+            self.gl.use_program(Some(match program {
+                Program::Quads => &self.program,
+                Program::Blur => &self.blur_program,
+            }));
+            self.bound.program = Some(program);
+        }
+    }
+
+    fn bind_pages(&mut self) {
+        if !self.bound.pages_unit {
+            self.gl.active_texture(Gl::TEXTURE0 + PAGES_UNIT);
+            self.gl.bind_texture(Gl::TEXTURE_2D_ARRAY, self.pages.as_ref().map(|p| &p.texture));
+            self.gl.active_texture(Gl::TEXTURE0 + BLUR_UNIT);
+            self.bound.pages_unit = true;
+        }
+    }
+
+    /// Binds `target`'s texture to the blur unit, which is left the active unit.
+    fn bind_blur_unit(&mut self, target: Target) {
+        if self.bound.blur_unit != Some(target) {
+            let texture = match target {
+                Target::Atlas(i) => self.atlas.as_ref().map(|a| &a.textures[i]),
+                _ => None,
+            };
+            self.gl.bind_texture(Gl::TEXTURE_2D, Some(texture.unwrap_or(&self.empty)));
+            self.bound.blur_unit = Some(target);
+        }
+    }
+
+    fn set_blend(&mut self, on: bool) {
+        if self.bound.blend != Some(on) {
+            if on {
+                self.gl.enable(Gl::BLEND);
+            } else {
+                self.gl.disable(Gl::BLEND);
+            }
+            self.bound.blend = Some(on);
+        }
+    }
+
+    fn bind_vao(&mut self, stream: Stream) {
+        if self.bound.vao != Some(stream) {
+            self.gl.bind_vertex_array(Some(&self.instances.vaos[stream as usize]));
+            self.bound.vao = Some(stream);
+        }
     }
 }
 
-fn bind_units(gl: &Gl, pages: Option<&WebGlTexture>, blur: &WebGlTexture) {
-    gl.active_texture(Gl::TEXTURE0 + PAGES_UNIT);
-    gl.bind_texture(Gl::TEXTURE_2D_ARRAY, pages);
-    gl.active_texture(Gl::TEXTURE0 + BLUR_UNIT);
-    gl.bind_texture(Gl::TEXTURE_2D, Some(blur));
+/// Whether two runs of floats hold the same bits, compared eight bytes at a time: the byte-wise
+/// `memcmp` a slice comparison makes in wasm is several times slower.
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let pairs = a.len() / 2;
+    let (pa, pb) = (a.as_ptr() as *const u64, b.as_ptr() as *const u64);
+    // SAFETY: both runs hold at least `2 * pairs` floats; the reads need not be aligned.
+    let same = (0..pairs).all(|i| unsafe { pa.add(i).read_unaligned() == pb.add(i).read_unaligned() });
+    same && (a.len().is_multiple_of(2) || a[a.len() - 1].to_bits() == b[b.len() - 1].to_bits())
 }
 
-/// Uploads a draw's quads into its instance buffer, which its vertex array already reads.
-fn upload_quads(gl: &Gl, memory: &mut MemoryView, stream: &mut InstanceStream, quads: &[Quad]) {
-    // SAFETY: Quad is repr(C) and made only of f32s.
-    let data: &[f32] =
-        unsafe { std::slice::from_raw_parts(quads.as_ptr() as *const f32, quads.len() * FLOATS_PER_QUAD) };
-    gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&stream.buffer));
-    if quads.len() > stream.capacity {
-        stream.capacity = quads.len().next_power_of_two().max(256);
-        gl.buffer_data_with_i32(Gl::ARRAY_BUFFER, (stream.capacity * FLOATS_PER_QUAD * 4) as i32, Gl::DYNAMIC_DRAW);
-    }
-    upload_f32(gl, memory, Gl::ARRAY_BUFFER, data);
+/// The floats of `items`, for an upload.
+fn as_floats<T: Copy>(items: &[T]) -> &[f32] {
+    // SAFETY: only called on `Quad` and `BlurRegion`, which are repr(C) and made only of f32s.
+    unsafe { std::slice::from_raw_parts(items.as_ptr() as *const f32, std::mem::size_of_val(items) / 4) }
 }
 
 /// Points a program's textures at their units and every stage's copy of `Globals` at its binding.
@@ -882,19 +1149,21 @@ fn uniform_buffer(gl: &Gl) -> Result<WebGlBuffer, String> {
     Ok(buffer)
 }
 
-/// Writes a target's size into its `Globals`, when it changed.
-fn write_globals(gl: &Gl, globals: &mut Globals, size: (f32, f32)) {
-    if globals.size == size {
-        return;
+/// Writes a target's size, and the two numbers after it, into its `Globals`, when they changed.
+/// Returns whether they did.
+fn write_globals(gl: &Gl, globals: &mut Globals, size: (f32, f32), more: (f32, f32)) -> bool {
+    let data: [f32; GLOBALS_FLOATS] = [size.0, size.1, more.0, more.1];
+    if globals.data == data {
+        return false;
     }
-    globals.size = size;
-    let data: [f32; GLOBALS_FLOATS] = [size.0, size.1, 0.0, 0.0];
+    globals.data = data;
     gl.bind_buffer(Gl::UNIFORM_BUFFER, Some(&globals.buffer));
     // SAFETY: the view is consumed by buffer_sub_data before any allocation can move wasm memory.
     unsafe {
         let view = js_sys::Float32Array::view(&data);
         gl.buffer_sub_data_with_i32_and_array_buffer_view(Gl::UNIFORM_BUFFER, 0, &view);
     }
+    true
 }
 
 fn compile(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader, String> {
@@ -965,5 +1234,17 @@ mod tests {
         assert!((lit(&quad, u, v) - lit(&placed[0], u + 320.0, v + 48.0)).abs() < 1e-4);
         assert_eq!(placed[0].uv, [330.0, 53.0, 350.0, 73.0]);
         assert_eq!(placed[0].wave[2], 2.0 * 4.0 + 1.0);
+    }
+
+    #[test]
+    fn same_bits_compares_every_float_and_the_odd_one_out() {
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert!(same_bits(&a, &a.clone()));
+        assert!(!same_bits(&a, &[1.0, 2.0, 3.0, 4.0, 6.0]));
+        assert!(!same_bits(&a, &[1.0, 2.5, 3.0, 4.0, 5.0]));
+        assert!(!same_bits(&a[..4], &a));
+        assert!(same_bits(&a[1..], &[2.0, 3.0, 4.0, 5.0]));
+        // Bits, not values: a frame drawn with -0 is not the frame drawn with 0.
+        assert!(!same_bits(&[0.0], &[-0.0]));
     }
 }
