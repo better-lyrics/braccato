@@ -11,6 +11,8 @@
 struct Globals {
     // The atlas size in texels, which region rectangles are given in.
     viewport: vec2<f32>,
+    // (1, 0) across or (0, 1) down.
+    direction: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -21,7 +23,7 @@ struct Instance {
     @location(0) corner: vec2<f32>,
     // x, y, width, height of the region, in atlas texels.
     @location(1) rect: vec4<f32>,
-    // sigma in texels, then the direction: (1, 0) across or (0, 1) down.
+    // sigma in texels, then padding.
     @location(2) params: vec4<f32>,
 }
 
@@ -46,27 +48,35 @@ fn vs_main(instance: Instance) -> Varyings {
 // Beyond three sigma a Gaussian's weight is below 1%, and sigma is at most 3 texels here.
 const MAX_REACH: i32 = 12;
 
+// The texel `k` steps from `here`, or nothing outside the region.
+fn tap(here: vec2<i32>, step: vec2<i32>, k: i32, low: vec2<i32>, high: vec2<i32>) -> vec4<f32> {
+    let at = here + step * k;
+    if all(at >= low) && all(at <= high) {
+        return textureLoad(source, at, 0);
+    }
+    return vec4<f32>(0.0);
+}
+
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let sigma = max(in.params.x, 0.01);
-    let dir = vec2<i32>(i32(in.params.y), i32(in.params.z));
+    let step = vec2<i32>(globals.direction);
     let here = vec2<i32>(in.position.xy);
     let low = vec2<i32>(in.rect.xy);
     let high = vec2<i32>(in.rect.xy + in.rect.zw) - vec2<i32>(1, 1);
     let reach = min(i32(ceil(3.0 * sigma)), MAX_REACH);
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var k = -MAX_REACH; k <= MAX_REACH; k++) {
-        if k < -reach || k > reach {
-            continue;
-        }
-        let at = here + dir * k;
-        let weight = exp(-f32(k * k) / (2.0 * sigma * sigma));
-        total += weight;
-        // Outside the region counts as empty.
-        if all(at >= low) && all(at <= high) {
-            sum += weight * textureLoad(source, at, 0);
-        }
+    // Taps in pairs, either side of the centre. The weights exp(-k^2 / 2 sigma^2) follow from one
+    // another by multiplying: each ratio is the last times exp(-1 / sigma^2), so no exp per tap.
+    let falloff = exp(-1.0 / (sigma * sigma));
+    var ratio = exp(-0.5 / (sigma * sigma));
+    var weight = 1.0;
+    var sum = tap(here, step, 0, low, high);
+    var total = 1.0;
+    for (var k = 1; k <= reach; k++) {
+        weight *= ratio;
+        ratio *= falloff;
+        sum += weight * (tap(here, step, k, low, high) + tap(here, step, -k, low, high));
+        total += 2.0 * weight;
     }
     return sum / total;
 }

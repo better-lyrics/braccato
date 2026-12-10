@@ -417,6 +417,11 @@ pub struct Theme {
     /// The opacity lines other than the sung and hovered ones ease to while the pointer is over the
     /// lyrics or a reader scrolls (`--blyrics-line-opacity-browsing`), over the hover's duration.
     pub line_opacity_browsing: Option<f32>,
+    /// How far in from the view's top and bottom edges the lyrics fade in (`--blyrics-fade-top`,
+    /// `--blyrics-fade-bottom`, or `--blyrics-fade` for both), as px plus a fraction of the view's
+    /// height. The renderer draws the fade itself, which costs far less than a CSS mask over the view.
+    pub fade_top: (f32, f32),
+    pub fade_bottom: (f32, f32),
 
     /// How much longer than its own duration a word takes to rise from its rest pose
     /// (`--blyrics-word-rest-transform`, read per word), and the rise's easing.
@@ -889,6 +894,16 @@ impl Theme {
             value.parse().unwrap_or(fallback)
         };
 
+        // A length or a percentage of the view's height, as (px, fraction), never below 0.
+        let fade = |name: &str| {
+            let value = raw(name);
+            let value = if value.is_empty() { raw("--blyrics-fade") } else { value };
+            match value.trim().strip_suffix('%') {
+                Some(percent) => (0.0, (percent.trim().parse::<f32>().unwrap_or(0.0) / 100.0).max(0.0)),
+                None => (self::length_px(&value, root_font_px, root_font_px).max(0.0), 0.0),
+            }
+        };
+
         let reduced_motion = dom::win_of(container)
             .match_media("(prefers-reduced-motion: reduce)")
             .ok()
@@ -1031,6 +1046,8 @@ impl Theme {
                 )
             },
             line_opacity_browsing: fraction(&raw("--blyrics-line-opacity-browsing")),
+            fade_top: fade("--blyrics-fade-top"),
+            fade_bottom: fade("--blyrics-fade-bottom"),
             word_rise_extra_s: parse_seconds(&raw("--blyrics-word-rise-extra-duration")).unwrap_or(0.2).max(0.0),
             word_rise_easing: ease("--blyrics-word-rise-easing", Easing::EASE),
             instrumental_icon: InstrumentalIcon::parse(&raw("--blyrics-instrumental-icon")),

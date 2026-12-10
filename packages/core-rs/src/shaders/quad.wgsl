@@ -13,6 +13,9 @@ struct Globals {
     // The size of what is drawn into, in the units quad rectangles are given in: the canvas in CSS
     // pixels, or the blur atlas in texels.
     viewport: vec2<f32>,
+    // How far in from the top and bottom edges the canvas fades in, in CSS pixels; 0 for no fade,
+    // and in the atlas.
+    fade: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -50,6 +53,8 @@ struct Varyings {
     @location(2) @interpolate(flat) lit: vec4<f32>,
     @location(3) @interpolate(flat) ramp: vec4<f32>,
     @location(4) @interpolate(flat) wave: vec4<f32>,
+    // How far the fragment is from the top and the bottom edge, in fades: 1 or more is fully shown.
+    @location(5) fade: vec2<f32>,
 }
 
 @vertex
@@ -61,6 +66,13 @@ fn vs_main(instance: Instance) -> Varyings {
     out.lit = instance.lit;
     out.ramp = instance.ramp;
     out.wave = instance.wave;
+    out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));
+    if globals.fade.x <= 0.0 {
+        out.fade.x = 1.0;
+    }
+    if globals.fade.y <= 0.0 {
+        out.fade.y = 1.0;
+    }
     // y down to clip space, y up.
     let clip = pos / globals.viewport * 2.0 - 1.0;
     out.position = vec4<f32>(clip.x, -clip.y, 0.0, 1.0);
@@ -69,6 +81,11 @@ fn vs_main(instance: Instance) -> Varyings {
 
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
+    let fade = clamp(min(in.fade.x, in.fade.y), 0.0, 1.0);
+    return shade(in) * fade;
+}
+
+fn shade(in: Varyings) -> vec4<f32> {
     if in.wave.z == 0.0 {
         let half = in.ramp.xy;
         let radius = in.ramp.z;

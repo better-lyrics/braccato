@@ -102,6 +102,14 @@ body {
   mask-image: linear-gradient(to bottom, transparent, #000 10%, #000 84%, transparent);
 }
 
+/* The canvas renderer draws the same fade itself, which costs far less than a mask. */
+#view-rs {
+  --blyrics-fade-top: 10%;
+  --blyrics-fade-bottom: 16%;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
 body[data-view-scroll="on"] .view {
   overflow-y: auto;
 }
@@ -124,11 +132,13 @@ braccato-lyrics-rs {
 }
 
 /* The demo's stage layout: the element is placed inside the view and shows only what is sung. */
-.panes[data-layout="stage"] .view {
+.panes[data-layout="stage"] :is(.view, #view-rs) {
   position: relative;
   overflow: hidden;
   -webkit-mask-image: none;
   mask-image: none;
+  --blyrics-fade-top: 0;
+  --blyrics-fade-bottom: 0;
 }
 
 .panes[data-layout="stage"] :is(braccato-lyrics, braccato-lyrics-rs) {

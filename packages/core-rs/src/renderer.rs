@@ -48,6 +48,9 @@ fn blur_sigma(sigma_px: f32, ds: f32) -> f32 {
     }
 }
 
+/// How often a bound media element's time is read while none of its events says it changed.
+const MEDIA_READ_MS: f64 = 100.0;
+
 /// How often the element's place in the scroll element is read again (see `frame_with`).
 const HOST_RECHECK_MS: f64 = 250.0;
 /// Scrolls this soon after the lines were built or measured are the page settling (a scroll position
@@ -86,6 +89,30 @@ struct LineState {
     browse: Tween,
     /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
     sung: bool,
+    /// What the line drew last while idle, which an idle line draws again as long as nothing it is
+    /// drawn from has changed.
+    painted: Option<PaintCache>,
+}
+
+/// An idle line's quads, placed on its texture, as painted at `placement` with its top at 0. Idle,
+/// a line's look does not change with time, and moving it down only moves its quads; a line that
+/// snaps to whole pixels keeps its top in `placement`.
+struct PaintCache {
+    epoch: u32,
+    spot: (u32, u32, u32, u32),
+    placement: Placement,
+    quads: Vec<Quad>,
+    under: Vec<Quad>,
+    blurs: Vec<paint::Blur>,
+}
+
+/// Moves quads down by `dy`.
+fn shift(quads: &mut [Quad], dy: f32) {
+    if dy != 0.0 {
+        for quad in quads {
+            quad.rect[1] += dy;
+        }
+    }
 }
 
 /// A value easing from `from` to `to` since `since_ms`.
@@ -248,7 +275,7 @@ pub struct View {
     pub now: dom::Now,
     pub canvas: HtmlCanvasElement,
     pub container: HtmlElement,
-    gpu: Gpu,
+    pub(crate) gpu: Gpu,
     raster: Rasterizer,
 
     lyrics: Vec<Lyric>,
@@ -267,6 +294,12 @@ pub struct View {
     measured: Option<Measured>,
     lines: Vec<LineState>,
     credits_texture: Option<LineTexture>,
+    /// Counts changes to what lines are painted from (the theme, the song, its layout, the pixel
+    /// ratio), so a line's `PaintCache` from before one is not used.
+    paint_epoch: u32,
+    /// `submit`'s lists, kept between frames: the jobs' quads in the atlas, their regions, and where
+    /// each was placed (job, atlas rect, scale, region on the canvas).
+    submit_scratch: SubmitScratch,
     credits_focus: (bool, f64),
     /// The credits' colour before the focus last changed, which they ease from.
     credits_color_from: layout::Rgba,
@@ -293,6 +326,9 @@ pub struct View {
 
     clock: Clock,
     pub media: Option<HtmlMediaElement>,
+    /// The bound media element's time, play state and rate as last read, and when. Between its
+    /// events they are read only every `MEDIA_READ_MS`: the clock runs on between reports anyway.
+    media_read: Option<(f64, bool, f64, f64)>,
     manual_time: f64,
     manual_playing: bool,
     /// When `manual_time` was read off the player, as `Date.now()`; negative when it was not.
@@ -411,6 +447,8 @@ impl View {
             measured: None,
             lines: Vec::new(),
             credits_texture: None,
+            paint_epoch: 0,
+            submit_scratch: Default::default(),
             credits_focus: (false, 0.0),
             credits_color_from: [0.0; 4],
             credits_curves: Vec::new(),
@@ -425,6 +463,7 @@ impl View {
             stage_roles: Vec::new(),
             clock: Clock::default(),
             media: None,
+            media_read: None,
             manual_time: 0.0,
             manual_playing: false,
             manual_event_ms: -1.0,
@@ -524,6 +563,7 @@ impl View {
     /// Rebuilds the song on hand (after a host hung a decoration, changed the language or a line's
     /// time) and refills only the lines that came out different.
     fn refresh(&mut self, settle: bool) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if self.song.is_none() {
             return;
         }
@@ -779,9 +819,7 @@ impl View {
         self.stage_roles.clear();
         self.options.song_key = None;
         self.generation = self.generation.wrapping_add(1);
-        self.gpu.begin();
-        self.gpu.draw_canvas(&[]);
-        self.gpu.end();
+        self.gpu.draw(&[], &[], &[], (0, 0));
     }
 
     /// Moves the view into `host`: the canvas and the container go with it.
@@ -916,7 +954,9 @@ impl View {
     }
 
     fn read_theme(&mut self) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.theme = Theme::read(&self.container, self.settings.clone(), root_font_px(&self.doc));
+        self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
         if let Some(url) = &self.theme.highlight_image {
             self.theme.highlight_image_ready = self.raster.images.contains_key(url);
         }
@@ -999,6 +1039,11 @@ impl View {
     fn canvas_top_at(&self, scroll_top: f32) -> f32 {
         let content = self.measured.as_ref().map(|m| m.content_height).unwrap_or(0.0);
         (scroll_top - self.host_top_in_scroll).clamp(0.0, (content - self.canvas_size.1).max(0.0))
+    }
+
+    /// The bound media element played, paused, seeked or the like: the next frame reads it.
+    pub fn media_changed(&mut self) {
+        self.media_read = None;
     }
 
     /// The scroller scrolled, or may have: the next `scroll_top` reads it.
@@ -1136,6 +1181,7 @@ impl View {
         let player_time = seek_time(time as f32, self.lyric_shift(song.sync));
         if let Some(media) = &self.media {
             media.set_current_time(player_time);
+            self.media_read = None;
         } else {
             self.manual_time = player_time;
         }
@@ -1160,6 +1206,7 @@ impl View {
     /// Builds the lines from scratch. `keep_host` keeps what the host added to the container and to
     /// the credits; new lyrics clear it, as the DOM renderer does.
     fn build(&mut self, keep_host: bool) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if !keep_host {
             // Another song: its lines may be put where no `pointerleave` was sent from.
             self.pointer = None;
@@ -1272,6 +1319,7 @@ impl View {
     }
 
     fn layout(&mut self) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.scroll_changed();
         self.needs_layout = false;
         if self.song.is_none() || self.dom.is_none() {
@@ -1572,6 +1620,7 @@ impl View {
     fn set_pixel_ratio(&mut self, dpr: f32) {
         if (dpr - self.dpr).abs() > 1e-3 {
             self.dpr = dpr;
+            self.paint_epoch = self.paint_epoch.wrapping_add(1);
             self.release_textures();
         }
     }
@@ -1677,7 +1726,16 @@ impl View {
     fn frame_with(&mut self, song: &Song, now_ms: f64) -> bool {
         // The clock.
         let (reported, playing, rate) = match &self.media {
-            Some(media) => (media.current_time(), !media.paused() && !media.ended(), media.playback_rate()),
+            Some(media) => match self.media_read {
+                Some((time, playing, rate, read_ms)) if now_ms - read_ms < MEDIA_READ_MS && now_ms >= read_ms => {
+                    (time, playing, rate)
+                }
+                _ => {
+                    let read = (media.current_time(), !media.paused() && !media.ended(), media.playback_rate());
+                    self.media_read = Some((read.0, read.1, read.2, now_ms));
+                    read
+                }
+            },
             None => {
                 let rate = self.tick_options.rate;
                 let carried = if self.manual_playing && self.manual_event_ms >= 0.0 {
@@ -2038,25 +2096,52 @@ impl View {
                 brightness: look.brightness,
                 snap: self.stage,
             };
+            let texture = state.texture.as_ref().unwrap();
+            // An idle line is painted with its top at 0 and moved down after, so a scroll's glide
+            // reuses what it painted.
+            let idle = state.phase == Phase::Idle;
+            let (dy, at) =
+                if idle && !placement.snap { (y, Placement { y: 0.0, ..placement }) } else { (0.0, placement) };
+            let cached = state.painted.as_ref().filter(|cache| {
+                idle && cache.epoch == self.paint_epoch && cache.spot == texture.spot() && cache.placement == at
+            });
             self.line_quads.clear();
             self.line_under.clear();
             self.line_blurs.clear();
-            paint::paint_line(
-                &mut self.line_quads,
-                &mut self.line_under,
-                &mut self.line_blurs,
-                line,
-                layout,
-                state.phase,
-                moment,
-                placement,
-                &self.theme,
-            );
-            let texture = state.texture.as_ref().unwrap();
-            texture.place(&mut self.line_quads);
-            texture.place(&mut self.line_under);
+            if let Some(cache) = cached {
+                self.line_quads.extend_from_slice(&cache.quads);
+                self.line_under.extend_from_slice(&cache.under);
+                self.line_blurs.extend(cache.blurs.iter().cloned());
+            } else {
+                paint::paint_line(
+                    &mut self.line_quads,
+                    &mut self.line_under,
+                    &mut self.line_blurs,
+                    line,
+                    layout,
+                    state.phase,
+                    moment,
+                    at,
+                    &self.theme,
+                );
+                texture.place(&mut self.line_quads);
+                texture.place(&mut self.line_under);
+                for blur in &mut self.line_blurs {
+                    texture.place(&mut blur.quads);
+                }
+                state.painted = idle.then(|| PaintCache {
+                    epoch: self.paint_epoch,
+                    spot: texture.spot(),
+                    placement: at,
+                    quads: self.line_quads.clone(),
+                    under: self.line_under.clone(),
+                    blurs: self.line_blurs.clone(),
+                });
+            }
+            shift(&mut self.line_quads, dy);
+            shift(&mut self.line_under, dy);
             for blur in &mut self.line_blurs {
-                texture.place(&mut blur.quads);
+                shift(&mut blur.quads, dy);
             }
             // A line the theme blurs for its distance is drawn whole into the atlas, glows and all.
             if line_blur * self.dpr >= MIN_BLUR_PX {
@@ -2186,6 +2271,9 @@ fn effect_strength(effects: (f32, f32, f64), now_ms: f64) -> f32 {
     effects.0 + (effects.1 - effects.0) * crate::easing::Easing::EASE.at(t)
 }
 
+/// `submit`'s lists, kept between frames (see `View::submit_scratch`).
+type SubmitScratch = (Vec<Quad>, Vec<BlurRegion>, Vec<(usize, [f32; 4], f32, Rect)>);
+
 impl View {
     fn effect_strength(&self, now_ms: f64) -> f32 {
         effect_strength(self.effects, now_ms)
@@ -2198,9 +2286,11 @@ impl View {
         // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
         const ROW_WIDTH: f32 = 1024.0;
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
-        let mut job_quads: Vec<Quad> = Vec::new();
-        let mut regions: Vec<BlurRegion> = Vec::new();
-        let mut placed: Vec<(usize, [f32; 4], f32, Rect)> = Vec::new(); // job, atlas rect, scale, region
+        // Kept from frame to frame, so a frame allocates nothing.
+        let (mut job_quads, mut regions, mut placed) = std::mem::take(&mut self.submit_scratch);
+        job_quads.clear();
+        regions.clear();
+        placed.clear();
         let mut unplaced: Vec<usize> = Vec::new();
         for (job_index, job) in self.blur_jobs.iter().enumerate() {
             let sigma_px = job.sigma * dpr;
@@ -2281,10 +2371,8 @@ impl View {
             self.quads = quads;
         }
 
-        self.gpu.begin();
-        self.gpu.draw_jobs(&job_quads, &mut regions, used);
-        self.gpu.draw_canvas(&self.quads);
-        self.gpu.end();
+        self.gpu.draw(&self.quads, &job_quads, &regions, used);
+        self.submit_scratch = (job_quads, regions, placed);
     }
 
     /// Down the lyrics at a fixed pace per line, a pause at the bottom, a quick return to the top, a
