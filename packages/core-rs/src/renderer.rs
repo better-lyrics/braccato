@@ -2013,7 +2013,9 @@ impl View {
                     0.0
                 };
                 let effects = &self.theme.line_effects;
-                let distance = LineDistance::new(focus_lines, line.start_s, sung_until(song, index), lyric);
+                // The last line has no next one to hand over to, so by time it is over when its words end.
+                let until = if index + 1 < song.lines.len() { sung_until(song, index) } else { line.end_s() + 0.05 };
+                let distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
                 let strength = effect_strength(self.effects, now_ms);
                 look = effects.at(distance).scaled(strength);
                 opacity *= look.opacity;

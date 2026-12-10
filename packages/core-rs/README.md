@@ -134,8 +134,8 @@ below), and the effects ease off while the reader scrolls.
 
 `--blyrics-line-scale` (and its `-before` / `-after`) is a third list, of the scale a line rests at
 while it is not being sung, in place of `--blyrics-scale`. The sung line still grows to
-`--blyrics-active-scale`, from wherever its list left it. Like the line scale itself, it is off under
-reduced motion.
+`--blyrics-active-scale`, from wherever its list left it. Like the line scale itself, it is off where
+`--blyrics-animate-line-scale` is 0, as under reduced motion.
 
 By default a step in these lists is one line away from the lines autoscroll follows, so a line ahead
 takes the sung line's look as soon as the scroll reaches for it. Give a list a step that is a time and
@@ -171,9 +171,9 @@ A time step has no transition of its own: the look is worked out from the lyric 
 it moves as its values, step and easing make it, holds while paused, and lands at once on a seek. A
 list counting lines moves with the followed lines over the sung line's glide.
 
-Between two values a list goes in a straight line unless it has an easing, any CSS timing function,
-taken like its step from `--blyrics-line-blur-after-easing`, `--blyrics-line-blur-easing` or
-`--blyrics-line-effects-easing`. The easing runs from each value to the next in the order the song
+Between two values a list goes in a straight line unless it has an easing (a keyword,
+`cubic-bezier()` or `linear()`), taken like its step from `--blyrics-line-blur-after-easing`,
+`--blyrics-line-blur-easing` or `--blyrics-line-effects-easing`. The easing runs from each value to the next in the order the song
 reaches them: toward the sung line on the `-after` side, and away from it on the `-before` side. With
 the lists above, `--blyrics-line-blur-after-easing: ease-out` sharpens an upcoming line quickly at the
 start of each second and settles into the next value.

@@ -409,8 +409,8 @@ pub struct Theme {
     /// How lines look by their distance from the lines being sung, before them (sung already) and
     /// after them (still to come): an opacity, a blur (standard deviation, CSS pixels) and so on for
     /// each step away, starting at 0. A step is a whole line, a stretch of song time when the theme
-    /// sets one, or whichever of the two puts a line nearer. Between whole steps the values are interpolated; past the last, the last
-    /// holds. Empty when the theme sets none.
+    /// sets one, or whichever of the two puts a line nearer. Between whole steps the values are
+    /// interpolated; past the last, the last holds. Empty when the theme sets none.
     pub line_effects: LineEffects,
 
     /// What the line under the pointer eases to.
@@ -615,7 +615,7 @@ pub enum Step {
 }
 
 /// Where a line is from being sung, in both measures a list can count in.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineDistance {
     /// Lines from the ones autoscroll follows: negative before them, positive after.
     pub lines: f32,
@@ -869,7 +869,7 @@ pub fn resolve_step(settings: &[&str]) -> Step {
                     return Step::Time(step);
                 }
             }
-            ["lines", other] | [other, "lines"] => {
+            ["lines", other] => {
                 if let Some(step) = time(other) {
                     return Step::Nearer(step);
                 }
@@ -1292,7 +1292,7 @@ mod tests {
         assert_eq!(resolve_step(&["0s", "", "1s"]), Step::Time(1.0), "a step must be longer than nothing");
         assert_eq!(resolve_step(&["", "", ""]), Step::Lines);
         assert_eq!(resolve_step(&["lines 1s", "2s"]), Step::Nearer(1.0));
-        assert_eq!(resolve_step(&["  800ms  lines "]), Step::Nearer(0.8));
+        assert_eq!(resolve_step(&["  lines  800ms "]), Step::Nearer(0.8));
         assert_eq!(resolve_step(&["lines 0s", "lines bogus", "2s"]), Step::Time(2.0));
     }
 
