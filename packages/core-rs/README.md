@@ -159,6 +159,14 @@ the sung line, and the sung lines fade by line.
 }
 ```
 
+A step can also be `lines` with a time, such as `lines 1s`, which counts lines until counting time
+would put the line nearer to being sung. With a one-second step, the next line keeps the list's
+second value until it is a second from starting, then eases to the first by time; a line just sung
+fades by time over its first second, once the scroll has moved on, and by lines after that. Lines
+further away count in lines as usual. A line counts as sung where either measure says so, or where
+the two disagree about its side, so a line the scroll reaches early takes the sung look then, as it
+would counting lines.
+
 A time step has no transition of its own: the look is worked out from the lyric clock each frame, so
 it moves as its values, step and easing make it, holds while paused, and lands at once on a seek. A
 list counting lines moves with the followed lines over the sung line's glide.

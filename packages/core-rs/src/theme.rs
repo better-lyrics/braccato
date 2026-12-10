@@ -408,8 +408,8 @@ pub struct Theme {
 
     /// How lines look by their distance from the lines being sung, before them (sung already) and
     /// after them (still to come): an opacity, a blur (standard deviation, CSS pixels) and so on for
-    /// each step away, starting at 0. A step is a whole line, or a stretch of song time when the
-    /// theme sets one. Between whole steps the values are interpolated; past the last, the last
+    /// each step away, starting at 0. A step is a whole line, a stretch of song time when the theme
+    /// sets one, or whichever of the two puts a line nearer. Between whole steps the values are interpolated; past the last, the last
     /// holds. Empty when the theme sets none.
     pub line_effects: LineEffects,
 
@@ -596,11 +596,22 @@ pub struct Effect {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectList {
     pub values: Vec<f32>,
-    /// Seconds of song per step, or `None` for a step of one line from the followed lines.
-    pub step_s: Option<f32>,
+    pub step: Step,
     /// From each value to the next in the order the song reaches them: toward the sung line on the
     /// after side, away from it on the before side.
     pub easing: Easing,
+}
+
+/// What one step of a list is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Step {
+    /// One line from the followed lines.
+    #[default]
+    Lines,
+    /// This many seconds of song.
+    Time(f32),
+    /// Lines, or this many seconds of song where that puts the line nearer to being sung.
+    Nearer(f32),
 }
 
 /// Where a line is from being sung, in both measures a list can count in.
@@ -630,9 +641,21 @@ impl LineDistance {
 impl EffectList {
     /// How many steps from being sung `distance` is, by this list's step: negative before.
     fn steps(&self, distance: LineDistance) -> f32 {
-        match self.step_s {
-            Some(step) => distance.seconds / step,
-            None => distance.lines,
+        match self.step {
+            Step::Lines => distance.lines,
+            Step::Time(step) => distance.seconds / step,
+            // The nearer of the two, and 0 (sung) where they disagree on the side: a line is before
+            // or after only once both say so.
+            Step::Nearer(step) => {
+                let (lines, time) = (distance.lines, distance.seconds / step);
+                if lines * time <= 0.0 {
+                    0.0
+                } else if lines.abs() < time.abs() {
+                    lines
+                } else {
+                    time
+                }
+            }
         }
     }
 }
@@ -832,19 +855,29 @@ pub fn parse_list(value: &str, root_font_px: f32) -> Vec<f32> {
     out
 }
 
-/// A list's step from its settings, most specific first: the first that is `none` (count lines) or a
-/// positive time (count that much song time) decides, and unset or unreadable ones are passed over.
-pub fn resolve_step(settings: &[&str]) -> Option<f32> {
+/// A list's step from its settings, most specific first: the first readable one decides, and unset
+/// or unreadable ones are passed over. `none` or `lines` counts lines, a positive time counts that
+/// much song time, and `lines` with a time counts whichever of the two puts a line nearer.
+pub fn resolve_step(settings: &[&str]) -> Step {
+    let time = |text: &str| parse_seconds(text).filter(|s| s.is_finite() && *s > 0.0);
     for setting in settings {
-        let setting = setting.trim();
-        if setting == "none" {
-            return None;
-        }
-        if let Some(step) = parse_seconds(setting).filter(|s| s.is_finite() && *s > 0.0) {
-            return Some(step);
+        let words: Vec<&str> = setting.split_whitespace().collect();
+        match words.as_slice() {
+            ["none" | "lines"] => return Step::Lines,
+            [one] => {
+                if let Some(step) = time(one) {
+                    return Step::Time(step);
+                }
+            }
+            ["lines", other] | [other, "lines"] => {
+                if let Some(step) = time(other) {
+                    return Step::Nearer(step);
+                }
+            }
+            _ => {}
         }
     }
-    None
+    Step::Lines
 }
 
 /// A list's easing from its settings, most specific first: the first that is set, else `linear`.
@@ -1109,7 +1142,7 @@ impl Theme {
                         } else {
                             own
                         },
-                        step_s: resolve_step(&[
+                        step: resolve_step(&[
                             &raw(&format!("--blyrics-line-{effect}-{side}-step")),
                             &raw(&format!("--blyrics-line-{effect}-step")),
                             &raw("--blyrics-line-effects-step"),
@@ -1198,11 +1231,11 @@ mod tests {
     }
 
     fn lines(values: &[f32]) -> EffectList {
-        EffectList { values: values.to_vec(), step_s: None, easing: Easing::Linear }
+        EffectList { values: values.to_vec(), step: Step::Lines, easing: Easing::Linear }
     }
 
     fn timed(values: &[f32], step_s: f32) -> EffectList {
-        EffectList { values: values.to_vec(), step_s: Some(step_s), easing: Easing::Linear }
+        EffectList { values: values.to_vec(), step: Step::Time(step_s), easing: Easing::Linear }
     }
 
     fn after(list: EffectList) -> Effect {
@@ -1252,11 +1285,38 @@ mod tests {
 
     #[test]
     fn a_list_takes_the_most_specific_step_set() {
-        assert_eq!(resolve_step(&["", "1s", "none"]), Some(1.0), "the effect's step over the shared one");
-        assert_eq!(resolve_step(&["none", "2s", "1s"]), None, "none counts lines whatever is shared");
-        assert_eq!(resolve_step(&["", "bogus", "500ms"]), Some(0.5), "unreadable ones are passed over");
-        assert_eq!(resolve_step(&["0s", "", "1s"]), Some(1.0), "a step must be longer than nothing");
-        assert_eq!(resolve_step(&["", "", ""]), None);
+        assert_eq!(resolve_step(&["", "1s", "none"]), Step::Time(1.0), "the effect's step over the shared one");
+        assert_eq!(resolve_step(&["none", "2s", "1s"]), Step::Lines, "none counts lines whatever is shared");
+        assert_eq!(resolve_step(&["lines", "2s"]), Step::Lines);
+        assert_eq!(resolve_step(&["", "bogus", "500ms"]), Step::Time(0.5), "unreadable ones are passed over");
+        assert_eq!(resolve_step(&["0s", "", "1s"]), Step::Time(1.0), "a step must be longer than nothing");
+        assert_eq!(resolve_step(&["", "", ""]), Step::Lines);
+        assert_eq!(resolve_step(&["lines 1s", "2s"]), Step::Nearer(1.0));
+        assert_eq!(resolve_step(&["  800ms  lines "]), Step::Nearer(0.8));
+        assert_eq!(resolve_step(&["lines 0s", "lines bogus", "2s"]), Step::Time(2.0));
+    }
+
+    #[test]
+    fn a_nearer_step_counts_lines_until_time_is_nearer() {
+        let blur = Effect {
+            before: EffectList { step: Step::Nearer(1.0), ..lines(&[0.0, 4.0]) },
+            after: EffectList { step: Step::Nearer(1.0), ..lines(&[0.0, 8.0]) },
+        };
+        let at = |lines: f32, seconds: f32| blur.at(LineDistance { lines, seconds }).unwrap();
+        // The next line, 3s off: a line away. Under a second off, by time, down to sharp at its start.
+        assert_eq!(at(1.0, 3.0), 8.0);
+        assert_eq!(at(1.0, 1.0), 8.0, "the two meet at a second");
+        assert_eq!(at(1.0, 0.25), 2.0);
+        assert_eq!(at(1.0, 0.0), 0.0, "sung");
+        // Two lines and 5s off stays two lines (the last value), however far in time.
+        assert_eq!(at(2.0, 5.0), 8.0);
+        // Reached by the scroll early, a line is as near as the lines say.
+        assert_eq!(at(0.0, 0.6), 0.0);
+        // Just sung and left by the scroll: faded by time over its first second, then by lines.
+        assert_eq!(at(-1.0, -0.5), 2.0);
+        assert_eq!(at(-1.0, -4.0), 4.0);
+        // Still followed by the scroll after its words end: not before yet.
+        assert_eq!(at(0.0, -0.5), 0.0);
     }
 
     #[test]
