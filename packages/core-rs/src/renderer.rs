@@ -16,8 +16,8 @@ use crate::scroll::{self, AutoScroll, Curve, ScrollLine, ScrollParams, Viewport}
 use crate::song::{self, Decorations, Hung, Song};
 use crate::stage::{self, Role};
 use crate::style;
-use crate::theme::LineLook;
 use crate::theme::{CommentSettings, Theme};
+use crate::theme::{LineDistance, LineLook};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Document, Element, HtmlCanvasElement, HtmlElement, HtmlMediaElement, Window};
 
@@ -1762,8 +1762,7 @@ impl View {
         let exit_ms = paint::exit_ms(&self.theme);
         let mut moving = false;
         for (index, line) in song.lines.iter().enumerate() {
-            let next_start = song.lines.get(index + 1).map(|n| n.start_s).unwrap_or(f32::INFINITY);
-            let end = next_start.max(line.end_s() + 0.05);
+            let end = sung_until(song, index);
             let in_window = animating && lyric + prepare >= line.start_s && lyric < end;
             let stale = lyric > end + self.theme.fade_out_s + 0.05 && lyric >= line.start_s;
             let state = &mut self.lines[index];
@@ -2002,18 +2001,27 @@ impl View {
                 }
             };
             let mut look = LineLook::PLAIN;
+            let mut rest_scale = self.theme.rest_scale;
             if effects_on {
                 let (first, last) = self.focus.at(now_ms);
                 let at = index as f32;
-                let distance = if at < first {
+                let focus_lines = if at < first {
                     at - first
                 } else if at > last {
                     at - last
                 } else {
                     0.0
                 };
-                look = self.theme.line_effects.at(distance).scaled(effect_strength(self.effects, now_ms));
+                let effects = &self.theme.line_effects;
+                // The last line has no next one to hand over to, so by time it is over when its words end.
+                let until = if index + 1 < song.lines.len() { sung_until(song, index) } else { line.end_s() + 0.05 };
+                let distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
+                let strength = effect_strength(self.effects, now_ms);
+                look = effects.at(distance).scaled(strength);
                 opacity *= look.opacity;
+                if let Some(scale) = effects.scale_at(distance) {
+                    rest_scale += (scale - rest_scale) * strength;
+                }
             }
             let mut line_blur = look.blur;
             // The line under the pointer eases to the theme's hover look.
@@ -2094,6 +2102,7 @@ impl View {
                 hovered: hovered.clamp(0.0, 1.0),
                 saturate: look.saturate,
                 brightness: look.brightness,
+                rest_scale,
                 snap: self.stage,
             };
             let texture = state.texture.as_ref().unwrap();
@@ -2218,6 +2227,7 @@ impl View {
                         hovered: 0.0,
                         saturate: 1.0,
                         brightness: 1.0,
+                        rest_scale: self.theme.rest_scale,
                         snap: false,
                     };
                     paint_static(&mut self.quads, credits, color, placement, self.theme.rest_scale);
@@ -2250,6 +2260,12 @@ enum LineTime {
     Before,
     Sung,
     Over,
+}
+
+/// When line `index` stops being sung: when its words end or the next line starts, whichever is later.
+fn sung_until(song: &song::Song, index: usize) -> f32 {
+    let next_start = song.lines.get(index + 1).map(|n| n.start_s).unwrap_or(f32::INFINITY);
+    next_start.max(song.lines[index].end_s() + 0.05)
 }
 
 /// The lines the distance effects hold at distance 0: the ones autoscroll follows, minus those already

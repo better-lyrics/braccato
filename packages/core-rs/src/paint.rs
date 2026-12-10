@@ -58,6 +58,9 @@ pub struct Placement {
     /// The line's `saturate()` and `brightness()`, 1 for none.
     pub saturate: f32,
     pub brightness: f32,
+    /// The scale the line rests at when it is not being sung: the theme's `--blyrics-scale`, or what
+    /// its `--blyrics-line-scale` lists give the line this frame.
+    pub rest_scale: f32,
     /// Whether a line at its rest scale is rounded to whole device pixels here. Scrolled lines are
     /// not: the view keeps their rest positions on whole pixels and moves them from one to another,
     /// so they never jump to the grid as a glide starts or ends.
@@ -125,11 +128,10 @@ fn centre(r: &Rect) -> (f32, f32) {
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
-/// The line's scale this moment.
-pub fn line_scale(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    let rest = theme.rest_scale;
+/// The line's scale this moment, easing between `rest` and the active scale as it is sung.
+pub fn line_scale(line: &Line, phase: Phase, moment: Moment, theme: &Theme, rest: f32) -> f32 {
     if !theme.animate_line_scale {
-        return rest;
+        return theme.rest_scale;
     }
     let duration = theme.scale_duration_s.max(0.001);
     match phase {
@@ -554,7 +556,7 @@ pub fn paint_line(
     placement: Placement,
     theme: &Theme,
 ) {
-    let scale = line_scale(line, phase, moment, theme);
+    let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;
     let line_affine = Affine::scale_about((layout.origin_x, layout.height / 2.0), scale);
@@ -937,6 +939,7 @@ mod tests {
             hovered: 0.0,
             saturate,
             brightness,
+            rest_scale: 1.0,
             snap: true,
         }
     }

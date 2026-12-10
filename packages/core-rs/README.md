@@ -132,6 +132,52 @@ the last value holds past the end, and blurs are the standard deviation, as CSS 
 The distance follows the scroll smoothly, over the sung line's glide (see the line-scroll settings
 below), and the effects ease off while the reader scrolls.
 
+`--blyrics-line-scale` (and its `-before` / `-after`) is a third list, of the scale a line rests at
+while it is not being sung, in place of `--blyrics-scale`. The sung line still grows to
+`--blyrics-active-scale`, from wherever its list left it. Like the line scale itself, it is off where
+`--blyrics-animate-line-scale` is 0, as under reduced motion.
+
+By default a step in these lists is one line away from the lines autoscroll follows, so a line ahead
+takes the sung line's look as soon as the scroll reaches for it. Give a list a step that is a time and
+it counts in that much song time instead: an `-after` list by the time until the line starts, a
+`-before` list by the time since it stopped being sung (when its words end or the next line starts,
+whichever is later), and its first value while the line is sung. That look follows each line's own
+timing, wherever the scroll is.
+
+A list takes the first step set out of its own (`--blyrics-line-blur-after-step`), its effect's
+(`--blyrics-line-blur-step`) and every list's (`--blyrics-line-effects-step`). `none` counts lines
+whatever a less specific step says, so lists can mix: below, blur and scale ease in by time ahead of
+the sung line, and the sung lines fade by line.
+
+```css
+.blyrics-container {
+  --blyrics-line-effects-step: 1s; /* each value is one more second from being sung */
+  --blyrics-line-blur-after: 0 2px 4px 6px;
+  --blyrics-line-scale-after: 1 0.96 0.93;
+  --blyrics-line-opacity-before: 1 0.4;
+  --blyrics-line-opacity-before-step: none; /* counted in lines */
+}
+```
+
+A step can also be `lines` with a time, such as `lines 1s`, which counts lines until counting time
+would put the line nearer to being sung. With a one-second step, the next line keeps the list's
+second value until it is a second from starting, then eases to the first by time; a line just sung
+fades by time over its first second, once the scroll has moved on, and by lines after that. Lines
+further away count in lines as usual. A line counts as sung where either measure says so, or where
+the two disagree about its side, so a line the scroll reaches early takes the sung look then, as it
+would counting lines.
+
+A time step has no transition of its own: the look is worked out from the lyric clock each frame, so
+it moves as its values, step and easing make it, holds while paused, and lands at once on a seek. A
+list counting lines moves with the followed lines over the sung line's glide.
+
+Between two values a list goes in a straight line unless it has an easing (a keyword,
+`cubic-bezier()` or `linear()`), taken like its step from `--blyrics-line-blur-after-easing`,
+`--blyrics-line-blur-easing` or `--blyrics-line-effects-easing`. The easing runs from each value to the next in the order the song
+reaches them: toward the sung line on the `-after` side, and away from it on the `-before` side. With
+the lists above, `--blyrics-line-blur-after-easing: ease-out` sharpens an upcoming line quickly at the
+start of each second and settles into the next value.
+
 Autoscroll's glide takes the line-scroll comment settings the DOM renderer took:
 `blyrics-line-scroll-duration` and its `-above-`, `-active-` and `-below-` versions,
 `blyrics-line-scroll-timing-function`, and `blyrics-line-scroll-start-easing` and its side versions.
