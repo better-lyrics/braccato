@@ -1,12 +1,16 @@
 import type { KeptTimes, Passthrough } from "../passthrough";
 import { type XmlElement, escapeXmlAttribute, writeXmlAttrs, writeXmlElement } from "../xml-node";
 import { type Envelope, writtenTimes } from "./kept-times";
+import { localName } from "./modelled";
 
 // -- Functions ----------------------------------------------------------------
 
-// Kept attributes go after the ones Composer writes.
-function keptAttributes(kept: Passthrough | undefined): string {
-	return kept?.attrs ? writeXmlAttrs(kept.attrs) : "";
+// Kept attributes go after the ones Composer writes. One in another namespace that shares a local name with a
+// `written` one is left out: a reader that strips prefixes would take it in place of the written one, and it goes
+// stale as soon as the written one changes, as a line key does whenever lines move. Namespace declarations stay.
+function keptAttributes(kept: Passthrough | undefined, written: ReadonlySet<string> = new Set()): string {
+	const attrs = kept?.attrs?.filter(([name]) => name.startsWith("xmlns:") || !written.has(localName(name)));
+	return attrs ? writeXmlAttrs(attrs) : "";
 }
 
 // Kept children each on their own line, as in the head and between sections.

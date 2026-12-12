@@ -49,6 +49,12 @@ const MODELLED_ATTRIBUTES: Readonly<Record<TtmlNode, ReadonlySet<string>>> = {
 	syllable: new Set(["begin", "end"]),
 };
 
+// A qualified name without its prefix.
+const localName = (name: string) => name.slice(name.indexOf(":") + 1);
+
+// The local names of the attributes Composer writes on a line.
+const LINE_ATTRIBUTE_LOCAL_NAMES: ReadonlySet<string> = new Set([...MODELLED_ATTRIBUTES.p].map(localName));
+
 const EXPLICIT_FLAG_NAMES: ReadonlySet<string> = new Set(["explicit", "obscene"]);
 const METADATA_ELEMENTS: ReadonlySet<string> = new Set(["ttm:title", "title", "ttm:agent", "amll:meta"]);
 const ITUNES_METADATA_ELEMENTS: ReadonlySet<string> = new Set(["translations", "transliterations"]);
@@ -251,6 +257,8 @@ export {
 	isLyricTextElement,
 	isModelledAttribute,
 	isTimedWordSpan,
+	LINE_ATTRIBUTE_LOCAL_NAMES,
+	localName,
 	LYRIC_ROLES,
 	modelledChildTest,
 	untimedRestNodes,

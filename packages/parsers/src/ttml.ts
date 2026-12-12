@@ -210,6 +210,38 @@ function declareMissingNamespaces(content: string): string {
 	return content.replace(rootTag, patchedRootTag);
 }
 
+// -- Line Attributes From Other Namespaces --------------------------------------
+// Prefixes are stripped, so a `<p>` attribute from another namespace that shares a local name with one
+// read here would replace it when written after it: lrc.red's `lrc:key` took over `itunes:key`, and
+// with it another line's translation. Each of these is read only unprefixed or from its own namespace;
+// any other is renamed apart before parsing. Timing attributes have no namespace of their own.
+
+const LINE_ATTRIBUTE_OWNERS: Readonly<Record<string, { prefix: string; uri: string } | null>> = {
+	key: { prefix: "itunes", uri: "http://music.apple.com/lyric-ttml-internal" },
+	agent: { prefix: "ttm", uri: "http://www.w3.org/ns/ttml#metadata" },
+	begin: null,
+	end: null,
+};
+
+const PARAGRAPH_START_TAG_REGEX = /<(?:[A-Za-z][\w.-]*:)?p\s[^>]*>/g;
+const PREFIXED_LINE_ATTRIBUTE_REGEX = /(\s)([A-Za-z][\w.-]*):(key|agent|begin|end)(\s*=)/g;
+const NAMESPACE_BINDING_REGEX = /xmlns:([A-Za-z][\w.-]*)\s*=\s*(["'])(.*?)\2/g;
+
+function setForeignLineAttributesApart(content: string): string {
+	const rootTag = content.match(ROOT_TT_TAG_REGEX)?.[0] ?? "";
+	const bound = new Map([...rootTag.matchAll(NAMESPACE_BINDING_REGEX)].map((match) => [match[1], match[3]]));
+	const owns = (prefix: string, name: string) => {
+		const owner = LINE_ATTRIBUTE_OWNERS[name];
+		return owner != null && (prefix === owner.prefix || bound.get(prefix) === owner.uri);
+	};
+
+	return content.replace(PARAGRAPH_START_TAG_REGEX, (tag) =>
+		tag.replace(PREFIXED_LINE_ATTRIBUTE_REGEX, (attribute, space, prefix, name, equals) =>
+			prefix === "xmlns" || owns(prefix, name) ? attribute : `${space}${prefix}:${prefix}-${name}${equals}`,
+		),
+	);
+}
+
 // -- Parser --------------------------------------------
 
 const PARSER_OPTIONS: X2jOptions = {
@@ -274,7 +306,7 @@ function readTtmlRoot(xml: string): TtmlRootObject | null {
 
 	let rawObj: TtmlRoot;
 	try {
-		rawObj = parser.parse(declareMissingNamespaces(cleanedXml)) as TtmlRoot;
+		rawObj = parser.parse(setForeignLineAttributesApart(declareMissingNamespaces(cleanedXml))) as TtmlRoot;
 	} catch {
 		return null;
 	}

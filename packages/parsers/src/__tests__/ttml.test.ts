@@ -545,6 +545,27 @@ describe("TTMLParser", () => {
 			expect(lines[0].key).toBe("L1");
 			expect(lines[0].agent).toBe("v1");
 		});
+
+		it("regression: another namespace's key, agent or times never replace the line's own", () => {
+			// Composer kept lrc.red's `lrc:key` and wrote it after a renumbered `itunes:key`; read with
+			// prefixes stripped, the later one won and the line took another line's translation.
+			const ttml = `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+              xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:lrc="urn:example:lrc" xml:lang="en">
+  <head><metadata>
+    <translations>
+      <translation type="subtitle" xml:lang="es"><text for="L1">Uno</text><text for="L2">Dos</text></translation>
+    </translations>
+  </metadata></head>
+  <body dur="20s"><div>
+    <p begin="5s" end="10s" itunes:key="L2" ttm:agent="v1" lrc:key="L1" lrc:agent="v2" lrc:begin="0s" lrc:end="1s">Two</p>
+  </div></body>
+</tt>`;
+
+			const [line] = parseTTMLContent(ttml).lyrics.filter((l) => !l.isInstrumental);
+
+			expect(line).toMatchObject({ key: "L2", agent: "v1", startTimeMs: 5000, durationMs: 5000 });
+			expect(line.translations).toEqual({ es: "Dos" });
+		});
 	});
 
 	describe("offset times", () => {
