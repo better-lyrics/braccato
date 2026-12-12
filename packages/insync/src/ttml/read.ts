@@ -13,6 +13,7 @@ import type { WordTiming } from "../word-timing";
 import { parseTtmlAlternates, withInlineAlternates } from "./alternates-read";
 import { COMPOSER_NAMESPACES } from "./composer-namespace";
 import { MAIN_BEGIN_ATTRIBUTE, MAIN_END_ATTRIBUTE, MAIN_UNTIMED_ATTRIBUTE } from "./main-span";
+import { paragraphKey } from "./modelled";
 import { partsFromDivs } from "./parts-read";
 import { docPassthrough, withAgentCapture, withParagraphCapture } from "./passthrough-read";
 import { extractTimedWords, parseTtmlDocument } from "./read-helpers";
@@ -58,8 +59,6 @@ function untimedMainSpan(p: XmlReadElement, begin: number, end: number): { begin
 		end: p.hasAttribute("end") && Number.isFinite(end) ? end : undefined,
 	};
 }
-
-const ITUNES_NS = "http://music.apple.com/lyric-ttml-internal";
 
 // -- TTML Parser --------------------------------------------------------------
 
@@ -159,7 +158,7 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 		const begin = parseTtmlTimestamp(p.getAttribute("begin") ?? "");
 		const end = parseTtmlTimestamp(p.getAttribute("end") ?? "");
 		const agentId = p.getAttribute("ttm:agent")?.replace("#", "") ?? "v1";
-		const lineKey = p.getAttribute("itunes:key") ?? p.getAttributeNS(ITUNES_NS, "key");
+		const lineKey = paragraphKey(p);
 
 		const rawGroupId = getComposerAttribute(p, "groupId");
 		const knownGroupId = rawGroupId && seenGroupIds.has(rawGroupId) ? rawGroupId : null;

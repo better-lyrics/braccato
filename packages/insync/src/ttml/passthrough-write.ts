@@ -4,9 +4,10 @@ import { type Envelope, writtenTimes } from "./kept-times";
 
 // -- Functions ----------------------------------------------------------------
 
-// Kept attributes go after the ones Composer writes.
-function keptAttributes(kept: Passthrough | undefined): string {
-	return kept?.attrs ? writeXmlAttrs(kept.attrs) : "";
+// Kept attributes go after the ones Composer writes, less any `leftOut`.
+function keptAttributes(kept: Passthrough | undefined, leftOut: (name: string) => boolean = () => false): string {
+	const attrs = kept?.attrs?.filter(([name]) => !leftOut(name));
+	return attrs ? writeXmlAttrs(attrs) : "";
 }
 
 // Kept children each on their own line, as in the head and between sections.
