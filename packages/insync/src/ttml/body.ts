@@ -14,7 +14,7 @@ import type { Indent } from "./head";
 import { backgroundEnvelope, lineEnvelope, milliseconds, partEnvelope, writtenTimes } from "./kept-times";
 import { MAIN_BEGIN_ATTRIBUTE, MAIN_END_ATTRIBUTE, MAIN_UNTIMED_ATTRIBUTE } from "./main-span";
 import { emitWordSpan, spanEndsInSpace } from "./markup";
-import { LINE_ATTRIBUTE_LOCAL_NAMES } from "./modelled";
+import { isLineKeyName } from "./modelled";
 import {
 	type Placed,
 	anchorResolver,
@@ -129,7 +129,7 @@ function paragraph(line: LyricLine, source: BodySource, indent: string, splitCha
 	const background = backgroundSpan(line, source.writesWords, splitChar);
 	const units = background ? [...content, { out: background, anchors: [BACKGROUND_ANCHOR] }] : content;
 	const written = keptAmongInline(units, line.passthrough, [...trackOrder(main), BACKGROUND_ANCHOR]);
-	return `${indent}<p begin="${escapeXmlAttribute(begin)}" end="${escapeXmlAttribute(end)}"${keyAttr}${agentAttr}${groupAttr}${mainSpanAttr}${untimedMainAttr}${keptAttributes(line.passthrough, LINE_ATTRIBUTE_LOCAL_NAMES)}>${written}</p>`;
+	return `${indent}<p begin="${escapeXmlAttribute(begin)}" end="${escapeXmlAttribute(end)}"${keyAttr}${agentAttr}${groupAttr}${mainSpanAttr}${untimedMainAttr}${keptAttributes(line.passthrough, isLineKeyName)}>${written}</p>`;
 }
 
 // -- Sections -----------------------------------------------------------------

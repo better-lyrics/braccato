@@ -49,12 +49,6 @@ const MODELLED_ATTRIBUTES: Readonly<Record<TtmlNode, ReadonlySet<string>>> = {
 	syllable: new Set(["begin", "end"]),
 };
 
-// A qualified name without its prefix.
-const localName = (name: string) => name.slice(name.indexOf(":") + 1);
-
-// The local names of the attributes Composer writes on a line.
-const LINE_ATTRIBUTE_LOCAL_NAMES: ReadonlySet<string> = new Set([...MODELLED_ATTRIBUTES.p].map(localName));
-
 const EXPLICIT_FLAG_NAMES: ReadonlySet<string> = new Set(["explicit", "obscene"]);
 const METADATA_ELEMENTS: ReadonlySet<string> = new Set(["ttm:title", "title", "ttm:agent", "amll:meta"]);
 const ITUNES_METADATA_ELEMENTS: ReadonlySet<string> = new Set(["translations", "transliterations"]);
@@ -66,6 +60,19 @@ const isComposerNamespace = (uri: string | null) => uri !== null && COMPOSER_NAM
 
 const inComposerNamespace = (node: XmlReadAttr | XmlReadElement) =>
 	isComposerNamespace(node.namespaceURI) || node.prefix === "composer";
+
+// Any `key` on a line, such as lrc.red's `lrc:key`. A line has one key, so all of them are read and none is kept.
+const isLineKeyName = (name: string) => !name.startsWith("xmlns:") && (name === "key" || name.endsWith(":key"));
+
+// A line's key: its `itunes:key`, else a key from another namespace.
+function paragraphKey(paragraph: XmlReadElement): string | null {
+	return (
+		paragraph.getAttribute("itunes:key") ??
+		paragraph.getAttributeNS(ITUNES_NS, "key") ??
+		paragraph.attributes.find((attr) => isLineKeyName(attr.name))?.value ??
+		null
+	);
+}
 
 function elementRole(element: XmlReadElement): string | null {
 	return element.getAttribute("ttm:role") || element.getAttributeNS(TTM_NS, "role");
@@ -157,7 +164,7 @@ function headRomanLanguageOf(paragraph: XmlReadElement): string | undefined {
 	const doc = paragraph.ownerDocument;
 	const languages = headRomanLanguages.get(doc) ?? headRomanLanguagesOf(doc);
 	headRomanLanguages.set(doc, languages);
-	const key = paragraph.getAttribute("itunes:key") ?? paragraph.getAttributeNS(ITUNES_NS, "key");
+	const key = paragraphKey(paragraph);
 	return key ? languages.get(key) : undefined;
 }
 
@@ -196,7 +203,7 @@ function isModelledAttribute(node: TtmlNode, attr: XmlReadAttr): boolean {
 	if (attr.prefix === "xmlns")
 		return isComposerNamespace(attr.value) || attr.value.startsWith(UNBOUND_NAMESPACE_PREFIX);
 	if (node === "syllable") return EXPLICIT_FLAG_NAMES.has(attr.localName.toLowerCase());
-	if (node === "p") return attr.namespaceURI === ITUNES_NS && attr.localName === "key";
+	if (node === "p") return isLineKeyName(attr.name);
 	if (node === "div") return attr.namespaceURI === ITUNES_NS && attr.localName === "songPart";
 	return false;
 }
@@ -257,10 +264,10 @@ export {
 	isLyricTextElement,
 	isModelledAttribute,
 	isTimedWordSpan,
-	LINE_ATTRIBUTE_LOCAL_NAMES,
-	localName,
+	isLineKeyName,
 	LYRIC_ROLES,
 	modelledChildTest,
+	paragraphKey,
 	untimedRestNodes,
 	ownLanguage,
 	readInlineAlternates,

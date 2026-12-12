@@ -2,4 +2,4 @@
 "@braccato/insync": patch
 ---
 
-Stop writing a kept `<p>` attribute from another namespace that shares a local name with one Composer writes (`key`, `agent`, `begin`, `end`), such as lrc.red's `lrc:key`. It went stale as soon as lines moved, and readers that strip prefixes took it in place of the renumbered `itunes:key`, so translations and romanizations landed on the wrong lines. It is left out at write time, so projects that already kept it are fixed on their next export. Every other kept attribute is written as before.
+Read a line key from any namespace as the line's one key, and never keep or write a second one. lrc.red writes `lrc:key` beside `itunes:key`; it was kept and written back after the renumbered `itunes:key`, went stale as soon as lines moved, and readers that strip prefixes took it instead, so translations and romanizations landed on the wrong lines. A file with only `lrc:key` now maps its translations by it, and projects that already kept one drop it on their next export.
