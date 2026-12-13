@@ -18,7 +18,8 @@
 		"release": "bash scripts/release.sh",
 		"package": "tsx tooling/build-package.ts",
 		"selfcheck": "tsx tooling/run-selfchecks.ts",
-		"bench": "tsx tooling/bench.ts"
+		"bench": "tsx tooling/bench.ts",
+		"bench:layout": "tsx tooling/browser/layout.ts"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.4",
