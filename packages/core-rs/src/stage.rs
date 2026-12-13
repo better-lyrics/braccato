@@ -105,6 +105,7 @@ pub struct Motion {
     pub visible: bool,
     pub from_opacity: f32,
     pub faded_ms: f64,
+    credits_fade_s: Option<f32>,
 }
 
 impl Motion {
@@ -116,6 +117,7 @@ impl Motion {
             visible,
             from_opacity: if visible { 1.0 } else { 0.0 },
             faded_ms: f64::NEG_INFINITY,
+            credits_fade_s: None,
         }
     }
 
@@ -124,10 +126,22 @@ impl Motion {
         self.from_y + (self.to_y - self.from_y) * MOVE_EASING.at(t)
     }
 
+    fn entrance(&self) -> (f64, Easing) {
+        if let Some(seconds) = self.credits_fade_s {
+            (seconds as f64 * 1000.0, Easing::EASE_IN_OUT)
+        } else {
+            (SHOW_MS, Easing::EASE_OUT)
+        }
+    }
+
     pub fn opacity(&self, now_ms: f64) -> f32 {
         if self.visible {
-            let t = ((now_ms - self.faded_ms - SHOW_DELAY_MS) / SHOW_MS) as f32;
-            self.from_opacity + (1.0 - self.from_opacity) * Easing::EASE_OUT.at(t)
+            let (duration, easing) = self.entrance();
+            if duration == 0.0 {
+                return 1.0;
+            }
+            let t = ((now_ms - self.faded_ms - SHOW_DELAY_MS) / duration) as f32;
+            self.from_opacity + (1.0 - self.from_opacity) * easing.at(t)
         } else {
             let t = ((now_ms - self.faded_ms) / HIDE_MS) as f32;
             self.from_opacity * (1.0 - Easing::EASE.at(t))
@@ -135,12 +149,13 @@ impl Motion {
     }
 
     pub fn moving(&self, now_ms: f64) -> bool {
-        now_ms - self.moved_ms < MOVE_MS || now_ms - self.faded_ms < SHOW_DELAY_MS + SHOW_MS
+        let fade_ms = if self.visible { SHOW_DELAY_MS + self.entrance().0 } else { HIDE_MS };
+        now_ms - self.moved_ms < MOVE_MS || now_ms - self.faded_ms < fade_ms
     }
 
     /// Heads for a new rest. A line coming into view rises from where it was queued; `instant`
     /// (a seek, reduced motion) skips the motion.
-    pub fn retarget(&mut self, y: f32, visible: bool, now_ms: f64, instant: bool) {
+    pub fn retarget(&mut self, y: f32, visible: bool, now_ms: f64, instant: bool, credits_fade_s: Option<f32>) {
         if instant {
             *self = Motion::at_rest(y, visible);
             return;
@@ -152,6 +167,7 @@ impl Motion {
         }
         if visible != self.visible {
             self.from_opacity = self.opacity(now_ms);
+            self.credits_fade_s = credits_fade_s;
             self.visible = visible;
             self.faded_ms = now_ms;
         }
@@ -164,6 +180,20 @@ mod tests {
 
     fn line(start: f32, end: f32) -> Item {
         Item { kind: Kind::Line, start, end }
+    }
+
+    #[test]
+    fn a_long_credits_fade_keeps_drawing_after_a_normal_line_has_settled() {
+        let mut line = Motion::at_rest(0.0, false);
+        let mut credits = line;
+        line.retarget(0.0, true, 0.0, false, None);
+        credits.retarget(0.0, true, 0.0, false, Some(1.2));
+        assert_eq!(line.opacity(500.0), 1.0);
+        assert!(credits.opacity(500.0) > 0.0 && credits.opacity(500.0) < 0.5);
+        assert!(credits.moving(900.0));
+        assert!(credits.opacity(900.0) > 0.5 && credits.opacity(900.0) < 1.0);
+        assert_eq!(credits.opacity(1500.0), 1.0);
+        assert!(!credits.moving(1500.0));
     }
 
     #[test]

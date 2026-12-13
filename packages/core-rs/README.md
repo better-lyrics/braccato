@@ -371,7 +371,9 @@ Some of what a stylesheet says to the DOM renderer's elements is read back and d
   is read, so `.blyrics--word[data-long-word]::after { --blyrics-glow-color: … }` still makes only
   held words glow.
 - **Credits:** their colour can follow `[data-credits-focused]` on the container, as their opacity
-  does, and eases with it.
+  does, and eases with it. In both scrolling lyrics and stage mode, songwriter credits brighten
+  over 0.3 seconds by default. Set `--blyrics-credits-fade-duration` on `.blyrics-container` to a
+  time such as `800ms` or `1.2s`. Use `0s` to skip the fade. Reduced motion also skips it.
 
 ## How it works
 
