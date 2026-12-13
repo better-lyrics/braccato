@@ -5,9 +5,9 @@ obvious; read the package READMEs for the API itself.
 
 ## Nothing runs the test suite on PRs
 
-`.github/workflows/release.yml` is the only GitHub Actions workflow, and it runs on pushes to
-`master`. The checks a PR gets (Cloudflare Pages, Socket Security, Graphite) do not lint, typecheck
-or test, so these local runs are the whole gate. Run them before calling work done:
+`.github/workflows/release.yml` runs on pushes to `master`. The PR line-count workflow only
+summarizes the diff. The other PR checks (Cloudflare Pages, Socket Security, Graphite) do not
+lint, typecheck or test, so run these locally before calling work done:
 
 ```bash
 pnpm lint        # biome check, read-only; pnpm lint:fix writes
