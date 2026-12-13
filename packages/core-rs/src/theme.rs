@@ -405,6 +405,7 @@ pub struct Theme {
 
     pub credits_opacity: f32,
     pub credits_focused_opacity: f32,
+    pub credits_fade_s: f32,
 
     /// How lines look by their distance from the lines being sung, before them (sung already) and
     /// after them (still to come): an opacity, a blur (standard deviation, CSS pixels) and so on for
@@ -1129,6 +1130,9 @@ impl Theme {
 
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
+            credits_fade_s: parse_seconds(&raw("--blyrics-credits-fade-duration"))
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .unwrap_or(0.3),
             line_effects: {
                 // `--blyrics-line-blur` (and `-opacity`, `-saturate`, `-brightness`, `-scale`) holds
                 // for both sides; a `-before` or `-after` variant replaces one side. A list's step

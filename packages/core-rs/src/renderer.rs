@@ -6,6 +6,7 @@
 
 use crate::clock::Clock;
 use crate::dom::{self, element, set_style};
+use crate::easing::Easing;
 use crate::gpu::{BlurRegion, Gpu, LineTexture, Quad};
 use crate::layout::{self, LayoutDom, LineDom, LineLayout, Measured, Owner, Rect};
 use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
@@ -300,8 +301,9 @@ pub struct View {
     /// `submit`'s lists, kept between frames: the jobs' quads in the atlas, their regions, and where
     /// each was placed (job, atlas rect, scale, region on the canvas).
     submit_scratch: SubmitScratch,
-    credits_focus: (bool, f64),
-    /// The credits' colour before the focus last changed, which they ease from.
+    /// How far the credits have brightened, from the theme's resting look to its focused look.
+    credits_focus: Tween,
+    /// The colour at the opposite end of the fade from the measured text.
     credits_color_from: layout::Rgba,
     /// Scroll glides running on the credits, which move with the lines.
     credits_curves: Vec<Curve>,
@@ -449,7 +451,7 @@ impl View {
             credits_texture: None,
             paint_epoch: 0,
             submit_scratch: Default::default(),
-            credits_focus: (false, 0.0),
+            credits_focus: Tween::default(),
             credits_color_from: [0.0; 4],
             credits_curves: Vec::new(),
             riders: Vec::new(),
@@ -1268,7 +1270,7 @@ impl View {
         self.measured = None;
         self.prior = None;
         self.riders.clear();
-        self.credits_focus = (false, 0.0);
+        self.credits_focus = Tween::default();
         self.needs_layout = true;
         self.just_built = true;
         self.generation = self.generation.wrapping_add(1);
@@ -1788,8 +1790,8 @@ impl View {
         // Credits take the focus once the last line is over.
         let last_end = song.lines.iter().rev().find(|l| !l.instrumental).map(|l| l.end_s()).unwrap_or(f32::INFINITY);
         let focused = song.sync == SyncType::None || (self.started && scroll_time >= last_end);
-        if focused != self.credits_focus.0 {
-            self.credits_focus = (focused, now_ms);
+        let target = if focused { 1.0 } else { 0.0 };
+        if target != self.credits_focus.to {
             if focused {
                 let _ = self.container.set_attribute("data-credits-focused", "true");
             } else {
@@ -1797,14 +1799,21 @@ impl View {
             }
             // A theme can colour the credits by the focus, as it does their opacity.
             let text = self.dom.as_ref().and_then(|d| d.credits.as_ref()).and_then(|c| c.first_element_child());
-            if let (Some(text), Some(credits)) = (text, self.measured.as_mut().and_then(|m| m.credits.as_mut())) {
+            let credits = self.measured.as_mut().and_then(|m| m.credits.as_mut());
+            if self.theme.reduced_motion
+                || self.theme.credits_fade_s == 0.0
+                || song.sync == SyncType::None
+                || credits.is_none()
+            {
+                self.credits_focus = Tween { from: target, to: target, since_ms: now_ms };
+            } else {
+                self.credits_focus.aim(target, now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
+            }
+            if let (Some(text), Some(credits)) = (text, credits) {
                 let color = layout::parse_color(&self.doc, &dom::computed_value(&text, "color"));
                 let opacity = layout::own_opacity(&text);
                 self.credits_color_from = credits.static_color;
                 credits.static_color = [color[0], color[1], color[2], color[3] * opacity];
-            } else {
-                // Nothing drawn yet to ease from.
-                self.credits_focus.1 = 0.0;
             }
         }
 
@@ -2200,19 +2209,13 @@ impl View {
                     }
                     self.profile.lap(profile::Phase::Raster);
                 }
-                let (from, to) = if self.credits_focus.0 {
-                    (self.theme.credits_opacity, self.theme.credits_focused_opacity)
-                } else {
-                    (self.theme.credits_focused_opacity, self.theme.credits_opacity)
-                };
-                let t = ((now_ms - self.credits_focus.1) / 350.0) as f32;
-                let eased = if self.credits_focus.1 == 0.0 { 1.0 } else { DECORATION_EASE.at(t) };
+                let eased = self.credits_focus.at(now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
+                let (from, to) = (self.theme.credits_opacity, self.theme.credits_focused_opacity);
                 let opacity = from + (to - from) * eased;
                 let (a, b) = (self.credits_color_from, credits.static_color);
-                let color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * eased);
-                if t < 1.0 && self.credits_focus.1 != 0.0 {
-                    moving = true;
-                }
+                let progress = if focused { eased } else { 1.0 - eased };
+                let color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * progress);
+                moving |= self.credits_focus.moving(now_ms, self.theme.credits_fade_s);
                 if let Some(texture) = &self.credits_texture {
                     let first = self.quads.len();
                     let opacity = if self.stage { stage_opacity * self.theme.credits_focused_opacity } else { opacity };
@@ -2483,13 +2486,14 @@ impl View {
             self.stage_motion = rests.iter().map(|&(y, _)| stage::Motion::at_rest(y, false)).collect();
         }
         let mut moving = false;
-        for (motion, &(y, visible)) in self.stage_motion.iter_mut().zip(&rests) {
+        for ((motion, item), &(y, visible)) in self.stage_motion.iter_mut().zip(&items).zip(&rests) {
             // A line coming into view rises from just below the floor.
             if visible && !motion.visible && !instant {
                 motion.from_y = y + gap;
                 motion.to_y = y + gap;
             }
-            motion.retarget(y, visible, now_ms, instant);
+            let credits_fade = (item.kind == stage::Kind::Credits).then_some(self.theme.credits_fade_s);
+            motion.retarget(y, visible, now_ms, instant, credits_fade);
             moving |= motion.moving(now_ms);
         }
 
