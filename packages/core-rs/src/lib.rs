@@ -26,6 +26,7 @@ use std::rc::{Rc, Weak};
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, HtmlCanvasElement, HtmlElement, HtmlMediaElement};
 
+type IdleCallback = Closure<dyn FnMut(web_sys::IdleDeadline)>;
 type FrameCallback = Closure<dyn FnMut(f64)>;
 type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut()>);
 type IntersectionWatch = (web_sys::IntersectionObserver, Closure<dyn FnMut(js_sys::Array)>);
@@ -39,6 +40,8 @@ struct Shared {
     view: RefCell<View>,
     frame: RefCell<Option<FrameCallback>>,
     scheduled: Cell<Option<i32>>,
+    idle: RefCell<Option<IdleCallback>>,
+    idle_id: Cell<Option<u32>>,
     listeners: RefCell<Vec<Listener>>,
     media_listeners: RefCell<Vec<Listener>>,
     resize: RefCell<Option<ResizeWatch>>,
@@ -124,6 +127,22 @@ impl Shared {
             self.watch_pixel_ratio();
         }
         self.view.borrow_mut().profile.end();
+        if self.view.borrow().has_idle_work() && self.idle_id.get().is_none() {
+            let idle = self.idle.borrow();
+            if let Some(callback) = idle.as_ref() {
+                let options = web_sys::IdleRequestOptions::new();
+                options.set_timeout(16);
+                match self.win.request_idle_callback_with_options(callback.as_ref().unchecked_ref(), &options) {
+                    Ok(id) => self.idle_id.set(Some(id)),
+                    // Without requestIdleCallback, finish at most one line per frame.
+                    Err(_) => {
+                        if self.view.borrow_mut().prepare_idle(None) {
+                            self.request_frame();
+                        }
+                    }
+                }
+            }
+        }
         if again {
             self.request_frame();
         }
@@ -214,6 +233,8 @@ impl Renderer {
             view: RefCell::new(view),
             frame: RefCell::new(None),
             scheduled: Cell::new(None),
+            idle: RefCell::new(None),
+            idle_id: Cell::new(None),
             listeners: RefCell::new(Vec::new()),
             media_listeners: RefCell::new(Vec::new()),
             resize: RefCell::new(None),
@@ -225,6 +246,16 @@ impl Renderer {
         *shared.frame.borrow_mut() = Some(Closure::new(move |now: f64| {
             if let Some(shared) = weak.upgrade() {
                 shared.run_frame(now);
+            }
+        }));
+
+        let weak = Rc::downgrade(&shared);
+        *shared.idle.borrow_mut() = Some(Closure::new(move |deadline: web_sys::IdleDeadline| {
+            if let Some(shared) = weak.upgrade() {
+                shared.idle_id.set(None);
+                if shared.view.borrow_mut().prepare_idle(Some(&deadline)) {
+                    shared.request_frame();
+                }
             }
         }));
 
@@ -279,7 +310,7 @@ impl Renderer {
             }
         }
         listeners.push(listen(&shared, &win.clone().into(), "resize", true, |shared, _| {
-            shared.view.borrow_mut().invalidate_layout();
+            shared.view.borrow_mut().relayout(true);
             shared.request_frame();
         }));
         *shared.listeners.borrow_mut() = listeners;
@@ -288,7 +319,7 @@ impl Renderer {
         let weak = Rc::downgrade(&shared);
         let on_resize = Closure::<dyn FnMut()>::new(move || {
             if let Some(shared) = weak.upgrade() {
-                shared.view.borrow_mut().invalidate_layout();
+                shared.view.borrow_mut().resized = true;
                 shared.request_frame();
             }
         });
@@ -509,8 +540,8 @@ impl Renderer {
         out.into()
     }
 
-    /// `{ frames, cpuMs, maxCpuMs, gpuMs, quads, residentLines, textureBytes }`: averages over recent frames, and
-    /// the slowest frame since the last call.
+    /// `{ frames, cpuMs, maxCpuMs, maxIdleMs, gpuMs, quads, residentLines, textureBytes }`: averages over recent frames, and
+    /// the slowest frame and idle slice since the last call.
     pub fn stats(&self) -> JsValue {
         let mut view = self.shared.view.borrow_mut();
         let max_cpu_ms = std::mem::take(&mut view.stats.max_cpu_ms);
@@ -519,6 +550,7 @@ impl Renderer {
         dom::set(&out, "cpuMs", &JsValue::from(view.stats.cpu_ms));
         dom::set(&out, "drawnFrames", &JsValue::from(view.gpu.drawn as f64));
         dom::set(&out, "maxCpuMs", &JsValue::from(max_cpu_ms));
+        dom::set(&out, "maxIdleMs", &JsValue::from(std::mem::take(&mut view.stats.max_idle_ms)));
         dom::set(&out, "gpuMs", &view.gpu_ms().map(JsValue::from).unwrap_or(JsValue::NULL));
         dom::set(&out, "quads", &JsValue::from(view.stats.quads as u32));
         dom::set(&out, "residentLines", &JsValue::from(view.stats.resident as u32));
@@ -735,6 +767,10 @@ impl Renderer {
         if let Some(id) = self.shared.scheduled.take() {
             let _ = self.shared.win.cancel_animation_frame(id);
         }
+        if let Some(id) = self.shared.idle_id.take() {
+            self.shared.win.cancel_idle_callback(id);
+        }
+        self.shared.idle.borrow_mut().take();
         self.shared.listeners.borrow_mut().clear();
         self.shared.media_listeners.borrow_mut().clear();
         if let Some((observer, _)) = self.shared.resize.borrow_mut().take() {

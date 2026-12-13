@@ -51,11 +51,11 @@ impl Rasterizer {
 
     /// Packs and draws every slot of `layout`, recording where each landed. Returns the canvas to
     /// upload, or `None` when the line has nothing to draw.
-    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32) -> Option<&HtmlCanvasElement> {
+    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, page_width: u32) -> Option<&HtmlCanvasElement> {
         if layout.slots.is_empty() {
             return None;
         }
-        let (width, height) = pack(layout, dpr);
+        let (width, height) = pack(layout, dpr, page_width);
         self.canvas.set_width(width as u32);
         self.canvas.set_height(height as u32);
         let ctx = &self.context;
@@ -286,7 +286,7 @@ fn set_optional(ctx: &CanvasRenderingContext2d, key: &str, value: &str) {
 
 /// Shelf-packs the slots of a line, rows left to right. Each slot's origin is a whole device pixel
 /// in line space so that, drawn at rest, every texel lands on one device pixel.
-fn pack(layout: &mut LineLayout, dpr: f32) -> (f32, f32) {
+fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
     for slot in &layout.slots {
         let ox = ((slot.rect.x - slot.margin) * dpr).floor();
@@ -296,7 +296,8 @@ fn pack(layout: &mut LineLayout, dpr: f32) -> (f32, f32) {
         sizes.push((ox, oy, w, h));
     }
     let widest = sizes.iter().map(|s| s.2).fold(0.0, f32::max);
-    let shelf_width = MAX_TEXTURE_WIDTH.min(widest.max(sizes.iter().map(|s| s.2 + GAP).sum::<f32>())).max(widest);
+    // The final slot also leaves GAP texels. A single wide slot must stay intact.
+    let shelf_width = MAX_TEXTURE_WIDTH.min(page_width as f32 - GAP).max(widest);
     let (mut x, mut y, mut shelf_height, mut used_width) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for (slot, (ox, oy, w, h)) in layout.slots.iter_mut().zip(sizes) {
         if x > 0.0 && x + w > shelf_width {

@@ -225,19 +225,26 @@ pub struct PartStyle {
     pub rest: Motion,
 }
 
-#[derive(Clone, Debug)]
-pub struct LineLayout {
+/// Only these boxes are needed to scroll, settle a resize and decide what to draw.
+#[derive(Clone, Copy, Debug)]
+pub struct LineGeometry {
     /// Top and height of the line box in container coordinates.
     pub top: f32,
     pub height: f32,
     /// The height autoscroll centres the line by. The DOM renderer read it as the line's scroll
     /// height, which its sweep cells' 2rem clip margin stretched below the last row of words, and
     /// where lines settle depends on it, so it is kept.
-    pub scroll_height: f32,
+    pub scroll_height: Option<f32>,
     pub left: f32,
     pub width: f32,
     /// The scale origin's x, in line coordinates.
     pub origin_x: f32,
+    pub font_px: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LineLayout {
+    pub geometry: LineGeometry,
     pub slots: Vec<Slot>,
     pub parts: Vec<PartStyle>,
     /// Each word group's box, which its wobble scales about.
@@ -254,7 +261,6 @@ pub struct LineLayout {
     pub static_active: Option<Rgba>,
     pub romanization_active: Option<Rgba>,
     pub pill_color: Rgba,
-    pub font_px: f32,
     /// Font size of the line's decorations, which their entry slide is measured in.
     pub static_em: f32,
     /// The box drawn behind the line.
@@ -298,6 +304,9 @@ pub struct LineDom {
 }
 
 pub struct LayoutDom {
+    /// Ranges are live. A separate range per letter makes every DOM removal update thousands
+    /// of endpoints until the browser collects them. Measurements only need one at a time.
+    pub range: Range,
     pub container: HtmlElement,
     pub lines: Vec<LineDom>,
     pub credits: Option<HtmlElement>,
@@ -334,7 +343,7 @@ pub fn build_dom(doc: &Document, container: &HtmlElement, song: &Song, theme: &T
     if let Some(credits) = &credits {
         place(credits);
     }
-    LayoutDom { container: container.clone(), lines, credits }
+    LayoutDom { container: container.clone(), lines, credits, range: doc.create_range().expect("range") }
 }
 
 /// What the host put in the credits, besides the renderer's own text.
@@ -433,8 +442,15 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
         dom.icon = Some(icon);
     }
 
-    // Word spans first, indexed like the parts, then placed into their rows.
-    for part in &line.parts {
+    append_rows(doc, &mut dom, line, theme, false);
+    add_translation(doc, &mut dom, line);
+    dom
+}
+
+/// Timed romanization is always appended after the other parts, groups and rows. A late one
+/// can therefore build just that suffix, keeping all the original word handles.
+fn append_rows(doc: &Document, dom: &mut LineDom, line: &Line, theme: &Theme, romanization_only: bool) {
+    for part in &line.parts[dom.words.len()..] {
         let word = element(doc, "span", "blyrics--word blyrics-word-highlight");
         set_attr(&word, "dir", "auto");
         if part.rtl {
@@ -467,7 +483,7 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
         dom.words.push(word);
         dom.letters.push(letters);
     }
-    for group in &line.groups {
+    for group in &line.groups[dom.groups.len()..] {
         let class = if group.long { "blyrics-word-group blyrics-word-group-long" } else { "blyrics-word-group" };
         let span = element(doc, "span", class);
         set_attr(&span, "dir", "auto");
@@ -479,6 +495,9 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
 
     let mut romanization_row: Option<HtmlElement> = None;
     for row in &line.rows {
+        if romanization_only && row.kind != RowKind::Romanization {
+            continue;
+        }
         let (row_class, background) = match row.kind {
             RowKind::Main => ("blyrics-line-main", false),
             RowKind::Background(_) => ("blyrics-background-line", true),
@@ -529,7 +548,7 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
         if row.kind == RowKind::Romanization {
             romanization_row = Some(row_el);
         } else {
-            append(&el, &row_el);
+            append(&dom.element, &row_el);
         }
     }
 
@@ -546,9 +565,12 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
             append(&pill, &span);
             dom.romanization_text = Some(span);
         }
-        append(&el, &pill);
+        let _ = dom.element.insert_before(&pill, dom.translation.as_ref().map(|el| el.as_ref()));
         dom.romanization = Some(pill);
     }
+}
+
+fn add_translation(doc: &Document, dom: &mut LineDom, line: &Line) {
     if let Some((text, lang)) = &line.translation {
         let div = element(doc, "div", "blyrics--translated blyrics-content-line");
         set_attr(&div, "dir", "auto");
@@ -559,10 +581,43 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
         let span = element(doc, "span", "brs-plain");
         text_node(doc, &span, text);
         append(&div, &span);
-        append(&el, &div);
+        append(&dom.element, &div);
         dom.translation = Some(div);
     }
-    dom
+}
+
+/// A refresh changes a line's language or decorations, never the original words.
+pub fn refresh_line(doc: &Document, dom: &mut LineDom, before: &Line, line: &Line, theme: &Theme) {
+    if before.lang != line.lang {
+        if line.lang.is_empty() {
+            let _ = dom.element.remove_attribute("lang");
+        } else {
+            set_attr(&dom.element, "lang", &line.lang);
+        }
+    }
+    if before.translation != line.translation {
+        if let Some(old) = dom.translation.take() {
+            old.remove();
+        }
+        add_translation(doc, dom, line);
+    }
+    if before.romanization != line.romanization
+        || before.parts != line.parts
+        || before.rows.len() != line.rows.len()
+        || before.lang != line.lang && dom.romanization.is_some()
+    {
+        if let Some(old) = dom.romanization.take() {
+            old.remove();
+        }
+        dom.romanization_text = None;
+        if let Some(row) = before.rows.iter().position(|row| row.kind == RowKind::Romanization) {
+            let words = before.parts.partition_point(|part| part.row != row);
+            dom.words.truncate(words);
+            dom.letters.truncate(words);
+            dom.groups.truncate(before.groups.partition_point(|group| group.row != row));
+        }
+        append_rows(doc, dom, line, theme, true);
+    }
 }
 
 /// Long unsplit words get a break opportunity every `every` clusters, as the DOM renderer gave them.
@@ -661,7 +716,7 @@ fn ascent(doc: &Document, font: &Rc<str>) -> f32 {
 /// A text box is not one of those. Chrome sizes it by the element's font too, so its top plus that
 /// font's ascent is the baseline; Firefox sizes a run that fell back to another font by that font,
 /// which puts the same sum somewhere else. `baseline_for` uses these only to catch that.
-fn baselines(el: &Element, origin: (f32, f32)) -> Vec<(f32, f32, f32)> {
+fn baselines(el: &Element, origin: (f32, f32), root: &ElementStyle) -> Vec<(f32, f32, f32)> {
     let mut out = Vec::new();
     let inner = el.get_elements_by_tag_name("*");
     let elements = std::iter::once(el.clone()).chain((0..inner.length()).filter_map(|i| inner.item(i)));
@@ -672,8 +727,15 @@ fn baselines(el: &Element, origin: (f32, f32)) -> Vec<(f32, f32, f32)> {
         if display != "inline" && !inline_block {
             continue;
         }
-        let font = element_style(&element).font;
-        let (a, d) = extent(&dom::doc_of(&element), &font);
+        // The word's style is already known. For its children, read just the font,
+        // without resolving every letter's colours, shadows and motion a second time.
+        let font = if element == *el {
+            root.font.clone()
+        } else {
+            let size = style.get_property_value("font-size").unwrap_or_default();
+            computed_font(&root.doc, &style, &size)
+        };
+        let (a, d) = extent(&root.doc, &font);
         if inline_block {
             let rect = Rect::relative(&element.get_bounding_client_rect(), origin);
             let line_height = match style.get_property_value("line-height").unwrap_or_default().as_str() {
@@ -784,13 +846,18 @@ impl ElementStyle {
     }
 }
 
+fn computed_font(doc: &Document, style: &web_sys::CssStyleDeclaration, size: &str) -> Rc<str> {
+    let get = |name: &str| style.get_property_value(name).unwrap_or_default();
+    let key = format!("{} {} {} {}", get("font-style"), get("font-weight"), size, get("font-family"));
+    with_metrics(doc, |m| m.fonts.entry(key.clone()).or_insert_with(|| Rc::from(key.as_str())).clone())
+}
+
 fn element_style(el: &Element) -> ElementStyle {
     let style = dom::computed(el);
     let get = |name: &str| style.get_property_value(name).unwrap_or_default();
     let font_size = get("font-size");
-    let key = format!("{} {} {} {}", get("font-style"), get("font-weight"), font_size, get("font-family"));
     let doc = dom::doc_of(el);
-    let font = with_metrics(&doc, |m| m.fonts.entry(key.clone()).or_insert_with(|| Rc::from(key.as_str())).clone());
+    let font = computed_font(&doc, &style, &font_size);
     let spacing = get("letter-spacing");
     let letter_spacing: Rc<str> = Rc::from(if spacing == "normal" { "0px" } else { spacing.as_str() });
     ElementStyle {
@@ -844,12 +911,7 @@ fn computed_align(el: &Element, rtl: bool) -> Align {
     }
 }
 
-fn range(node: &Node) -> Range {
-    dom::doc_of(node).create_range().expect("range")
-}
-
-fn content_rects(node: &Node, origin: (f32, f32)) -> Vec<Rect> {
-    let r = range(node);
+fn content_rects(r: &Range, node: &Node, origin: (f32, f32)) -> Vec<Rect> {
     let _ = r.select_node_contents(node);
     let Some(list) = r.get_client_rects() else { return Vec::new() };
     (0..list.length())
@@ -859,16 +921,15 @@ fn content_rects(node: &Node, origin: (f32, f32)) -> Vec<Rect> {
         .collect()
 }
 
-fn content_rect(node: &Node, origin: (f32, f32)) -> Rect {
-    let r = range(node);
+fn content_rect(r: &Range, node: &Node, origin: (f32, f32)) -> Rect {
     let _ = r.select_node_contents(node);
     Rect::relative(&r.get_bounding_client_rect(), origin)
 }
 
 /// The text of an element cut into visually contiguous pieces, each with its box. One piece when
 /// the text sits in one box; otherwise grapheme by grapheme, regrouped by where they landed.
-fn text_pieces(el: &Element, origin: (f32, f32)) -> Vec<(Rect, String)> {
-    let rects = content_rects(el, origin);
+fn text_pieces(r: &Range, el: &Element, origin: (f32, f32)) -> Vec<(Rect, String)> {
+    let rects = content_rects(r, el, origin);
     if rects.len() <= 1 {
         let mut full = el.text_content().unwrap_or_default();
         // The page draws a run of spaces as one, and none at either end of the box. Drawn as they
@@ -883,7 +944,6 @@ fn text_pieces(el: &Element, origin: (f32, f32)) -> Vec<(Rect, String)> {
     while let Ok(Some(node)) = walker.next_node() {
         let text = node.text_content().unwrap_or_default();
         for (start, end) in text::grapheme_ranges(&text) {
-            let r = range(&node);
             let _ = r.set_start(&node, text::utf16_offset(&text, start));
             let _ = r.set_end(&node, text::utf16_offset(&text, end));
             let rect = Rect::relative(&r.get_bounding_client_rect(), origin);
@@ -945,26 +1005,23 @@ impl LineLayout {
 }
 
 pub struct Measured {
-    pub lines: Vec<LineLayout>,
+    pub lines: Vec<LineGeometry>,
     pub credits: Option<LineLayout>,
     pub content_height: f32,
-    /// Whether a line has a shadow for when it is hovered, which makes hover matter.
+    /// Whether a measured line has a shadow for when it is hovered, which makes hover matter.
     pub hover_shadows: bool,
+    pub root_px: f32,
+    color: Rgba,
 }
 
-pub fn measure(dom_: &LayoutDom, song: &Song, theme: &Theme, root_px: f32) -> Measured {
+pub fn measure(dom_: &LayoutDom, song: &Song, root_px: f32) -> Measured {
     let container_rect = dom_.container.get_bounding_client_rect();
     let container_origin = (container_rect.left() as f32, container_rect.top() as f32);
-    let container_style = element_style(&dom_.container);
-    let lines: Vec<LineLayout> = song
-        .lines
-        .iter()
-        .zip(&dom_.lines)
-        .map(|(line, line_dom)| measure_line(line, line_dom, container_origin, &container_style, song, theme, root_px))
-        .collect();
-    let credits = dom_.credits.as_ref().map(|p| measure_credits(p, container_origin, root_px));
-    let hover_shadows = lines.iter().any(|line: &LineLayout| line.hover_shadows);
-    Measured { lines, credits, content_height: container_rect.height() as f32, hover_shadows }
+    let color = parse_color(&dom::doc_of(&dom_.container), &dom::computed_value(&dom_.container, "color"));
+    let lines =
+        song.lines.iter().zip(&dom_.lines).map(|(line, dom)| measure_geometry(line, dom, container_origin)).collect();
+    let credits = dom_.credits.as_ref().map(|p| measure_credits(&dom_.range, p, container_origin, root_px));
+    Measured { lines, credits, content_height: container_rect.height() as f32, hover_shadows: false, root_px, color }
 }
 
 fn line_box(el: &HtmlElement, container_origin: (f32, f32)) -> Rect {
@@ -987,42 +1044,63 @@ fn line_box_style(line: &HtmlElement, em_px: f32, root_px: f32) -> LineBox {
     }
 }
 
-fn measure_line(
-    line: &Line,
-    dom_: &LineDom,
-    container_origin: (f32, f32),
-    container_style: &ElementStyle,
-    song: &Song,
-    theme: &Theme,
-    root_px: f32,
-) -> LineLayout {
+fn measure_geometry(line: &Line, dom_: &LineDom, container_origin: (f32, f32)) -> LineGeometry {
     let bounds = line_box(&dom_.element, container_origin);
-    let origin = (container_origin.0 + bounds.x, container_origin.1 + bounds.y);
-    let line_style = element_style(&dom_.element);
-    let align = computed_align(&dom_.element, line.rtl);
-    let origin_x = match align {
-        Align::Left => 0.0,
-        Align::Right => bounds.w,
-        Align::Center => bounds.w / 2.0,
-    };
-    let mut layout = LineLayout {
+    LineGeometry {
         top: bounds.y,
         height: bounds.h,
-        scroll_height: bounds.h,
         left: bounds.x,
         width: bounds.w,
-        origin_x,
+        scroll_height: None,
+        font_px: dom::px(&dom::computed_value(&dom_.element, "font-size")),
+        origin_x: match computed_align(&dom_.element, line.rtl) {
+            Align::Left => 0.0,
+            Align::Right => bounds.w,
+            Align::Center => bounds.w / 2.0,
+        },
+    }
+}
+
+/// A descendant read forces the browser to lay out even a skipped line. Only the lines the
+/// scroll follows need the sweep margin, and only once per layout.
+pub fn scroll_height(line: &Line, dom_: &LineDom, height: f32, root_px: f32) -> f32 {
+    let origin = (0.0, dom_.element.get_bounding_client_rect().top() as f32);
+    // The DOM renderer built a sweep cell for a word that is its own box, and one per letter of a
+    // lettered word; only those existed when it measured. A flowing word got its cells once its line
+    // started, too late to count.
+    let words_bottom = dom_
+        .words
+        .iter()
+        .zip(&line.parts)
+        .filter(|(_, part)| part.lettered || (!line.rows[part.row].bidi_sensitive && !line.groups[part.group].long))
+        .map(|(w, _)| Rect::relative(&w.get_bounding_client_rect(), origin).bottom())
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    height.max(words_bottom + 2.0 * root_px)
+}
+
+/// Read the expensive ranges, computed word styles and baselines only for lines we will rasterize.
+/// The host may have scrolled or moved since measure(), so use the line's current screen origin.
+pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &Song, theme: &Theme) -> LineLayout {
+    let dom_ = &dom.lines[index];
+    let r = &dom.range;
+    let line = &song.lines[index];
+    let root_px = measured.root_px;
+    let bounds = dom_.element.get_bounding_client_rect();
+    let origin = (bounds.left() as f32, bounds.top() as f32);
+    let line_style = element_style(&dom_.element);
+    let mut layout = LineLayout {
+        geometry: measured.lines[index],
         slots: Vec::new(),
         parts: Vec::new(),
         groups: Vec::new(),
         inactive: line_style.color,
         active: line_style.active,
-        static_color: container_style.color,
-        romanization_color: container_style.color,
+        static_color: measured.color,
+        romanization_color: measured.color,
         static_active: None,
         romanization_active: None,
         pill_color: [1.0, 1.0, 1.0, 0.145],
-        font_px: line_style.font_px,
         static_em: line_style.font_px,
         line_box: line_box_style(&dom_.element, line_style.font_px, root_px),
         hover_shadows: false,
@@ -1047,7 +1125,7 @@ fn measure_line(
                 let (dot, gap) = (0.36 * side, 0.32 * side);
                 let width = 3.0 * dot + 2.0 * gap;
                 let text_start = rect.x + side / 3.0;
-                let x = match align {
+                let x = match computed_align(&dom_.element, line.rtl) {
                     Align::Left => text_start,
                     Align::Right => rect.right() - side / 3.0 - width,
                     Align::Center => square.x + (side - width) / 2.0,
@@ -1085,7 +1163,7 @@ fn measure_line(
     // Glows are blurred on the GPU from a mip level up to 8 texels coarse (see `gpu.rs`), so a halo
     // slot keeps that much clear around it, and no neighbour's ink averages into its edge.
     let halo_margin = HALO_MARGIN;
-    let group_rects: Vec<Rect> = dom_.groups.iter().map(|g| content_rect(g, origin)).collect();
+    let group_rects: Vec<Rect> = dom_.groups.iter().map(|g| content_rect(r, g, origin)).collect();
 
     for (index, part) in line.parts.iter().enumerate() {
         let word = &dom_.words[index];
@@ -1116,11 +1194,11 @@ fn measure_line(
                 .iter()
                 .enumerate()
                 .map(|(i, letter)| {
-                    (content_rect(letter, origin), letter.text_content().unwrap_or_default(), Some(i as u16))
+                    (content_rect(r, letter, origin), letter.text_content().unwrap_or_default(), Some(i as u16))
                 })
                 .collect()
         } else {
-            text_pieces(word, origin).into_iter().map(|(rect, text)| (rect, text, None)).collect()
+            text_pieces(r, word, origin).into_iter().map(|(rect, text)| (rect, text, None)).collect()
         };
         if pieces.is_empty() {
             continue;
@@ -1159,7 +1237,7 @@ fn measure_line(
         let group_rect = group_rects[part.group];
         let group_text: String = group.parts.iter().map(|&p| line.parts[p].text.as_str()).collect();
         let base_ascent = ascent(&style.doc, &style.font);
-        let lines = baselines(word, origin);
+        let lines = baselines(word, origin, &style);
         let run_for = |rect: &Rect, text: &str| -> TextRun {
             let one_row = (group_rect.h - rect.h).abs() < rect.h * 0.5;
             if joined && one_row {
@@ -1235,21 +1313,6 @@ fn measure_line(
         }
     }
     layout.groups = group_rects;
-    // The DOM renderer built a sweep cell for a word that is its own box, and one per letter of a
-    // lettered word; only those existed when it measured. A flowing word got its cells once its line
-    // started, too late to count.
-    let words_bottom = dom_
-        .words
-        .iter()
-        .zip(&layout.parts)
-        .zip(&line.parts)
-        .filter(|((_, style), part)| style.atomic || part.lettered)
-        .map(|((w, _), _)| Rect::relative(&w.get_bounding_client_rect(), origin).bottom())
-        .fold(f32::NEG_INFINITY, f32::max);
-    if words_bottom.is_finite() {
-        layout.scroll_height = layout.height.max(words_bottom + 2.0 * root_px);
-    }
-
     // The theme's pill colour, filled solid: `--blyrics-romanized-bg-color`, or else the background
     // its stylesheet gives romanizations. The default background is the legacy translucent pill.
     let pill_color = dom_.romanization.as_ref().map(|pill| {
@@ -1281,13 +1344,13 @@ fn measure_line(
         });
     }
     if let (Some(_), Some(text_el)) = (&dom_.romanization, &dom_.romanization_text) {
-        push_static_text(&mut layout, text_el, origin, Owner::Romanization, root_px);
+        push_static_text(r, &mut layout, text_el, origin, Owner::Romanization, root_px);
     }
     if let Some(translation) = &dom_.translation {
-        push_static_text(&mut layout, translation, origin, Owner::Translation, root_px);
+        push_static_text(r, &mut layout, translation, origin, Owner::Translation, root_px);
     }
     if let Some(icon) = &dom_.icon {
-        push_static_text(&mut layout, icon, origin, Owner::Icon, root_px);
+        push_static_text(r, &mut layout, icon, origin, Owner::Icon, root_px);
     }
     layout
 }
@@ -1318,7 +1381,14 @@ fn shadow_slot(
 }
 
 /// Untimed text (translations, plain romanizations, credits): one slot per visual piece.
-fn push_static_text(layout: &mut LineLayout, el: &HtmlElement, origin: (f32, f32), owner: Owner, root_px: f32) {
+fn push_static_text(
+    r: &Range,
+    layout: &mut LineLayout,
+    el: &HtmlElement,
+    origin: (f32, f32),
+    owner: Owner,
+    root_px: f32,
+) {
     let style = element_style(el);
     // The credits are drawn flat (`paint_static`), without shadows.
     let shadows = if owner == Owner::Credits { Vec::new() } else { style.shadows(root_px) };
@@ -1342,9 +1412,9 @@ fn push_static_text(layout: &mut LineLayout, el: &HtmlElement, origin: (f32, f32
     }
     layout.static_em = style.font_px;
     let base_ascent = ascent(&style.doc, &style.font);
-    let lines = baselines(el, origin);
+    let lines = baselines(el, origin, &style);
     let overhang = style.font_px * 0.3;
-    for (rect, text) in text_pieces(el, origin) {
+    for (rect, text) in text_pieces(r, el, origin) {
         let run = TextRun {
             text,
             font: style.font.clone(),
@@ -1376,17 +1446,20 @@ fn push_static_text(layout: &mut LineLayout, el: &HtmlElement, origin: (f32, f32
     }
 }
 
-fn measure_credits(p: &HtmlElement, container_origin: (f32, f32), root_px: f32) -> LineLayout {
+fn measure_credits(r: &Range, p: &HtmlElement, container_origin: (f32, f32), root_px: f32) -> LineLayout {
     let bounds = line_box(p, container_origin);
     let origin = (container_origin.0 + bounds.x, container_origin.1 + bounds.y);
     let style = element_style(p);
     let mut layout = LineLayout {
-        top: bounds.y,
-        height: bounds.h,
-        scroll_height: bounds.h,
-        left: bounds.x,
-        width: bounds.w,
-        origin_x: 0.0,
+        geometry: LineGeometry {
+            top: bounds.y,
+            height: bounds.h,
+            scroll_height: None,
+            left: bounds.x,
+            width: bounds.w,
+            origin_x: 0.0,
+            font_px: style.font_px,
+        },
         slots: Vec::new(),
         parts: Vec::new(),
         groups: Vec::new(),
@@ -1397,14 +1470,13 @@ fn measure_credits(p: &HtmlElement, container_origin: (f32, f32), root_px: f32) 
         static_active: None,
         romanization_active: None,
         pill_color: [0.0; 4],
-        font_px: style.font_px,
         static_em: style.font_px,
         line_box: LineBox::default(),
         hover_shadows: false,
         state_shadows: false,
     };
     if let Some(text) = p.first_element_child() {
-        push_static_text(&mut layout, text.unchecked_ref(), origin, Owner::Credits, root_px);
+        push_static_text(r, &mut layout, text.unchecked_ref(), origin, Owner::Credits, root_px);
     }
     layout
 }

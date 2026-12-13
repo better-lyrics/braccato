@@ -13,7 +13,7 @@ use crate::easing::Easing;
 use crate::gpu::Quad;
 use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, ShadowStates, Slot};
 use crate::model::SyncType;
-use crate::song::{Line, Part};
+use crate::song::{Line, Part, RowKind};
 use crate::theme::{Motion, Theme};
 
 /// Where a line is in its life.
@@ -48,7 +48,10 @@ pub struct Placement {
     /// Opacity applied to the whole line.
     pub opacity: f32,
     /// How far the decorations' entry has run, 0 to 1.
-    pub entry: f32,
+    pub translation_entry: f32,
+    pub romanization_entry: f32,
+    /// Where an existing translation is sliding from within its line.
+    pub translation_dy: f32,
     /// The scale the pointer draws the line toward, and how far, 0 to 1.
     pub hover_scale: (f32, f32),
     /// The inactive colour the pointer draws the line's words toward, and how far, 0 to 1.
@@ -220,7 +223,7 @@ fn push_line_box(
     let edge = [0, 1, 2, 3].map(|i| (border[i] + fill[i] * (1.0 - border[3])) * placement.opacity);
     let fill = fill.map(|c| c * placement.opacity);
     let dpr = placement.dpr;
-    let rect = Rect { x: 0.0, y: 0.0, w: layout.width, h: layout.height };
+    let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
     let (half_w, half_h) = (rect.w * dpr / 2.0, rect.h * dpr / 2.0);
     let border_px = if border[3] > 0.0 { line_box.border_px * dpr } else { 0.0 };
     under.push(Quad {
@@ -559,7 +562,7 @@ pub fn paint_line(
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;
-    let line_affine = Affine::scale_about((layout.origin_x, layout.height / 2.0), scale);
+    let line_affine = Affine::scale_about((layout.geometry.origin_x, layout.geometry.height / 2.0), scale);
     let dpr = placement.dpr;
     // Lines at rest are drawn on whole device pixels, so their texels land one to one.
     let mut placement = placement;
@@ -579,6 +582,8 @@ pub fn paint_line(
     // What goes under the line's text but over its box.
     let floor = under.len();
 
+    let entry_slide = |entry: f32| Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
+    let romanization = DECORATION_EASE.at(placement.romanization_entry);
     for slot in &layout.slots {
         let (shadow, shadow_share) = match slot.ink {
             Ink::Shadow(_, _, states) if states == ShadowStates::ALL => (true, 1.0),
@@ -603,12 +608,18 @@ pub fn paint_line(
                     (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
                 };
                 let rest = rest_pose(part, style, phase, moment, theme);
+                // The timed words enter with their pill, including their shadows and glows.
+                let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
+                    (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
+                } else {
+                    (line_affine, placement.opacity)
+                };
                 let word_affine = line_affine.then(Affine::about(wobble_centre, wobble, style.em)).then(Affine::about(
                     centre(&group_rect),
                     rest,
                     style.em,
                 ));
-                let opacity = placement.opacity * past_opacity(part, style, phase, moment, theme);
+                let opacity = alpha * past_opacity(part, style, phase, moment, theme);
                 if shadow {
                     push_shadow(under, slot, word_affine, opacity * shadow_share, &placement);
                     continue;
@@ -696,12 +707,15 @@ pub fn paint_line(
                     _ => layout.static_color,
                 };
                 // Decorations fade in and settle from 0.4em above when they first appear.
-                let entry = if matches!(slot.owner, Owner::Credits | Owner::Icon) {
-                    1.0
-                } else {
-                    DECORATION_EASE.at(placement.entry)
+                let entry = match slot.owner {
+                    Owner::Translation => DECORATION_EASE.at(placement.translation_entry),
+                    Owner::Pill | Owner::Romanization => romanization,
+                    _ => 1.0,
                 };
-                let slide = Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
+                let mut slide = entry_slide(entry);
+                if slot.owner == Owner::Translation {
+                    slide.ty += placement.translation_dy;
+                }
                 if shadow {
                     let alpha = placement.opacity * entry * shadow_share;
                     push_shadow(under, slot, line_affine.then(slide), alpha, &placement);
@@ -933,7 +947,9 @@ mod tests {
             y: 0.0,
             dpr: 1.0,
             opacity: 1.0,
-            entry: 1.0,
+            translation_entry: 1.0,
+            romanization_entry: 1.0,
+            translation_dy: 0.0,
             hover_scale: (1.0, 0.0),
             hover_color: None,
             hovered: 0.0,

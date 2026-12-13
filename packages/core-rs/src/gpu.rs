@@ -143,6 +143,8 @@ pub struct LineTexture {
     generation: u32,
     pub width: u32,
     pub height: u32,
+    /// Which upload put this line on the pages.
+    pub upload: u64,
 }
 
 impl LineTexture {
@@ -390,6 +392,10 @@ pub struct Gpu {
     /// Whether the line pages have changed since the last frame drawn, which then draws the atlas
     /// and the canvas even with the same instances; and the same for the canvas's size or fade.
     pages_changed: bool,
+    /// Uploads are numbered so prefetching another line does not invalidate the mip
+    /// levels for a blur still drawing the same line.
+    uploads: u64,
+    mipmaps_through: u64,
     canvas_changed: bool,
     /// How far in from the canvas's top and bottom edges it fades in, each in CSS pixels plus a
     /// fraction of its height.
@@ -589,6 +595,8 @@ impl Gpu {
             bound: Bound::default(),
             shown_atlas: None,
             pages_changed: true,
+            uploads: 0,
+            mipmaps_through: 0,
             canvas_changed: true,
             fade: [(0.0, 0.0); 2],
             drawn: 0,
@@ -623,6 +631,12 @@ impl Gpu {
     fn write_canvas_globals(&mut self, size: (f32, f32)) {
         let [top, bottom] = self.fade.map(|(px, fraction)| (px + fraction * size.1).max(0.0));
         self.canvas_changed |= write_globals(&self.gl, &mut self.canvas_globals, size, (top, bottom));
+    }
+
+    /// Pack long lines into more rows before asking for a wider texture. A page reset
+    /// discards every visible line and would force them all to rasterize in one frame.
+    pub fn packing_width(&self) -> u32 {
+        self.pages.as_ref().map_or(self.max_texture_size, |pages| pages.shelves.width) - PAGE_ALIGN
     }
 
     /// Copies a rasterized line into the pages. None when it does not fit: too large for the pages,
@@ -680,11 +694,10 @@ impl Gpu {
             source,
         )
         .ok()?;
-        // Read when the line is drawn into the blur atlas at a fraction of its size.
-        gl.generate_mipmap(Gl::TEXTURE_2D_ARRAY);
         self.bound = Bound::default();
         self.pages_changed = true;
-        Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height })
+        self.uploads += 1;
+        Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload: self.uploads })
     }
 
     pub fn release(&mut self, texture: LineTexture) {
@@ -749,7 +762,7 @@ impl Gpu {
         let gl = &self.gl;
         let pages = self.pages.as_mut().unwrap();
         // Layer by layer, read from the old texture into the new one, which `page_texture` left
-        // bound. The mip levels follow with the next upload's `generate_mipmap`.
+        // bound. The mip levels follow with the next draw's `generate_mipmap`.
         gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&pages.framebuffer));
         for layer in 0..count as i32 {
             gl.framebuffer_texture_layer(Gl::READ_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Some(&pages.texture), 0, layer);
@@ -758,6 +771,7 @@ impl Gpu {
         gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
         gl.delete_texture(Some(&pages.texture));
         pages.texture = grown;
+        self.mipmaps_through = 0;
         pages.shelves.add_layers((count * 2).min(MAX_LAYERS) - count);
         Some(())
     }
@@ -843,11 +857,29 @@ impl Gpu {
     /// Draws a frame: `jobs` into the atlas, sized at least `atlas_used`, `regions` of it blurred,
     /// and `canvas` onto the canvas. What would come out the same as last time is not drawn again:
     /// the atlas keeps its blur, and the canvas keeps its picture, with no GL call at all.
-    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurRegion], atlas_used: (u32, u32)) {
+    pub fn draw(
+        &mut self,
+        canvas: &[Quad],
+        jobs: &[Quad],
+        regions: &[BlurRegion],
+        atlas_used: (u32, u32),
+        mip_upload: u64,
+    ) {
         let blurring = !jobs.is_empty() && !regions.is_empty() && self.pages.is_some();
         let atlas_size = blurring.then(|| self.atlas_size_for(atlas_used.0, atlas_used.1));
         let (jobs, regions) = if blurring { (jobs, regions) } else { (&[][..], &[][..]) };
         let pages_changed = std::mem::take(&mut self.pages_changed);
+        // The canvas and full-resolution blur jobs sample level zero. Rebuilding every layer's
+        // mipmaps on each background upload is wasted work until a blur reads a smaller level.
+        if blurring && mip_upload > self.mipmaps_through {
+            let pages = self.pages.as_ref().unwrap();
+            self.mipmaps_through = self.uploads;
+            self.gl.active_texture(Gl::TEXTURE0 + PAGES_UNIT);
+            self.gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&pages.texture));
+            self.gl.generate_mipmap(Gl::TEXTURE_2D_ARRAY);
+            self.gl.active_texture(Gl::TEXTURE0 + BLUR_UNIT);
+            self.bound.pages_unit = true;
+        }
         let canvas_changed = std::mem::take(&mut self.canvas_changed) || pages_changed;
         let regrown = self.make_room([canvas.len(), jobs.len(), regions.len()]);
         let same_jobs = self.stage(1, as_floats(jobs)) & self.stage(2, as_floats(regions))
@@ -1218,7 +1250,8 @@ mod tests {
 
     #[test]
     fn placing_a_quad_keeps_its_ramp_and_wave_on_the_same_texels() {
-        let texture = LineTexture { layer: 2, x: 320, y: 48, held: (0, 0), generation: 0, width: 0, height: 0 };
+        let texture =
+            LineTexture { layer: 2, x: 320, y: 48, held: (0, 0), generation: 0, width: 0, height: 0, upload: 0 };
         let quad = Quad {
             uv: [10.0, 5.0, 30.0, 25.0],
             ramp: [0.25, -0.5, 2.0, 0.3],

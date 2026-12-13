@@ -379,7 +379,18 @@ Some of what a stylesheet says to the DOM renderer's elements is read back and d
 
 The lines are laid out by the browser in an invisible copy of `@braccato/core`'s markup, inside the
 element. That gives the same wrapping, bidi reordering and font fallback, and it stays in the page
-for scrolling, clicks and screen readers. It is measured once per layout.
+for scrolling, clicks and screen readers. A layout reads the line boxes for scrolling. In the
+scrolling view the browser can estimate distant lines' heights until they approach the viewport.
+The renderer measures words and letters as their lines come into view. On a resize or a late
+translation, it continues drawing the previous text while it prepares replacement textures in
+short browser idle periods. It gives the sung line priority, then other visible lines, distant
+timed romanizations and nearby lines to prefetch. A seek to an uncached line draws it immediately.
+
+These tasks share the main thread with the page because measuring text needs the live DOM.
+The idle callback aims for 2 ms and can run longer for a complex line. When idle callbacks are
+unavailable, the renderer prepares at most one texture per frame. The host can still read the
+original words immediately. Timed romanizations on distant lines become available in
+`view.lines` as their rows finish.
 
 Each line is then drawn once with the browser's own text engine (Canvas 2D), as coverage the shader
 tints, and copied into the line pages: one array texture with mipmaps, each layer packed with lines
@@ -447,6 +458,27 @@ page with the video playing, the main thread was 13 to 14% busy against 40 to 45
 its GPU process 38 to 39% against 51%.
 
 ### Benchmarks and profiles
+
+`pnpm bench:layout` measures a 100-line word-timed song in headless Chrome, including the opening
+slide, adding a translation and romanization, expanding and shrinking the panel, expanding again
+mid-song and adding timed romanization. Set `LINES`, `RUNS` (default 3) or `CHROME_PATH` to vary the
+workload or browser. To compare builds, save the package's `js/` and `pkg/` together and pass their
+parent directory to `pnpm bench:layout`.
+
+Each row reports the median and range over the first 800 ms of each change.
+
+- `sync` measures the host call, `maxCPU` the slowest renderer frame and `maxIdle` the slowest
+  idle callback on builds that report it.
+- `overBudget` counts animation intervals where the renderer alone spent more than 4.17 ms
+  in a frame, the entire budget at 240 Hz. Idle work, the rest of the page and the GPU also
+  need time, so zero here does not guarantee 240 fps.
+- `worstGap` measures the longest wait between animation callbacks and `fps` counts them per second.
+- `firstDraw` measures time to the first frame with lyric quads. `firstVisible` also waits for the
+  first word's box to enter the viewport.
+
+Headless Chrome uses software WebGL. Compare the same machine and browser under similar load.
+Use a high refresh display to check actual presentation. The benchmark also verifies that all
+timed romanization words eventually reach the DOM, including offscreen rows.
 
 `pnpm bench` (`tooling/bench.ts`) plays demo songs on the compare page in a real Chrome, one
 renderer at a time, and reports for each scenario the median and range over several runs:

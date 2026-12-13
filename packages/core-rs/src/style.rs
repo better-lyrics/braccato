@@ -113,6 +113,10 @@ pub const CSS: &str = r#"
 }
 
 :where(.brs-layout > .blyrics--line) {
+  /* The spacers belong to the container. Inheriting their changes into thousands of
+     words and letters makes the browser restyle the entire song twice per resize. */
+  --blyrics-padding-top: initial;
+  --blyrics-padding-bottom: initial;
   margin: 0;
 }
 
@@ -126,6 +130,14 @@ pub const CSS: &str = r#"
   white-space: normal;
   word-break: normal;
   font-family: var(--blyrics-font-family, var(--blyrics-default-font-family));
+}
+
+/* Keep selectable text but skip distant words. Lay out the opening lines even while the
+   host slides in from offscreen, and the last line for bottom padding. Stage lines can be
+   drawn anywhere, regardless of their DOM position. */
+.brs-layout:not([data-layout="stage"]) > .blyrics--line:nth-child(n+6):not(.brs-last-line, .brs-probe) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 2lh;
 }
 
 .brs-layout > .blyrics--line.brs-sung,
