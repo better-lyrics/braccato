@@ -23,7 +23,7 @@ naga = { version = "30", default-features = false, features = ["wgsl-in", "glsl-
 [dependencies.web-sys]
 version = "0.3"
 features = [
-  "console", "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement",
+  "console", "Window", "IdleDeadline", "IdleRequestOptions", "Document", "Element", "HtmlElement", "HtmlCanvasElement",
   "CanvasRenderingContext2d", "TextMetrics", "WebGl2RenderingContext", "WebGlProgram",
   "WebGlShader", "WebGlBuffer", "WebGlTexture", "WebGlUniformLocation",
   "WebGlVertexArrayObject", "Node", "Text", "Range", "DomRect", "DomRectList",
