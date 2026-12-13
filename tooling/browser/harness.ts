@@ -97,16 +97,13 @@ window.start = ({ hostFirst = false, playing = true, synced = true, words = fals
 // Another song, as Better Lyrics puts one up: the player reads a stopped zero between songs, the
 // view may be cleared first, the player clock reset, and the wrapper may slide the new lines in from
 // below with a transform.
-// Answers the furthest the scroll went before the new song had played two seconds, then plays on
-// from playOn seconds and answers where the scroll got to.
-window.switchSong = async ({ clear = false, slide = false, reset = false, playOn = 30 }) => {
+window.loadNextSong = ({ clear = false, slide = false, reset = false }) => {
   clearInterval(ticker);
   // Better Lyrics forgets the old song's time this way before it has the new song's lyrics.
   if (reset) core.resetPlaybackClock();
   const mount = document.getElementById("mount");
   const tickAt = (at, playing) => view.tick(at, { isPlaying: playing, passiveScrollEnabled: true, eventCreationTime: Date.now() });
-  const zero = () => tickAt(0, false);
-  zero();
+  tickAt(0, false);
   if (clear) view.clear();
   if (slide) {
     mount.style.transition = "none";
@@ -119,11 +116,18 @@ window.switchSong = async ({ clear = false, slide = false, reset = false, playOn
     mount.style.transition = "transform 0.6s cubic-bezier(0.22, 1, 0.36, 1)";
     mount.style.transform = "translateY(0)";
   }
+  return tickAt;
+};
+window.snapshot = () => view.renderer.snapshot();
+// Answers the furthest the scroll went before the new song had played two seconds, then plays on
+// from playOn seconds and answers where the scroll got to.
+window.switchSong = async ({ playOn = 30, ...options }) => {
+  const tickAt = loadNextSong(options);
   let furthest = 0, recording = true;
   const record = () => { furthest = Math.max(furthest, scroller.scrollTop); if (recording) requestAnimationFrame(record) };
   requestAnimationFrame(record);
   const wait = ms => new Promise(done => setTimeout(done, ms));
-  ticker = setInterval(zero, 20);
+  ticker = setInterval(() => tickAt(0, false), 20);
   await wait(300);
   clearInterval(ticker);
   let started = now();

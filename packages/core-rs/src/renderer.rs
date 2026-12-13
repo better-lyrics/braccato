@@ -531,6 +531,10 @@ impl View {
         self.lyrics = lyrics;
         self.options = options;
         self.autoscroll.reset();
+        // The first scroll lands immediately. Its distance effects must not glide from the
+        // previous song's line or fade back in from a reader's scroll there.
+        self.focus = Focus::default();
+        self.effects = (1.0, 1.0, 0.0);
         if self.user_paused_until > 0.0 {
             self.user_paused_until = 0.0;
             self.container.class_list().remove_1("blyrics-user-scrolling").ok();
