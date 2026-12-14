@@ -105,18 +105,27 @@ lines' text is transparent rather than hidden, so it can be selected and copied.
 
 ## Theming
 
-Themes are not compatible with `@braccato/core` themes, because there are no lines in the DOM to
-style. What carries over is everything a theme says through custom properties: colours, fonts and
-sizes, padding, line height, letter spacing, swipe stops, glow radius and timing, wobble and
-letter-wave transforms, scale, fade and scroll timing, credits, and the `--blyrics-animate-*` switches.
-The comment settings work as before, including `blyrics-image-highlights = true;`, which fills the
-instrumental note with `--blyrics-highlight-image`. Selectors still scope these properties, so a rule like
-`.blyrics-word-highlight:not([data-long-word]) { --blyrics-glow-color: transparent; }` still makes only
-held words glow.
+The browser wraps and measures each lyric line in a transparent copy of the 1.x markup.
+WebGL draws the visible text on a canvas. Keep selectors that set fonts, spacing or theme
+variables on those elements. For example, this rule limits the glow to held words.
 
-Rules that style the lines directly (filters, per-line opacity, `display: none`, keyframes) have no
-effect. Blurring and fading lines by how far they are from the one being sung, which themes like
-Sustain do with chains of sibling selectors, is instead two lists:
+```css
+.blyrics-word-highlight:not([data-long-word]) {
+  --blyrics-glow-color: transparent;
+}
+```
+
+The renderer [reads some CSS properties directly](#which-css-properties-carry-over), including
+translation colours. For line opacity, filters and animation, use the controls below. The layout
+elements never get `.blyrics--active`, `.blyrics--animating`, `.blyrics--paused` or `[data-word-state]`.
+The comment setting `blyrics-image-highlights = true;` still fills the instrumental note with
+`--blyrics-highlight-image`.
+
+### Line effects by distance or time
+
+For synced lyrics in the scrolling view, set lists on `.blyrics-container`. Each list starts
+with the sung line's value. By default, each subsequent value is one line farther away.
+The effects ease off while the reader scrolls. Stage mode positions and fades lines separately.
 
 ```css
 .blyrics-container {
@@ -129,10 +138,11 @@ Sustain do with chains of sibling selectors, is instead two lists:
 `--blyrics-line-opacity` and `--blyrics-line-blur` apply to both sides, and `-before` / `-after`
 replace one side: lines already sung, or still to come. Values between whole lines are interpolated,
 the last value holds past the end, and blurs are the standard deviation, as CSS `blur()` takes it.
-The distance follows the scroll smoothly, over the sung line's glide (see the line-scroll settings
-below), and the effects ease off while the reader scrolls.
+With line steps, the effects follow the active line's glide. A line keeps its sung appearance
+through its last word and any gap before the next line. This keeps overlapping
+vocals legible even when autoscroll moves ahead.
 
-`--blyrics-line-scale` (and its `-before` / `-after`) is a third list, of the scale a line rests at
+`--blyrics-line-scale` (with `-before` and `-after` variants) sets the scale a line rests at
 while it is not being sung, in place of `--blyrics-scale`. The sung line still grows to
 `--blyrics-active-scale`, from wherever its list left it. Like the line scale itself, it is off where
 `--blyrics-animate-line-scale` is 0, as under reduced motion.
@@ -140,13 +150,13 @@ while it is not being sung, in place of `--blyrics-scale`. The sung line still g
 By default a step in these lists is one line away from the lines autoscroll follows, so a line ahead
 takes the sung line's look as soon as the scroll reaches for it. Give a list a step that is a time and
 it counts in that much song time instead: an `-after` list by the time until the line starts, a
-`-before` list by the time since it stopped being sung (when its words end or the next line starts,
-whichever is later), and its first value while the line is sung. That look follows each line's own
-timing, wherever the scroll is.
+`-before` list by the time since it stopped being sung. The latter starts counting at the later
+of the next line's start and 50ms after this line ends. For the final line only the 50ms delay
+applies. While the line is sung the list holds its first value, wherever the scroll is.
 
-A list takes the first step set out of its own (`--blyrics-line-blur-after-step`), its effect's
-(`--blyrics-line-blur-step`) and every list's (`--blyrics-line-effects-step`). `none` counts lines
-whatever a less specific step says, so lists can mix: below, blur and scale ease in by time ahead of
+A list uses the first valid step among its own (`--blyrics-line-blur-after-step`), its effect's
+(`--blyrics-line-blur-step`) and every list's (`--blyrics-line-effects-step`). `none` or `lines` restores line counting
+even when a broader setting uses time, so lists can mix: below, blur and scale ease in by time ahead of
 the sung line, and the sung lines fade by line.
 
 ```css
@@ -173,10 +183,14 @@ list counting lines moves with the followed lines over the sung line's glide.
 
 Between two values a list goes in a straight line unless it has an easing (a keyword,
 `cubic-bezier()` or `linear()`), taken like its step from `--blyrics-line-blur-after-easing`,
-`--blyrics-line-blur-easing` or `--blyrics-line-effects-easing`. The easing runs from each value to the next in the order the song
+`--blyrics-line-blur-easing` or `--blyrics-line-effects-easing`. The first nonempty easing wins.
+An unknown value resolves to `ease`. With all three unset, the list uses `linear`.
+The easing runs from each value to the next in the order the song
 reaches them: toward the sung line on the `-after` side, and away from it on the `-before` side. With
 the lists above, `--blyrics-line-blur-after-easing: ease-out` sharpens an upcoming line quickly at the
 start of each second and settles into the next value.
+
+### Autoscroll timing
 
 Autoscroll's glide takes the line-scroll comment settings the DOM renderer took:
 `blyrics-line-scroll-duration` and its `-above-`, `-active-` and `-below-` versions,
@@ -198,6 +212,8 @@ line's timing. Giving every side the same duration makes the lines move together
 
 The `translate-y` and `end-easing` settings, and `--blyrics-line-scroll-index`, `-active-index`,
 `-delta-px` and `-distance-px`, are not read.
+
+### Hover, words and line colours
 
 The line under the mouse can look different, as a `:hover` rule made it in the DOM renderer. Each
 value the theme sets replaces the line's own while the pointer is on it, and leaving it unset keeps
@@ -354,7 +370,9 @@ The glow peak brightens a glow up to its colour fully opaque, so it shows on a t
 colour such as the default. A word's text-shadow moves with the word, but not with each letter's
 wave.
 
-Some of what a stylesheet says to the DOM renderer's elements is read back and drawn:
+### Which CSS properties carry over
+
+The renderer reads the following styles from the layout elements.
 
 - **Romanization box:** the background a theme gives `.blyrics--romanized` fills the box, and
   `background: none` takes the box away. `--blyrics-romanized-bg-color` wins over both. A gradient
@@ -374,6 +392,13 @@ Some of what a stylesheet says to the DOM renderer's elements is read back and d
   does, and eases with it. In both scrolling lyrics and stage mode, songwriter credits brighten
   over 0.3 seconds by default. Set `--blyrics-credits-fade-duration` on `.blyrics-container` to a
   time such as `800ms` or `1.2s`. Use `0s` to skip the fade. Reduced motion also skips it.
+
+### Translation and romanization entry
+
+Translations and romanizations slide in independently as they arrive. Adding a translation
+leaves a romanization that's already visible in place. To show both immediately, set
+`--blyrics-animate-decoration-entry: 0` on `.blyrics-container`. The default is `1`.
+Reduced motion always skips the slide.
 
 ## How it works
 
@@ -537,9 +562,9 @@ pnpm -C packages/core-rs test              # cargo test: song building, timing, 
 whole state (`?song=kettle&t=10.6&layout=stage&mode=split`), so a moment can be screenshotted
 again and compared.
 
-## Differences from `@braccato/core`
+## Differences from the 1.x DOM renderer
 
-- Theme rules that style line elements directly have no effect, as above.
+- See [Theming](#theming) for the styles the canvas reads and replacements for state selectors.
 - Image highlights are drawn into the canvas, which is standard dynamic range: an HDR image shows
   its SDR rendition.
 - On Firefox, core centres the sung line about 3% of the view higher than it does on Chrome (its
