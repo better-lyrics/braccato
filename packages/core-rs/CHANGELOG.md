@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.23
+
+### Patch Changes
+
+- 93c45f0: The theme guide explains which CSS styles carry over to WebGL, how to time line effects and how to turn off the entrance animation for translations and romanizations.
+
 ## 2.0.0-beta.22
 
 ### Patch Changes
