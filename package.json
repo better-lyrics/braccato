@@ -19,7 +19,8 @@
 		"package": "tsx tooling/build-package.ts",
 		"selfcheck": "tsx tooling/run-selfchecks.ts",
 		"bench": "tsx tooling/bench.ts",
-		"bench:layout": "tsx tooling/browser/layout.ts"
+		"bench:layout": "tsx tooling/browser/layout.ts",
+		"bench:scroll": "tsx tooling/browser/scroll.ts"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.4",

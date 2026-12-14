@@ -381,16 +381,19 @@ The lines are laid out by the browser in an invisible copy of `@braccato/core`'s
 element. That gives the same wrapping, bidi reordering and font fallback, and it stays in the page
 for scrolling, clicks and screen readers. A layout reads the line boxes for scrolling. In the
 scrolling view the browser can estimate distant lines' heights until they approach the viewport.
+As a skipped line gets its real height, the renderer shifts the lines below it and keeps their
+cached text. During playback it releases textures for lines more than 1.25 screens above the
+viewport. Manual scrolling keeps three screens in either direction to allow quick reversals.
 The renderer measures words and letters as their lines come into view. On a resize or a late
 translation, it continues drawing the previous text while it prepares replacement textures in
 short browser idle periods. It gives the sung line priority, then other visible lines, distant
 timed romanizations and nearby lines to prefetch. A seek to an uncached line draws it immediately.
 
 These tasks share the main thread with the page because measuring text needs the live DOM.
-The idle callback aims for 2 ms and can run longer for a complex line. When idle callbacks are
-unavailable, the renderer prepares at most one texture per frame. The host can still read the
-original words immediately. Timed romanizations on distant lines become available in
-`view.lines` as their rows finish.
+Idle work targets 1 ms for prefetch and 2 ms for visible changes and deferred rows. A complex
+line can take longer. Without idle callbacks, the renderer prepares at most one texture per
+frame. The host can still read the original words immediately. Timed romanizations on distant
+lines become available in `view.lines` as their rows finish.
 
 Each line is then drawn once with the browser's own text engine (Canvas 2D), as coverage the shader
 tints, and copied into the line pages: one array texture with mipmaps, each layer packed with lines
@@ -458,6 +461,19 @@ page with the video playing, the main thread was 13 to 14% busy against 40 to 45
 its GPU process 38 to 39% against 51%.
 
 ### Benchmarks and profiles
+
+`pnpm bench:scroll` profiles a 120-line song with timed words, translation and romanization in
+headless Chrome. It follows ten automatic line changes at 600 ms per line, then scrolls 120
+frames down and back up at 64 CSS pixels per frame. Set `STEP_MS=2000` to try a slower song.
+Pass a saved package directory as for `bench:layout`, or set `RUNS` (default 3) and `CHROME_PATH`.
+
+- `gap` is the longest wait between animation callbacks in ms. `slow` counts waits above 25 ms.
+- `p99` reports the 99th percentile of renderer CPU time per frame. `overBudget` counts renderer
+  frames over 4.17 ms. These exclude browser compositing and idle work.
+- `cpu`, `prepare`, `raster` and `idle` total the renderer's frame time, its preparation and
+  rasterization phases, and the time in idle callbacks respectively. `idleMax` is the longest
+  idle callback. All times are in ms.
+- `peakMiB` is peak texture memory for lyric lines. `growths` counts increases in that peak.
 
 `pnpm bench:layout` measures a 100-line word-timed song in headless Chrome, including the opening
 slide, adding a translation and romanization, expanding and shrinking the panel, expanding again
