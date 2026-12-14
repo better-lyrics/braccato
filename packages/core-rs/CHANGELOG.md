@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.22
+
+### Patch Changes
+
+- 36b68ab: Lyrics scroll more smoothly as the next line starts. The player keeps the words already drawn when a nearby line finishes wrapping and frees space from earlier lines sooner during playback.
+
 ## 2.0.0-beta.21
 
 ### Patch Changes
