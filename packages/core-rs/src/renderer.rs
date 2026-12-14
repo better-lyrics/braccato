@@ -205,6 +205,17 @@ struct Prior {
     settle: bool,
 }
 
+impl Prior {
+    fn capture(measured: &Measured, scroll_top: f32) -> Self {
+        Self {
+            layouts: measured.lines.iter().copied().map(Some).collect(),
+            credits: measured.credits.clone(),
+            scroll_top,
+            settle: true,
+        }
+    }
+}
+
 /// An element of the host's that the renderer moves along with what it draws (see `find_riders`).
 struct Rider {
     element: HtmlElement,
@@ -1087,12 +1098,7 @@ impl View {
     pub fn relayout(&mut self, settle: bool) {
         if settle && self.prior.is_none() {
             if let Some(measured) = &self.measured {
-                self.prior = Some(Prior {
-                    layouts: measured.lines.iter().copied().map(Some).collect(),
-                    credits: measured.credits.clone(),
-                    scroll_top: self.scroll_top(),
-                    settle: true,
-                });
+                self.prior = Some(Prior::capture(measured, self.scroll_top()));
             }
         }
         self.needs_layout = true;
@@ -1439,15 +1445,74 @@ impl View {
         [size(&self.host), size(&self.container), self.scroller.as_ref().map(size).unwrap_or_default()]
     }
 
-    /// Observing a newly built song and changing the padding both send a resize notification
-    /// after we have already drawn those sizes. Avoid a second layout on the next frame.
-    fn sizes_changed(&self) -> bool {
-        let (Some(measured), Some(dom)) = (&self.measured, &self.dom) else { return true };
-        self.outer_sizes() != self.outer_sizes
-            || dom.lines.iter().zip(&measured.lines).any(|(line, geometry)| {
-                let rect = line.element.get_bounding_client_rect();
-                rect.width() as f32 != geometry.width || rect.height() as f32 != geometry.height
-            })
+    /// A skipped line taking on its real height moves everything below it. Only that line
+    /// needs new ink. In particular, don't discard the work just done ahead of a scroll.
+    /// Return false for a viewport change or anything other than interior height corrections.
+    fn reconcile_heights(&mut self) -> bool {
+        let (Some(measured), Some(dom)) = (&self.measured, &self.dom) else { return false };
+        let sizes = self.outer_sizes();
+        let [host, container, scroller] = sizes;
+        if scroller != self.outer_sizes[2] || host.0 != self.outer_sizes[0].0 || container.0 != self.outer_sizes[1].0 {
+            return false;
+        }
+        let origin = self.container.get_bounding_client_rect();
+        let mut lines = measured.lines.clone();
+        let mut shift = 0.0;
+        let mut changed = false;
+        for (index, (line, geometry)) in dom.lines.iter().zip(&mut lines).enumerate() {
+            let rect = line.element.get_bounding_client_rect();
+            geometry.top += shift;
+            // Margins, alignment or padding may have changed along with the heights.
+            if rect.width() as f32 != geometry.width
+                || ((rect.left() - origin.left()) as f32 - geometry.left).abs() > 0.1
+                || ((rect.top() - origin.top()) as f32 - geometry.top).abs() > 0.1
+            {
+                return false;
+            }
+            let height = rect.height() as f32;
+            if height != geometry.height {
+                // The opening lines and last line never use estimates (see style.rs).
+                if self.stage || index < 5 || index + 1 == measured.lines.len() {
+                    return false;
+                }
+                changed = true;
+                shift += height - geometry.height;
+                geometry.height = height;
+                geometry.scroll_height = None;
+            }
+        }
+        if !changed {
+            // ResizeObserver also reports the sizes our own layout just set.
+            return sizes == self.outer_sizes;
+        }
+        // Short songs may need extra padding to fill the viewport.
+        if container.1 < self.viewport.height as f64
+            || measured.content_height < self.viewport.height
+            || (container.1 as f32 - measured.content_height - shift).abs() > 0.1
+        {
+            return false;
+        }
+
+        self.scroll_changed();
+        let prior = Prior::capture(measured, self.scroll_top());
+        let mut measured = self.measured.take().unwrap();
+        for ((state, old), new) in self.lines.iter_mut().zip(&measured.lines).zip(&lines) {
+            if old.height != new.height {
+                state.needs_ink = true;
+                state.pending_ink = None;
+            }
+        }
+        measured.lines = lines;
+        if let Some(credits) = &mut measured.credits {
+            credits.geometry.top += shift;
+        }
+        measured.content_height = container.1 as f32;
+        self.outer_sizes = sizes;
+        self.measure_viewport();
+        self.settle(&prior, &measured);
+        self.measured = Some(measured);
+        self.autoscroll.force = true;
+        true
     }
 
     fn layout(&mut self, resize_only: bool) {
@@ -1847,7 +1912,7 @@ impl View {
         }
         let resized = std::mem::take(&mut self.resized);
         let resize_only = !self.needs_layout && resized;
-        if resized && (self.needs_layout || self.sizes_changed()) {
+        if resized && (self.needs_layout || !self.reconcile_heights()) {
             self.relayout(true);
         }
         if self.needs_layout {
@@ -1954,7 +2019,9 @@ impl View {
         let Some(song) = self.song.take() else { return false };
         let mut redraw = false;
         while let Some(&(index, visible)) = self.ink_queue.last() {
-            if self.gpu.needs_page_reset() || self.now.ms() - start >= IDLE_SLICE_MS {
+            // An offscreen line can afford another frame between measurement and upload.
+            let budget = if visible { IDLE_SLICE_MS } else { IDLE_SLICE_MS / 2.0 };
+            if self.gpu.needs_page_reset() || self.now.ms() - start >= budget {
                 break;
             }
             // On high refresh displays even a steady stream of callbacks can have less
@@ -1963,7 +2030,7 @@ impl View {
                 break;
             }
             self.ink_queue.pop();
-            self.prepare_line(&song, index, visible, self.now.ms(), Some(start + IDLE_SLICE_MS));
+            self.prepare_line(&song, index, visible, self.now.ms(), Some(start + budget));
             redraw |= visible;
             if deadline.is_none() || self.lines[index].pending_ink.is_some() {
                 break;
@@ -2250,6 +2317,10 @@ impl View {
         self.blur_jobs.clear();
         let view_h = self.canvas_size.1;
         self.ink_queue.clear();
+        // When playback is taking us forward, keep less behind us. Leaving three
+        // screens of already sung lines resident can double (and copy) the whole
+        // texture array in the middle of a glide just to prefetch the next line.
+        let keep_above = if following && !self.stage && playing { PREFETCH_VIEWPORTS + 0.25 } else { EVICT_VIEWPORTS };
         let mut last_line_offset = 0.0;
         let pointed = self.pointed_line(song, now_ms);
         let tracks_hover = self.tracks_hover();
@@ -2337,7 +2408,7 @@ impl View {
             let margin = layout.font_px;
             let visible = opacity > 0.001 && y + layout.height + margin > 0.0 && y - margin < view_h;
             let near = y + layout.height > -view_h * PREFETCH_VIEWPORTS && y < view_h * (1.0 + PREFETCH_VIEWPORTS);
-            let far = y + layout.height < -view_h * EVICT_VIEWPORTS || y > view_h * (1.0 + EVICT_VIEWPORTS);
+            let far = y + layout.height < -view_h * keep_above || y > view_h * (1.0 + EVICT_VIEWPORTS);
             if far {
                 state.previous = None;
                 state.pending_ink = None;
