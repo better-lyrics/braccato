@@ -1,5 +1,6 @@
 //! Theme keyframes. Resolve CSS once on theme/layout changes, then sample from the
 //! media clock. A track can be evaluated out of order, including after a seek.
+use crate::formula::{Inputs, Program};
 use crate::{dom, easing::Easing, theme::Motion};
 use wasm_bindgen::JsCast;
 use web_sys::{CssKeyframeRule, CssKeyframesRule, CssStyleSheet, Element, HtmlStyleElement};
@@ -195,15 +196,42 @@ pub struct Clock<'a> {
     pub duration: f32,
     pub index: usize,
     pub expression: Option<&'a Expression>,
+    pub inputs: Inputs,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Clips(Vec<Clip>);
+pub struct Clips(Vec<Binding>);
+
+#[derive(Clone, Debug)]
+enum Binding {
+    Keyframes(Box<Clip>),
+    Formula(Program),
+}
 
 impl Clips {
     pub fn sample(&self, clock: Clock<'_>) -> Pose {
-        self.0.iter().fold(Pose::REST, |p, c| p.compose(c.sample(clock)))
+        let mut inputs = clock.inputs;
+        let mut expression = clock.expression;
+        self.0.iter().fold(Pose::REST, |pose, binding| {
+            let sample = match binding {
+                Binding::Keyframes(clip) => clip.sample(clock),
+                Binding::Formula(program) => {
+                    if !(0.0..=clock.duration).contains(&clock.elapsed) {
+                        return pose;
+                    }
+                    if program.uses_cues && expression.is_some() {
+                        inputs.cues = Inputs::channels(expression.take(), clock.elapsed / clock.duration.max(0.001));
+                    }
+                    program.pose(inputs)
+                }
+            };
+            pose.compose(sample)
+        })
     }
+    pub fn uses_cues(&self) -> bool {
+        self.0.iter().any(|binding| matches!(binding, Binding::Formula(p) if p.uses_cues))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -219,9 +247,12 @@ pub struct Animations {
 
 impl Animations {
     pub fn animates_weight(&self) -> bool {
-        [&self.line, &self.word, &self.syllable, &self.letter]
-            .iter()
-            .any(|clips| clips.0.iter().any(|clip| !clip.weight.0.is_empty()))
+        [&self.line, &self.word, &self.syllable, &self.letter].iter().any(|clips| {
+            clips.0.iter().any(|binding| match binding {
+                Binding::Keyframes(clip) => !clip.weight.0.is_empty(),
+                Binding::Formula(program) => program.animates_weight(),
+            })
+        })
     }
 
     pub fn read(container: &Element, raw: impl Fn(&str) -> String) -> Self {
@@ -234,11 +265,12 @@ impl Animations {
             .and_then(|el| el.dyn_into::<HtmlStyleElement>().ok())
             .and_then(|el| el.sheet())
             .and_then(|s| s.unchecked_into::<CssStyleSheet>().css_rules().ok());
-        let Some(sheet) = sheet else { return Self::default() };
         let mut rules = std::collections::HashMap::new();
-        for i in 0..sheet.length() {
-            if let Some(rule) = sheet.item(i).and_then(|r| r.dyn_into::<CssKeyframesRule>().ok()) {
-                rules.insert(rule.name(), rule);
+        if let Some(sheet) = sheet {
+            for i in 0..sheet.length() {
+                if let Some(rule) = sheet.item(i).and_then(|r| r.dyn_into::<CssKeyframesRule>().ok()) {
+                    rules.insert(rule.name(), rule);
+                }
             }
         }
         let [line, word, syllable, letter] = names.map(|names| {
@@ -247,8 +279,11 @@ impl Animations {
                     .split(',')
                     .take(16)
                     .filter_map(|spec| {
+                        if spec.trim_start().starts_with("formula(") {
+                            return Program::parse(spec).map(Binding::Formula);
+                        }
                         let mut args = spec.split_whitespace();
-                        Clip::read(rules.get(args.next()?)?, args)
+                        Clip::read(rules.get(args.next()?)?, args).map(|c| Binding::Keyframes(Box::new(c)))
                     })
                     .collect(),
             )
@@ -275,6 +310,29 @@ impl Expression {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn formulas_mix_independent_clocks_and_cues_on_seek() {
+        let program = Program::parse("formula(translate-y em 1 neg line.progress mul word.progress mul syllable.progress mul expression.intensity mul expression.stretch add)").unwrap();
+        let clips = Clips(vec![Binding::Formula(program)]);
+        let curve = Expression([("intensity".into(), vec![[0., 0.], [1., 1.]])].into());
+        let at = |elapsed| {
+            clips
+                .sample(Clock {
+                    weight: 400.,
+                    index: 0,
+                    duration: 1.,
+                    elapsed,
+                    expression: Some(&curve),
+                    inputs: Inputs { line: 0.25, word: 0.75, part: elapsed, ..Default::default() },
+                })
+                .motion
+                .ty_em
+        };
+        assert_eq!(at(0.5), -0.046875);
+        assert_eq!(at(1.25), 0.);
+        assert_eq!(at(0.5), -0.046875);
+    }
+
     #[test]
     fn sparse_tracks_seek_backwards_and_last_stop_wins() {
         let mut track = Track::default();
@@ -307,7 +365,14 @@ mod tests {
         clip.weight.push(0.5, Some(Some(900.)), Easing::Linear);
         clip.weight.finish(None);
         let curve = Expression([("intensity".into(), vec![[0., 0.], [0.5, 1.], [1., 0.]])].into());
-        let clock = |elapsed| Clock { weight: 700., index: 1, duration: 2., elapsed, expression: Some(&curve) };
+        let clock = |elapsed| Clock {
+            inputs: Inputs::default(),
+            weight: 700.,
+            index: 1,
+            duration: 2.,
+            elapsed,
+            expression: Some(&curve),
+        };
         assert_eq!(clip.sample(clock(2.25)).alpha, 0.25);
         assert_eq!(clip.sample(clock(0.75)).weight, Some(800.));
         assert_eq!(clip.sample(clock(0.25)).alpha, 1.);

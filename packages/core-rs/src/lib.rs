@@ -7,6 +7,7 @@ pub mod animation;
 pub mod clock;
 pub mod dom;
 pub mod easing;
+mod formula;
 pub mod gpu;
 pub mod layout;
 pub mod model;

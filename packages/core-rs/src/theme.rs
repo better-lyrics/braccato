@@ -8,6 +8,7 @@
 
 use crate::dom;
 use crate::easing::Easing;
+use crate::formula::{Inputs, Program};
 use crate::layout::{read_color, Rgba};
 use crate::scroll::{LineScrollTimings, Side, TIMED_DISTANCE};
 use web_sys::Element;
@@ -667,6 +668,7 @@ pub struct Effect {
 /// to the next.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectList {
+    pub program: Option<Program>,
     pub values: Vec<f32>,
     pub step: Step,
     /// From each value to the next in the order the song reaches them: toward the sung line on the
@@ -687,8 +689,9 @@ pub enum Step {
 }
 
 /// Where a line is from being sung, in both measures a list can count in.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineDistance {
+    pub inputs: Inputs,
     /// Lines from the ones autoscroll follows: negative before them, positive after.
     pub lines: f32,
     /// Seconds until the line starts (positive), since it stopped being sung (negative), or 0 while
@@ -706,7 +709,7 @@ impl LineDistance {
         } else {
             end_s - lyric
         };
-        LineDistance { lines, seconds }
+        LineDistance { lines, seconds, inputs: Inputs::default() }
     }
 }
 
@@ -734,7 +737,7 @@ impl EffectList {
 
 impl Effect {
     pub fn is_empty(&self) -> bool {
-        self.before.values.is_empty() && self.after.values.is_empty()
+        [&self.before, &self.after].iter().all(|list| list.values.is_empty() && list.program.is_none())
     }
 
     /// The value at `distance`, or `None` where the list that applies is empty. The before list
@@ -747,6 +750,18 @@ impl Effect {
         } else {
             (&self.after, self.after.steps(distance).max(0.0), true)
         };
+        if let Some(program) = &list.program {
+            // Keep focus stops and per-segment easing consistent with static
+            // distance curves. Only the two neighbouring stops are needed.
+            let sign = if toward_sung { 1. } else { -1. };
+            let d = steps.min(32.);
+            let eval = |x| program.eval(Inputs { distance: x * sign, ..distance.inputs });
+            let a = eval(d.floor())?;
+            if d.fract() == 0. {
+                return Some(a);
+            }
+            return Some(sample(&[a, eval(d.ceil())?], d.fract(), list.easing, toward_sung));
+        }
         (!list.values.is_empty()).then(|| sample(&list.values, steps, list.easing, toward_sung))
     }
 }
@@ -777,6 +792,14 @@ impl LineLook {
 }
 
 impl LineEffects {
+    pub fn uses_cues(&self) -> bool {
+        [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale, &self.scale_x, &self.weight]
+            .iter()
+            .any(|effect| {
+                [&effect.before, &effect.after].iter().any(|list| list.program.as_ref().is_some_and(|p| p.uses_cues))
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
         [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale, &self.scale_x, &self.weight]
             .iter()
@@ -1223,13 +1246,20 @@ impl Theme {
                 // comes from its own `-step`, then its effect's, then `--blyrics-line-effects-step`, and
                 // its `-easing` the same way.
                 let list = |effect: &str, side: &str| {
-                    let own = parse_list(&raw(&format!("--blyrics-line-{effect}-{side}")), root_font_px);
-                    EffectList {
-                        values: if own.is_empty() {
-                            parse_list(&raw(&format!("--blyrics-line-{effect}")), root_font_px)
+                    let read = |text: String| {
+                        if text.starts_with("formula(") {
+                            (Vec::new(), Program::parse(&text).filter(|_| !reduced_motion))
                         } else {
-                            own
-                        },
+                            (parse_list(&text, root_font_px), None)
+                        }
+                    };
+                    let mut binding = read(raw(&format!("--blyrics-line-{effect}-{side}")));
+                    if binding.0.is_empty() && binding.1.is_none() {
+                        binding = read(raw(&format!("--blyrics-line-{effect}")));
+                    }
+                    EffectList {
+                        values: binding.0,
+                        program: binding.1,
                         step: resolve_step(&[
                             &raw(&format!("--blyrics-line-{effect}-{side}-step")),
                             &raw(&format!("--blyrics-line-{effect}-step")),
@@ -1393,11 +1423,11 @@ mod tests {
     }
 
     fn lines(values: &[f32]) -> EffectList {
-        EffectList { values: values.to_vec(), step: Step::Lines, easing: Easing::Linear }
+        EffectList { program: None, values: values.to_vec(), step: Step::Lines, easing: Easing::Linear }
     }
 
     fn timed(values: &[f32], step_s: f32) -> EffectList {
-        EffectList { values: values.to_vec(), step: Step::Time(step_s), easing: Easing::Linear }
+        EffectList { program: None, values: values.to_vec(), step: Step::Time(step_s), easing: Easing::Linear }
     }
 
     fn after(list: EffectList) -> Effect {
@@ -1406,18 +1436,29 @@ mod tests {
 
     /// `lines` from the followed lines, and as many seconds.
     fn away(lines: f32) -> LineDistance {
-        LineDistance { lines, seconds: lines }
+        LineDistance { inputs: Inputs::default(), lines, seconds: lines }
     }
 
     #[test]
     fn a_line_is_measured_in_lines_and_in_its_own_time() {
         // A line sung from 10s until 12s.
-        assert_eq!(LineDistance::new(3.0, 10.0, 12.0, 9.0), LineDistance { lines: 3.0, seconds: 1.0 });
+        assert_eq!(
+            LineDistance::new(3.0, 10.0, 12.0, 9.0),
+            LineDistance { inputs: Inputs::default(), lines: 3.0, seconds: 1.0 }
+        );
         assert_eq!(LineDistance::new(3.0, 10.0, 12.0, 11.0).seconds, 0.0, "0 while sung, wherever the scroll is");
         assert_eq!(LineDistance::new(-1.0, 10.0, 12.0, 13.5).seconds, -1.5);
         let blur = after(timed(&[0.0, 2.0], 0.5));
-        assert_eq!(blur.at(LineDistance { lines: 0.0, seconds: 0.25 }), Some(1.0), "half a step to go");
-        assert_eq!(blur.at(LineDistance { lines: 9.0, seconds: 0.0 }), Some(0.0), "sung, the scroll far away");
+        assert_eq!(
+            blur.at(LineDistance { inputs: Inputs::default(), lines: 0.0, seconds: 0.25 }),
+            Some(1.0),
+            "half a step to go"
+        );
+        assert_eq!(
+            blur.at(LineDistance { inputs: Inputs::default(), lines: 9.0, seconds: 0.0 }),
+            Some(0.0),
+            "sung, the scroll far away"
+        );
     }
 
     #[test]
@@ -1429,20 +1470,20 @@ mod tests {
             ..Default::default()
         };
         // Next in line by the scroll, but 1s from its start.
-        let next = LineDistance { lines: 1.0, seconds: 1.0 };
+        let next = LineDistance { inputs: Inputs::default(), lines: 1.0, seconds: 1.0 };
         assert_eq!((effects.at(next).blur, effects.at(next).opacity), (4.0, 0.5));
         // Followed by the scroll already, still 1s away: blurred by time, at full opacity by lines.
-        let reached = LineDistance { lines: 0.0, seconds: 1.0 };
+        let reached = LineDistance { inputs: Inputs::default(), lines: 0.0, seconds: 1.0 };
         assert_eq!((effects.at(reached).blur, effects.at(reached).opacity), (4.0, 1.0));
         // Over, and the scroll has moved on a line: the before lists, in lines.
-        let over = LineDistance { lines: -1.0, seconds: -3.0 };
+        let over = LineDistance { inputs: Inputs::default(), lines: -1.0, seconds: -3.0 };
         assert_eq!((effects.at(over).blur, effects.at(over).opacity), (4.0, 0.5));
         // A before list in time and an after list in lines: a line still sung that the scroll has
         // left behind is not before by time, so it takes the after list's first value.
         let mixed = Effect { before: timed(&[0.0, 3.0], 1.0), after: lines(&[0.0, 6.0]) };
-        assert_eq!(mixed.at(LineDistance { lines: -1.0, seconds: 0.0 }), Some(0.0));
-        assert_eq!(mixed.at(LineDistance { lines: 0.0, seconds: -0.5 }), Some(1.5));
-        assert_eq!(mixed.at(LineDistance { lines: 2.0, seconds: 5.0 }), Some(6.0));
+        assert_eq!(mixed.at(LineDistance { inputs: Inputs::default(), lines: -1.0, seconds: 0.0 }), Some(0.0));
+        assert_eq!(mixed.at(LineDistance { inputs: Inputs::default(), lines: 0.0, seconds: -0.5 }), Some(1.5));
+        assert_eq!(mixed.at(LineDistance { inputs: Inputs::default(), lines: 2.0, seconds: 5.0 }), Some(6.0));
     }
 
     #[test]
@@ -1464,7 +1505,8 @@ mod tests {
             before: EffectList { step: Step::Nearer(1.0), ..lines(&[0.0, 4.0]) },
             after: EffectList { step: Step::Nearer(1.0), ..lines(&[0.0, 8.0]) },
         };
-        let at = |lines: f32, seconds: f32| blur.at(LineDistance { lines, seconds }).unwrap();
+        let at =
+            |lines: f32, seconds: f32| blur.at(LineDistance { inputs: Inputs::default(), lines, seconds }).unwrap();
         // The next line, 3s off: a line away. Under a second off, by time, down to sharp at its start.
         assert_eq!(at(1.0, 3.0), 8.0);
         assert_eq!(at(1.0, 1.0), 8.0, "the two meet at a second");

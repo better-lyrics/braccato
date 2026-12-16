@@ -13,6 +13,7 @@ pub(crate) mod flow;
 
 use crate::animation::{Clock, Pose};
 use crate::easing::Easing;
+use crate::formula::Inputs;
 use crate::gpu::Quad;
 use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, ShadowStates, Slot};
 use crate::model::SyncType;
@@ -34,6 +35,7 @@ pub enum Phase {
 /// The moment being drawn.
 #[derive(Clone, Copy, Debug)]
 pub struct Moment {
+    pub distance: f32,
     /// Lyric time, seconds.
     pub lyric: f32,
     /// Wall clock, milliseconds.
@@ -592,17 +594,23 @@ impl<'a> Frame<'a> {
                 || !tracks.syllable.is_empty()
                 || line.parts.iter().any(|p| p.expression.is_some()))
         {
-            part_poses(line, layout, theme, moment.lyric, weight)
+            part_poses(line, layout, theme, moment, weight)
         } else {
             Vec::new()
         };
-        let line_pose = if live {
+        let line_pose = if live && !tracks.line.is_empty() {
             tracks.line.sample(Clock {
                 weight,
                 elapsed: moment.lyric - line.start_s,
                 duration: line.duration_s,
                 index: 0,
                 expression: None,
+                inputs: Inputs::for_line(
+                    line,
+                    moment.lyric,
+                    moment.distance,
+                    theme.expression_strength > 0. && tracks.line.uses_cues(),
+                ),
             })
         } else {
             Pose::REST
@@ -617,7 +625,7 @@ impl<'a> Frame<'a> {
 
     fn letter(&self, index: usize, glyph: &Glyph) -> Pose {
         if let Some(i) = glyph.letter.filter(|_| self.live && !self.theme.animations.letter.is_empty()) {
-            let clock = part_clock(self.line, index, self.theme, self.moment.lyric, self.weight);
+            let clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
             self.theme.animations.letter.sample(Clock { index: i as usize, ..clock })
         } else {
             Pose::REST
@@ -1210,26 +1218,36 @@ fn word_pulse(line: &Line, group: &crate::song::Group, phase: Phase, moment: Mom
     theme.pulse.share(time - first.start_s, last.end_s() - first.start_s) * fade
 }
 
-fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, lyric: f32, weight: f32) -> Clock<'a> {
+fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, moment: Moment, weight: f32) -> Clock<'a> {
+    let lyric = moment.lyric;
     let part = &line.parts[index];
     let group = &line.groups[part.group];
-    let clock = Clock {
+    let duration = if part.duration_s > 0. { part.duration_s } else { line.duration_s };
+    let first = &line.parts[group.parts[0]];
+    let last = &line.parts[*group.parts.last().unwrap()];
+    let span = last.end_s() - first.start_s;
+    let word_duration = if span > 0. { span } else { line.duration_s };
+    let mut inputs = Inputs::for_line(line, lyric, moment.distance, false);
+    inputs.part = ((lyric - part.start_s) / duration.max(0.001)).clamp(0., 1.);
+    inputs.word = ((lyric - first.start_s) / word_duration.max(0.001)).clamp(0., 1.);
+    Clock {
         weight,
+        inputs,
         elapsed: lyric - part.start_s,
-        duration: if part.duration_s > 0. { part.duration_s } else { line.duration_s },
+        duration,
         index: index - group.parts[0],
         expression: part.expression.as_ref().filter(|_| theme.expression_strength > 0.),
-    };
-    clock
+    }
 }
 
 /// Evaluate once per timed part, independent of the number of glyphs, masks
 /// and shadows it owns. Width changes propagate in visual order on each row.
-fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, weight: f32) -> Vec<(Pose, Pose, f32)> {
+fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, weight: f32) -> Vec<(Pose, Pose, f32)> {
+    let lyric = moment.lyric;
     let mut poses = Vec::with_capacity(line.parts.len());
     for (index, part) in line.parts.iter().enumerate() {
         let group = &line.groups[part.group];
-        let clock = part_clock(line, index, theme, lyric, weight);
+        let clock = part_clock(line, index, theme, moment, weight);
         let mut pose;
         let mut word = Pose::REST;
         let tracks = &theme.animations;

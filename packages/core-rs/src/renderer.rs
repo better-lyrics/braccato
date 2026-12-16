@@ -2190,8 +2190,13 @@ impl View {
         self.last_lyric = lyric;
         let wave = playing && self.theme.animate_instrumental && !self.theme.reduced_motion;
         self.ring_motion.aim(if wave { 1. } else { 0. }, now_ms, 0.4, Easing::EASE_OUT);
-        let moment =
-            Moment { lyric, now_ms, sync: song.sync, ring_motion: self.ring_motion.at(now_ms, 0.4, Easing::EASE_OUT) };
+        let moment = Moment {
+            distance: 0.,
+            lyric,
+            now_ms,
+            sync: song.sync,
+            ring_motion: self.ring_motion.at(now_ms, 0.4, Easing::EASE_OUT),
+        };
         let animating = self.started && !song.no_lyrics && song.sync != SyncType::None;
 
         // Phases.
@@ -2408,6 +2413,8 @@ impl View {
             self.effects = (now, wanted, now_ms);
         }
         let effects_on = !self.stage && animating && !self.theme.line_effects.is_empty();
+        let (first, last) = self.focus.at(now_ms);
+        let line_cues = self.theme.expression_strength > 0. && self.theme.line_effects.uses_cues();
         if effects_on && (self.focus.moving(now_ms) || now_ms < self.effects.2 + EFFECTS_FADE_MS) {
             moving = true;
         }
@@ -2471,20 +2478,24 @@ impl View {
             let mut rest_scale = self.theme.rest_scale;
             let mut scale_x = 1.;
             let mut weight = None;
-            if effects_on {
-                let (first, last) = self.focus.at(now_ms);
-                let at = index as f32;
-                let focus_lines = if at < first {
-                    at - first
-                } else if at > last {
-                    at - last
-                } else {
-                    0.0
-                };
+            let at = index as f32;
+            let focus_lines = if self.stage {
+                0.
+            } else if at < first {
+                at - first
+            } else if at > last {
+                at - last
+            } else {
+                0.
+            };
+            // Focus formulas only affect paint. Skip their evaluation for
+            // offscreen lines, using the same visibility margin as drawing.
+            if effects_on && y + layout.height + layout.font_px > 0. && y - layout.font_px < view_h {
                 let effects = &self.theme.line_effects;
                 // The last line has no next one to hand over to, so by time it is over when its words end.
                 let until = if index + 1 < song.lines.len() { sung_until(song, index) } else { line.end_s() + 0.05 };
-                let distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
+                let mut distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
+                distance.inputs = crate::formula::Inputs::for_line(line, lyric, focus_lines, line_cues);
                 let strength = effect_strength(self.effects, now_ms);
                 look = effects.at(distance).scaled(strength);
                 opacity *= look.opacity;
@@ -2615,7 +2626,13 @@ impl View {
                 self.line_under.extend_from_slice(&cache.under);
                 self.line_blurs.extend(cache.blurs.iter().cloned());
             } else {
-                let frame = paint::Frame::new(line, layout, state.phase, moment, &self.theme);
+                let frame = paint::Frame::new(
+                    line,
+                    layout,
+                    state.phase,
+                    Moment { distance: focus_lines, ..moment },
+                    &self.theme,
+                );
                 if frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
                     self.gpu.release(state.texture.take().unwrap());

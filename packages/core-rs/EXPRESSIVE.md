@@ -107,6 +107,12 @@ Set the following CSS through the element's `theme` or the adapter's `setTheme`.
 - `expression(intensity)` replaces the time fraction with a cue value. It needs a timed part. A missing cue leaves the clip at rest. `--blyrics-expression-strength` scales the built-in interpretation from 0 to 2, with 1 as default. Zero disables authored input. Reduced motion disables custom clips and cues.
 - `compileRics(source, { animations: { word: [{ name: "float" }] } })` produces the same binding. Ordinary RICS can include the declarations directly. The companion `create-bl-theme migrate` command adds bindings for simple legacy rules, preserves CSS and flags ambiguous cases.
 
+### Combined theme inputs
+
+The Better Lyrics compiler can put a `formula(…)` in a clip list or a line effect. For example, `word { scale-x: 1 + word.progress * line.progress; }` produces `--blyrics-word-animation: formula(scale-x number 1 word.progress line.progress mul add)`. The renderer validates the property, unit, operations and stack depth on theme load. It samples the expression from the current clocks without allocating a grid of keyframes.
+
+Timing inputs include distance from focus and progress through the line, word and timed part. Letters use their part’s clock. The intensity, emphasis and stretch channels default to zero in combined formulas. On a line they come from the first active main part with expression data. A focus formula interpolates the nearest two distance stops using the same step and easing as a list. Reduced motion disables runtime formulas.
+
 ### Word pulses and line focus
 
 For a pulse that can outlast a word, set the following properties on the lyrics container. All weight and width effects here are opt-in and turn off with reduced motion.
