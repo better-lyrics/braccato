@@ -48,6 +48,11 @@ function songText(lyrics, decorations) {
 	return parts.join(" ");
 }
 
+// The packaged module keeps the Thai dictionary. Defer other dictionary
+// scripts to browser layout even if a host supplies a font covering them.
+const needsDictionary =
+	/[\p{Script=Khmer}\p{Script=Lao}\p{Script=Myanmar}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
 function automatic(renderer, faces, options) {
 	let selected = [];
 	let installed = [];
@@ -76,7 +81,7 @@ function automatic(renderer, faces, options) {
 			selected = [];
 			excluded = false;
 		}
-		excluded ||= options.exclude?.test(text) ?? false;
+		excluded ||= needsDictionary.test(text) || (options.exclude?.test(text) ?? false);
 		if (blocked || !text || excluded) {
 			++generation;
 			pending = false;

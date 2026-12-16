@@ -28,11 +28,11 @@ const STEPS = {
 	},
 	"build:native": {
 		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release", "--features", "native-text"]],
+		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries"]],
 	},
 	"build:webgpu": {
 		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release", "--features", "native-text,webgpu"]],
+		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries,webgpu"]],
 	},
 	"build:profiling": {
 		needs: ["cargo", "wasm-pack"],
@@ -44,6 +44,7 @@ const STEPS = {
 			["cargo", "fmt", "--check"],
 			// The wasm target: the renderer's code only compiles there.
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"],
+			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--features", "native-text", "--", "-D", "warnings"],
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--all-features", "--", "-D", "warnings"],
 		],
 	},

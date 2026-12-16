@@ -82,6 +82,9 @@ name = "braccato-core-rs"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "icu_collections",
+ "icu_provider",
+ "icu_segmenter",
  "js-sys",
  "naga 30.0.2",
  "parley",
@@ -95,6 +98,8 @@ dependencies = [
  "web-sys",
  "wgpu",
  "woff2-patched",
+ "zerotrie",
+ "zerovec",
 ]
 
 [[package]]
@@ -327,6 +332,7 @@ checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",

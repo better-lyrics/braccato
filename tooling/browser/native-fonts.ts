@@ -35,7 +35,8 @@ runCheck(async check => {
     cold.setLyrics(song("first"), { songKey: "a" });
     const original = cold.renderer;
     await enableNativeText({ fonts: [
-      { url: "test:0" }, { url: "test:1", match: /[ء-ي]/ }, { url: "test:2", match: /א/ }
+      { url: "test:0" }, { url: "test:1", match: /[ء-ي]/ }, { url: "test:2", match: /א/ },
+      { url: "test:3", match: /ລ/ }
     ], exclude: /缺/, onError: error => errors.push(error) });
     cold.setLyrics(song("first revised"), { songKey: "a" });
     const retained = cold.renderer === original;
@@ -99,6 +100,9 @@ runCheck(async check => {
     view.setLyrics(song("缺"));
     await wait();
     checks.excluded = !native() && requests.length === 3;
+    view.setLyrics(song("ລາວ"));
+    await wait();
+    checks.dictionaryFallback = !native() && requests.length === 3 && errors.length === 1;
     view.destroy();
     const next = make();
     next.setLyrics(song("سلام"));

@@ -6,6 +6,9 @@ use parley::{
 };
 use std::sync::Arc;
 
+#[cfg(not(feature = "full-dictionaries"))]
+mod dictionary;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub font: FontData,
@@ -136,6 +139,10 @@ impl Typesetter {
             fresh = {
                 let families = format!("{},{}", p.families, self.families);
                 let mut b = self.context.ranged_builder(&mut self.fonts, p.text, 1., false);
+                #[cfg(not(feature = "full-dictionaries"))]
+                if p.text.chars().any(|c| matches!(c, 'ก'..='๛')) {
+                    b.set_dictionary_provider(Some(&dictionary::Thai));
+                }
                 b.push_default(FontFamily::Source(families.into()));
                 b.push_default(StyleProperty::FontSize(p.size));
                 b.push_default(StyleProperty::FontWeight(FontWeight::new(p.weight)));

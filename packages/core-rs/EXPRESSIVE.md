@@ -30,6 +30,8 @@ Once ready, native text is the default for newly created views. If the first son
 
 Better Lyrics starts preparation on the first song with metadata. It uses packaged Satoshi and local Noto variable subsets for Arabic, Hebrew, Devanagari, Thai, Cyrillic, Greek, Vietnamese and extended Latin. CJK, emoji and unsupported text keep browser fallback. The Firefox page-world bridge and options preview use the small module. Builds with the older published renderer continue using the browser path until the package pin changes.
 
+The automatic module includes ICU’s Thai segmentation dictionary. Han, Hiragana, Katakana, Khmer, Lao and Myanmar text in lyrics or decorations selects browser layout, even if a custom catalog supplies the font. The dedicated native and WebGPU builds enable `full-dictionaries` for hosts that supply their own fonts and need native layout for those scripts. Both configurations retain bidirectional paragraph processing and shaping.
+
 ## Explicit builds and fonts
 
 | Command from the repo root | Layout | Graphics |
@@ -169,3 +171,11 @@ A fresh interleaved test of the 100-line fixture above used five samples per bui
 | Optimized Rust | 12.44 ms | 5.71 ms |
 
 The direct WebGL2 configuration keeps antialiasing, depth, stencil and drawing buffer preservation off. The page supplies premultiplied glyph coverage. The low-power GPU preference and standard WASM SIMD remain enabled. The results characterize one laptop and two test songs.
+
+### Native module size
+
+For the automatic WebGL2 build, the native WASM fell from 5,927,559 to 2,660,594 bytes (55% smaller). Gzip at level 6 gives 3,347,431 and 1,122,032 bytes respectively. The immediate browser WASM stayed at 595,996 bytes. These figures exclude font assets. The extension's 1 MiB per-asset warning still applies to the uncompressed native module.
+
+A control build with all segmentation dictionaries disabled removed 3,071,132 bytes, including 3,057,733 bytes from the data section. The packaged build extracts the Thai trie and alphabet from the same ICU data on the build host. It limits inlining in font parsing, shaping and WOFF2 dependencies while retaining speed optimization in the renderer. The atlas uses outline masks directly to avoid linking unused bitmap and colour paths.
+
+The ROG playback comparison used the same two songs and six runs per build as the optimization follow-up. Median FPS was 240.15 in both cases. Median CPU time was 0.050 and 0.052 ms per frame, GPU time 0.270 and 0.254 ms. Both timing ranges overlapped. Optimizing the entire module for minimum size increased median CPU time from 0.050 to 0.058 ms in a separate test. For the selected build, three repetitions of paused Latin, mixed Arabic with digits, and Thai samples produced identical pixel checksums to the original.

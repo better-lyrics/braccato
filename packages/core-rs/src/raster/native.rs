@@ -3,7 +3,8 @@
 use crate::layout::{Ink, LineLayout, Rect};
 use std::{collections::HashMap, rc::Rc};
 use swash::{
-    scale::{image::Image, Render, ScaleContext, Source},
+    scale::{image::Image, outline::Outline, ScaleContext},
+    zeno::{Mask, Origin, Scratch},
     FontRef,
 };
 
@@ -18,6 +19,8 @@ struct Key {
 #[derive(Default)]
 pub struct Masks {
     scale: ScaleContext,
+    outline: Outline,
+    scratch: Scratch,
     cache: HashMap<Key, Rc<Image>>,
     bytes: usize,
 }
@@ -35,7 +38,17 @@ impl Masks {
                 .size(f32::from_bits(key.size))
                 .normalized_coords(&key.coords)
                 .build();
-            let image = Render::new(&[Source::Outline]).render(&mut scaler, key.glyph).unwrap_or_default();
+            // Only alpha outlines enter the atlas. Avoid linking the generic
+            // renderer's bitmap decoders and colour-layer compositing paths.
+            if !scaler.scale_outline_into(key.glyph, &mut self.outline) {
+                return Rc::new(Image::default());
+            }
+            // Zeno needs the measured height before computing bottom-left placement.
+            let mut image = Image::default();
+            image.placement = Mask::with_scratch(self.outline.path(), &mut self.scratch)
+                .origin(Origin::BottomLeft)
+                .inspect(|format, w, h| image.data.resize(format.buffer_size(w, h), 0))
+                .render_into(&mut image.data, None);
             self.bytes += image.data.len();
             Rc::new(image)
         })
@@ -120,4 +133,30 @@ pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec
         }
     }
     Some(rgba)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "set BRACCATO_TEST_FONTS to a path list starting with a Latin font"]
+fn outline_masks_match_swash_coverage_and_baseline() {
+    use swash::scale::{Render, Source};
+    let paths = std::env::var_os("BRACCATO_TEST_FONTS").unwrap();
+    let mut data = std::fs::read(std::env::split_paths(&paths).next().unwrap()).unwrap();
+    if data.starts_with(b"wOF2") {
+        data = crate::layout::native::decode_web_font(&data).unwrap();
+    }
+    let font = FontRef::from_index(&data, 0).unwrap();
+    let mut masks = Masks::default();
+    let mut context = ScaleContext::new();
+    let mut scaler = context.builder(font).size(32.5).build();
+    for c in ['A', 'g', 'í'] {
+        let glyph = font.charmap().map(c);
+        assert_ne!(glyph, 0);
+        let reference = Render::new(&[Source::Outline]).render(&mut scaler, glyph).unwrap();
+        let actual = masks.image(font, Key { font: [0, 0], size: 32.5_f32.to_bits(), coords: Vec::new(), glyph });
+        let a = actual.placement;
+        let b = reference.placement;
+        assert_eq!((a.left, a.top, a.width, a.height), (b.left, b.top, b.width, b.height));
+        assert_eq!(actual.data, reference.data);
+    }
 }
