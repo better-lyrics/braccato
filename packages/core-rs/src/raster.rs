@@ -1,8 +1,8 @@
-//! Rasterizes a line once. Native masks upload directly from Rust memory.
+//! Rasterizes a line once, or when direct weights change. Native masks can be rasterized in Rust or on the GPU.
 //! Browser text, icons and mixed content use a staging canvas.
 //!
-//! The browser's own text engine does the drawing, so shaping, fallback fonts and hinting match the
-//! page. Text is drawn as coverage in the red channel, which the shader tints; glyphs with colours of
+//! Browser layout uses the page's text engine for shaping, fallback fonts and hinting.
+//! Text is drawn as coverage in the red channel, which the shader tints. Glyphs with colours of
 //! their own (emoji) are drawn as they are. Nothing is blurred here: glows and blurred lines are
 //! blurred on the GPU from the same texture (see `gpu.rs`), at whatever radius they have that frame.
 
@@ -11,6 +11,7 @@ mod native;
 use crate::dom;
 use crate::layout::{Ink, LineLayout, Placement, Rect, TextRun};
 use crate::theme::TextShadow;
+use crate::weights::Stages;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, Path2d};
 
@@ -22,11 +23,13 @@ const MAX_TEXTURE_WIDTH: f32 = 4096.0;
 const SHADOW_AWAY_PX: f32 = 100_000.0;
 const GAP: f32 = 2.0;
 
-/// Premultiplied pixels for direct transfer to either GPU backend.
+/// Premultiplied pixels for upload or glyph edges to fill directly on the page.
 pub enum Pixels<'a> {
     Canvas(&'a HtmlCanvasElement),
     #[cfg(feature = "native-text")]
     Rgba(Vec<u8>, u32, u32),
+    #[cfg(feature = "gpu-raster")]
+    Edges(Vec<[f32; 4]>, u32, u32, u32),
 }
 
 impl Pixels<'_> {
@@ -35,6 +38,8 @@ impl Pixels<'_> {
             Self::Canvas(canvas) => (canvas.width(), canvas.height()),
             #[cfg(feature = "native-text")]
             Self::Rgba(_, w, h) => (*w, *h),
+            #[cfg(feature = "gpu-raster")]
+            Self::Edges(_, _, w, h) => (*w, *h),
         }
     }
 }
@@ -73,18 +78,35 @@ impl Rasterizer {
         }
     }
 
-    /// Packs and draws every slot of `layout`, recording where each landed. Returns the canvas to
-    /// upload, or `None` when the line has nothing to draw.
-    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, page_width: u32) -> Option<Pixels<'_>> {
+    /// Pack each slot and prepare its pixels or outlines for the selected GPU backend.
+    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, gpu: &crate::gpu::Gpu) -> Option<Pixels<'_>> {
+        let page_width = gpu.packing_width();
         if layout.slots.is_empty() {
             return None;
         }
         #[cfg(feature = "native-text")]
-        let masks = self.masks.prepare(layout, dpr)?;
+        let native_only =
+            layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Pill { .. }));
+        #[cfg(feature = "gpu-raster")]
+        if let Some(stamps) =
+            (native_only && gpu.supports_glyphs()).then(|| self.masks.prepare(layout, dpr, true)).flatten()
+        {
+            let (w, h) = pack(layout, dpr, page_width);
+            if let Some(data) = native::edges::batch(layout, &stamps, w, h) {
+                return Some(Pixels::Edges(data, stamps.len() as u32, w as u32, h as u32));
+            }
+        }
+        #[cfg(feature = "native-text")]
+        let masks = self.masks.prepare(
+            layout,
+            dpr,
+            #[cfg(feature = "gpu-raster")]
+            false,
+        )?;
         let (width, height) = pack(layout, dpr, page_width);
         let (w, h) = (width as u32, height as u32);
         #[cfg(feature = "native-text")]
-        if layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Pill { .. })) {
+        if native_only {
             return Some(Pixels::Rgba(native::draw(layout, &masks, w, h)?, w, h));
         }
         self.canvas.set_width(w);
@@ -102,56 +124,86 @@ impl Rasterizer {
         ctx.set_text_align("left");
         ctx.set_text_baseline("alphabetic");
 
+        let mut direct = layout.exact_weights.iter();
         for slot in &layout.slots {
-            if matches!(slot.ink, Ink::Pill { .. }) {
+            #[cfg(feature = "native-text")]
+            if matches!(slot.ink, Ink::Native(..)) {
                 continue;
             }
-            let Placement { tex, origin, .. } = slot.placement;
-            let region = Rect {
-                x: tex.0,
-                y: tex.1,
-                w: ((slot.rect.right() + slot.margin) * dpr).ceil() - origin.0,
-                h: ((slot.rect.bottom() + slot.margin) * dpr).ceil() - origin.1,
-            };
-            ctx.save();
-            ctx.begin_path();
-            ctx.rect(region.x as f64, region.y as f64, region.w as f64, region.h as f64);
-            ctx.clip();
-            // Line coordinates to texture pixels.
-            let (dx, dy) = ((tex.0 - origin.0) as f64, (tex.1 - origin.1) as f64);
-            ctx.set_transform(dpr as f64, 0.0, 0.0, dpr as f64, dx, dy).ok();
-            match &slot.ink {
-                #[cfg(feature = "native-text")]
-                Ink::Native(..) => (),
-                Ink::Text(runs) if slot.color => {
-                    // Emoji keep their colours: drawn plainly, white where the font leaves it to us.
-                    ctx.set_global_composite_operation("source-over").ok();
-                    self.text_layer(runs, "#ffffff");
-                    ctx.set_global_composite_operation("lighter").ok();
-                }
-                Ink::Text(runs) => self.text_layer(runs, "#ff0000"),
-                Ink::Note => self.note(slot.rect),
-                Ink::NoteText(text, font) => self.note_text(slot.rect, text, font),
-                Ink::Dots => self.dots(slot.rect),
-                Ink::NoteImage(url) => {
-                    ctx.set_global_composite_operation("source-over").ok();
-                    self.note_image(slot.rect, dpr, url);
-                    ctx.set_global_composite_operation("lighter").ok();
-                }
-                Ink::Pill { .. } => unreachable!(),
-                Ink::Shadow(runs, shadows, _) => {
-                    ctx.set_global_composite_operation("source-over").ok();
-                    self.shadows(runs, shadows, dpr);
-                    ctx.set_global_composite_operation("lighter").ok();
-                }
+            if matches!(slot.ink, Ink::Ring | Ink::Pill { .. }) {
+                continue;
             }
-            ctx.restore();
+            let Placement { tex, origin, weight_stride, .. } = slot.placement;
+            let strips = if slot.weighted() { layout.stages.strips() } else { 1 };
+            for strip in 0..strips {
+                let tex = (tex.0, tex.1 + strip as f32 * weight_stride);
+                let region = Rect {
+                    x: tex.0,
+                    y: tex.1,
+                    w: ((slot.rect.right() + slot.margin) * dpr).ceil() - origin.0,
+                    h: ((slot.rect.bottom() + slot.margin) * dpr).ceil() - origin.1,
+                };
+                ctx.save();
+                ctx.begin_path();
+                ctx.rect(region.x as f64, region.y as f64, region.w as f64, region.h as f64);
+                ctx.clip();
+                if matches!(slot.ink, Ink::WeightedText(_)) {
+                    // The three masks add into independent channels. Opaque black
+                    // prevents unpremultiplication from changing their coverage.
+                    ctx.set_fill_style_str("#000");
+                    ctx.fill_rect(region.x as f64, region.y as f64, region.w as f64, region.h as f64);
+                }
+                // Line coordinates to texture pixels.
+                let (dx, dy) = ((tex.0 - origin.0) as f64, (tex.1 - origin.1) as f64);
+                ctx.set_transform(dpr as f64, 0.0, 0.0, dpr as f64, dx, dy).ok();
+                match &slot.ink {
+                    #[cfg(feature = "native-text")]
+                    Ink::Native(..) => (),
+                    Ink::Text(runs) if slot.color => {
+                        // Emoji keep their colours: drawn plainly, white where the font leaves it to us.
+                        ctx.set_global_composite_operation("source-over").ok();
+                        self.text_layer(runs, "#ffffff", None);
+                        ctx.set_global_composite_operation("lighter").ok();
+                    }
+                    Ink::Text(runs) => self.text_layer(runs, "#ff0000", None),
+                    Ink::WeightedText(runs) => {
+                        let crate::layout::Owner::Part(index) = slot.owner else { unreachable!() };
+                        let base = layout.parts[index].weight;
+                        if layout.stages == Stages::Exact {
+                            for run in runs {
+                                let weight = direct.next().copied().filter(|&w| w != base);
+                                self.text_layer(std::slice::from_ref(run), "#ff0000", weight);
+                            }
+                        } else {
+                            let triple = layout.stages.triple(base.clamp(100., 900.), strip);
+                            for (channel, weight) in ["#ff0000", "#00ff00", "#0000ff"].into_iter().zip(triple) {
+                                self.text_layer(runs, channel, (weight != base).then_some(weight));
+                            }
+                        }
+                    }
+                    Ink::Note => self.note(slot.rect),
+                    Ink::NoteText(text, font) => self.note_text(slot.rect, text, font),
+                    Ink::Dots => self.dots(slot.rect),
+                    Ink::NoteImage(url) => {
+                        ctx.set_global_composite_operation("source-over").ok();
+                        self.note_image(slot.rect, dpr, url);
+                        ctx.set_global_composite_operation("lighter").ok();
+                    }
+                    Ink::Ring | Ink::Pill { .. } => unreachable!(),
+                    Ink::Shadow(runs, shadows, _) => {
+                        ctx.set_global_composite_operation("source-over").ok();
+                        self.shadows(runs, shadows, dpr);
+                        ctx.set_global_composite_operation("lighter").ok();
+                    }
+                }
+                ctx.restore();
+            }
         }
         Some(Pixels::Canvas(&self.canvas))
     }
 
     /// Draws `runs` as coverage in `channel`.
-    fn text_layer(&self, runs: &[TextRun], channel: &str) {
+    fn text_layer(&self, runs: &[TextRun], channel: &str, weight: Option<f32>) {
         let ctx = &self.context;
         ctx.set_fill_style_str(channel);
         for run in runs {
@@ -165,7 +217,28 @@ impl Rasterizer {
                 ctx.rect(clip.x as f64, clip.y as f64 - clip.h as f64, clip.w as f64, clip.h as f64 * 3.0);
                 ctx.clip();
             }
-            let _ = ctx.fill_text(&run.text, run.x as f64, run.baseline as f64);
+            if let Some(weight) = weight {
+                // Draw at the original advance, so changing weight never moves a
+                // neighbour, breaks cursive joining or alters the highlight boundary.
+                ctx.save();
+                let width = || ctx.measure_text(&run.text).map_or(0., |m| m.width());
+                let original = width();
+                // computed_font emits "<style> <weight> <size> <family>".
+                if let Some((prefix, rest)) = run.font.split_once(' ') {
+                    if let Some((_, suffix)) = rest.split_once(' ') {
+                        ctx.set_font(&format!("{prefix} {weight} {suffix}"));
+                    }
+                }
+                let advance = width();
+                ctx.translate(run.x as f64, run.baseline as f64).ok();
+                if original > 0. && advance > 0. {
+                    ctx.scale(original / advance, 1.).ok();
+                }
+                ctx.fill_text(&run.text, 0., 0.).ok();
+                ctx.restore();
+            } else {
+                ctx.fill_text(&run.text, run.x as f64, run.baseline as f64).ok();
+            }
             if run.clip.is_some() {
                 ctx.restore();
             }
@@ -296,9 +369,9 @@ fn set_optional(ctx: &CanvasRenderingContext2d, key: &str, value: &str) {
 /// in line space so that, drawn at rest, every texel lands on one device pixel.
 fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
-    for slot in &layout.slots {
-        // Rounded backgrounds are drawn by the GPU without a texture.
-        if matches!(slot.ink, Ink::Pill { .. }) {
+    for slot in &mut layout.slots {
+        // Rounded backgrounds and rings are drawn by the GPU without a texture.
+        if matches!(slot.ink, Ink::Ring | Ink::Pill { .. }) {
             sizes.push((0., 0., 0., 0.));
             continue;
         }
@@ -309,7 +382,9 @@ fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
         let oy = ((rect.y - slot.margin) * dpr).floor();
         let w = ((rect.right() + slot.margin) * dpr).ceil() - ox;
         let h = ((rect.bottom() + slot.margin) * dpr).ceil() - oy;
-        sizes.push((ox, oy, w, h));
+        let strips = if slot.weighted() { layout.stages.strips() } else { 1 };
+        slot.placement.weight_stride = if strips > 1 { h + GAP } else { 0. };
+        sizes.push((ox, oy, w, h + slot.placement.weight_stride * (strips - 1) as f32));
     }
     let widest = sizes.iter().map(|s| s.2).fold(0.0, f32::max);
     // The final slot also leaves GAP texels. A single wide slot must stay intact.

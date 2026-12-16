@@ -77,6 +77,10 @@ pub enum Ink {
     #[cfg(feature = "native-text")]
     Native(native::Shape, f32, f32),
     Text(Vec<TextRun>),
+    /// A browser font with an animatable weight.
+    WeightedText(Vec<TextRun>),
+    /// Procedural progress ring. Only its layout bounds are needed.
+    Ring,
     /// The instrumental note, drawn from its SVG path.
     Note,
     /// Text in the note's place (`--blyrics-instrumental-icon: "♫"`), centred in the square, in
@@ -208,6 +212,10 @@ pub struct Glyph {
 pub struct Placement {
     /// Texture pixel that holds the slot's origin (`origin` below).
     pub tex: (f32, f32),
+    /// Vertical distance in atlas pixels between sampled weight triples.
+    pub weight_stride: f32,
+    #[cfg(feature = "native-text")]
+    pub has_weight_axis: bool,
     /// The slot's origin in line device pixels, a whole number so texels land on device pixels.
     pub origin: (f32, f32),
     /// Tight native mask bounds. Glyph geometry stays intact for wave pivots and timing.
@@ -232,6 +240,7 @@ pub struct Slot {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PartStyle {
+    pub weight: f32,
     pub bounds: Option<Rect>,
     pub inactive: Rgba,
     pub active: Rgba,
@@ -266,6 +275,10 @@ pub struct LineGeometry {
 
 #[derive(Clone, Debug)]
 pub struct LineLayout {
+    pub(crate) stages: crate::weights::Stages,
+    /// Last rendered weights in timed glyph order, only in exact mode.
+    pub(crate) exact_weights: Vec<f32>,
+    pub(crate) flow: Vec<crate::paint::flow::Cell>,
     pub geometry: LineGeometry,
     pub slots: Vec<Slot>,
     pub parts: Vec<PartStyle>,
@@ -449,17 +462,16 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
         note: None,
         icon: None,
     };
+    if line.instrumental {
+        el.class_list().add_1("blyrics--instrumental").ok();
+        set_attr(&el, "data-instrumental", "true");
+    }
     if theme.native_text {
         set_attr(&el, "data-native-text", "");
-        if line.instrumental {
-            set_attr(&el, "data-instrumental", "true");
-        }
         semantic_text(&el, line);
         return dom;
     }
     if line.instrumental {
-        el.class_list().add_1("blyrics--instrumental").ok();
-        set_attr(&el, "data-instrumental", "true");
         // The DOM renderer's icon class, so a theme's rule sizes the note as it sized the icon.
         let note = element(doc, "span", "brs-note blyrics--instrumental-icon");
         append(&el, &note);
@@ -498,7 +510,7 @@ fn append_rows(doc: &Document, dom: &mut LineDom, line: &Line, theme: &Theme, ro
         }
         let mut letters = Vec::new();
         if part.lettered
-            || (!theme.animations.letter.is_empty()
+            || ((theme.pulse.letter || !theme.animations.letter.is_empty())
                 && !line.groups[part.group].joining
                 && !line.rows[part.row].bidi_sensitive)
         {
@@ -865,6 +877,7 @@ pub fn read_color(doc: &Document, css: &str) -> Option<Rgba> {
 }
 
 struct ElementStyle {
+    weight: f32,
     doc: Document,
     font: Rc<str>,
     letter_spacing: Rc<str>,
@@ -915,6 +928,7 @@ fn element_style(el: &Element) -> ElementStyle {
     let spacing = get("letter-spacing");
     let letter_spacing: Rc<str> = Rc::from(if spacing == "normal" { "0px" } else { spacing.as_str() });
     ElementStyle {
+        weight: get("font-weight").parse().unwrap_or(400.),
         font,
         letter_spacing,
         font_px: dom::px(&font_size),
@@ -1030,6 +1044,15 @@ fn collapse_spaces(text: &str) -> String {
 }
 
 impl Slot {
+    pub(crate) fn weighted(&self) -> bool {
+        match &self.ink {
+            Ink::WeightedText(_) => true,
+            #[cfg(feature = "native-text")]
+            Ink::Native(..) => self.placement.has_weight_axis,
+            _ => false,
+        }
+    }
+
     /// Whether the two would draw the same pixels into a line texture, wherever it was packed.
     fn same_ink(&self, other: &Slot) -> bool {
         self.ink == other.ink
@@ -1045,13 +1068,15 @@ impl LineLayout {
     /// Whether a texture drawn for `other` is a texture of this line too, so a re-measure that
     /// moved a line but did not change it keeps the texture rather than drawing it again.
     pub fn same_ink(&self, other: &LineLayout) -> bool {
-        self.pill_color == other.pill_color
+        self.stages == other.stages
+            && self.pill_color == other.pill_color
             && self.slots.len() == other.slots.len()
             && self.slots.iter().zip(&other.slots).all(|(a, b)| a.same_ink(b))
     }
 
     /// Takes over where `other`'s slots were packed in its texture, which `same_ink` said is this one's.
     pub fn adopt_placements(&mut self, other: &LineLayout) {
+        self.exact_weights.clone_from(&other.exact_weights);
         for (slot, old) in self.slots.iter_mut().zip(&other.slots) {
             slot.placement = old.placement;
         }
@@ -1144,6 +1169,9 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
     let origin = (bounds.left() as f32, bounds.top() as f32);
     let line_style = element_style(&dom_.element);
     let mut layout = LineLayout {
+        stages: theme.weight_stages,
+        exact_weights: Vec::new(),
+        flow: Vec::new(),
         geometry: measured.lines[index],
         slots: Vec::new(),
         parts: Vec::new(),
@@ -1167,6 +1195,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         let side = rect.h;
         let square = Rect { x: rect.x + (rect.w - side) / 2.0, y: rect.y, w: side, h: side };
         let (ink, rect) = match &theme.instrumental_icon {
+            InstrumentalIcon::Ring => (Ink::Ring, square),
             InstrumentalIcon::Note => (Ink::Note, square),
             InstrumentalIcon::Text(text) => {
                 let style = dom::computed(note);
@@ -1213,6 +1242,8 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         return layout;
     }
 
+    let dynamic_weight = theme.dynamic_weight()
+        || line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")));
     let glows = theme.animate_glow && song.sync != crate::model::SyncType::None;
     // Glows are blurred on the GPU from a mip level up to 8 texels coarse (see `gpu.rs`), so a halo
     // slot keeps that much clear around it, and no neighbour's ink averages into its edge.
@@ -1229,6 +1260,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         let glow = after_glow(word).unwrap_or(style.glow);
         let halo = glows && glow[3] >= 0.5 / 255.0;
         layout.parts.push(PartStyle {
+            weight: style.weight,
             bounds: None,
             inactive: style.color,
             active: style.active,
@@ -1269,7 +1301,15 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
             .iter()
             .enumerate()
             .map(|(i, (rect, _, letter))| {
-                let map = if atomic {
+                let map = if theme.pulse.letter {
+                    SweepMap {
+                        x0: rect.x,
+                        x1: rect.right(),
+                        a: before / total_width,
+                        w: rect.w / total_width,
+                        rtl: part.rtl,
+                    }
+                } else if atomic {
                     SweepMap { x0: whole.x, x1: whole.right(), a: 0.0, w: 1.0, rtl: part.rtl }
                 } else if letter.is_some() {
                     SweepMap { x0: rect.x, x1: rect.right(), a: i as f32 / count, w: 1.0 / count, rtl: part.rtl }
@@ -1355,7 +1395,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
                 layout.slots.push(shadow_slot(&runs, set, Owner::Part(index), rect, overhang + shadow_reach));
             }
             layout.slots.push(Slot {
-                ink: Ink::Text(runs),
+                ink: if !color && dynamic_weight { Ink::WeightedText(runs) } else { Ink::Text(runs) },
                 owner: Owner::Part(index),
                 rect,
                 margin: if halo && !color { halo_margin.max(overhang) } else { overhang },
@@ -1393,6 +1433,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
     if let Some(icon) = &dom_.icon {
         push_static_text(r, &mut layout, icon, origin, Owner::Icon, root_px);
     }
+    layout.flow = crate::paint::flow::cells(line, &layout, theme);
     layout
 }
 
@@ -1507,6 +1548,9 @@ fn measure_credits(r: &Range, p: &HtmlElement, container_origin: (f32, f32), roo
     let origin = (container_origin.0 + bounds.x, container_origin.1 + bounds.y);
     let style = element_style(p);
     let mut layout = LineLayout {
+        flow: Vec::new(),
+        stages: crate::weights::Stages::Sampled(3),
+        exact_weights: Vec::new(),
         geometry: LineGeometry {
             top: bounds.y,
             height: bounds.h,

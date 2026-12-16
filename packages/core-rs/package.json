@@ -66,6 +66,9 @@
 	"scripts": {
 		"build": "node scripts/shared.mjs && node scripts/run.mjs build",
 		"build:native": "node scripts/shared.mjs && node scripts/run.mjs build:native",
+		"build:cpu-raster": "node scripts/shared.mjs && node scripts/run.mjs build:cpu-raster",
+		"build:webgl-raster": "node scripts/shared.mjs && node scripts/run.mjs build:webgl-raster",
+		"build:gpu-raster": "node scripts/shared.mjs && node scripts/run.mjs build:gpu-raster",
 		"build:webgpu": "node scripts/shared.mjs && node scripts/run.mjs build:webgpu",
 		"build:profiling": "node scripts/run.mjs build:profiling",
 		"lint": "node scripts/run.mjs lint",

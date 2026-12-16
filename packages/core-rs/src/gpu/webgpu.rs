@@ -2,7 +2,7 @@
 //! pipelines draw everything, over the line pages that rasterized lines live in and an atlas that
 //! blurs are drawn and blurred in.
 //!
-//! A frame is at most four render passes, however many lines it shows: the blur jobs into the
+//! After updating the line pages a frame has at most four render passes: the blur jobs into the
 //! atlas, the two blur passes, and the canvas. Each instance is an axis-aligned quad cut out of a
 //! texture: a line in the line pages, whose red channel holds the text's coverage, or a region of
 //! the blur atlas. What a quad shows is decided per fragment from four numbers: the colour where it
@@ -12,8 +12,7 @@
 //! The line pages are one array texture. Each line is packed onto a shelf of a layer, with a margin
 //! around it so that the mip levels the blur jobs read do not bleed in from its neighbours. Quads are
 //! painted in the line's own texel coordinates and moved onto its place by `LineTexture::place`.
-//! WebGPU has no scissored clear and no `generateMipmap`, so placing a line clears its space and
-//! makes that space's mip levels with `src/shaders/pages.wgsl`.
+//! A draw only builds mip levels requested by blur jobs, using `src/shaders/pages.wgsl`.
 //!
 //! Glows, the instrumental note's glow and blurred lines are real Gaussian blurs, made each frame:
 //!
@@ -61,8 +60,19 @@ const GLOBALS_BYTES: u64 = 16;
 /// The line pages hold coverage, and emoji in their colours, in 8 bits a channel.
 const PAGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Levels of a resident line built so far and requested by blur jobs.
+struct LineMips {
+    upload: u64,
+    layer: u32,
+    at: (u32, u32),
+    held: (u32, u32),
+    ready: u32,
+    wanted: u32,
+}
+
 /// The line pages: one array texture, and where the lines are in it.
 struct Pages {
+    mips: Vec<LineMips>,
     texture: wgpu::Texture,
     /// Every layer and level, as the quads read them.
     view: wgpu::TextureView,
@@ -156,6 +166,9 @@ type Connection = Rc<RefCell<Option<Result<Context, String>>>>;
 
 pub struct Gpu {
     pub drawn: u64,
+    uploads: u64,
+    #[cfg(feature = "gpu-raster")]
+    pub glyph_instances: u64,
     fade: [(f32, f32); 2],
     canvas: HtmlCanvasElement,
     context: Option<Context>,
@@ -343,6 +356,10 @@ struct Context {
     quad_to_atlas: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     clear_page: wgpu::RenderPipeline,
+    #[cfg(feature = "gpu-raster")]
+    glyphs: wgpu::RenderPipeline,
+    #[cfg(feature = "gpu-raster")]
+    glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     downsample: wgpu::RenderPipeline,
 
     /// The quad's four corners, shared by every draw.
@@ -643,6 +660,37 @@ impl Context {
             format: atlas_format,
             blend: None,
         });
+        #[cfg(feature = "gpu-raster")]
+        let glyphs = {
+            let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("glyph edges"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            pipeline(Spec {
+                label: "glyph masks",
+                layout: &layout("glyphs", &[&inputs]),
+                module: &module("glyphs", include_str!(concat!(env!("OUT_DIR"), "/glyphs.wgsl"))),
+                fragment: "fs_main",
+                buffers: &[],
+                strip: true,
+                format: PAGES_FORMAT,
+                blend: Some(wgpu::BlendState { color: add, alpha: add }),
+            })
+        };
         let clear_page = pipeline(Spec {
             label: "clear a line's space",
             layout: &clear_pipeline_layout,
@@ -720,6 +768,10 @@ impl Context {
             quad_to_atlas,
             blur,
             clear_page,
+            #[cfg(feature = "gpu-raster")]
+            glyphs,
+            #[cfg(feature = "gpu-raster")]
+            glyph_data: None,
             downsample,
             corners,
             line_sampler,
@@ -799,7 +851,7 @@ impl Context {
     fn create_pages(&self, width: u32, height: u32, generation: u32) -> Pages {
         let (texture, views) = self.page_texture(width, height, 1);
         let PageViews { view, targets, finer } = views;
-        Pages { texture, view, targets, finer, shelves: Shelves::new(width, height, 1), generation }
+        Pages { mips: Vec::new(), texture, view, targets, finer, shelves: Shelves::new(width, height, 1), generation }
     }
 
     /// Doubles the pages' layers, keeping every line where it is, mip levels and all.
@@ -830,14 +882,14 @@ impl Context {
         let mut shelves = old.shelves;
         shelves.add_layers(layers - count);
         let PageViews { view, targets, finer } = views;
-        self.pages = Some(Pages { texture, view, targets, finer, shelves, generation: old.generation });
+        self.pages = Some(Pages { mips: old.mips, texture, view, targets, finer, shelves, generation: old.generation });
         self.bindings = Bindings::default();
         Some(())
     }
 
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
-    /// it may hold a line released earlier; writes the line in; and makes the space's mip levels.
-    fn place_line(&self, source: Pixels<'_>, layer: u32, at: (u32, u32), held: (u32, u32)) {
+    /// it may hold a line released earlier. The first blur that needs a smaller level builds it.
+    fn place_line(&mut self, source: Pixels<'_>, layer: u32, at: (u32, u32), held: (u32, u32)) {
         let Some(pages) = self.pages.as_ref() else { return };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -845,6 +897,31 @@ impl Context {
             pass.set_scissor_rect(at.0, at.1, held.0, held.1);
             pass.set_pipeline(&self.clear_page);
             pass.draw(0..3, 0..1);
+            #[cfg(feature = "gpu-raster")]
+            if let Pixels::Edges(data, count, w, h) = &source {
+                let bytes = as_bytes(data);
+                let size = bytes.len() as u64;
+                if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
+                    let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("glyph edges"),
+                        size: size.next_power_of_two(),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("glyph edges"),
+                        layout: &self.glyphs.get_bind_group_layout(0),
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                    });
+                    self.glyph_data = Some((buffer, group));
+                }
+                let (buffer, group) = self.glyph_data.as_ref().unwrap();
+                self.queue.write_buffer(buffer, 0, bytes);
+                pass.set_viewport(at.0 as f32, at.1 as f32, *w as f32, *h as f32, 0., 1.);
+                pass.set_pipeline(&self.glyphs);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..4, 0..*count);
+            }
         }
         self.queue.submit([encoder.finish()]);
         let (width, height) = source.size();
@@ -852,6 +929,8 @@ impl Context {
             Pixels::Canvas(canvas) => premultiplied_pixels(canvas),
             #[cfg(feature = "native-text")]
             Pixels::Rgba(bytes, ..) => Some(bytes),
+            #[cfg(feature = "gpu-raster")]
+            Pixels::Edges(..) => None,
         };
         if let Some(pixels) = texels {
             self.queue.write_texture(
@@ -866,16 +945,21 @@ impl Context {
                 wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             );
         }
-        // Read when the line is drawn into the blur atlas at a fraction of its size.
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        for level in 1..PAGE_LEVELS {
-            let mut pass = render_pass(&mut encoder, &pages.targets[layer as usize][level as usize], None, None);
-            pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
-            pass.set_pipeline(&self.downsample);
-            pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
-            pass.draw(0..3, layer..layer + 1);
+    }
+
+    fn prepare_mips(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(pages) = self.pages.as_mut() else { return };
+        for line in &mut pages.mips {
+            let LineMips { at, held, layer, .. } = *line;
+            for level in line.ready + 1..=line.wanted {
+                let mut pass = render_pass(encoder, &pages.targets[layer as usize][level as usize], None, None);
+                pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
+                pass.set_pipeline(&self.downsample);
+                pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
+                pass.draw(0..3, layer..layer + 1);
+            }
+            line.ready = line.wanted;
         }
-        self.queue.submit([encoder.finish()]);
     }
 
     /// The atlas size that holds `width` x `height` texels, never smaller than it already is.
@@ -1008,6 +1092,9 @@ impl Gpu {
     pub fn new(canvas: &HtmlCanvasElement) -> Result<Gpu, String> {
         Ok(Gpu {
             drawn: 0,
+            uploads: 0,
+            #[cfg(feature = "gpu-raster")]
+            glyph_instances: 0,
             fade: [(0., 0.); 2],
             canvas: canvas.clone(),
             context: None,
@@ -1073,6 +1160,11 @@ impl Gpu {
     /// "webgpu", once there is a device.
     pub fn backend(&self) -> Option<&'static str> {
         self.context.as_ref().map(|c| c.backend)
+    }
+
+    #[cfg(feature = "gpu-raster")]
+    pub fn supports_glyphs(&self) -> bool {
+        self.context.is_some()
     }
 
     pub fn packing_width(&self) -> u32 {
@@ -1145,15 +1237,34 @@ impl Gpu {
             }
         };
         let (layer, x, y) = place;
+        #[cfg(feature = "gpu-raster")]
+        if let Pixels::Edges(_, count, ..) = &source {
+            self.glyph_instances += *count as u64;
+        }
         context.place_line(source, layer, (x, y), held);
         self.changed = true;
-        let generation = context.pages.as_ref().unwrap().generation;
-        Some(LineTexture { layer, x, y, held, generation, width, height, upload: 0 })
+        self.uploads += 1;
+        let upload = self.uploads;
+        let pages = context.pages.as_mut().unwrap();
+        pages.mips.push(LineMips { upload, layer, at: (x, y), held, ready: 0, wanted: 0 });
+        Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload })
+    }
+
+    /// A fresh variable weight often replaces a line before any blur samples it.
+    /// Only downsample lines the current frame actually reads at a smaller size.
+    pub fn require_mip(&mut self, upload: u64, level: u32) {
+        let Some(pages) = self.context.as_mut().and_then(|c| c.pages.as_mut()) else { return };
+        if let Some(line) = pages.mips.iter_mut().find(|line| line.upload == upload) {
+            line.wanted = line.wanted.max(level.min(PAGE_LEVELS - 1));
+        }
     }
 
     pub fn release(&mut self, texture: LineTexture) {
         let pages = self.context.as_mut().and_then(|c| c.pages.as_mut());
         if let Some(pages) = pages.filter(|p| p.generation == texture.generation) {
+            if let Some(i) = pages.mips.iter().position(|line| line.upload == texture.upload) {
+                pages.mips.swap_remove(i);
+            }
             pages.shelves.free(texture.layer, texture.x, texture.y, texture.held.0);
         }
     }
@@ -1291,6 +1402,9 @@ impl Gpu {
         }
 
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if blurring {
+            context.prepare_mips(&mut encoder);
+        }
         let view = texture.texture.create_view(&Default::default());
         {
             let Context {

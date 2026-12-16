@@ -1,7 +1,7 @@
-//! The WebGL2 side: two shader programs, the line pages that rasterized lines live in, and an atlas
-//! that blurs are drawn and blurred in.
+//! The WebGL2 renderer composites line textures and an atlas of blurred regions.
+//! With `gpu-raster` an extra shader draws native outlines directly into the line pages.
 //!
-//! A frame is at most four draws, however many lines it shows: the blur jobs into the atlas, the two
+//! After line updates a frame uses at most four draws: the blur jobs into the atlas, the two
 //! blur passes, and the canvas. Each instance is an axis-aligned quad cut out of a texture: a line
 //! in the line pages, whose red channel holds the text's coverage, or a region of the blur atlas.
 //! What a quad shows is decided per fragment from four numbers: the colour where it is unlit, the
@@ -27,7 +27,8 @@
 //!
 //! Every instance a frame draws is in one buffer, a section for the canvas's quads, one for the
 //! jobs' and one for the regions, each read by a vertex array pointed at it once: a frame uploads
-//! once and sets no vertex state. Texture unit 0 holds the line pages and unit 1 the blur atlas.
+//! once and sets no vertex state. Texture units 0 and 1 hold the line pages and blur atlas.
+//! The optional outline shader reads packed glyph records from unit 2.
 //!
 //! A WebGL call costs far more than the work behind most of them, so a frame makes only the calls
 //! that change something (see `Bound`), and makes none at all when its instances are the ones the
@@ -38,6 +39,9 @@
 //! them to GLSL ES 3.00 at build time, so a shader error fails the build. Their only uniform is a
 //! small buffer holding the size of what is drawn into and two numbers more, written when they
 //! change: the canvas's fade at its top and bottom edges, or for the blur its direction.
+
+#[cfg(feature = "gpu-raster")]
+mod glyphs;
 
 use super::*;
 use crate::raster::Pixels;
@@ -173,6 +177,10 @@ impl Instances {
 
 pub struct Gpu {
     pub gl: Gl,
+    #[cfg(feature = "gpu-raster")]
+    glyphs: Option<glyphs::Glyphs>,
+    #[cfg(feature = "gpu-raster")]
+    pub glyph_instances: u64,
     program: WebGlProgram,
     blur_program: WebGlProgram,
     instances: Instances,
@@ -368,6 +376,9 @@ impl Gpu {
         let max_texture_size =
             gl.get_parameter(Gl::MAX_TEXTURE_SIZE).ok().and_then(|v| v.as_f64()).unwrap_or(4096.0) as u32;
 
+        // A driver that rejects the outline shader can still composite CPU masks.
+        #[cfg(feature = "gpu-raster")]
+        let glyphs = glyphs::Glyphs::new(&gl).ok();
         let empty = gl.create_texture().ok_or("no texture")?;
         gl.active_texture(Gl::TEXTURE0 + BLUR_UNIT);
         gl.bind_texture(Gl::TEXTURE_2D, Some(&empty));
@@ -386,6 +397,10 @@ impl Gpu {
 
         Ok(Gpu {
             gl,
+            #[cfg(feature = "gpu-raster")]
+            glyphs,
+            #[cfg(feature = "gpu-raster")]
+            glyph_instances: 0,
             program,
             blur_program,
             instances,
@@ -444,6 +459,11 @@ impl Gpu {
         self.canvas_changed |= write_globals(&self.gl, &mut self.canvas_globals, size, (top, bottom));
     }
 
+    #[cfg(feature = "gpu-raster")]
+    pub fn supports_glyphs(&self) -> bool {
+        self.glyphs.is_some()
+    }
+
     /// Pack long lines into more rows before asking for a wider texture. A page reset
     /// discards every visible line and would force them all to rasterize in one frame.
     pub fn packing_width(&self) -> u32 {
@@ -488,25 +508,45 @@ impl Gpu {
         gl.clear_color(0.0, 0.0, 0.0, 0.0);
         gl.clear(Gl::COLOR_BUFFER_BIT);
         gl.disable(Gl::SCISSOR_TEST);
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
-        gl.active_texture(Gl::TEXTURE0 + PAGES_UNIT);
-        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&pages.texture));
-        match source {
-            Pixels::Canvas(source) => gl.tex_sub_image_3d_with_html_canvas_element(
-                Gl::TEXTURE_2D_ARRAY,
-                0,
-                x as i32,
-                y as i32,
-                layer as i32,
-                width as i32,
-                height as i32,
-                1,
-                Gl::RGBA,
-                Gl::UNSIGNED_BYTE,
-                source,
-            ),
+        let bind_upload = || {
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+            gl.active_texture(Gl::TEXTURE0 + PAGES_UNIT);
+            gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&pages.texture));
+        };
+        let result = match source {
+            #[cfg(feature = "gpu-raster")]
+            Pixels::Edges(data, count, ..) => {
+                let result = self
+                    .glyphs
+                    .as_mut()
+                    .ok_or(wasm_bindgen::JsValue::NULL)
+                    .and_then(|glyphs| glyphs.draw(gl, &mut self.memory, data, count, (x, y)));
+                gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+                gl.active_texture(Gl::TEXTURE0 + BLUR_UNIT);
+                if result.is_ok() {
+                    self.glyph_instances += count as u64;
+                }
+                result
+            }
+            Pixels::Canvas(source) => {
+                bind_upload();
+                gl.tex_sub_image_3d_with_html_canvas_element(
+                    Gl::TEXTURE_2D_ARRAY,
+                    0,
+                    x as i32,
+                    y as i32,
+                    layer as i32,
+                    width as i32,
+                    height as i32,
+                    1,
+                    Gl::RGBA,
+                    Gl::UNSIGNED_BYTE,
+                    source,
+                )
+            }
             #[cfg(feature = "native-text")]
             Pixels::Rgba(bytes, ..) => {
+                bind_upload();
                 // Typed 3D uploads require both unpack conversions off. Masks
                 // are premultiplied already, canvas sources use the GL setting.
                 gl.pixel_storei(Gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
@@ -526,9 +566,12 @@ impl Gpu {
                 gl.pixel_storei(Gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
                 result
             }
-        }
-        .ok()?;
+        };
         self.bound = Bound::default();
+        if result.is_err() {
+            self.pages.as_mut().unwrap().shelves.free(layer, x, y, held.0);
+            return None;
+        }
         self.pages_changed = true;
         self.uploads += 1;
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload: self.uploads })

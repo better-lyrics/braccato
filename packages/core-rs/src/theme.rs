@@ -436,6 +436,12 @@ pub struct Theme {
     /// What the instrumental lines show (`--blyrics-instrumental-icon`), and the pulse it beats with
     /// while the instrumental plays: the scale it swells to (1 for none) and its period.
     pub instrumental_icon: InstrumentalIcon,
+    pub ring_wave_s: f32,
+    pub ring_lobes: f32,
+    pub ring_amplitude: f32,
+    pub pulse: WordPulse,
+    pub(crate) weight_stages: crate::weights::Stages,
+    pub backing_color: Option<Rgba>,
     pub instrumental_pulse_scale: f32,
     /// The note's opacity at the pulse's swell (`--blyrics-instrumental-pulse-opacity`), 1 for none.
     pub instrumental_pulse_opacity: f32,
@@ -451,10 +457,67 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn dynamic_weight(&self) -> bool {
+        self.pulse.weight != 0. || !self.line_effects.weight.is_empty() || self.animations.animates_weight()
+    }
+
     /// Whether the line under the pointer matters: it has a hover look, or it is the line the
     /// browsing opacity leaves alone.
     pub fn tracks_hover(&self) -> bool {
         self.line_hover.is_set() || self.line_opacity_browsing.is_some()
+    }
+}
+
+/// A word's added weight and horizontal expansion follow the same envelope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WordPulse {
+    pub letter: bool,
+    pub weight: f32,
+    pub width: f32,
+    pub start: f32,
+    pub attack_s: f32,
+    pub attack_easing: Easing,
+    pub hold_s: f32,
+    pub settle_s: f32,
+    pub settle_easing: Option<Easing>,
+}
+
+impl WordPulse {
+    /// The cluster's share of its own timed span follows the sweep, even in
+    /// a multi-syllable word. Each cluster releases on its own clock.
+    pub fn cluster(self, elapsed: f32, duration: f32, offset: f32, width: f32) -> f32 {
+        let span = duration * (1. - self.start);
+        let local = elapsed - duration * self.start - span * offset;
+        self.share_from(local, span * width, 0.)
+    }
+
+    pub fn share(self, elapsed: f32, duration: f32) -> f32 {
+        self.share_from(elapsed, duration, duration * self.start)
+    }
+
+    fn share_from(self, elapsed: f32, duration: f32, start: f32) -> f32 {
+        if elapsed < start || duration <= 0. {
+            return 0.;
+        }
+        // Short clusters can pass the highlight in a single frame. Let their
+        // attacks overlap, while retaining the cue-bound attack in word mode.
+        let attack = if self.letter { self.attack_s } else { self.attack_s.min((duration - start).max(0.001)) };
+        let peak = start + attack;
+        if elapsed < peak {
+            return self.attack_easing.at((elapsed - start) / attack).clamp(0., 1.);
+        }
+        let release = duration.max(peak) + self.hold_s;
+        if elapsed <= release {
+            return 1.;
+        }
+        let t = (elapsed - release) / self.settle_s;
+        if t >= 1. {
+            return 0.;
+        }
+        match self.settle_easing {
+            Some(easing) => 1. - easing.at(t).clamp(0., 1.),
+            None => (1. - t).powi(2),
+        }
     }
 }
 
@@ -465,6 +528,8 @@ pub enum InstrumentalIcon {
     Note,
     /// Three dots, lighting one after another in reading order.
     Dots,
+    /// A clockwise progress arc with a moving wave.
+    Ring,
     /// Text, such as "♫", filling from the bottom like the note.
     Text(String),
 }
@@ -474,6 +539,7 @@ impl InstrumentalIcon {
         match css_string(value) {
             Some(text) if !text.trim().is_empty() => InstrumentalIcon::Text(text),
             Some(_) => InstrumentalIcon::Note,
+            None if value.trim() == "ring" => InstrumentalIcon::Ring,
             None if value.trim() == "dots" => InstrumentalIcon::Dots,
             None => InstrumentalIcon::Note,
         }
@@ -586,6 +652,8 @@ pub struct LineEffects {
     pub brightness: Effect,
     /// The line's scale where it is not being sung, in place of `--blyrics-scale`.
     pub scale: Effect,
+    pub scale_x: Effect,
+    pub weight: Effect,
 }
 
 /// One effect's lists: for lines already sung, and for lines still to come.
@@ -710,7 +778,9 @@ impl LineLook {
 
 impl LineEffects {
     pub fn is_empty(&self) -> bool {
-        [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale].iter().all(|e| e.is_empty())
+        [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale, &self.scale_x, &self.weight]
+            .iter()
+            .all(|e| e.is_empty())
     }
 
     /// The look at `distance`.
@@ -1179,6 +1249,8 @@ impl Theme {
                     saturate: effect("saturate"),
                     brightness: effect("brightness"),
                     scale: effect("scale"),
+                    scale_x: if reduced_motion { Effect::default() } else { effect("scale-x") },
+                    weight: if reduced_motion { Effect::default() } else { effect("weight") },
                 }
             },
             line_hover: LineHover {
@@ -1199,6 +1271,25 @@ impl Theme {
             fade_bottom: fade("--blyrics-fade-bottom"),
             word_rise_extra_s: parse_seconds(&raw("--blyrics-word-rise-extra-duration")).unwrap_or(0.2).max(0.0),
             word_rise_easing: ease("--blyrics-word-rise-easing", Easing::EASE),
+            weight_stages: crate::weights::Stages::parse(&raw("--blyrics-font-weight-stages")),
+            pulse: WordPulse {
+                letter: !reduced_motion && raw("--blyrics-word-pulse-scope") == "letter",
+                weight: if reduced_motion { 0. } else { num("--blyrics-word-pulse-weight", 0.).clamp(-800., 800.) },
+                width: if reduced_motion { 0. } else { num("--blyrics-word-pulse-width", 0.).clamp(-0.25, 0.25) },
+                start: fraction(&raw("--blyrics-word-pulse-start")).unwrap_or(0.).min(0.99),
+                attack_s: secs("--blyrics-word-pulse-attack", 0.085),
+                attack_easing: ease("--blyrics-word-pulse-attack-easing", Easing::EASE_OUT),
+                hold_s: parse_seconds(&raw("--blyrics-word-pulse-hold")).unwrap_or_default().max(0.),
+                settle_s: secs("--blyrics-word-pulse-settle", 0.6),
+                settle_easing: match raw("--blyrics-word-pulse-settle-easing").as_str() {
+                    "" => None,
+                    value => Some(Easing::parse(value)),
+                },
+            },
+            backing_color: read_color(&dom::doc_of(container), &raw("--blyrics-backing-color")),
+            ring_wave_s: secs("--blyrics-ring-wave-duration", 0.7),
+            ring_lobes: num("--blyrics-ring-lobes", 9.).round().clamp(1., 12.),
+            ring_amplitude: num("--blyrics-ring-amplitude", 0.8).clamp(0., 1.1),
             instrumental_icon: InstrumentalIcon::parse(&raw("--blyrics-instrumental-icon")),
             instrumental_pulse_scale: num("--blyrics-instrumental-pulse-scale", 1.0).max(0.0),
             instrumental_pulse_opacity: num("--blyrics-instrumental-pulse-opacity", 1.0).clamp(0.0, 1.0),
@@ -1219,6 +1310,59 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulse_uses_the_whole_word_and_settles_in_media_time() {
+        let p = WordPulse {
+            letter: false,
+            weight: 500.,
+            width: 0.,
+            start: 0.25,
+            attack_s: 0.1,
+            attack_easing: Easing::EASE_OUT,
+            hold_s: 0.,
+            settle_s: 2.,
+            settle_easing: None,
+        };
+        assert_eq!(p.share(0.2, 1.), 0.);
+        assert_eq!(p.share(0.5, 1.), 1.);
+        assert_eq!(p.share(2., 1.), 0.25);
+        let held = WordPulse { hold_s: 0.3, ..p };
+        assert_eq!(held.share(1.25, 1.), 1.);
+        assert_eq!(p.share(3., 1.), 0.);
+        assert_eq!(p.share(1., 1.), 1.);
+        assert_eq!(p.share(1., 0.), 0.);
+        assert_eq!(p.cluster(0.5, 1., 0., 0.5), 1.);
+        assert_eq!(p.cluster(0.5, 1., 0.5, 0.5), 0.);
+        assert!(p.cluster(1., 1., 0., 0.5) < p.cluster(1., 1., 0.5, 0.5));
+    }
+
+    #[test]
+    fn short_letters_overlap_without_rushing_the_attack_or_cutting_off_the_hold() {
+        let pulse = WordPulse {
+            letter: true,
+            weight: 400.,
+            width: 0.125,
+            start: 0.,
+            attack_s: 0.18,
+            attack_easing: Easing::EASE_IN_OUT,
+            hold_s: 0.14,
+            settle_s: 0.68,
+            settle_easing: Some(Easing::EASE_IN_OUT),
+        };
+        // Each cluster has only 20ms of lyric time.
+        let sample = |t| pulse.cluster(t, 0.2, 0., 0.1);
+        assert!(sample(0.02) > 0. && sample(0.02) < 0.05);
+        assert!((sample(0.09) - 0.5).abs() < 0.001);
+        assert!(pulse.cluster(0.09, 0.2, 0.1, 0.1) < sample(0.09));
+        assert_eq!(sample(0.18), 1.);
+        assert_eq!(sample(0.31), 1.);
+        assert!(sample(0.34) > 0.99);
+        assert!((sample(0.66) - 0.5).abs() < 0.001);
+        assert_eq!(sample(1.01), 0.);
+        // A sustained letter holds until its own cue ends.
+        assert_eq!(pulse.cluster(1.1, 1., 0., 1.), 1.);
+    }
 
     #[test]
     fn distance_curves_interpolate_and_hold_their_last_value() {
@@ -1375,6 +1519,7 @@ mod tests {
         assert_eq!(css_string("\"\\266B  x\""), Some("♫ x".into()));
         assert_eq!(css_string("none"), None);
         assert_eq!(InstrumentalIcon::parse("\"♫\""), InstrumentalIcon::Text("♫".into()));
+        assert_eq!(InstrumentalIcon::parse("ring"), InstrumentalIcon::Ring);
         assert_eq!(InstrumentalIcon::parse("dots"), InstrumentalIcon::Dots);
         assert_eq!(InstrumentalIcon::parse(""), InstrumentalIcon::Note);
         assert_eq!(InstrumentalIcon::parse("note"), InstrumentalIcon::Note);

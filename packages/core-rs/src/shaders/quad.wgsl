@@ -85,7 +85,45 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     return shade(in) * fade;
 }
 
+// Clockwise from twelve o'clock. Work in the icon's 24-unit view box.
+// Measure the nearest short segments in polar coordinates. A radial-only
+// distance makes the stroke thinner on the steep sides of each wave.
+fn ring(in: Varyings) -> vec4<f32> {
+    let tau = 6.28318530718;
+    let radius = 9.5;
+    let r = length(in.texel);
+    let aa = max(in.wave.x, 0.001);
+    if abs(r - radius) > 2.2 + aa { return vec4<f32>(0.0); }
+    let end = in.ramp.x * tau;
+    let angle = atan2(in.texel.x, -in.texel.y);
+    let theta = select(angle, angle + tau, angle < 0.0);
+    // Unwrap at the middle of the empty arc so both ends have round caps.
+    let a = select(theta, theta - tau, theta > (end + tau) * 0.5);
+    let gap = min(3.6 / radius, in.ramp.x * 10.5);
+    let track_end = tau - gap;
+    let track_start = min(track_end, end + gap);
+    let track_a = select(theta, theta + tau, theta < end * 0.5);
+    let along = track_a - clamp(track_a, track_start, track_end);
+    let track_dist = length(vec2<f32>(along * radius, r - radius));
+    let track = clamp(0.5 + (0.8 - track_dist) / aa, 0.0, 1.0)
+        * clamp((track_end - track_start) * radius * 2.5, 0.0, 1.0);
+    var dist2 = 100.0;
+    var last = vec2<f32>(0.0);
+    for (var i = -3; i <= 3; i++) {
+        let t = clamp(a + f32(i) * 0.055, 0.0, end);
+        let height = radius + in.ramp.z * sin(t * in.ramp.w - in.ramp.y);
+        let point = vec2<f32>((t - a) * radius, height - r);
+        let edge = point - last;
+        let nearest = last + edge * clamp(-dot(last, edge) / max(dot(edge,edge), 0.000001), 0.0, 1.0);
+        if i > -3 { dist2 = min(dist2, dot(nearest, nearest)); }
+        last = point;
+    }
+    let arc = clamp(0.5 + (1.0 - sqrt(dist2)) / aa, 0.0, 1.0) * min(1.0, in.ramp.x * 200.0);
+    return in.lit * arc + in.unlit * track * (1.0 - arc * in.lit.a);
+}
+
 fn shade(in: Varyings) -> vec4<f32> {
+    if in.wave.z == -3.0 { return ring(in); }
     if in.wave.z == 0.0 {
         let half = in.ramp.xy;
         let radius = in.ramp.z;
@@ -117,7 +155,7 @@ fn shade(in: Varyings) -> vec4<f32> {
     if kind > 1.5 {
         return texel * mix(in.unlit.a, in.lit.a, lit);
     }
-    // Native text uses the otherwise idle wave frequency as a signed weight mix.
+    // Variable text uses the otherwise idle wave frequency as a signed weight mix.
     var coverage = texel.r;
     if in.ramp.w == 0.0 && in.wave.x != 0.0 {
         coverage = mix(texel.r, select(texel.b, texel.g, in.wave.x > 0.0), abs(in.wave.x));

@@ -17,18 +17,28 @@ import { rmSync } from "node:fs";
 
 const wasmPack = (output = "pkg") => ["wasm-pack", "build", "--target", "web", "--out-dir", output, "--no-pack"];
 const WASM_PACK = wasmPack();
+const native = {
+	needs: ["cargo", "wasm-pack"],
+	run: [[...WASM_PACK, "--release", "--features", "full-dictionaries,gpu-raster"]],
+};
 
 const STEPS = {
 	build: {
 		needs: ["cargo", "wasm-pack"],
 		run: [
 			[...WASM_PACK, "--release"],
-			[...wasmPack("pkg/native"), "--release", "--features", "native-text"],
+			[...wasmPack("pkg/native"), "--release", "--features", "gpu-raster"],
 		],
 	},
-	"build:native": {
+	"build:native": native,
+	"build:webgl-raster": native,
+	"build:cpu-raster": {
 		needs: ["cargo", "wasm-pack"],
 		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries"]],
+	},
+	"build:gpu-raster": {
+		needs: ["cargo", "wasm-pack"],
+		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries,webgpu,gpu-raster"]],
 	},
 	"build:webgpu": {
 		needs: ["cargo", "wasm-pack"],
@@ -45,12 +55,13 @@ const STEPS = {
 			// The wasm target: the renderer's code only compiles there.
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"],
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--features", "native-text", "--", "-D", "warnings"],
+			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--features", "gpu-raster", "--", "-D", "warnings"],
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--all-features", "--", "-D", "warnings"],
 		],
 	},
 	test: {
 		needs: ["cargo"],
-		run: [["cargo", "test", "--lib", "--features", "native-text"]],
+		run: [["cargo", "test", "--lib", "--features", "gpu-raster"]],
 	},
 };
 

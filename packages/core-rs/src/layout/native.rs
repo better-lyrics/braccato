@@ -22,6 +22,7 @@ pub struct Shape {
 #[derive(Default)]
 pub struct Typesetter {
     fonts: FontContext,
+    pub(crate) prefer_catalog: bool,
     families: String,
     context: LayoutContext<()>,
     lines: Vec<Option<PendingLine>>,
@@ -213,7 +214,14 @@ impl Typesetter {
             &mut self.cache[index].layout
         } else {
             fresh = {
-                let families = format!("{},{}", p.families, self.families);
+                // A CSS @font-face alias need not match the embedded family
+                // name. For a selected theme face the host orders its subsets
+                // first, ahead of any explicitly named packaged fallback.
+                let families = if self.prefer_catalog {
+                    self.families.clone()
+                } else {
+                    format!("{},{}", p.families, self.families)
+                };
                 let mut b = self.context.ranged_builder(&mut self.fonts, p.text, 1., true);
                 #[cfg(not(feature = "full-dictionaries"))]
                 if p.text.chars().any(|c| matches!(c, 'ก'..='๛')) {
@@ -459,7 +467,11 @@ impl Typesetter {
                 h: size,
             };
             slots.push(Slot {
-                ink: if matches!(theme.instrumental_icon, InstrumentalIcon::Dots) { Ink::Dots } else { Ink::Note },
+                ink: match theme.instrumental_icon {
+                    InstrumentalIcon::Ring => Ink::Ring,
+                    InstrumentalIcon::Dots => Ink::Dots,
+                    _ => Ink::Note,
+                },
                 owner: Owner::Note,
                 rect,
                 margin: HALO_MARGIN,
@@ -593,9 +605,13 @@ impl Typesetter {
         let rest = Motion::parse(&get("--blyrics-word-rest-transform"));
         let dec = self.decorations.as_ref();
         let mut layout = LineLayout {
+            stages: theme.weight_stages,
+            exact_weights: Vec::new(),
+            flow: Vec::new(),
             geometry,
             parts: vec![
                 PartStyle {
+                    weight: 400.,
                     bounds: None,
                     inactive,
                     active,
@@ -629,7 +645,7 @@ impl Typesetter {
             state_shadows: false,
         };
 
-        let dynamic_weight = theme.animations.animates_weight()
+        let dynamic_weight = theme.dynamic_weight()
             || line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")));
         for PendingRow { ink, row, owner, x: inset, y, em } in rows {
             let clusters = self.resolve(ink);
@@ -676,7 +692,8 @@ impl Typesetter {
                 let x = c.x + inset;
                 let baseline = c.baseline + y;
                 let mut source = c.shape;
-                source.dynamic_weight = dynamic_weight;
+                source.dynamic_weight = dynamic_weight && row.is_some();
+                let weight = source.weight;
                 let mut shape = Some(source);
                 pieces(c.start, c.advance, &c.continuations, &mut |part, from, to, last| {
                     let (left, right) = if c.rtl { (c.advance - to, c.advance - from) } else { (from, to) };
@@ -688,8 +705,12 @@ impl Typesetter {
                         let part = &line.parts[i];
                         let ps = &mut layout.parts[i];
                         ps.em = em;
+                        ps.weight = weight;
                         ps.bounds = Some(ps.bounds.map_or(cell, |b| b.union(&cell)));
-                        if part.lettered || (!theme.animations.letter.is_empty() && !line.groups[part.group].joining) {
+                        if part.lettered
+                            || ((theme.pulse.letter || !theme.animations.letter.is_empty())
+                                && !line.groups[part.group].joining)
+                        {
                             letter = Some(ps.letters);
                             ps.letters = ps.letters.saturating_add(1);
                         }
@@ -734,6 +755,7 @@ impl Typesetter {
                 });
             }
         }
+        layout.flow = crate::paint::flow::cells(line, &layout, theme);
         Some(layout)
     }
 }

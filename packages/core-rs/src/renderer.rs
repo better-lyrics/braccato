@@ -389,6 +389,7 @@ pub struct View {
     media_read: Option<(f64, bool, f64, f64)>,
     manual_time: f64,
     manual_playing: bool,
+    ring_motion: Tween,
     /// When `manual_time` was read off the player, as `Date.now()`; negative when it was not.
     /// While playing, the time is carried forward from then.
     manual_event_ms: f64,
@@ -534,6 +535,7 @@ impl View {
             media_read: None,
             manual_time: 0.0,
             manual_playing: false,
+            ring_motion: Tween::default(),
             manual_event_ms: -1.0,
             tick_options: TickOptions { rate: 1.0, smooth_scroll: true, ..Default::default() },
             hidden: false,
@@ -2095,9 +2097,7 @@ impl View {
             state.needs_ink = false;
         }
         if state.texture.is_none() {
-            if let Some(canvas) =
-                state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, self.gpu.packing_width()))
-            {
+            if let Some(canvas) = state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, &self.gpu)) {
                 state.texture = self.gpu.upload_line(canvas);
             }
         }
@@ -2188,7 +2188,10 @@ impl View {
         let scroll_time = lyric + self.theme.scroll_offset_s;
         let jumped = reading.jumped || (lyric - self.last_lyric).abs() > 0.5 && !playing;
         self.last_lyric = lyric;
-        let moment = Moment { lyric, now_ms, sync: song.sync };
+        let wave = playing && self.theme.animate_instrumental && !self.theme.reduced_motion;
+        self.ring_motion.aim(if wave { 1. } else { 0. }, now_ms, 0.4, Easing::EASE_OUT);
+        let moment =
+            Moment { lyric, now_ms, sync: song.sync, ring_motion: self.ring_motion.at(now_ms, 0.4, Easing::EASE_OUT) };
         let animating = self.started && !song.no_lyrics && song.sync != SyncType::None;
 
         // Phases.
@@ -2211,6 +2214,9 @@ impl View {
                 moving = true;
             }
             let sung = state.phase == Phase::Live && lyric >= line.start_s;
+            if sung && line.instrumental && self.theme.instrumental_icon == crate::theme::InstrumentalIcon::Ring {
+                moving |= self.ring_motion.moving(now_ms, 0.4);
+            }
             if sung != state.sung {
                 state.sung = sung;
                 if let Some(line_dom) = self.dom.as_ref().and_then(|d| d.lines.get(index)) {
@@ -2463,6 +2469,8 @@ impl View {
             };
             let mut look = LineLook::PLAIN;
             let mut rest_scale = self.theme.rest_scale;
+            let mut scale_x = 1.;
+            let mut weight = None;
             if effects_on {
                 let (first, last) = self.focus.at(now_ms);
                 let at = index as f32;
@@ -2480,6 +2488,12 @@ impl View {
                 let strength = effect_strength(self.effects, now_ms);
                 look = effects.at(distance).scaled(strength);
                 opacity *= look.opacity;
+                if !line.instrumental {
+                    if let Some(width) = effects.scale_x.at(distance) {
+                        scale_x += (width.clamp(0.25, 2.) - 1.) * strength;
+                    }
+                    weight = effects.weight.at(distance).map(|w| (w.clamp(100., 900.), strength));
+                }
                 if let Some(scale) = effects.scale_at(distance) {
                     rest_scale += (scale - rest_scale) * strength;
                 }
@@ -2554,7 +2568,7 @@ impl View {
                 continue;
             }
             let line = state.previous.as_deref().unwrap_or(line);
-            let Some(layout) = &state.ink else { continue };
+            let Some(layout) = &mut state.ink else { continue };
             let translation_dy = scroll::offset(&mut state.translation_curves, now_ms);
             moving |= !state.translation_curves.is_empty();
             let translation_entry = decoration_entry(state.translated_ms, now_ms, &self.theme);
@@ -2580,6 +2594,8 @@ impl View {
                 saturate: look.saturate,
                 brightness: look.brightness,
                 rest_scale,
+                scale_x,
+                weight,
                 snap: self.stage,
             };
             let texture = state.texture.as_ref().unwrap();
@@ -2599,17 +2615,18 @@ impl View {
                 self.line_under.extend_from_slice(&cache.under);
                 self.line_blurs.extend(cache.blurs.iter().cloned());
             } else {
-                paint::paint_line(
-                    &mut self.line_quads,
-                    &mut self.line_under,
-                    &mut self.line_blurs,
-                    line,
-                    layout,
-                    state.phase,
-                    moment,
-                    at,
-                    &self.theme,
-                );
+                let frame = paint::Frame::new(line, layout, state.phase, moment, &self.theme);
+                if frame.update_exact(layout, &at) {
+                    self.profile.lap(profile::Phase::Paint);
+                    self.gpu.release(state.texture.take().unwrap());
+                    state.texture = self
+                        .raster
+                        .draw_line(layout, self.dpr, &self.gpu)
+                        .and_then(|pixels| self.gpu.upload_line(pixels));
+                    self.profile.lap(profile::Phase::Raster);
+                }
+                let Some(texture) = &state.texture else { continue };
+                paint::paint_line(&mut self.line_quads, &mut self.line_under, &mut self.line_blurs, layout, at, frame);
                 texture.place(&mut self.line_quads);
                 texture.place(&mut self.line_under);
                 for blur in &mut self.line_blurs {
@@ -2624,6 +2641,7 @@ impl View {
                     blurs: self.line_blurs.clone(),
                 });
             }
+            let texture = state.texture.as_ref().unwrap();
             shift(&mut self.line_quads, dy);
             shift(&mut self.line_under, dy);
             for blur in &mut self.line_blurs {
@@ -2682,7 +2700,7 @@ impl View {
             if stage_opacity > 0.001 && y + credits.geometry.height > 0.0 && y < view_h {
                 if self.credits_texture.is_none() {
                     self.profile.lap(profile::Phase::Paint);
-                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, self.gpu.packing_width()) {
+                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, &self.gpu) {
                         self.credits_texture = self.gpu.upload_line(canvas);
                     }
                     self.profile.lap(profile::Phase::Raster);
@@ -2711,6 +2729,8 @@ impl View {
                         saturate: 1.0,
                         brightness: 1.0,
                         rest_scale: self.theme.rest_scale,
+                        weight: None,
+                        scale_x: 1.,
                         snap: false,
                     };
                     paint_static(&mut self.quads, credits, color, placement, self.theme.rest_scale);
@@ -2822,6 +2842,8 @@ impl View {
             }
             if ds > 1.0 {
                 mip_upload = mip_upload.max(job.upload);
+                #[cfg(feature = "webgpu")]
+                self.gpu.require_mip(job.upload, ds.log2() as u32);
             }
             for quad in &job.quads {
                 let mut q = *quad;

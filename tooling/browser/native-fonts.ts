@@ -22,7 +22,7 @@ runCheck(async check => {
       requests.push(url);
       if (url === "test:1") await pending;
       if (url === "test:2") return new Response("", { status: 404 });
-      return new Response(Uint8Array.from(atob(bytes[Number(url.slice(5))]), c => c.charCodeAt(0)));
+      return new Response(Uint8Array.from(atob(bytes[url === "test:family" ? 0 : Number(url.slice(5))]), c => c.charCodeAt(0)));
     };
     const mount = document.getElementById("mount");
     const make = () => core.createLyricsRenderer({ document, window, mount });
@@ -36,7 +36,7 @@ runCheck(async check => {
     const original = cold.renderer;
     await enableNativeText({ fonts: [
       { url: "test:0" }, { url: "test:1", match: /[ء-ي]/ }, { url: "test:2", match: /א/ },
-      { url: "test:3", match: /ລ/ }
+      { url: "test:3", match: /ລ/ }, { url: "test:family", family: "Pulse" }
     ], exclude: /缺/, onError: error => errors.push(error) });
     cold.setLyrics(song("first revised"), { songKey: "a" });
     const retained = cold.renderer === original;
@@ -108,6 +108,16 @@ runCheck(async check => {
     next.setLyrics(song("سلام"));
     await wait();
     checks.shared = next.renderer.stats().nativeText && requests.length === 3;
+    const named = '.blyrics-container { --blyrics-font-family: "Pulse", sans-serif; }';
+    next.setTheme(named);
+    await wait();
+    checks.named = next.renderer.stats().nativeText && requests.join(",") === "test:0,test:1,test:2,test:family";
+    next.setTheme(named + ".blyrics--translated {font-family: serif}");
+    await wait();
+    checks.mixed = !next.renderer.stats().nativeText;
+    next.setTheme(named);
+    await wait();
+    checks.reuse = next.renderer.stats().nativeText && requests.length === 4;
     next.destroy();
     window.fetch = fetchAsset;
     return checks;

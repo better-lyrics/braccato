@@ -315,12 +315,16 @@ on every frame the lyrics move, where the renderer draws the fade as it draws th
 Both are 0 by default, for no fade. They are read from the container, so a page can set them on any
 element around the lyrics.
 
+For configurable weight sampling and direct rendering, see [Font weight quality](EXPRESSIVE.md#font-weight-quality). For distance-based line weight and horizontal scale, see [Word pulses and line focus](EXPRESSIVE.md#word-pulses-and-line-focus).
+
+Set `--blyrics-instrumental-icon: ring` on the container for a clockwise progress arc. Its track and wave use the inactive and active lyric colors. The arc follows seeks, flattens on pause and near the end, and keeps showing progress with reduced motion. Set `--blyrics-ring-wave-duration` for one lobe to travel (default 700ms), `--blyrics-ring-lobes` for the number of waves (1–12, default 9), and `--blyrics-ring-amplitude` for the displacement in a 24-unit square (0–1.1, default 0.8).
+
 Instrumental lines and the no-lyrics message, which themes restyled with `::before` and `::after`,
 take these instead:
 
 ```css
 .blyrics-container {
-  /* note (the default), dots (lit one after another in reading order), or text such as "♫" */
+  /* note (the default), dots, ring, or text such as "♫" */
   --blyrics-instrumental-icon: dots;
   /* swells to this scale and back once a period while the instrumental plays */
   --blyrics-instrumental-pulse-scale: 1.14;
@@ -404,7 +408,7 @@ Reduced motion always skips the slide.
 
 ## How it works
 
-The lines are laid out by the browser in an invisible copy of `@braccato/core`'s markup, inside the
+Browser layout measures the lines in an invisible copy of `@braccato/core`'s markup, inside the
 element. That gives the same wrapping, bidi reordering and font fallback, and it stays in the page
 for scrolling, clicks and screen readers. A layout reads the line boxes for scrolling. In the
 scrolling view the browser can estimate distant lines' heights until they approach the viewport.
@@ -422,9 +426,11 @@ line can take longer. Without idle callbacks, the renderer prepares at most one 
 frame. The host can still read the original words immediately. Timed romanizations on distant
 lines become available in `view.lines` as their rows finish.
 
-Each line is then drawn once with the browser's own text engine (Canvas 2D), as coverage the shader
-tints, and copied into the line pages: one array texture with mipmaps, each layer packed with lines
-on shelves.
+Browser text is drawn with Canvas 2D and copied into the line pages, an array texture with mipmaps.
+The native module shapes text in Rust and rasterizes glyph outlines directly into these pages with
+WebGL2. It can fall back to CPU masks without changing shaping or line breaks. The shader tints the
+resulting coverage. Exact weight animations redraw a line when its weight changes. Other lines reuse
+their cached textures. See [GPU glyph rasterization](EXPRESSIVE.md#gpu-glyph-rasterization).
 
 Every frame, Rust works out each visible line's state from the lyric clock: its scale, how far the
 sweep has got, the glow's radius, the wobble and the letter wave. It writes one quad per letter or
@@ -436,7 +442,7 @@ letters behind the sweep, the filled part of the note), made on the GPU each fra
 blurred is drawn with the same quads into an atlas, scaled down so its standard deviation spans 1.5
 to 3 texels and reading the matching mip level, blurred across and then down with an instanced pass
 each, and drawn back onto the canvas as one quad among the rest. Six glowing words cost about 0.1 ms
-of GPU time. However many lines are on screen, a frame is four draws at most: the blur jobs, the two
+of GPU time. After line updates, compositing uses at most four draws for the blur jobs, the two
 blur passes, and the canvas. The atlas is only drawn and blurred again when what it blurs changes,
 and a frame whose quads are the ones the canvas already shows draws nothing: the canvas keeps its
 picture. Lines at rest are not painted again either, only moved with the scroll.
@@ -445,8 +451,8 @@ The shader is written in WGSL. `build.rs` parses and validates it with naga, a b
 only, and writes GLSL ES 3.00 for WebGL2, so a shader mistake fails `cargo build` with naga's report
 rather than showing up as a compile log in the browser. naga renames the uniform buffer and the
 textures, and the build script writes those names out as Rust constants for `gpu.rs` to bind by.
-Every draw reads its instances from its own section of one buffer, with attributes set up once, so
-a frame uploads once and draws, and it makes only the WebGL calls that change something: on a slow
+Compositing reads its instances from one buffer, with attributes set up once. A frame uploads
+that buffer once and makes only the WebGL calls that change something. On a slow
 machine a call costs more than most of the work it asks for. Texture sizes come from
 `textureDimensions` in the shader, and the small uniform buffers are written when the canvas
 resizes or its fade changes.
@@ -456,12 +462,12 @@ resizes or its fade changes.
 | `src/model.rs` | The `Lyric` input shapes |
 | `src/song.rs` | Lyrics into lines, rows, word groups and timed parts (core's rules) |
 | `src/layout.rs`, `src/style.rs` | The hidden DOM and its measurement into drawable slots |
-| `src/raster.rs` | Drawing a line's slots onto a canvas, for the line pages |
+| `src/raster.rs` | Packing native glyph outlines, CPU masks and canvas text for the line pages |
 | `src/paint.rs` | What every line looks like at a given moment, as quads |
 | `src/scroll.rs` | Autoscroll targets and the per-line glide |
 | `src/stage.rs` | The stage layout's roles and motion |
 | `src/clock.rs` | Smoothing the media clock between reports |
-| `src/shaders/*.wgsl` | The quad and blur shaders, in WGSL |
+| `src/shaders/*.wgsl` | The glyph, quad and blur shaders, in WGSL |
 | `build.rs` | Validates the WGSL with naga and writes GLSL ES 3.00 and its resource names at build time |
 | `src/gpu.rs` | WebGL2: the programs, instance buffers, the line pages and their allocator, the blur atlas |
 | `src/renderer.rs` | The view: state, a frame, events |

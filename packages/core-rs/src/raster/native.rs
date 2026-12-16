@@ -1,6 +1,9 @@
-//! Keep the resting outline and two weight samples in one atlas texel. A frame
-//! only mixes coverages. Shaping, advances and wrapping remain at the base weight.
+//! Sample variable outlines into RGB triples, or rasterize the requested
+//! weight directly. Shaping, advances and wrapping stay at the base weight.
+#[cfg(feature = "gpu-raster")]
+pub(crate) mod edges;
 use crate::layout::{Ink, LineLayout, Rect};
+use crate::weights::Stages;
 use std::{collections::HashMap, rc::Rc};
 use swash::{
     scale::{image::Image, outline::Outline, ScaleContext},
@@ -24,6 +27,10 @@ pub struct Masks {
     scratch: Scratch,
     cache: HashMap<Key, Rc<Image>>,
     bytes: usize,
+    #[cfg(feature = "gpu-raster")]
+    paths: HashMap<Key, Rc<edges::Path>>,
+    #[cfg(feature = "gpu-raster")]
+    path_bytes: usize,
 }
 
 impl Masks {
@@ -60,47 +67,87 @@ impl Masks {
 
     /// Find the union of ink across weight samples before allocating atlas space.
     /// Keep a texel apron for linear filtering even at fractional device scales.
-    pub fn prepare(&mut self, layout: &mut LineLayout, dpr: f32) -> Option<Vec<Stamp>> {
+    pub fn prepare(
+        &mut self,
+        layout: &mut LineLayout,
+        dpr: f32,
+        #[cfg(feature = "gpu-raster")] gpu: bool,
+    ) -> Option<Vec<Stamp>> {
         let mut stamps = Vec::with_capacity(layout.slots.len());
+        let mut direct = layout.exact_weights.iter();
         for (index, slot) in layout.slots.iter_mut().enumerate() {
             let Ink::Native(shape, x, baseline) = &slot.ink else { continue };
             let font = FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize)?;
             let id = [shape.font.data.id(), shape.font.index as u64];
             let axis = font.variations().find(|a| a.tag() == swash::tag_from_bytes(b"wght"));
-            let variable = shape.dynamic_weight && axis.is_some();
+            let variable =
+                shape.dynamic_weight && axis.is_some() && matches!(slot.owner, crate::layout::Owner::Part(_));
+            slot.placement.has_weight_axis = variable;
             let mut bounds: Option<Rect> = None;
-            for channel in 0..if variable { 3 } else { 1 } {
-                let mut coords = shape.coords.clone();
-                if let Some(axis) = &axis {
-                    coords.resize(font.variations().len(), 0);
-                    coords[axis.index()] = axis.normalize([shape.weight, 900., 100.][channel]);
-                }
-                for &(glyph, gx, gy) in &shape.glyphs {
-                    // Chromium places advances at subpixel positions. Keep four
-                    // horizontal coverage variants per glyph, sharing every line.
-                    let quarter = ((x + gx) * dpr * 4.).round() as i32;
-                    let key = Key {
-                        phase: (quarter & 3) as u8,
-                        font: id,
-                        size: (shape.size * dpr).clamp(1., 512.).to_bits(),
-                        coords: coords.clone(),
-                        glyph,
-                    };
-                    let img = self.image(font, key);
-                    let p = img.placement;
-                    if p.width == 0 || p.height == 0 {
-                        continue;
+            let sampled = variable && layout.stages != Stages::Exact;
+            let strips = if sampled { layout.stages.strips() } else { 1 };
+            let requested =
+                if variable && !sampled { direct.next().copied().unwrap_or(shape.weight) } else { shape.weight };
+            for strip in 0..strips {
+                let weights =
+                    if sampled { layout.stages.triple(shape.weight.clamp(100., 900.), strip) } else { [requested; 3] };
+                for (channel, &weight) in weights.iter().take(if sampled { 3 } else { 1 }).enumerate() {
+                    let mut coords = shape.coords.clone();
+                    if let Some(axis) = &axis {
+                        coords.resize(font.variations().len(), 0);
+                        coords[axis.index()] = axis.normalize(weight);
                     }
-                    let left = (quarter >> 2) as f32 + p.left as f32;
-                    let top = ((baseline + gy) * dpr).round() - p.top as f32;
-                    let rect = Rect {
-                        x: (left - 1.) / dpr,
-                        y: (top - 1.) / dpr,
-                        w: (p.width + 2) as f32 / dpr,
-                        h: (p.height + 2) as f32 / dpr,
-                    };
-                    bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
-                    stamps.push(Stamp { index, image: img.clone(), left, top, channel, variable });
+                    // Keep each alternate outline centred on its original advance.
+                    // In particular, heavy variable glyphs often grow on the right.
+                    let advances = (weight != shape.weight).then(|| {
+                        (
+                            font.glyph_metrics(&shape.coords).scale(shape.size),
+                            font.glyph_metrics(&coords).scale(shape.size),
+                        )
+                    });
+                    for &(glyph, gx, gy) in &shape.glyphs {
+                        let delta = advances.map_or(0., |(rest, sample)| {
+                            (rest.advance_width(glyph) - sample.advance_width(glyph)) * 0.5
+                        });
+                        let gx = gx + delta;
+                        // Chromium places advances at subpixel positions. Keep four
+                        // horizontal coverage variants per glyph, sharing every line.
+                        let quarter = ((x + gx) * dpr * 4.).round() as i32;
+                        let key = Key {
+                            phase: (quarter & 3) as u8,
+                            font: id,
+                            size: (shape.size * dpr).clamp(1., 512.).to_bits(),
+                            coords: coords.clone(),
+                            glyph,
+                        };
+                        #[cfg(feature = "gpu-raster")]
+                        let glyph = if gpu {
+                            let phase = key.phase;
+                            Glyph::Edges(self.path(font, key)?, phase)
+                        } else {
+                            Glyph::Mask(self.image(font, key).clone())
+                        };
+                        #[cfg(not(feature = "gpu-raster"))]
+                        let glyph = Glyph::Mask(self.image(font, key).clone());
+                        let p = match &glyph {
+                            Glyph::Mask(img) => img.placement,
+                            #[cfg(feature = "gpu-raster")]
+                            Glyph::Edges(path, phase) => path.placement(*phase),
+                        };
+                        if p.width == 0 || p.height == 0 {
+                            continue;
+                        }
+                        let left = (quarter >> 2) as f32 + p.left as f32;
+                        let top = ((baseline + gy) * dpr).round() - p.top as f32;
+                        let rect = Rect {
+                            x: (left - 1.) / dpr,
+                            y: (top - 1.) / dpr,
+                            w: (p.width + 2) as f32 / dpr,
+                            h: (p.height + 2) as f32 / dpr,
+                        };
+                        bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
+                        stamps.push(Stamp { index, glyph, left, top, channel, strip, variable: sampled });
+                    }
                 }
             }
             slot.placement.crop = Some(bounds.unwrap_or_default());
@@ -109,12 +156,19 @@ impl Masks {
     }
 }
 
+enum Glyph {
+    Mask(Rc<Image>),
+    #[cfg(feature = "gpu-raster")]
+    Edges(Rc<edges::Path>, u8),
+}
+
 pub struct Stamp {
     index: usize,
-    image: Rc<Image>,
+    glyph: Glyph,
     left: f32,
     top: f32,
     channel: usize,
+    strip: usize,
     variable: bool,
 }
 
@@ -124,10 +178,18 @@ pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec
     for stamp in stamps {
         let placement = layout.slots[stamp.index].placement;
         let x = (placement.tex.0 + stamp.left - placement.origin.0) as usize;
-        let y = (placement.tex.1 + stamp.top - placement.origin.1) as usize;
-        let width = stamp.image.placement.width as usize;
+        let y =
+            (placement.tex.1 + stamp.top - placement.origin.1 + stamp.strip as f32 * placement.weight_stride) as usize;
+        #[cfg(feature = "gpu-raster")]
+        let Glyph::Mask(image) = &stamp.glyph
+        else {
+            return None;
+        };
+        #[cfg(not(feature = "gpu-raster"))]
+        let Glyph::Mask(image) = &stamp.glyph;
+        let width = image.placement.width as usize;
         let channel = stamp.channel;
-        for (row, source) in stamp.image.data.chunks_exact(width).enumerate() {
+        for (row, source) in image.data.chunks_exact(width).enumerate() {
             let start = ((y + row) * w as usize + x) * 4;
             let dest = rgba.get_mut(start..start + width * 4)?;
             for (pixel, a) in dest.as_chunks_mut::<4>().0.iter_mut().zip(source) {

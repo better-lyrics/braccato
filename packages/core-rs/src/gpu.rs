@@ -43,6 +43,8 @@ impl Quad {
     /// border already composited over the fill. Its `uv` runs over the box in device pixels, and
     /// `ramp` is its half width, half height, corner radius and border width in those pixels.
     pub const BOX: f32 = 0.0;
+    /// Procedural arc. UVs are centred in a 24-unit square.
+    pub const RING: f32 = -3.0;
 }
 
 /// One region of the atlas to blur in one direction.
@@ -99,7 +101,7 @@ impl LineTexture {
         let (x, y) = (self.x as f32, self.y as f32);
         let layer = self.layer as f32;
         for q in quads {
-            if q.wave[2] == Quad::BOX {
+            if q.wave[2] == Quad::BOX || q.wave[2] == Quad::RING {
                 continue;
             }
             q.uv[0] += x;

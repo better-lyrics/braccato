@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-const SHADERS: &[&str] = &["quad", "blur", "blur_webgpu", "pages"];
+const SHADERS: &[&str] = &["quad", "blur", "blur_webgpu", "pages", "glyphs_webgpu", "glyphs_webgl"];
 const ENTRY_POINTS: &[(ShaderStage, &str, &str)] =
     &[(ShaderStage::Vertex, "vs_main", "vert"), (ShaderStage::Fragment, "fs_main", "frag")];
 
@@ -38,13 +38,23 @@ fn main() {
 }
 
 fn translate(name: &str, path: &str, out_dir: &Path) -> Result<(), String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("cannot read it: {e}"))?;
+    let mut source = std::fs::read_to_string(path).map_err(|e| format!("cannot read it: {e}"))?;
+    // Only the record fetch and clip-space convention differ between the two rasterizers.
+    if name.starts_with("glyphs_") {
+        let shared = "src/shaders/glyphs.wgsl";
+        println!("cargo:rerun-if-changed={shared}");
+        source.push('\n');
+        source.push_str(&std::fs::read_to_string(shared).map_err(|e| e.to_string())?);
+        if name == "glyphs_webgpu" {
+            std::fs::write(out_dir.join("glyphs.wgsl"), &source).map_err(|e| e.to_string())?;
+        }
+    }
     let module = naga::front::wgsl::parse_str(&source).map_err(|e| e.emit_to_string_with_path(&source, path))?;
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .map_err(|e| e.emit_to_string_with_path(&source, path))?;
 
-    if name == "blur_webgpu" || name == "pages" {
+    if name == "blur_webgpu" || name == "pages" || name == "glyphs_webgpu" {
         return Ok(());
     }
 

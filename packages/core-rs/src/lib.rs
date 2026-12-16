@@ -20,6 +20,7 @@ pub mod stage;
 pub mod style;
 pub mod text;
 pub mod theme;
+mod weights;
 
 use renderer::{TickOptions, View};
 use std::cell::{Cell, RefCell};
@@ -27,7 +28,7 @@ use std::rc::{Rc, Weak};
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, HtmlCanvasElement, HtmlElement, HtmlMediaElement};
 
-/// Decode a trusted, packaged web font once, before sharing the SFNT across views.
+/// Decode a size-checked web font once, before sharing the SFNT across views.
 #[cfg(feature = "native-text")]
 #[wasm_bindgen(js_name = decodeWebFont)]
 pub fn decode_web_font(data: &[u8]) -> Result<Vec<u8>, JsValue> {
@@ -403,7 +404,7 @@ impl Renderer {
     /// Opt into Rust shaping with ordered SFNT fonts. An empty array restores browser text.
     #[cfg(feature = "native-text")]
     #[wasm_bindgen(js_name=setFonts)]
-    pub fn set_fonts(&self, files: js_sys::Array) -> Result<(), JsValue> {
+    pub fn set_fonts(&self, files: js_sys::Array, prefer_catalog: Option<bool>) -> Result<(), JsValue> {
         let fonts = if files.length() == 0 {
             None
         } else {
@@ -419,7 +420,9 @@ impl Renderer {
                 }
                 bytes.push(data.to_vec());
             }
-            Some(layout::native::Typesetter::new(bytes).ok_or("Invalid font (expected TTF/OTF)")?)
+            let mut fonts = layout::native::Typesetter::new(bytes).ok_or("Invalid font (expected TTF/OTF)")?;
+            fonts.prefer_catalog = prefer_catalog.unwrap_or_default();
+            Some(fonts)
         };
         let mut view = self.shared.view.borrow_mut();
         view.native = fonts;
@@ -601,6 +604,8 @@ impl Renderer {
         dom::set(&out, "cpuMs", &JsValue::from(view.stats.cpu_ms));
         #[cfg(feature = "webgpu")]
         dom::set(&out, "backend", &view.gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL));
+        #[cfg(feature = "gpu-raster")]
+        dom::set(&out, "gpuGlyphs", &JsValue::from(view.gpu.glyph_instances as f64));
         dom::set(&out, "drawnFrames", &JsValue::from(view.gpu.drawn as f64));
         dom::set(&out, "maxCpuMs", &JsValue::from(max_cpu_ms));
         dom::set(&out, "maxIdleMs", &JsValue::from(std::mem::take(&mut view.stats.max_idle_ms)));

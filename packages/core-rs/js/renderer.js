@@ -309,7 +309,6 @@ export function createLyricsRenderer(rendererOptions) {
 			const created = newView(Renderer, nextMount, rendererOptions.fonts);
 			const next = created.renderer;
 			automatic = created.automatic;
-			automatic?.theme(lastCss ?? "");
 			if (rendererOptions.fonts?.length) {
 				try {
 					if (!next.setFonts) throw new Error("Build @braccato/core with native-text to supply fonts");
@@ -326,6 +325,7 @@ export function createLyricsRenderer(rendererOptions) {
 			// Core leaves telling a reader's scroll apart to the host, through noteUserScroll.
 			rust.setScrollDetection(false);
 			if (lastCss !== null) rust.setTheme(lastCss);
+			automatic?.theme(lastCss ?? "");
 			scrollElement = undefined;
 		} else if (nextMount !== mount || !attached) {
 			rust.setHost(nextMount);
@@ -502,8 +502,8 @@ export function createLyricsRenderer(rendererOptions) {
 		setTheme(css) {
 			if (destroyed) return false;
 			lastCss = css;
-			automatic?.theme(css);
 			rust?.setTheme(css);
+			automatic?.theme(css);
 			// The Rust renderer keeps the lyrics and rebuilds them itself.
 			return false;
 		},
