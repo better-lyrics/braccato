@@ -29,7 +29,6 @@ runCheck(async check => {
     async function render(module) {
       const view = new module.Renderer(mount);
       if (module === native) view.setFonts([native.decodeWebFont(bytes)]);
-      view.setTheme("/* blyrics-letter-wave = false; */");
       view.setLyrics(lines, {});
       view.setTime(2, false);
       for (let i=0; i<20; i++) await new Promise(requestAnimationFrame);

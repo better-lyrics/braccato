@@ -1,25 +1,27 @@
 //! Theme keyframes. Resolve CSS once on theme/layout changes, then sample from the
 //! media clock. A track can be evaluated out of order, including after a seek.
-use crate::formula::{Inputs, Program};
+use crate::formula::{Inputs, Program, Window};
 use crate::{dom, easing::Easing, theme::Motion};
 use wasm_bindgen::JsCast;
 use web_sys::{CssKeyframeRule, CssKeyframesRule, CssStyleSheet, Element, HtmlStyleElement};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub motion: Motion,
     pub alpha: f32,
     pub glow: f32,
+    pub glow_radius: Option<f32>,
     pub weight: Option<f32>,
 }
 
 impl Pose {
-    pub const REST: Self = Self { motion: Motion::IDENTITY, alpha: 1., glow: 1., weight: None };
+    pub const REST: Self = Self { motion: Motion::IDENTITY, alpha: 1., glow: 1., glow_radius: None, weight: None };
     pub fn compose(self, inner: Self) -> Self {
         Self {
             motion: self.motion.then(inner.motion),
             alpha: self.alpha * inner.alpha,
             glow: self.glow * inner.glow,
+            glow_radius: inner.glow_radius.or(self.glow_radius),
             weight: inner.weight.or(self.weight),
         }
     }
@@ -56,6 +58,9 @@ impl<T: Copy> Track<T> {
     }
 
     fn at(&self, t: f32, mix: impl Fn(T, T, f32) -> T) -> Option<T> {
+        if t == 1. {
+            return self.0.last().map(|stop| stop.value);
+        }
         let end = self.0.partition_point(|k| k.at <= t);
         let a = self.0.get(end.saturating_sub(1))?;
         if end == 0 {
@@ -94,6 +99,8 @@ struct Clip {
     repeat: u16,
     alternate: bool,
     channel: Option<String>,
+    timeline: Option<Program>,
+    condition: Option<Program>,
 }
 
 impl Clip {
@@ -109,6 +116,8 @@ impl Clip {
             repeat: 1,
             alternate: false,
             channel: None,
+            timeline: None,
+            condition: None,
         };
         let mut times = 0;
         for arg in args.by_ref() {
@@ -153,8 +162,18 @@ impl Clip {
         Some(clip)
     }
 
-    fn sample(&self, clock: Clock<'_>) -> Pose {
-        let progress = if let Some(name) = &self.channel {
+    fn sample(&self, clock: &Clock<'_>) -> Pose {
+        if let Some(condition) = &self.condition {
+            if condition.eval(&clock.inputs).unwrap_or(0.) == 0. {
+                return Pose::REST;
+            }
+        }
+        let progress = if let Some(timeline) = &self.timeline {
+            let Some(t) = timeline.eval(&clock.inputs) else {
+                return Pose::REST;
+            };
+            t
+        } else if let Some(name) = &self.channel {
             if !(0.0..=clock.duration).contains(&clock.elapsed) {
                 return Pose::REST;
             }
@@ -177,13 +196,27 @@ impl Clip {
                 pos
             }
         };
+        self.at(progress, clock.weight)
+    }
+
+    fn at(&self, progress: f32, weight: f32) -> Pose {
+        // Most letters are waiting at the first stop or holding the last.
+        // A repeated zero offset or linear() jump still needs normal sampling.
+        let motion = match self.motion.0.as_slice() {
+            [a, b, ..] if progress == 0. && b.at > 0. && !matches!(a.easing, Easing::Stops(_)) => a.value,
+            _ => self.motion.at(progress, Motion::lerp).unwrap_or(Motion::IDENTITY),
+        };
+        if self.alpha.0.is_empty() && self.glow.0.is_empty() && self.weight.0.is_empty() {
+            return Pose { motion, ..Pose::REST };
+        }
         Pose {
-            motion: self.motion.at(progress, Motion::lerp).unwrap_or(Motion::IDENTITY),
+            motion,
             alpha: self.alpha.at(progress, mix).unwrap_or(1.).clamp(0., 1.),
+            glow_radius: None,
             glow: self.glow.at(progress, mix).unwrap_or(1.).clamp(0., 4.),
             weight: self
                 .weight
-                .at(progress, |a, b, t| Some(mix(a.unwrap_or(clock.weight), b.unwrap_or(clock.weight), t)))
+                .at(progress, |a, b, t| Some(mix(a.unwrap_or(weight), b.unwrap_or(weight), t)))
                 .flatten(),
         }
     }
@@ -208,28 +241,120 @@ enum Binding {
     Formula(Program),
 }
 
+impl Binding {
+    fn uses_cues(&self) -> bool {
+        match self {
+            Self::Formula(p) => p.uses_cues,
+            Self::Keyframes(clip) => clip.timeline.iter().chain(&clip.condition).any(|p| p.uses_cues),
+        }
+    }
+}
+
+/// Per-cluster data for clips that share a timeline. A bit per binding keeps
+/// each condition independent and preserves the theme's composition order.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Timing {
+    start: f32,
+    duration: f32,
+    enabled: u16,
+    highlight: bool,
+}
+
+pub(crate) struct Schedule<'a> {
+    bindings: &'a [Binding],
+    window: Window<'a>,
+}
+
+impl Schedule<'_> {
+    pub fn prepare(&self, inputs: &Inputs) -> Option<Timing> {
+        let (start, duration) = self.window.resolve(inputs)?;
+        let mut enabled = 0;
+        for (i, binding) in self.bindings.iter().enumerate() {
+            let Binding::Keyframes(clip) = binding else {
+                return None;
+            };
+            if clip.condition.as_ref().is_none_or(|p| p.eval(inputs).unwrap_or(0.) != 0.) {
+                enabled |= 1 << i;
+            }
+        }
+        Some(Timing { start, duration, enabled, highlight: self.window.highlight() })
+    }
+}
+
 impl Clips {
-    pub fn sample(&self, clock: Clock<'_>) -> Pose {
-        let mut inputs = clock.inputs;
+    pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
+        let Binding::Keyframes(first) = self.0.first()? else {
+            return None;
+        };
+        let window = first.timeline.as_ref()?.window()?;
+        for binding in &self.0 {
+            let Binding::Keyframes(clip) = binding else {
+                return None;
+            };
+            if clip.timeline != first.timeline || clip.condition.as_ref().is_some_and(|p| !p.fixed()) {
+                return None;
+            }
+        }
+        Some(Schedule { bindings: &self.0, window })
+    }
+
+    pub(crate) fn sample_prepared(&self, timing: Timing, elapsed_ms: f32, weight: f32) -> Pose {
+        let local = elapsed_ms - timing.start;
+        let progress = if timing.duration == 0. {
+            // An untimed highlight is a step at the word onset.
+            u8::from(local >= 0.) as f32
+        } else {
+            let t = local / timing.duration;
+            if !timing.highlight && (!t.is_finite() || t.abs() > 1e6) {
+                return Pose::REST;
+            }
+            t.clamp(0., 1.)
+        };
+        let mut enabled = timing.enabled;
+        if enabled == 0 {
+            return Pose::REST;
+        }
+        let sample = |mask: u16| {
+            let index = mask.trailing_zeros() as usize;
+            let Binding::Keyframes(clip) = &self.0[index] else { unreachable!() };
+            clip.at(progress, weight)
+        };
+        let mut pose = sample(enabled);
+        enabled &= enabled - 1;
+        while enabled != 0 {
+            pose = pose.compose(sample(enabled));
+            enabled &= enabled - 1;
+        }
+        pose
+    }
+
+    pub fn sample(&self, mut clock: Clock<'_>) -> Pose {
         let mut expression = clock.expression;
         self.0.iter().fold(Pose::REST, |pose, binding| {
+            if expression.is_some() && binding.uses_cues() {
+                clock.inputs.cues = Inputs::channels(expression.take(), clock.elapsed / clock.duration.max(0.001));
+            }
             let sample = match binding {
-                Binding::Keyframes(clip) => clip.sample(clock),
+                Binding::Keyframes(clip) => clip.sample(&clock),
                 Binding::Formula(program) => {
                     if !(0.0..=clock.duration).contains(&clock.elapsed) {
                         return pose;
                     }
-                    if program.uses_cues && expression.is_some() {
-                        inputs.cues = Inputs::channels(expression.take(), clock.elapsed / clock.duration.max(0.001));
-                    }
-                    program.pose(inputs)
+                    program.pose(&clock.inputs)
                 }
             };
             pose.compose(sample)
         })
     }
     pub fn uses_cues(&self) -> bool {
-        self.0.iter().any(|binding| matches!(binding, Binding::Formula(p) if p.uses_cues))
+        self.0.iter().any(Binding::uses_cues)
+    }
+
+    pub fn animates_weight(&self) -> bool {
+        self.0.iter().any(|binding| match binding {
+            Binding::Keyframes(clip) => !clip.weight.0.is_empty(),
+            Binding::Formula(program) => program.animates_weight(),
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -247,12 +372,7 @@ pub struct Animations {
 
 impl Animations {
     pub fn animates_weight(&self) -> bool {
-        [&self.line, &self.word, &self.syllable, &self.letter].iter().any(|clips| {
-            clips.0.iter().any(|binding| match binding {
-                Binding::Keyframes(clip) => !clip.weight.0.is_empty(),
-                Binding::Formula(program) => program.animates_weight(),
-            })
-        })
+        [&self.line, &self.word, &self.syllable, &self.letter].into_iter().any(Clips::animates_weight)
     }
 
     pub fn read(container: &Element, raw: impl Fn(&str) -> String) -> Self {
@@ -282,8 +402,20 @@ impl Animations {
                         if spec.trim_start().starts_with("formula(") {
                             return Program::parse(spec).map(Binding::Formula);
                         }
-                        let mut args = spec.split_whitespace();
-                        Clip::read(rules.get(args.next()?)?, args).map(|c| Binding::Keyframes(Box::new(c)))
+                        let mut parts = spec.split("formula(");
+                        let mut args = parts.next()?.split_whitespace();
+                        let mut clip = Clip::read(rules.get(args.next()?)?, args)?;
+                        for part in parts {
+                            let p = Program::parse(&format!("formula({part}"))?;
+                            if p.timeline() && clip.timeline.is_none() {
+                                clip.timeline = Some(p);
+                            } else if p.condition() && clip.condition.is_none() {
+                                clip.condition = Some(p);
+                            } else {
+                                return None;
+                            }
+                        }
+                        Some(Binding::Keyframes(Box::new(clip)))
                     })
                     .collect(),
             )
@@ -334,6 +466,114 @@ mod tests {
     }
 
     #[test]
+    fn formula_timeline_seeks_outside_the_part_and_guards_are_per_clip() {
+        let mut alpha = Track::default();
+        alpha.push(0., Some(0.2), Easing::Linear);
+        alpha.push(1., Some(0.8), Easing::Linear);
+        let clip = Clip {
+            motion: Track(Vec::new()),
+            alpha,
+            glow: Track::default(),
+            weight: Track::default(),
+            duration: None,
+            delay: 0.,
+            stagger: 0.,
+            repeat: 1,
+            alternate: false,
+            channel: None,
+            timeline: Some(
+                Program::parse("formula(animation-timeline number highlight.elapsed 100 add 200 div)").unwrap(),
+            ),
+            condition: Some(Program::parse("formula(when number syllable.duration 500 gt)").unwrap()),
+        };
+        let clips = Clips(vec![Binding::Keyframes(Box::new(clip))]);
+        let at = |ms, length| {
+            let inputs = Inputs { part_ms: length, part_elapsed: ms, ..Default::default() };
+            clips
+                .sample(Clock {
+                    inputs,
+                    weight: 400.,
+                    index: 0,
+                    duration: length / 1000.,
+                    elapsed: ms / 1000.,
+                    expression: None,
+                })
+                .alpha
+        };
+        assert_eq!(at(0., 500.), 1.);
+        assert_eq!(at(-200., 501.), 0.2);
+        assert_eq!(at(0., 501.), 0.5);
+        assert_eq!(at(950., 501.), 0.8);
+        assert_eq!(at(0., 501.), 0.5);
+    }
+
+    #[test]
+    fn prepared_letter_clocks_match_live_sampling_in_either_seek_direction() {
+        let timeline = |code: &str| Program::parse(&format!("formula(animation-timeline number {code})")).unwrap();
+        let mut motion = Track(Vec::new());
+        motion.push(0., Some(Motion::IDENTITY), Easing::EASE_IN_OUT);
+        motion.push(0.35, Some(Motion { ty_em: -0.2, ..Motion::IDENTITY }), Easing::EASE_OUT);
+        motion.finish(Motion::IDENTITY);
+        let mut first = Clip {
+            motion,
+            alpha: Track::default(),
+            glow: Track::default(),
+            weight: Track::default(),
+            duration: None,
+            delay: 0.,
+            stagger: 0.,
+            repeat: 1,
+            alternate: false,
+            channel: None,
+            timeline: None,
+            condition: None,
+        };
+        for code in [
+            "syllable.elapsed highlight.start highlight.end 80 sub min sub 100 highlight.duration 0.5 div max div",
+            "syllable.elapsed 30 add word.duration div",
+            "highlight.elapsed 100 div",
+            "highlight.progress",
+        ] {
+            first.timeline = Some(timeline(code));
+            let mut second = first.clone();
+            second.condition = Some(Program::parse("formula(when number syllable.duration 500 gt)").unwrap());
+            second.alpha.push(0., Some(0.5), Easing::Linear);
+            second.alpha.finish(1.);
+            second.weight.push(0.5, Some(Some(820.)), Easing::Linear);
+            second.weight.finish(None);
+            let clips = Clips(vec![Binding::Keyframes(Box::new(first.clone())), Binding::Keyframes(Box::new(second))]);
+            let schedule = clips.schedule().unwrap();
+            for length in [0., 500., 501.] {
+                let mut inputs = Inputs { part_ms: length, word_ms: 900., ..Default::default() };
+                inputs.letter.start = 25.;
+                inputs.letter.duration = length / 10.;
+                let timing = schedule.prepare(&inputs).unwrap();
+                for ms in [-300., 25., 60., 1050., 100_000_000., 35., -10.] {
+                    inputs.part_elapsed = ms;
+                    inputs.letter.progress = if length == 0. {
+                        u8::from(ms >= 25.) as f32
+                    } else {
+                        ((ms - 25.) / inputs.letter.duration).clamp(0., 1.)
+                    };
+                    let expected = clips.sample(Clock {
+                        inputs,
+                        weight: 420.,
+                        index: 0,
+                        duration: length / 1000.,
+                        elapsed: ms / 1000.,
+                        expression: None,
+                    });
+                    assert_eq!(clips.sample_prepared(timing, ms, 420.), expected, "{code} at {ms} / {length}");
+                }
+            }
+        }
+        first.condition = Some(Program::parse("formula(when number expression.intensity 0 gt)").unwrap());
+        assert!(Clips(vec![Binding::Keyframes(Box::new(first))]).schedule().is_none());
+        assert!(timeline("syllable.elapsed playback.rate div").window().is_none());
+        assert!(timeline("syllable.elapsed 0 div").window().unwrap().resolve(&Inputs::default()).is_none());
+    }
+
+    #[test]
     fn sparse_tracks_seek_backwards_and_last_stop_wins() {
         let mut track = Track::default();
         for (offset, value) in [(0.7, 0.5), (0.2, 0.1), (0.2, 0.25)] {
@@ -359,6 +599,8 @@ mod tests {
             repeat: 2,
             alternate: true,
             channel: None,
+            timeline: None,
+            condition: None,
         };
         clip.alpha.push(0., Some(0.), Easing::Linear);
         clip.alpha.finish(1.);
@@ -373,12 +615,12 @@ mod tests {
             elapsed,
             expression: Some(&curve),
         };
-        assert_eq!(clip.sample(clock(2.25)).alpha, 0.25);
-        assert_eq!(clip.sample(clock(0.75)).weight, Some(800.));
-        assert_eq!(clip.sample(clock(0.25)).alpha, 1.);
+        assert_eq!(clip.sample(&clock(2.25)).alpha, 0.25);
+        assert_eq!(clip.sample(&clock(0.75)).weight, Some(800.));
+        assert_eq!(clip.sample(&clock(0.25)).alpha, 1.);
         clip.channel = Some("intensity".into());
-        assert_eq!(clip.sample(clock(1.5)).alpha, 0.5);
-        assert_eq!(clip.sample(clock(0.25)).alpha, 0.25);
-        assert_eq!(clip.sample(clock(2.5)).alpha, 1.);
+        assert_eq!(clip.sample(&clock(1.5)).alpha, 0.5);
+        assert_eq!(clip.sample(&clock(0.25)).alpha, 0.25);
+        assert_eq!(clip.sample(&clock(2.5)).alpha, 1.);
     }
 }

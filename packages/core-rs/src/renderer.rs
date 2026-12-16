@@ -339,6 +339,7 @@ pub struct View {
     settings: CommentSettings,
     /// The last stylesheet `set_theme` was given.
     theme_css: Option<String>,
+    track_velocity: bool,
     pub decorations: Decorations,
     theme: Theme,
 
@@ -507,6 +508,7 @@ impl View {
             options: LyricsOptions::default(),
             settings,
             theme_css: None,
+            track_velocity: false,
             decorations: Decorations { translations: true, romanizations: true },
             theme,
             song: None,
@@ -998,6 +1000,7 @@ impl View {
         if self.theme_css.as_deref() == Some(css) {
             return;
         }
+        self.track_velocity = css.contains("scroll.velocity");
         self.theme_css = Some(css.to_string());
         let doc = self.doc.clone();
         let style_el = doc.get_element_by_id("blyrics-custom-style").unwrap_or_else(|| {
@@ -2191,6 +2194,12 @@ impl View {
         let wave = playing && self.theme.animate_instrumental && !self.theme.reduced_motion;
         self.ring_motion.aim(if wave { 1. } else { 0. }, now_ms, 0.4, Easing::EASE_OUT);
         let moment = Moment {
+            frame: crate::formula::FrameInputs {
+                time: reading.time_s as f32,
+                rate: rate as f32,
+                viewport: self.canvas_size,
+                velocity: 0.,
+            },
             distance: 0.,
             lyric,
             now_ms,
@@ -2458,6 +2467,11 @@ impl View {
             let layout = &measured.lines[index];
             let state = &mut self.lines[index];
             let offset = scroll::offset(&mut state.curves, now_ms);
+            let mut moment = moment;
+            if self.track_velocity && !self.stage && !state.curves.is_empty() {
+                // Sample the same glide one millisecond ahead. A seek needs no prior frame.
+                moment.frame.velocity = (offset - state.glide_offset(now_ms + 1.)) * 1000.;
+            }
             if index + 1 == song.lines.len() {
                 last_line_offset = offset;
             }
@@ -2495,7 +2509,7 @@ impl View {
                 // The last line has no next one to hand over to, so by time it is over when its words end.
                 let until = if index + 1 < song.lines.len() { sung_until(song, index) } else { line.end_s() + 0.05 };
                 let mut distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
-                distance.inputs = crate::formula::Inputs::for_line(line, lyric, focus_lines, line_cues);
+                distance.inputs = crate::formula::Inputs::for_line(line, lyric, focus_lines, line_cues, moment.frame);
                 let strength = effect_strength(self.effects, now_ms);
                 look = effects.at(distance).scaled(strength);
                 opacity *= look.opacity;

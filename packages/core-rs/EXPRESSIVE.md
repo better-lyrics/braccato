@@ -111,7 +111,11 @@ Set the following CSS through the element's `theme` or the adapter's `setTheme`.
 
 The Better Lyrics compiler can put a `formula(…)` in a clip list or a line effect. For example, `word { scale-x: 1 + word.progress * line.progress; }` produces `--blyrics-word-animation: formula(scale-x number 1 word.progress line.progress mul add)`. The renderer validates the property, unit, operations and stack depth on theme load. It samples the expression from the current clocks without allocating a grid of keyframes.
 
-Timing inputs include distance from focus and progress through the line, word and timed part. Letters use their part’s clock. The intensity, emphasis and stretch channels default to zero in combined formulas. On a line they come from the first active main part with expression data. A focus formula interpolates the nearest two distance stops using the same step and easing as a list. Reduced motion disables runtime formulas.
+Timing inputs include distance from focus and progress through the line, word and timed part. Frame inputs cover playback position in seconds, playback rate, viewport size in CSS pixels and each line’s scroll velocity in CSS pixels per second. Velocity samples the line’s current glide, with positive values for upward motion. Word and syllable formulas can supply a base glow radius in pixels before glow easing and multipliers.
+
+Each clock exposes signed elapsed time and duration in milliseconds. Letters also have a logical index and count both within their timed part and across the whole word, a visual position from −1 to 1 within the word, and the start, end, duration, elapsed time and progress of their nominal highlight. The highlight window follows the leading and trailing edges of the swipe in reading order. Intensity, emphasis, stretch and signed pitch default to zero in combined formulas. On a line they come from the first active main part with expression data. A focus formula interpolates the nearest two distance stops using the same step and easing as a list. Reduced motion disables runtime formulas.
+
+A compiled keyframe binding can include `formula(animation-timeline number …)` and `formula(when number …)`. The timeline samples the stops directly at a fraction clamped to 0–1 while the line is live. It can anticipate a note or hold a pose after the note ends. A zero or invalid condition skips only that clip. Both programs use the same bounded evaluator as property formulas.
 
 ### Word pulses and line focus
 

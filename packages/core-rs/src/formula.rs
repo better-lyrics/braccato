@@ -6,18 +6,50 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameInputs {
+    pub time: f32,
+    pub rate: f32,
+    pub viewport: (f32, f32),
+    pub velocity: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Inputs {
+    pub frame: FrameInputs,
     pub distance: f32,
     pub line: f32,
     pub word: f32,
     pub part: f32,
-    pub cues: [f32; 3],
+    pub cues: [f32; 4],
+    // Durations and signed local clocks are in milliseconds.
+    pub line_ms: f32,
+    pub line_elapsed: f32,
+    pub word_ms: f32,
+    pub word_elapsed: f32,
+    pub part_ms: f32,
+    pub part_elapsed: f32,
+    pub letter: LetterInputs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LetterInputs {
+    pub index: u16,
+    pub cluster: u32,
+    pub clusters: u32,
+    pub count: u16,
+    pub position: f32,
+    pub start: f32,
+    pub duration: f32,
+    pub progress: f32,
 }
 
 impl Inputs {
-    pub fn for_line(line: &Line, lyric: f32, distance: f32, cues: bool) -> Self {
+    pub fn for_line(line: &Line, lyric: f32, distance: f32, cues: bool, frame: FrameInputs) -> Self {
         let elapsed = lyric - line.start_s;
         let mut inputs = Self {
+            frame,
+            line_ms: line.duration_s * 1000.,
+            line_elapsed: elapsed * 1000.,
             distance: distance.clamp(-32., 32.),
             line: (elapsed / line.duration_s.max(0.001)).clamp(0., 1.),
             ..Self::default()
@@ -34,9 +66,11 @@ impl Inputs {
         inputs
     }
 
-    pub fn channels(expression: Option<&Expression>, progress: f32) -> [f32; 3] {
-        let Some(e) = expression else { return [0.; 3] };
-        ["intensity", "emphasis", "stretch"].map(|key| e.value(key, progress).unwrap_or(0.).clamp(0., 1.))
+    pub fn channels(expression: Option<&Expression>, progress: f32) -> [f32; 4] {
+        let Some(e) = expression else { return [0.; 4] };
+        let [intensity, emphasis, stretch] =
+            ["intensity", "emphasis", "stretch"].map(|key| e.value(key, progress).unwrap_or(0.).clamp(0., 1.));
+        [intensity, emphasis, stretch, e.value("pitch", progress).unwrap_or(0.).clamp(-24., 24.)]
     }
 }
 
@@ -48,6 +82,34 @@ enum Op {
     Word,
     Part,
     Cue(usize),
+    Time,
+    Width,
+    Height,
+    Rate,
+    Velocity,
+    ClusterIndex,
+    ClusterCount,
+    LineDuration,
+    LineElapsed,
+    WordDuration,
+    WordElapsed,
+    PartDuration,
+    PartElapsed,
+    Index,
+    Count,
+    Position,
+    Start,
+    End,
+    Duration,
+    Elapsed,
+    Highlight,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+
     Neg,
     Abs,
     Sin,
@@ -60,11 +122,102 @@ enum Op {
     Max,
 }
 
+impl Op {
+    fn arity(self) -> usize {
+        use Op::*;
+        match self {
+            Neg | Abs | Sin | Cos => 1,
+            Add | Sub | Mul | Div | Min | Max | Lt | Le | Gt | Ge | Eq | Ne => 2,
+            _ => 0,
+        }
+    }
+
+    // Only these operands are fixed until the timed line is laid out again.
+    fn fixed(self) -> bool {
+        use Op::*;
+        self.arity() > 0
+            || matches!(
+                self,
+                Literal(_)
+                    | ClusterIndex
+                    | ClusterCount
+                    | LineDuration
+                    | WordDuration
+                    | PartDuration
+                    | Index
+                    | Count
+                    | Position
+                    | Start
+                    | End
+                    | Duration
+            )
+    }
+}
+
+/// Split a validated postfix binary expression at its two argument trees.
+fn binary(ops: &[Op]) -> Option<(&[Op], Op, &[Op])> {
+    let (&op, args) = ops.split_last()?;
+    if op.arity() != 2 {
+        return None;
+    }
+    let mut needed = 1;
+    for (i, arg) in args.iter().enumerate().rev() {
+        needed = needed - 1 + arg.arity();
+        if needed == 0 {
+            return Some((&args[..i], op, &args[i..]));
+        }
+    }
+    None
+}
+
+/// Common keyframe clocks have the form (elapsed - start) / duration.
+/// Fold the two independent expressions once per cluster without rearranging
+/// any floating-point arithmetic or approximating the keyframe curves.
+pub(crate) struct Window<'a> {
+    start: Origin<'a>,
+    duration: Option<&'a [Op]>,
+}
+
+enum Origin<'a> {
+    Part,
+    Sweep,
+    Offset(&'a [Op], bool),
+}
+
+impl Window<'_> {
+    pub fn highlight(&self) -> bool {
+        self.duration.is_none()
+    }
+
+    pub fn resolve(&self, inputs: &Inputs) -> Option<(f32, f32)> {
+        let delay = match self.start {
+            Origin::Part => 0.,
+            Origin::Sweep => inputs.letter.start,
+            Origin::Offset(code, add) => {
+                let v = Program::run(code, inputs)?;
+                if add {
+                    -v
+                } else {
+                    v
+                }
+            }
+        };
+        let Some(code) = self.duration else {
+            return Some((delay, inputs.letter.duration));
+        };
+        let length = Program::run(code, inputs)?;
+        (length != 0.).then_some((delay, length))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Property {
+    Timeline,
+    Condition,
     Weight,
     Opacity,
     Glow,
+    GlowRadius,
     Scale,
     ScaleX,
     ScaleY,
@@ -94,9 +247,12 @@ impl Program {
         let unit = tokens.next()?;
         use Property::*;
         let property = match (name, unit) {
+            ("animation-timeline", "number") => Timeline,
+            ("when", "number") => Condition,
             ("font-weight", "number") => Weight,
             ("opacity", "number") => Opacity,
             ("glow", "number") => Glow,
+            ("glow-radius", "px") => GlowRadius,
             ("scale", "number") => Scale,
             ("scale-x", "number") => ScaleX,
             ("scale-y", "number") => ScaleY,
@@ -120,6 +276,34 @@ impl Program {
                 "line.progress" => Line,
                 "word.progress" => Word,
                 "syllable.progress" | "cluster.progress" | "letter.progress" => Part,
+                "time" => Time,
+                "viewport.width" => Width,
+                "viewport.height" => Height,
+                "playback.rate" => Rate,
+                "scroll.velocity" => Velocity,
+                "cluster.index" => ClusterIndex,
+                "cluster.count" => ClusterCount,
+                "line.duration" => LineDuration,
+                "line.elapsed" => LineElapsed,
+                "word.duration" => WordDuration,
+                "word.elapsed" => WordElapsed,
+                "syllable.duration" => PartDuration,
+                "syllable.elapsed" => PartElapsed,
+                "letter.index" => Index,
+                "letter.count" => Count,
+                "letter.position" => Position,
+                "highlight.start" => Start,
+                "highlight.end" => End,
+                "highlight.duration" => Duration,
+                "highlight.elapsed" => Elapsed,
+                "highlight.progress" | "letter.highlight" => Highlight,
+                "lt" => Lt,
+                "le" => Le,
+                "gt" => Gt,
+                "ge" => Ge,
+                "eq" => Eq,
+                "ne" => Ne,
+                "expression.pitch" => Cue(3),
                 "expression.intensity" => Cue(0),
                 "expression.emphasis" => Cue(1),
                 "expression.stretch" => Cue(2),
@@ -137,11 +321,7 @@ impl Program {
                 _ => Literal(token.parse::<f32>().ok().filter(|n| n.is_finite())?),
             };
             uses_cues |= matches!(op, Cue(_));
-            let arity = match op {
-                Neg | Abs | Sin | Cos => 1,
-                Add | Sub | Mul | Div | Min | Max => 2,
-                _ => 0,
-            };
+            let arity = op.arity();
             if depth < arity {
                 return None;
             }
@@ -154,15 +334,53 @@ impl Program {
         (depth == 1).then_some(Self { property, ops, uses_cues })
     }
 
+    pub fn timeline(&self) -> bool {
+        self.property == Property::Timeline
+    }
+    pub fn condition(&self) -> bool {
+        self.property == Property::Condition
+    }
+
     pub fn animates_weight(&self) -> bool {
         self.property == Property::Weight
     }
 
-    pub fn eval(&self, inputs: Inputs) -> Option<f32> {
+    pub fn fixed(&self) -> bool {
+        self.ops.iter().all(|op| op.fixed())
+    }
+
+    pub(crate) fn window(&self) -> Option<Window<'_>> {
+        use Op::*;
+        if self.ops == [Highlight] {
+            return Some(Window { start: Origin::Sweep, duration: None });
+        }
+        let (numerator, Div, duration) = binary(&self.ops)? else {
+            return None;
+        };
+        if !duration.iter().all(|op| op.fixed()) {
+            return None;
+        }
+        let start = match numerator {
+            [PartElapsed] => Origin::Part,
+            [Elapsed] => Origin::Sweep,
+            _ => {
+                let ([PartElapsed], op @ (Sub | Add), rest) = binary(numerator)? else {
+                    return None;
+                };
+                if !rest.iter().all(|op| op.fixed()) {
+                    return None;
+                }
+                Origin::Offset(rest, op == Add)
+            }
+        };
+        Some(Window { start, duration: Some(duration) })
+    }
+
+    fn run(ops: &[Op], inputs: &Inputs) -> Option<f32> {
         use Op::*;
         let mut stack = [0_f32; STACK];
         let mut n = 0;
-        for &op in &self.ops {
+        for &op in ops {
             let value = match op {
                 Literal(x) => x,
                 Distance => inputs.distance,
@@ -170,6 +388,28 @@ impl Program {
                 Word => inputs.word,
                 Part => inputs.part,
                 Cue(i) => inputs.cues[i],
+                Time => inputs.frame.time,
+                Width => inputs.frame.viewport.0,
+                Height => inputs.frame.viewport.1,
+                Rate => inputs.frame.rate,
+                Velocity => inputs.frame.velocity,
+                ClusterIndex => inputs.letter.cluster as f32,
+                ClusterCount => inputs.letter.clusters as f32,
+                LineDuration => inputs.line_ms,
+                LineElapsed => inputs.line_elapsed,
+                WordDuration => inputs.word_ms,
+                WordElapsed => inputs.word_elapsed,
+                PartDuration => inputs.part_ms,
+                PartElapsed => inputs.part_elapsed,
+                Index => inputs.letter.index as f32,
+                Count => inputs.letter.count as f32,
+                Position => inputs.letter.position,
+                Start => inputs.letter.start,
+                End => inputs.letter.start + inputs.letter.duration,
+                Duration => inputs.letter.duration,
+                Elapsed => inputs.part_elapsed - inputs.letter.start,
+                Highlight => inputs.letter.progress,
+
                 Neg | Abs | Sin | Cos => {
                     n -= 1;
                     let x = stack[n];
@@ -188,6 +428,12 @@ impl Program {
                         Sub => a - b,
                         Mul => a * b,
                         Div => a / b,
+                        Lt => u8::from(a < b) as f32,
+                        Le => u8::from(a <= b) as f32,
+                        Gt => u8::from(a > b) as f32,
+                        Ge => u8::from(a >= b) as f32,
+                        Eq => u8::from(a == b) as f32,
+                        Ne => u8::from(a != b) as f32,
                         Min => a.min(b),
                         _ => a.max(b),
                     }
@@ -199,23 +445,29 @@ impl Program {
             stack[n] = value;
             n += 1;
         }
-        let value = stack[0];
+        Some(stack[0])
+    }
+
+    pub fn eval(&self, inputs: &Inputs) -> Option<f32> {
+        let value = Self::run(&self.ops, inputs)?;
         if value.abs() > 1e6 {
             return None;
         }
         use Property::*;
         Some(match self.property {
+            Timeline => value.clamp(0., 1.),
+            Condition => value,
             Weight => value.clamp(1., 1000.),
             Opacity => value.clamp(0., 1.),
             Glow => value.clamp(0., 4.),
-            Blur => value.clamp(0., 128.),
+            Blur | GlowRadius => value.clamp(0., 128.),
             Saturate | Brightness => value.clamp(0., 100.),
             Scale | ScaleX | ScaleY => value.clamp(-100., 100.),
             X(_) | Y(_) => value,
         })
     }
 
-    pub fn pose(&self, inputs: Inputs) -> Pose {
+    pub fn pose(&self, inputs: &Inputs) -> Pose {
         let Some(v) = self.eval(inputs) else { return Pose::REST };
         let mut p = Pose::REST;
         use Property::*;
@@ -223,6 +475,7 @@ impl Program {
             Weight => p.weight = Some(v),
             Opacity => p.alpha = v,
             Glow => p.glow = v,
+            GlowRadius => p.glow_radius = Some(v),
             Scale => {
                 p.motion.sx = v;
                 p.motion.sy = v;
@@ -253,13 +506,59 @@ mod tests {
             effect.at(LineDistance {
                 lines,
                 seconds: 0.,
-                inputs: Inputs { line, cues: [intensity, 0., 0.], ..Default::default() },
+                inputs: Inputs { line, cues: [intensity, 0., 0., 0.], ..Default::default() },
             })
         };
         assert_eq!(at(1.5, 0.5, 0.8), Some(460.));
         assert_eq!(at(-1.5, 0., 0.8), Some(380.));
         assert_eq!(at(5., 0., 0.), Some(190.));
         assert_eq!(at(1.5, 0.5, 0.8), Some(460.));
+    }
+
+    #[test]
+    fn logical_order_visual_position_and_highlight_are_independent() {
+        let inputs = Inputs {
+            part: 0.2,
+            part_elapsed: 120.,
+            letter: LetterInputs {
+                index: 0,
+                count: 4,
+                cluster: 3,
+                clusters: 7,
+                position: 1.,
+                start: 100.,
+                duration: 80.,
+                progress: 0.25,
+            },
+            cues: [0., 0., 0., -3.],
+            ..Default::default()
+        };
+        for (code, expected) in [
+            ("letter.index letter.count div", 0.),
+            ("letter.position", 1.),
+            ("cluster.index", 3.),
+            ("cluster.count", 7.),
+            ("letter.progress", 0.2),
+            ("highlight.end", 180.),
+            ("highlight.elapsed", 20.),
+            ("highlight.progress", 0.25),
+            ("letter.highlight", 0.25),
+            ("expression.pitch", -3.),
+        ] {
+            let program = Program::parse(&format!("formula(translate-y px {code})")).unwrap();
+            assert_eq!(program.eval(&inputs), Some(expected), "{code}");
+        }
+    }
+
+    #[test]
+    fn frame_inputs_mix_with_word_timing_and_set_a_radius() {
+        let inputs = Inputs {
+            frame: FrameInputs { time: 3., rate: 2., viewport: (600., 300.), velocity: -50. },
+            word_ms: 500.,
+            ..Default::default()
+        };
+        let p = Program::parse("formula(glow-radius px time playback.rate mul viewport.width viewport.height div add scroll.velocity abs add word.duration 1000 div mul)").unwrap();
+        assert_eq!(p.pose(&inputs).glow_radius, Some(29.));
     }
 
     #[test]
@@ -270,7 +569,7 @@ mod tests {
             assert!(Program::parse(&format!("formula(scale number {code})")).is_none());
         }
         let p = Program::parse("formula(scale number line.progress word.progress div)").unwrap();
-        assert_eq!(p.pose(Inputs::default()).motion, Pose::REST.motion);
-        assert_eq!(p.pose(Inputs { line: 0.75, word: 0.5, ..Default::default() }).motion.sx, 1.5);
+        assert_eq!(p.pose(&Inputs::default()).motion, Pose::REST.motion);
+        assert_eq!(p.pose(&Inputs { line: 0.75, word: 0.5, ..Default::default() }).motion.sx, 1.5);
     }
 }

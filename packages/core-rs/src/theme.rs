@@ -159,16 +159,6 @@ pub fn parse_seconds(text: &str) -> Option<f32> {
     None
 }
 
-/// Which words split into letters for the letter wave (`blyrics-letter-wave = true;`, `false` or
-/// `long`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LetterWave {
-    Off,
-    All,
-    /// Only held words, sung past `blyrics-long-word-threshold`.
-    Long,
-}
-
 /// The `blyrics-key = value;` settings in a theme's comments.
 #[derive(Clone, Debug)]
 pub struct CommentSettings {
@@ -179,7 +169,6 @@ pub struct CommentSettings {
     pub long_word_wrap_threshold: usize,
     /// Words longer than this many letters are never held words; 0 for no limit.
     pub long_word_max_letters: usize,
-    pub letter_wave: LetterWave,
     pub disable_richsync: bool,
     pub line_synced_delay_ms: f32,
     pub hide_credits: bool,
@@ -205,7 +194,6 @@ impl Default for CommentSettings {
             long_word_threshold_ms: 1500.0,
             long_word_wrap_threshold: 10,
             long_word_max_letters: 0,
-            letter_wave: LetterWave::All,
             disable_richsync: false,
             line_synced_delay_ms: 50.0,
             hide_credits: false,
@@ -248,15 +236,6 @@ impl CommentSettings {
             "blyrics-long-word-threshold" => self.long_word_threshold_ms = float(1500.0),
             "blyrics-long-word-wrap-threshold" => self.long_word_wrap_threshold = float(10.0).max(1.0) as usize,
             "blyrics-long-word-max-letters" => self.long_word_max_letters = float(0.0).max(0.0) as usize,
-            "blyrics-letter-wave" => {
-                self.letter_wave = if value.eq_ignore_ascii_case("long") {
-                    LetterWave::Long
-                } else if flag {
-                    LetterWave::All
-                } else {
-                    LetterWave::Off
-                }
-            }
             "blyrics-disable-richsync" => self.disable_richsync = flag,
             "blyrics-line-synced-animation-delay" => self.line_synced_delay_ms = float(50.0),
             "blyrics-hide-credits" => self.hide_credits = flag,
@@ -381,18 +360,6 @@ pub struct Theme {
     /// How many times the syllable's (or word's) own duration the wobble lasts longer
     /// (`--blyrics-word-wobble-duration-ratio`).
     pub wobble_duration_ratio: f32,
-
-    pub wave_crest: Motion,
-    pub wave_settle: Motion,
-    pub wave_emphasis_scale: f32,
-    pub wave_s: f32,
-    pub wave_rise_easing: Easing,
-    pub wave_fall_easing: Easing,
-    /// How far a held word's outermost letters move out from its centre at their crest
-    /// (`--blyrics-letter-wave-spread`).
-    pub wave_spread: Motion,
-    /// How much brighter a held word's letter glows at its crest (`--blyrics-letter-wave-glow`).
-    pub wave_glow: f32,
 
     pub instrumental_fill_fade_s: f32,
     pub instrumental_fill_fade_easing: Easing,
@@ -755,7 +722,7 @@ impl Effect {
             // distance curves. Only the two neighbouring stops are needed.
             let sign = if toward_sung { 1. } else { -1. };
             let d = steps.min(32.);
-            let eval = |x| program.eval(Inputs { distance: x * sign, ..distance.inputs });
+            let eval = |x| program.eval(&Inputs { distance: x * sign, ..distance.inputs });
             let a = eval(d.floor())?;
             if d.fract() == 0. {
                 return Some(a);
@@ -1201,18 +1168,6 @@ impl Theme {
             wobble_per_syllable: raw("--blyrics-word-wobble-scope") == "syllable",
             wobble_duration_ratio: num("--blyrics-word-wobble-duration-ratio", 0.0).max(0.0),
 
-            wave_crest: motion("--blyrics-letter-wave-transform", "translateY(-0.05em)"),
-            wave_settle: motion("--blyrics-letter-wave-settle", "translateY(-0.02em)"),
-            wave_emphasis_scale: num("--blyrics-letter-wave-emphasis-scale", 1.11),
-            wave_s: secs("--blyrics-letter-wave-duration", 0.9),
-            wave_rise_easing: ease("--blyrics-letter-wave-rise-easing", Easing::EASE_IN_OUT),
-            wave_fall_easing: ease("--blyrics-letter-wave-fall-easing", Easing::EASE_OUT),
-            wave_spread: {
-                let spread = raw("--blyrics-letter-wave-spread");
-                Motion::parse(&format!("translateX({})", if spread.is_empty() { "0" } else { &spread }))
-            },
-            wave_glow: num("--blyrics-letter-wave-glow", 0.0).max(0.0),
-
             instrumental_fill_fade_s: secs("--blyrics-instrumental-fill-fade-duration", 0.15),
             instrumental_fill_fade_easing: ease("--blyrics-instrumental-fill-fade-easing", Easing::EASE),
             instrumental_oscillation_s: secs("--blyrics-instrumental-wave-oscillation-duration", 1.25),
@@ -1614,12 +1569,10 @@ mod tests {
     #[test]
     fn comment_settings() {
         let s = CommentSettings::parse(
-            "/* blyrics-target-scroll-pos-ratio = 0.42; */ .x{} /* blyrics-letter-wave = false; */",
+            "/* blyrics-target-scroll-pos-ratio = 0.42; */ .x{} /* blyrics-long-word-max-letters = 8; */",
         );
         assert!((s.target_scroll_ratio - 0.42).abs() < 1e-6);
-        assert_eq!(s.letter_wave, LetterWave::Off);
-        let s = CommentSettings::parse("/* blyrics-letter-wave = long; blyrics-long-word-max-letters = 8; */");
-        assert_eq!((s.letter_wave, s.long_word_max_letters), (LetterWave::Long, 8));
+        assert_eq!(s.long_word_max_letters, 8);
         let s = CommentSettings::parse(
             "/* blyrics-line-scroll-duration = 600ms; blyrics-line-scroll-duration = 700ms;
                 blyrics-line-scroll-above-start-easing = linear; blyrics-line-scroll-translate-y-end = 4px; */",

@@ -11,9 +11,9 @@
 
 pub(crate) mod flow;
 
-use crate::animation::{Clock, Pose};
+use crate::animation::{Clock, Pose, Timing};
 use crate::easing::Easing;
-use crate::formula::Inputs;
+use crate::formula::{Inputs, LetterInputs};
 use crate::gpu::Quad;
 use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, ShadowStates, Slot};
 use crate::model::SyncType;
@@ -35,6 +35,7 @@ pub enum Phase {
 /// The moment being drawn.
 #[derive(Clone, Copy, Debug)]
 pub struct Moment {
+    pub frame: crate::formula::FrameInputs,
     pub distance: f32,
     /// Lyric time, seconds.
     pub lyric: f32,
@@ -370,72 +371,21 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
     )
 }
 
-/// The letter wave on letter `index` of `count`: each letter rises to its crest as the sweep
-/// finishes lighting it, then settles a little below. `outward` is where the letter sits from the
-/// word's centre, -1 for its leftmost letter to 1 for its rightmost, which the spread moves it along. Also
-/// returns how near its crest the letter is, 0 to 1, which its glow peak follows.
-fn letter_wave(
-    part: &Part,
-    index: u16,
-    count: u16,
-    outward: f32,
-    phase: Phase,
-    moment: Moment,
-    theme: &Theme,
-) -> (Motion, f32) {
-    if !theme.animate_wobble || !part.lettered || phase != Phase::Live || moment.sync == SyncType::None {
-        return (Motion::IDENTITY, 0.0);
+/// Nominal sweep window for a logical cluster, relative to the timed part in ms.
+/// The two gradient edges cross opposite sides of the cluster.
+fn highlight_window(theme: &Theme, d: f32, index: u16, count: u16) -> (f32, f32) {
+    if d <= 0. {
+        return (0., 0.);
     }
-    let wave_ms = theme.wave_s * 1000.0;
-    let rise_ms = 0.4 * wave_ms;
-    let (delay_ms, duration_ms) = if part.line_synced || part.duration_s <= 0.0 {
-        (0.0, wave_ms)
-    } else {
-        let d = part.duration_s * 1000.0;
-        let n = count.max(1) as f32;
-        let i = index as f32;
-        let swipe = theme.settings.swipe_duration_ratio * d;
-        let lead = theme.settings.swipe_lead_ratio * d;
-        let end_span = (theme.swipe_end_to - theme.swipe_end_from).max(1e-6);
-        let start_span = (theme.swipe_start_to - theme.swipe_start_from).max(1e-6);
-        let begin = (swipe * ((i / n) - theme.swipe_end_from) / end_span).clamp(0.0, swipe);
-        let finish = (swipe * (((i + 1.0) / n) - theme.swipe_start_from) / start_span).clamp(0.0, swipe);
-        let touched = begin - lead;
-        let lighting = (finish - begin).max(1.0);
-        if lighting > rise_ms {
-            (touched, lighting / 0.4)
-        } else {
-            (touched + lighting - rise_ms, wave_ms)
-        }
-    };
-    let local = (moment.lyric - part.start_s) * 1000.0 - delay_ms;
-    if local < 0.0 {
-        return (Motion::IDENTITY, 0.0);
-    }
-    // Only held words swell at the crest, whatever scale the crest transform has.
-    let emphasis = if part.long_word { theme.wave_emphasis_scale } else { 1.0 };
-    let mut crest = Motion { sx: emphasis, sy: emphasis, ..theme.wave_crest };
-    if part.long_word {
-        crest.tx_em += theme.wave_spread.tx_em * outward;
-        crest.tx_px += theme.wave_spread.tx_px * outward;
-    }
-    let progress = local / duration_ms;
-    let motion = keyframes(
-        &[
-            (0.0, Motion::IDENTITY, theme.wave_rise_easing),
-            (0.4, crest, theme.wave_fall_easing),
-            (1.0, theme.wave_settle, Easing::Linear),
-        ],
-        progress,
-    );
-    let near = if !part.long_word || theme.wave_glow == 0.0 {
-        0.0
-    } else if progress < 0.4 {
-        theme.wave_rise_easing.at(progress / 0.4)
-    } else {
-        1.0 - theme.wave_fall_easing.at((progress - 0.4) / 0.6)
-    };
-    (motion, near)
+    let n = count.max(1) as f32;
+    let i = index as f32;
+    let swipe = theme.settings.swipe_duration_ratio * d;
+    let lead = theme.settings.swipe_lead_ratio * d;
+    let end_span = (theme.swipe_end_to - theme.swipe_end_from).max(1e-6);
+    let start_span = (theme.swipe_start_to - theme.swipe_start_from).max(1e-6);
+    let begin = (swipe * ((i / n) - theme.swipe_end_from) / end_span).clamp(0.0, swipe);
+    let finish = (swipe * (((i + 1.0) / n) - theme.swipe_start_from) / start_span).clamp(0.0, swipe);
+    (begin - lead, (finish - begin).max(1.))
 }
 
 /// Whether a part is timed word by word, which the rest pose and the past opacity need.
@@ -610,6 +560,7 @@ impl<'a> Frame<'a> {
                     moment.lyric,
                     moment.distance,
                     theme.expression_strength > 0. && tracks.line.uses_cues(),
+                    moment.frame,
                 ),
             })
         } else {
@@ -623,13 +574,19 @@ impl<'a> Frame<'a> {
         Self { line, theme, phase, moment, poses, line_pose, changes, live, weight }
     }
 
-    fn letter(&self, index: usize, glyph: &Glyph) -> Pose {
-        if let Some(i) = glyph.letter.filter(|_| self.live && !self.theme.animations.letter.is_empty()) {
-            let clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
-            self.theme.animations.letter.sample(Clock { index: i as usize, ..clock })
-        } else {
-            Pose::REST
+    fn letter(&self, index: usize, glyph: &Glyph, style: &PartStyle, group: Rect, timings: &[Timing]) -> Pose {
+        let clips = &self.theme.animations.letter;
+        let Some(i) = glyph.letter.filter(|_| self.live && !clips.is_empty()) else {
+            return Pose::REST;
+        };
+        if let Some(timing) = timings.get(style.timing_base + i as usize) {
+            let elapsed = (self.moment.lyric - self.line.parts[index].start_s) * 1000.;
+            return clips.sample_prepared(*timing, elapsed, self.weight);
         }
+        let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
+        clock.inputs.letter = letter_inputs(self.theme, &clock.inputs, i, glyph.rect, style, group);
+        clock.index = i as usize;
+        clips.sample(clock)
     }
 
     fn pulse(&self, index: usize) -> f32 {
@@ -655,6 +612,7 @@ impl<'a> Frame<'a> {
         if layout.stages != crate::weights::Stages::Exact {
             return false;
         }
+        let letter_weight = self.live && self.theme.animations.letter.animates_weight();
         let mut changes = self.changes.iter();
         let mut dirty = false;
         let mut i = 0;
@@ -670,7 +628,13 @@ impl<'a> Frame<'a> {
                     continue;
                 }
                 let pulse = change.map_or_else(|| self.pulse(index), |change| change.share);
-                let target = self.target(index, style, placement, self.letter(index, glyph), pulse);
+                let custom = if letter_weight {
+                    let group = layout.groups.get(self.line.parts[index].group).copied().unwrap_or(slot.rect);
+                    self.letter(index, glyph, style, group, &layout.timings)
+                } else {
+                    Pose::REST
+                };
+                let target = self.target(index, style, placement, custom, pulse);
                 if i == layout.exact_weights.len() {
                     layout.exact_weights.push(style.weight);
                 }
@@ -818,25 +782,21 @@ pub(crate) fn paint_line(
                     glow_part = Some(index);
                     blurs.push(Blur {
                         quads: Vec::new(),
-                        sigma: theme.glow_radius_px * look.glow * pose.glow * word.glow * line_pose.glow,
+                        sigma: pose.glow_radius.or(word.glow_radius).unwrap_or(theme.glow_radius_px)
+                            * look.glow
+                            * pose.glow
+                            * word.glow
+                            * line_pose.glow,
                     });
                 }
-                let peak = if part.long_word { theme.wave_glow } else { 0.0 };
                 for glyph in &slot.glyphs {
-                    let (letter, near, custom) = if let Some(i) = glyph.letter {
-                        let reach = ((group_rect.w - glyph.rect.w) / 2.).max(1e-3);
-                        let outward = ((centre(&glyph.rect).0 - centre(&group_rect).0) / reach).clamp(-1., 1.);
-                        let (wave, near) = letter_wave(part, i, style.letters, outward, phase, moment, theme);
-                        (wave, near, frame.letter(index, glyph))
-                    } else {
-                        (Motion::IDENTITY, 0., Pose::REST)
-                    };
+                    let custom = frame.letter(index, glyph, style, group_rect, &layout.timings);
                     let (affine, pulse) = if let Some(change) = changes.next() {
                         (word_affine.then(change.transform()), change.share)
                     } else {
                         (word_affine, pulse)
                     };
-                    let affine = affine.then(Affine::about(centre(&glyph.rect), custom.motion.then(letter), style.em));
+                    let affine = affine.then(Affine::about(centre(&glyph.rect), custom.motion, style.em));
                     let fade_letter =
                         |color: [f32; 4]| if custom.alpha == 1. { color } else { color.map(|v| v * custom.alpha) };
                     let (strip, weight) = if slot.weighted() && layout.stages != crate::weights::Stages::Exact {
@@ -859,8 +819,7 @@ pub(crate) fn paint_line(
                         wave: [weight, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
                     };
                     if glowing {
-                        let boost = (1.0 + peak * near).min(1.0 / glow_color[3].max(1e-6));
-                        let lit = fade_letter(glow_color.map(|c| c * boost * custom.glow));
+                        let lit = fade_letter(glow_color.map(|c| c * custom.glow));
                         blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
                     }
                     out.push(quad);
@@ -1218,18 +1177,90 @@ fn word_pulse(line: &Line, group: &crate::song::Group, phase: Phase, moment: Mom
     theme.pulse.share(time - first.start_s, last.end_s() - first.start_s) * fade
 }
 
+fn letter_inputs(
+    theme: &Theme,
+    inputs: &Inputs,
+    index: u16,
+    rect: Rect,
+    style: &PartStyle,
+    group: Rect,
+) -> LetterInputs {
+    let count = style.letters;
+    let reach = ((group.w - rect.w) / 2.).max(1e-3);
+    let position = ((centre(&rect).0 - centre(&group).0) / reach).clamp(-1., 1.);
+    let (start, duration) = highlight_window(theme, inputs.part_ms, index, count);
+    let elapsed = inputs.part_elapsed - start;
+    let progress = if duration > 0. { (elapsed / duration).clamp(0., 1.) } else { u8::from(elapsed >= 0.) as f32 };
+    LetterInputs {
+        index,
+        count,
+        cluster: style.cluster_start + u32::from(index),
+        clusters: style.cluster_count,
+        position,
+        start,
+        duration,
+        progress,
+    }
+}
+
+/// Shaping fixes cluster indices, positions and sweep windows. Keep their timing
+/// with the layout, independent of texture eviction and the order of seeks.
+pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Theme) -> Option<Vec<Timing>> {
+    let schedule = theme.animations.letter.schedule()?;
+    let mut len = 0;
+    for style in &mut layout.parts {
+        style.timing_base = len;
+        len += style.letters as usize;
+    }
+    let mut timings = vec![Timing::default(); len];
+    for slot in &layout.slots {
+        let Owner::Part(index) = slot.owner else {
+            continue;
+        };
+        if matches!(slot.ink, Ink::Shadow(..)) {
+            continue;
+        }
+        let style = &layout.parts[index];
+        let group = layout.groups.get(line.parts[index].group).copied().unwrap_or(slot.rect);
+        let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
+        part_durations(line, index, &mut inputs);
+        for glyph in &slot.glyphs {
+            let Some(i) = glyph.letter else {
+                continue;
+            };
+            if i >= style.letters {
+                return None;
+            }
+            inputs.letter = letter_inputs(theme, &inputs, i, glyph.rect, style, group);
+            timings[style.timing_base + i as usize] = schedule.prepare(&inputs)?;
+        }
+    }
+    Some(timings)
+}
+
+fn part_durations(line: &Line, index: usize, inputs: &mut Inputs) -> (f32, f32) {
+    let part = &line.parts[index];
+    let group = &line.groups[part.group];
+    let first = &line.parts[group.parts[0]];
+    let last = &line.parts[*group.parts.last().unwrap()];
+    let span = last.end_s() - first.start_s;
+    inputs.part_ms = if part.line_synced { 0. } else { part.duration_s * 1000. };
+    inputs.word_ms = span.max(0.) * 1000.;
+    (first.start_s, span)
+}
+
 fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, moment: Moment, weight: f32) -> Clock<'a> {
     let lyric = moment.lyric;
     let part = &line.parts[index];
     let group = &line.groups[part.group];
     let duration = if part.duration_s > 0. { part.duration_s } else { line.duration_s };
-    let first = &line.parts[group.parts[0]];
-    let last = &line.parts[*group.parts.last().unwrap()];
-    let span = last.end_s() - first.start_s;
+    let mut inputs = Inputs::for_line(line, lyric, moment.distance, false, moment.frame);
+    let (start, span) = part_durations(line, index, &mut inputs);
     let word_duration = if span > 0. { span } else { line.duration_s };
-    let mut inputs = Inputs::for_line(line, lyric, moment.distance, false);
+    inputs.part_elapsed = (lyric - part.start_s) * 1000.;
+    inputs.word_elapsed = (lyric - start) * 1000.;
     inputs.part = ((lyric - part.start_s) / duration.max(0.001)).clamp(0., 1.);
-    inputs.word = ((lyric - first.start_s) / word_duration.max(0.001)).clamp(0., 1.);
+    inputs.word = ((lyric - start) / word_duration.max(0.001)).clamp(0., 1.);
     Clock {
         weight,
         inputs,

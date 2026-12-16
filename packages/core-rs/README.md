@@ -4,7 +4,7 @@ The braccato lyrics renderer rewritten in Rust and drawn with WebGL2. From 2.0, 
 `@braccato/core`, in beta under the npm `beta` tag (`npm i @braccato/core@beta`) while `latest` stays
 on 1.x. It shows the same lyrics the same way as the 1.x DOM renderer ([`packages/core`](../core),
 kept in this repo as the private `@braccato/core-dom`): the same layout and wrapping, syllable sweep, glow, word
-wobble, letter wave, line scale, autoscroll glide, background vocals, timed romanizations,
+wobble, per-letter animation, line scale, autoscroll glide, background vocals, timed romanizations,
 translations, instrumental note, credits and stage layout. It does all of that from one canvas, so a
 playing song costs no style, layout or paint work per frame.
 
@@ -345,17 +345,12 @@ take these instead:
 .blyrics-no-lyrics-icon { font-size: 6rem; }
 ```
 
-The wobble and the letter wave have a few more controls. A held word is one sung for longer than
-`blyrics-long-word-threshold`, and with `blyrics-long-word-max-letters = 8;` one of at most 8
-letters, so a long word like "everybody" is not one however long it is held.
-`blyrics-letter-wave = long;` waves only held words; the rest move as one piece.
+Letter motion comes from the theme’s keyframes and formulas. Without a letter animation,
+the renderer can draw a run together. See [combined theme inputs](EXPRESSIVE.md#combined-theme-inputs)
+for letter position and sweep timing. The word wobble has separate controls.
 
 ```css
 .blyrics-container {
-  /* held words: the outermost letters move this far out at their crest, the rest in proportion */
-  --blyrics-letter-wave-spread: 0.04em;
-  /* held words that glow: each letter's glow up to 1 + this as bright at its crest */
-  --blyrics-letter-wave-glow: 0.8;
   /* word (the default) or syllable: each syllable wobbles on its own, about its own centre */
   --blyrics-word-wobble-scope: syllable;
   /* the wobble lasts --blyrics-wobble-duration plus this many times the syllable's duration */
@@ -371,10 +366,6 @@ letters, so a long word like "everybody" is not one however long it is held.
   padding: 0;
 }
 ```
-
-The glow peak brightens a glow up to its colour fully opaque, so it shows on a translucent glow
-colour such as the default. A word's text-shadow moves with the word, but not with each letter's
-wave.
 
 ### Which CSS properties carry over
 
@@ -433,7 +424,7 @@ resulting coverage. Exact weight animations redraw a line when its weight change
 their cached textures. See [GPU glyph rasterization](EXPRESSIVE.md#gpu-glyph-rasterization).
 
 Every frame, Rust works out each visible line's state from the lyric clock: its scale, how far the
-sweep has got, the glow's radius, the wobble and the letter wave. It writes one quad per letter or
+sweep has got, the glow's radius, the wobble and any letter transforms. It writes one quad per letter or
 word, placed on its line's spot in the pages, and draws them all with one instanced call. The
 fragment shader mixes the inactive and lit colours across the sweep's edge.
 

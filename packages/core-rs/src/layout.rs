@@ -202,7 +202,7 @@ impl SweepMap {
 #[derive(Clone, Debug)]
 pub struct Glyph {
     pub rect: Rect,
-    /// Which letter of its word this is, for the letter wave.
+    /// Logical letter index within the timed part.
     pub letter: Option<u16>,
     pub sweep: SweepMap,
 }
@@ -218,7 +218,7 @@ pub struct Placement {
     pub has_weight_axis: bool,
     /// The slot's origin in line device pixels, a whole number so texels land on device pixels.
     pub origin: (f32, f32),
-    /// Tight native mask bounds. Glyph geometry stays intact for wave pivots and timing.
+    /// Tight native mask bounds. Glyph geometry stays intact for letter pivots and timing.
     #[cfg(feature = "native-text")]
     pub crop: Option<Rect>,
 }
@@ -245,9 +245,12 @@ pub struct PartStyle {
     pub inactive: Rgba,
     pub active: Rgba,
     pub glow: Rgba,
-    /// The word's font size, which the em lengths of the wobble and wave resolve against.
+    /// The word's font size, which the em lengths of the word and letter transforms resolve against.
     pub em: f32,
     pub letters: u16,
+    pub timing_base: usize,
+    pub cluster_start: u32,
+    pub cluster_count: u32,
     /// Whether the word is its own box (swept as one) rather than flowing inline.
     pub atomic: bool,
     /// The opacity the word eases to once it has been sung (`--blyrics-word-past-opacity`).
@@ -278,6 +281,7 @@ pub struct LineLayout {
     pub(crate) stages: crate::weights::Stages,
     /// Last rendered weights in timed glyph order, only in exact mode.
     pub(crate) exact_weights: Vec<f32>,
+    pub(crate) timings: Vec<crate::animation::Timing>,
     pub(crate) flow: Vec<crate::paint::flow::Cell>,
     pub geometry: LineGeometry,
     pub slots: Vec<Slot>,
@@ -509,10 +513,8 @@ fn append_rows(doc: &Document, dom: &mut LineDom, line: &Line, theme: &Theme, ro
             word.class_list().add_1("blyrics-explicit").ok();
         }
         let mut letters = Vec::new();
-        if part.lettered
-            || ((theme.pulse.letter || !theme.animations.letter.is_empty())
-                && !line.groups[part.group].joining
-                && !line.rows[part.row].bidi_sensitive)
+        if (!theme.animations.letter.is_empty() && part.can_split)
+            || (theme.pulse.letter && !line.groups[part.group].joining && !line.rows[part.row].bidi_sensitive)
         {
             word.class_list().add_1("blyrics-word--lettered").ok();
             for (start, end) in text::grapheme_ranges(&part.text) {
@@ -1065,6 +1067,24 @@ impl Slot {
 }
 
 impl LineLayout {
+    // Count shaped clusters in logical order once, even for words made of several timed parts.
+    fn finish_parts(&mut self, line: &Line, theme: &Theme) {
+        if !theme.animations.letter.is_empty() {
+            for group in &line.groups {
+                let mut total = 0;
+                for &i in &group.parts {
+                    self.parts[i].cluster_start = total;
+                    total += u32::from(self.parts[i].letters);
+                }
+                for &i in &group.parts {
+                    self.parts[i].cluster_count = total;
+                }
+            }
+        }
+        self.timings = crate::paint::prepare_timings(line, self, theme).unwrap_or_default();
+        self.flow = crate::paint::flow::cells(line, self, theme);
+    }
+
     /// Whether a texture drawn for `other` is a texture of this line too, so a re-measure that
     /// moved a line but did not change it keeps the texture rather than drawing it again.
     pub fn same_ink(&self, other: &LineLayout) -> bool {
@@ -1150,9 +1170,12 @@ pub fn scroll_height(line: &Line, dom_: &LineDom, height: f32, root_px: f32) -> 
     let words_bottom = dom_
         .words
         .iter()
+        .zip(&dom_.letters)
         .zip(&line.parts)
-        .filter(|(_, part)| part.lettered || (!line.rows[part.row].bidi_sensitive && !line.groups[part.group].long))
-        .map(|(w, _)| Rect::relative(&w.get_bounding_client_rect(), origin).bottom())
+        .filter(|((_, letters), part)| {
+            !letters.is_empty() || (!line.rows[part.row].bidi_sensitive && !line.groups[part.group].long)
+        })
+        .map(|((w, _), _)| Rect::relative(&w.get_bounding_client_rect(), origin).bottom())
         .fold(f32::NEG_INFINITY, f32::max);
 
     height.max(words_bottom + 2.0 * root_px)
@@ -1171,6 +1194,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
     let mut layout = LineLayout {
         stages: theme.weight_stages,
         exact_weights: Vec::new(),
+        timings: Vec::new(),
         flow: Vec::new(),
         geometry: measured.lines[index],
         slots: Vec::new(),
@@ -1267,6 +1291,9 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
             glow,
             em: style.font_px,
             letters: letters.len().max(1) as u16,
+            timing_base: 0,
+            cluster_start: 0,
+            cluster_count: 0,
             atomic,
             past_opacity: style.past_opacity,
             rest: style.rest,
@@ -1433,7 +1460,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
     if let Some(icon) = &dom_.icon {
         push_static_text(r, &mut layout, icon, origin, Owner::Icon, root_px);
     }
-    layout.flow = crate::paint::flow::cells(line, &layout, theme);
+    layout.finish_parts(line, theme);
     layout
 }
 
@@ -1551,6 +1578,7 @@ fn measure_credits(r: &Range, p: &HtmlElement, container_origin: (f32, f32), roo
         flow: Vec::new(),
         stages: crate::weights::Stages::Sampled(3),
         exact_weights: Vec::new(),
+        timings: Vec::new(),
         geometry: LineGeometry {
             top: bounds.y,
             height: bounds.h,

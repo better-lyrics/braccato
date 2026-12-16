@@ -607,6 +607,7 @@ impl Typesetter {
         let mut layout = LineLayout {
             stages: theme.weight_stages,
             exact_weights: Vec::new(),
+            timings: Vec::new(),
             flow: Vec::new(),
             geometry,
             parts: vec![
@@ -618,6 +619,9 @@ impl Typesetter {
                     glow,
                     em: size,
                     letters: 0,
+                    timing_base: 0,
+                    cluster_start: 0,
+                    cluster_count: 0,
                     atomic: false,
                     past_opacity,
                     rest
@@ -707,9 +711,8 @@ impl Typesetter {
                         ps.em = em;
                         ps.weight = weight;
                         ps.bounds = Some(ps.bounds.map_or(cell, |b| b.union(&cell)));
-                        if part.lettered
-                            || ((theme.pulse.letter || !theme.animations.letter.is_empty())
-                                && !line.groups[part.group].joining)
+                        if (!theme.animations.letter.is_empty() && part.can_split)
+                            || (theme.pulse.letter && !line.groups[part.group].joining)
                         {
                             letter = Some(ps.letters);
                             ps.letters = ps.letters.saturating_add(1);
@@ -755,7 +758,7 @@ impl Typesetter {
                 });
             }
         }
-        layout.flow = crate::paint::flow::cells(line, &layout, theme);
+        layout.finish_parts(line, theme);
         Some(layout)
     }
 }

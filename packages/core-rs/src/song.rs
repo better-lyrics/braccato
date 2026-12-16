@@ -4,7 +4,7 @@
 
 use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
 use crate::text;
-use crate::theme::{CommentSettings, LetterWave};
+use crate::theme::CommentSettings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
@@ -35,8 +35,8 @@ pub struct Part {
     /// Held past `blyrics-long-word-threshold`, in a word of at most `blyrics-long-word-max-letters`
     /// letters.
     pub long_word: bool,
-    /// Split into letters for the letter wave.
-    pub lettered: bool,
+    /// Whether independent letter transforms preserve shaping and direction.
+    pub can_split: bool,
     pub rtl: bool,
     pub explicit: bool,
     pub expression: Option<crate::animation::Expression>,
@@ -521,7 +521,7 @@ impl<'s> RowBuilder<'s> {
                     background: token.background,
                     line_synced: token.zero_duration,
                     long_word: token.duration_ms > self.settings.long_word_threshold_ms as f64,
-                    lettered: false,
+                    can_split: false,
                     explicit: token.explicit,
                     expression: part.expression.clone(),
                     rtl: text::first_strong_direction(token.text) == Some(text::Direction::Rtl)
@@ -559,11 +559,11 @@ impl<'s> RowBuilder<'s> {
             let mixed = text::is_mixed_direction(&text);
             let max_letters = self.settings.long_word_max_letters;
             let capped = max_letters > 0 && text::grapheme_ranges(text.trim()).len() > max_letters;
-            let lettered = self.settings.letter_wave != LetterWave::Off && !joining && !mixed;
+            let can_split = !joining && !mixed;
             for &p in &group.parts {
                 let part = &mut line.parts[p];
                 part.long_word &= !capped;
-                part.lettered = lettered && (self.settings.letter_wave == LetterWave::All || part.long_word);
+                part.can_split = can_split;
             }
         }
     }
@@ -729,25 +729,25 @@ mod tests {
     }
 
     #[test]
-    fn held_words_can_be_the_only_ones_lettered_and_capped_by_length() {
+    fn held_length_cap_is_independent_of_letter_transforms() {
         let lyrics =
             vec![lyric(vec![part(0.0, "ooh ", 2000.0), part(2000.0, "everybody ", 2000.0), part(4000.0, "hi", 500.0)])];
-        let settings = CommentSettings::parse("/* blyrics-letter-wave = long; blyrics-long-word-max-letters = 8; */");
+        let settings = CommentSettings::parse("/* blyrics-long-word-max-letters = 8; */");
         let song = build_song(&lyrics, &[], &LyricsOptions::default(), &settings, Decorations::default());
-        let held: Vec<(bool, bool)> = song.lines[0].parts.iter().map(|p| (p.long_word, p.lettered)).collect();
-        assert_eq!(held, [(true, true), (false, false), (false, false)]);
+        let held: Vec<(bool, bool)> = song.lines[0].parts.iter().map(|p| (p.long_word, p.can_split)).collect();
+        assert_eq!(held, [(true, true), (false, true), (false, true)]);
     }
 
     #[test]
-    fn rtl_rows_are_bidi_sensitive_and_arabic_is_not_lettered() {
+    fn rtl_rows_are_bidi_sensitive_and_arabic_stays_joined() {
         let lyrics = vec![lyric(vec![part(0.0, "مرحبا ", 500.0), part(500.0, "world", 500.0)])];
         let song =
             build_song(&lyrics, &[], &LyricsOptions::default(), &CommentSettings::default(), Decorations::default());
         let line = &song.lines[0];
         assert!(line.rtl);
         assert!(line.rows[0].bidi_sensitive);
-        assert!(!line.parts[0].lettered);
-        assert!(line.parts[1].lettered);
+        assert!(!line.parts[0].can_split);
+        assert!(line.parts[1].can_split);
     }
 
     #[test]
