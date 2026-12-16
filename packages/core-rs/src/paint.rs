@@ -223,18 +223,32 @@ fn push_line_box(
     // then the whole box faded with the line.
     let edge = [0, 1, 2, 3].map(|i| (border[i] + fill[i] * (1.0 - border[3])) * placement.opacity);
     let fill = fill.map(|c| c * placement.opacity);
-    let dpr = placement.dpr;
     let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
+    let border_px = if border[3] > 0.0 { line_box.border_px } else { 0.0 };
+    under.push(rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px));
+}
+
+/// Draw backgrounds directly, keeping decorated native lines on the same
+/// mask upload path as plain text. Colours are already premultiplied.
+fn rounded_box(
+    rect: Rect,
+    affine: Affine,
+    placement: &Placement,
+    fill: Rgba,
+    edge: Rgba,
+    radius: f32,
+    border: f32,
+) -> Quad {
+    let dpr = placement.dpr;
     let (half_w, half_h) = (rect.w * dpr / 2.0, rect.h * dpr / 2.0);
-    let border_px = if border[3] > 0.0 { line_box.border_px * dpr } else { 0.0 };
-    under.push(Quad {
+    Quad {
         rect: to_canvas(affine.rect(rect), placement),
         uv: [0.0, 0.0, rect.w * dpr, rect.h * dpr],
         unlit: fill,
         lit: edge,
-        ramp: [half_w, half_h, (line_box.radius * dpr).clamp(0.0, half_w.min(half_h)), border_px],
+        ramp: [half_w, half_h, (radius * dpr).clamp(0.0, half_w.min(half_h)), border * dpr],
         wave: [0.0, 0.0, Quad::BOX, 0.0],
-    });
+    }
 }
 
 /// How a word looks this moment, before geometry.
@@ -794,6 +808,16 @@ pub fn paint_line(
                     continue;
                 }
                 let flat = premultiply(filtered(color, &placement), placement.opacity * entry);
+                if let Ink::Pill { radius, solid } = slot.ink {
+                    // The default 5% white fill has a 10% border over it (14.5% total).
+                    let fill = if solid { flat } else { flat.map(|v| v * (0.05 / 0.145)) };
+                    let border = if solid { 0. } else { 1. };
+                    under.insert(
+                        floor,
+                        rounded_box(slot.rect, line_affine.then(slide), &placement, fill, flat, radius, border),
+                    );
+                    continue;
+                }
                 for glyph in &slot.glyphs {
                     let rect = glyph.visible_rect(slot);
                     let quad = Quad {
@@ -804,14 +828,7 @@ pub fn paint_line(
                         ramp: [0.0, 0.0, 1.0, 0.0],
                         wave: [0.0, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
                     };
-                    // The romanization's box goes under everything but the line's own box, the
-                    // shadows of its text included, whether that text was laid out before it
-                    // (timed) or after.
-                    if slot.owner == Owner::Pill {
-                        under.insert(floor, quad);
-                    } else {
-                        out.push(quad);
-                    }
+                    out.push(quad);
                 }
             }
         }

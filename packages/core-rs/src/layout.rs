@@ -1368,21 +1368,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         }
     }
     layout.groups = group_rects;
-    // The theme's pill colour, filled solid: `--blyrics-romanized-bg-color`, or else the background
-    // its stylesheet gives romanizations. The default background is the legacy translucent pill.
-    let pill_color = dom_.romanization.as_ref().map(|pill| {
-        let doc = dom::doc_of(pill);
-        let (color, solid) = match read_color(&doc, &dom::computed_value(pill, "--blyrics-romanized-bg-color")) {
-            Some(color) => (color, true),
-            None => match &theme.romanization_background {
-                RomanizationBackground::Default => (parse_color(&doc, "rgb(255 255 255 / 0.145)"), false),
-                RomanizationBackground::None => ([0.0; 4], true),
-                RomanizationBackground::Color(css) => (parse_color(&doc, css), true),
-            },
-        };
-        // The box fades with the romanization, as the DOM's background did with its element.
-        ([color[0], color[1], color[2], color[3] * own_opacity(pill)], solid)
-    });
+    let pill_color = dom_.romanization.as_ref().map(|pill| romanization_fill(pill, theme));
     // A transparent pill (`--blyrics-romanized-bg-color: transparent`) is not drawn at all.
     if let (Some(pill), Some((color, solid))) = (&dom_.romanization, pill_color.filter(|(color, _)| color[3] > 0.0)) {
         let rect = Rect::relative(&pill.get_bounding_client_rect(), origin);
@@ -1408,6 +1394,21 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         push_static_text(r, &mut layout, icon, origin, Owner::Icon, root_px);
     }
     layout
+}
+
+/// Both layout paths use the same theme overrides, opacity and default translucent border.
+fn romanization_fill(pill: &HtmlElement, theme: &Theme) -> (Rgba, bool) {
+    let doc = dom::doc_of(pill);
+    let (color, solid) = match read_color(&doc, &dom::computed_value(pill, "--blyrics-romanized-bg-color")) {
+        Some(color) => (color, true),
+        None => match &theme.romanization_background {
+            RomanizationBackground::Default => (parse_color(&doc, "rgb(255 255 255 / 0.145)"), false),
+            RomanizationBackground::None => ([0.0; 4], true),
+            RomanizationBackground::Color(css) => (parse_color(&doc, css), true),
+        },
+    };
+    // The box fades with the romanization, as the DOM's background did with its element.
+    ([color[0], color[1], color[2], color[3] * own_opacity(pill)], solid)
 }
 
 /// How far past the text the furthest of these shadows reaches, CSS pixels.

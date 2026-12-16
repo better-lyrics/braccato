@@ -28,6 +28,7 @@ pub struct Typesetter {
     cache: Vec<CachedParagraph>,
     cursor: usize,
     text_bytes: usize,
+    decorations: Option<Decorations>,
 }
 
 // Keep only the current song's first 512 paragraphs (up to 64 KiB of
@@ -62,8 +63,83 @@ struct PendingRow {
     ink: RowInk,
     row: Option<usize>,
     owner: Owner,
+    x: f32,
     y: f32,
     em: f32,
+}
+
+// Read CSS once for a decorated song. The empty probes never contain lyrics
+// or participate in line breaking. Parley computes all the text geometry.
+struct Decorations {
+    translation: Decoration,
+    romanization: Decoration,
+    fill: Rgba,
+    solid: bool,
+    radius: f32,
+}
+
+struct Decoration {
+    size: f32,
+    weight: f32,
+    spacing: f32,
+    leading: f32,
+    families: String,
+    color: Rgba,
+    active: Option<Rgba>,
+    margin: f32,
+    inset: [f32; 4],
+}
+
+impl Decorations {
+    fn read(container: &HtmlElement, theme: &Theme) -> Self {
+        let doc = dom::doc_of(container);
+        let line = element(&doc, "div", "blyrics--line brs-probe");
+        dom::set_style(&line, "position", "absolute");
+        dom::set_style(&line, "visibility", "hidden");
+        let pill = element(&doc, "div", "blyrics--romanized blyrics-content-line");
+        let translation = element(&doc, "div", "blyrics--translated blyrics-content-line");
+        append(&line, &pill);
+        append(&line, &translation);
+        append(container, &line);
+        let read = |el: &HtmlElement, roman: bool| {
+            let css = dom::computed(el);
+            let get = |name: &str| css.get_property_value(name).unwrap_or_default();
+            let px = |name: &str| dom::px(&get(name));
+            let size = px("font-size").clamp(1., 256.);
+            let opacity = own_opacity(el);
+            let fade = |[r, g, b, a]: Rgba| [r, g, b, a * opacity];
+            let color = |name: &str| read_color(&doc, &get(name)).map(fade);
+            Decoration {
+                size,
+                weight: get("font-weight").parse().unwrap_or(600.),
+                spacing: px("letter-spacing"),
+                leading: px("line-height") / size,
+                families: get("font-family"),
+                color: fade(parse_color(&doc, &get("color"))),
+                active: if roman { color("--blyrics-romanized-active-color") } else { None }
+                    .or_else(|| color("--blyrics-translated-active-color")),
+                margin: px("margin-top"),
+                inset: ["left", "top", "right", "bottom"]
+                    .map(|edge| px(&format!("padding-{edge}")) + px(&format!("border-{edge}-width"))),
+            }
+        };
+        let (fill, solid) = romanization_fill(&pill, theme);
+        let styles = Self {
+            translation: read(&translation, false),
+            romanization: read(&pill, true),
+            fill,
+            solid,
+            radius: dom::px(&dom::computed_value(&pill, "border-top-left-radius")),
+        };
+        line.remove();
+        styles
+    }
+}
+
+struct RowMetrics {
+    height: f32,
+    width: f32,
+    baseline: f32,
 }
 
 enum RowInk {
@@ -123,7 +199,7 @@ impl Typesetter {
         self.text_bytes = 0;
     }
 
-    fn shape(&mut self, p: Paragraph<'_>) -> Option<(RowInk, f32)> {
+    fn shape(&mut self, p: Paragraph<'_>) -> Option<(RowInk, RowMetrics)> {
         let metrics = [p.size, p.weight, p.leading, p.spacing];
         let index = self.cursor;
         self.text_bytes = self.text_bytes.saturating_add(p.text.len());
@@ -138,7 +214,7 @@ impl Typesetter {
         } else {
             fresh = {
                 let families = format!("{},{}", p.families, self.families);
-                let mut b = self.context.ranged_builder(&mut self.fonts, p.text, 1., false);
+                let mut b = self.context.ranged_builder(&mut self.fonts, p.text, 1., true);
                 #[cfg(not(feature = "full-dictionaries"))]
                 if p.text.chars().any(|c| matches!(c, 'ก'..='๛')) {
                     b.set_dictionary_provider(Some(&dictionary::Thai));
@@ -146,7 +222,11 @@ impl Typesetter {
                 b.push_default(FontFamily::Source(families.into()));
                 b.push_default(StyleProperty::FontSize(p.size));
                 b.push_default(StyleProperty::FontWeight(FontWeight::new(p.weight)));
-                b.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(p.leading)));
+                b.push_default(StyleProperty::LineHeight(if p.leading > 0. {
+                    LineHeight::FontSizeRelative(p.leading)
+                } else {
+                    LineHeight::NORMAL
+                }));
                 b.push_default(StyleProperty::LetterSpacing(p.spacing));
                 b.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
                 b.push_default(StyleProperty::Locale(p.lang.parse().ok()));
@@ -200,7 +280,14 @@ impl Typesetter {
         }
         let ink =
             if cacheable { RowInk::Cached(index) } else { RowInk::Uncached(Self::clusters(layout, p.text, p.weight)) };
-        Some((ink, layout.height()))
+        Some((
+            ink,
+            RowMetrics {
+                height: layout.height(),
+                width: layout.width(),
+                baseline: layout.first_baseline().unwrap_or(0.),
+            },
+        ))
     }
 
     fn resolve(&self, ink: RowInk) -> Vec<Cluster> {
@@ -283,13 +370,23 @@ impl Typesetter {
         self.lines.clear();
         self.cursor = 0;
         self.text_bytes = 0;
+        let decorations = song
+            .lines
+            .iter()
+            .any(|l| {
+                l.romanization.is_some()
+                    || l.translation.is_some()
+                    || l.rows.iter().any(|r| r.kind == RowKind::Romanization)
+            })
+            .then(|| Decorations::read(container, theme));
         for (i, line) in song.lines.iter().enumerate() {
             let el = &dom.lines[i].element;
-            let pending = self.line(line, el, left, y, width, root_px, theme)?;
+            let pending = self.line(line, el, left, y, width, root_px, theme, decorations.as_ref())?;
             lines.push(pending.geometry);
             y += pending.geometry.height;
             self.lines.push(Some(pending));
         }
+        self.decorations = decorations;
         self.cache.truncate(self.cursor);
         // A line shell exposes text and a click target. Its geometry is an output
         // only. Batch the writes after reading all style inputs.
@@ -322,6 +419,7 @@ impl Typesetter {
         width: f32,
         root: f32,
         theme: &Theme,
+        decorations: Option<&Decorations>,
     ) -> Option<PendingLine> {
         let css = dom::computed(el);
         let get = |name| css.get_property_value(name).unwrap_or_default();
@@ -352,8 +450,8 @@ impl Typesetter {
         if line.instrumental {
             let rect = Rect {
                 x: match align {
-                    Align::Left => inset,
-                    Align::Right => width - size - inset,
+                    Align::Left => inset - size / 6.,
+                    Align::Right => width - size - inset + size / 6.,
                     Align::Center => (width - size) / 2.,
                 },
                 y,
@@ -370,43 +468,101 @@ impl Typesetter {
                 placement: Default::default(),
                 color: false,
             });
-            y += size;
+            y += size * leading.max(1.);
         }
         let mut rows = Vec::new();
         if let Some(icon) = &line.icon {
-            rows.push((icon.as_str(), line.lang.as_str(), Owner::Icon, None, 1.));
+            rows.push((icon.as_str(), line.lang.as_str(), Owner::Icon, None, RowKind::Main));
         }
         for (index, row) in line.rows.iter().enumerate() {
-            let scale = match row.kind {
-                RowKind::Background(_) => 0.8,
-                RowKind::Romanization => 0.67,
-                _ => 1.,
-            };
             let lang = if row.kind == RowKind::Romanization { "und-Latn" } else { &line.lang };
-            rows.push((row.text.as_str(), lang, Owner::Romanization, Some(index), scale));
+            rows.push((row.text.as_str(), lang, Owner::Romanization, Some(index), row.kind));
         }
         if let Some(roman) = &line.romanization {
-            rows.push((roman.as_str(), "und-Latn", Owner::Romanization, None, 0.67));
+            rows.push((roman.as_str(), "und-Latn", Owner::Romanization, None, RowKind::Romanization));
         }
         if let Some((tr, lang)) = &line.translation {
-            rows.push((tr.as_str(), lang.as_str(), Owner::Translation, None, 0.67));
+            rows.push((tr.as_str(), lang.as_str(), Owner::Translation, None, RowKind::Main));
         }
         let mut pending = Vec::with_capacity(rows.len());
-        for (text, lang, owner, row, scale) in rows {
-            let em = size * scale;
-            let (ink, h) = self.shape(Paragraph {
+        let mut main_baseline = None;
+        let spacing = dom::px(&get("letter-spacing"));
+        for (text, lang, owner, row, kind) in rows {
+            let background = matches!(kind, RowKind::Background(_));
+            let decoration = match (kind, owner) {
+                (RowKind::Romanization, _) => Some(&decorations?.romanization),
+                (_, Owner::Translation) => Some(&decorations?.translation),
+                _ => None,
+            };
+            let mut x = inset;
+            let mut em = size;
+            let mut paragraph = Paragraph {
                 text,
                 lang,
-                size: em,
+                size,
                 weight,
                 width: width - inset * 2.,
                 leading,
-                spacing: dom::px(&get("letter-spacing")),
+                spacing,
                 align,
                 families: &families,
-            })?;
-            pending.push(PendingRow { ink, row, owner, y, em });
-            y += h;
+            };
+            let mut bottom_inset = 0.;
+            if let Some(d) = decoration {
+                let [l, t, r, b] = d.inset;
+                y += d.margin + t;
+                x += l;
+                bottom_inset = b;
+                em = d.size;
+                paragraph.size = em;
+                paragraph.weight = d.weight;
+                paragraph.width -= l + r;
+                paragraph.leading = d.leading;
+                paragraph.spacing = d.spacing;
+                paragraph.families = &d.families;
+            } else if background {
+                // The smaller inline backing vocal sits on the parent line's baseline.
+                y += size * 0.1;
+                em = size * 0.75;
+                paragraph.size = em;
+                paragraph.weight = 500.;
+                paragraph.leading = size * leading / em;
+            }
+            let available = paragraph.width;
+            let (ink, metrics) = self.shape(paragraph)?;
+            if kind == RowKind::Romanization {
+                let d = decorations?;
+                let [l, t, r, b] = d.romanization.inset;
+                let space = (available - metrics.width).max(0.);
+                let offset = match align {
+                    Align::Left => 0.,
+                    Align::Right => space,
+                    Align::Center => space / 2.,
+                };
+                let rect = Rect { x: inset + offset, y: y - t, w: metrics.width + l + r, h: metrics.height + t + b };
+                if d.fill[3] > 0. {
+                    slots.push(Slot {
+                        ink: Ink::Pill { radius: d.radius, solid: d.solid },
+                        owner: Owner::Pill,
+                        rect,
+                        margin: 1.,
+                        halo: false,
+                        glyphs: vec![Glyph { rect, letter: None, sweep: SweepMap::default() }],
+                        placement: Placement::default(),
+                        color: false,
+                    });
+                }
+            }
+            let baseline_shift = if background {
+                main_baseline.unwrap_or(metrics.baseline) - metrics.baseline
+            } else {
+                if row.is_some() && kind == RowKind::Main {
+                    main_baseline = Some(metrics.baseline);
+                }
+                0.
+            };
+            pending.push(PendingRow { ink, row, owner, x, y: y + baseline_shift, em });
+            y += metrics.height + bottom_inset;
         }
         geometry.height = (y + bottom).max(size);
         geometry.scroll_height = Some(geometry.height);
@@ -435,10 +591,7 @@ impl Typesetter {
         let glow = parse_color(&doc, &get("caret-color"));
         let past_opacity = theme::fraction(&get("--blyrics-word-past-opacity")).unwrap_or(1.);
         let rest = Motion::parse(&get("--blyrics-word-rest-transform"));
-        let dim = |mut c: Rgba| {
-            c[3] *= 0.65;
-            c
-        };
+        let dec = self.decorations.as_ref();
         let mut layout = LineLayout {
             geometry,
             parts: vec![
@@ -459,21 +612,26 @@ impl Typesetter {
             slots,
             inactive,
             active,
-            static_color: dim(active),
-            romanization_color: dim(active),
-            static_active: None,
-            romanization_active: None,
-            pill_color: [1., 1., 1., 0.145],
-            static_em: size * 0.67,
+            static_color: dec.map_or(active, |d| d.translation.color),
+            romanization_color: dec.map_or(active, |d| d.romanization.color),
+            static_active: dec.and_then(|d| d.translation.active),
+            romanization_active: dec.and_then(|d| d.romanization.active),
+            pill_color: dec.map_or([0.; 4], |d| d.fill),
+            static_em: dec.map_or(size, |d| {
+                if line.translation.is_some() {
+                    d.translation.size
+                } else {
+                    d.romanization.size
+                }
+            }),
             line_box: line_box_style(el, size, root),
             hover_shadows: false,
             state_shadows: false,
         };
 
-        let inset = layout.geometry.font_px * 0.25;
         let dynamic_weight = theme.animations.animates_weight()
             || line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")));
-        for PendingRow { ink, row, owner, y, em } in rows {
+        for PendingRow { ink, row, owner, x: inset, y, em } in rows {
             let clusters = self.resolve(ink);
             let mut ranges = vec![];
             if let Some(row) = row.map(|i| &line.rows[i]) {
@@ -663,6 +821,6 @@ mod tests {
         engine.cursor = 0;
         let (_, wrapped) = engine.shape(shape(100.)).unwrap();
         assert_eq!(engine.cache.len(), 1);
-        assert!(wrapped > height);
+        assert!(wrapped.height > height.height);
     }
 }

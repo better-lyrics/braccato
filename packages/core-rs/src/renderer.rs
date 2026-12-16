@@ -1581,6 +1581,10 @@ impl View {
     }
 
     fn layout(&mut self, resize_only: bool) {
+        self.layout_pass(resize_only, true);
+    }
+
+    fn layout_pass(&mut self, resize_only: bool, allow_reflow: bool) {
         self.ink_queue.clear();
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.scroll_changed();
@@ -1609,6 +1613,7 @@ impl View {
         self.measure_viewport();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
         let root = root_font_px(&self.doc);
+        let initial_width = (allow_reflow && self.theme.native_text).then(|| self.container.client_width());
         #[cfg(feature = "native-text")]
         let mut measured = if let Some(native) = self.native.as_mut().filter(|_| !self.missing_font) {
             let Some(result) = native.measure(dom_, song, &self.theme, root) else {
@@ -1697,6 +1702,15 @@ impl View {
             }
         }
         self.measure_viewport();
+
+        // Publishing native line heights and scroll padding can introduce a
+        // scrollbar. Break cached paragraphs once more at the final width,
+        // before saving outer_sizes would hide the change from ResizeObserver.
+        if initial_width.is_some_and(|width| width != self.container.client_width()) {
+            self.prior = Some(prior);
+            self.layout_pass(resize_only, false);
+            return;
+        }
 
         for state in &mut self.lines {
             state.needs_ink = true;

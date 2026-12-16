@@ -14,6 +14,7 @@ struct Key {
     size: u32,
     coords: Vec<i16>,
     glyph: u16,
+    phase: u8,
 }
 
 #[derive(Default)]
@@ -45,8 +46,11 @@ impl Masks {
             }
             // Zeno needs the measured height before computing bottom-left placement.
             let mut image = Image::default();
+            let offset = swash::zeno::Vector::new(key.phase as f32 * 0.25, 0.);
             image.placement = Mask::with_scratch(self.outline.path(), &mut self.scratch)
                 .origin(Origin::BottomLeft)
+                .offset(offset)
+                .render_offset(offset)
                 .inspect(|format, w, h| image.data.resize(format.buffer_size(w, h), 0))
                 .render_into(&mut image.data, None);
             self.bytes += image.data.len();
@@ -72,7 +76,11 @@ impl Masks {
                     coords[axis.index()] = axis.normalize([shape.weight, 900., 100.][channel]);
                 }
                 for &(glyph, gx, gy) in &shape.glyphs {
+                    // Chromium places advances at subpixel positions. Keep four
+                    // horizontal coverage variants per glyph, sharing every line.
+                    let quarter = ((x + gx) * dpr * 4.).round() as i32;
                     let key = Key {
+                        phase: (quarter & 3) as u8,
                         font: id,
                         size: (shape.size * dpr).clamp(1., 512.).to_bits(),
                         coords: coords.clone(),
@@ -83,7 +91,7 @@ impl Masks {
                     if p.width == 0 || p.height == 0 {
                         continue;
                     }
-                    let left = ((x + gx) * dpr).round() + p.left as f32;
+                    let left = (quarter >> 2) as f32 + p.left as f32;
                     let top = ((baseline + gy) * dpr).round() - p.top as f32;
                     let rect = Rect {
                         x: (left - 1.) / dpr,
@@ -153,7 +161,8 @@ fn outline_masks_match_swash_coverage_and_baseline() {
         let glyph = font.charmap().map(c);
         assert_ne!(glyph, 0);
         let reference = Render::new(&[Source::Outline]).render(&mut scaler, glyph).unwrap();
-        let actual = masks.image(font, Key { font: [0, 0], size: 32.5_f32.to_bits(), coords: Vec::new(), glyph });
+        let actual =
+            masks.image(font, Key { phase: 0, font: [0, 0], size: 32.5_f32.to_bits(), coords: Vec::new(), glyph });
         let a = actual.placement;
         let b = reference.placement;
         assert_eq!((a.left, a.top, a.width, a.height), (b.left, b.top, b.width, b.height));

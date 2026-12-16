@@ -84,7 +84,7 @@ impl Rasterizer {
         let (width, height) = pack(layout, dpr, page_width);
         let (w, h) = (width as u32, height as u32);
         #[cfg(feature = "native-text")]
-        if layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..))) {
+        if layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Pill { .. })) {
             return Some(Pixels::Rgba(native::draw(layout, &masks, w, h)?, w, h));
         }
         self.canvas.set_width(w);
@@ -103,6 +103,9 @@ impl Rasterizer {
         ctx.set_text_baseline("alphabetic");
 
         for slot in &layout.slots {
+            if matches!(slot.ink, Ink::Pill { .. }) {
+                continue;
+            }
             let Placement { tex, origin, .. } = slot.placement;
             let region = Rect {
                 x: tex.0,
@@ -135,7 +138,7 @@ impl Rasterizer {
                     self.note_image(slot.rect, dpr, url);
                     ctx.set_global_composite_operation("lighter").ok();
                 }
-                Ink::Pill { radius, solid } => self.pill(slot.rect, *radius, *solid),
+                Ink::Pill { .. } => unreachable!(),
                 Ink::Shadow(runs, shadows, _) => {
                     ctx.set_global_composite_operation("source-over").ok();
                     self.shadows(runs, shadows, dpr);
@@ -279,42 +282,6 @@ impl Rasterizer {
         }
         let _ = ctx.draw_image_with_html_canvas_element_and_dw_and_dh(&scratch, x, y, w, h);
     }
-
-    /// The romanization's background, as coverage the shader tints. A `solid` one is filled in
-    /// the theme's colour. The default has a border, and a fill a third of it, matching 5% and 10%
-    /// white over the line.
-    fn pill(&self, rect: Rect, radius: f32, solid: bool) {
-        let ctx = &self.context;
-        let radius = radius.min(rect.h / 2.0) as f64;
-        ctx.begin_path();
-        round_rect(ctx, rect.x as f64, rect.y as f64, rect.w as f64, rect.h as f64, radius);
-        ctx.set_fill_style_str(if solid { "rgb(255 0 0)" } else { "rgb(255 0 0 / 0.345)" });
-        ctx.fill();
-        if solid {
-            return;
-        }
-        ctx.begin_path();
-        round_rect(
-            ctx,
-            rect.x as f64 + 0.5,
-            rect.y as f64 + 0.5,
-            rect.w as f64 - 1.0,
-            rect.h as f64 - 1.0,
-            (radius - 0.5).max(0.0),
-        );
-        ctx.set_stroke_style_str("rgb(255 0 0 / 0.655)");
-        ctx.set_line_width(1.0);
-        ctx.stroke();
-    }
-}
-
-fn round_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    ctx.move_to(x + r, y);
-    ctx.arc_to(x + w, y, x + w, y + h, r).ok();
-    ctx.arc_to(x + w, y + h, x, y + h, r).ok();
-    ctx.arc_to(x, y + h, x, y, r).ok();
-    ctx.arc_to(x, y, x + w, y, r).ok();
-    ctx.close_path();
 }
 
 /// Context properties not every engine has (`letterSpacing`, `lang`): set when present.
@@ -330,6 +297,11 @@ fn set_optional(ctx: &CanvasRenderingContext2d, key: &str, value: &str) {
 fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
     for slot in &layout.slots {
+        // Rounded backgrounds are drawn by the GPU without a texture.
+        if matches!(slot.ink, Ink::Pill { .. }) {
+            sizes.push((0., 0., 0., 0.));
+            continue;
+        }
         let rect = slot.rect;
         #[cfg(feature = "native-text")]
         let rect = slot.placement.crop.unwrap_or(rect);
