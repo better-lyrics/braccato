@@ -10,6 +10,7 @@ export { load };
 const OBSERVED = ["source", "theme", "current-time", "playing", "layout"];
 /** What a page can write before the element is defined, in the order they are applied again. */
 const UPGRADED = [
+	"fonts",
 	"lyricsOptions",
 	"lyrics",
 	"tickOptions",
@@ -34,6 +35,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	#playing = false;
 	#tickOptions = {};
 	#theme = "";
+	#fonts = [];
 	#host = {};
 	#decorations = { translations: true, romanizations: true };
 	#layout = "scroll";
@@ -97,6 +99,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 
 	#applyAll() {
 		const renderer = this.#renderer;
+		if (this.#fonts.length) this.fonts = this.#fonts;
 		renderer.setLayout(this.#layout);
 		renderer.setScrollElement(this.#host.getScrollElement?.() ?? null);
 		renderer.setTheme(this.#theme);
@@ -234,6 +237,20 @@ export class BraccatoLyricsElement extends HTMLElement {
 		this.#renderer?.setDecorations(this.#decorations.translations, this.#decorations.romanizations);
 	}
 
+	get fonts() {
+		return this.#fonts;
+	}
+	set fonts(files) {
+		try {
+			if (this.#renderer) {
+				if (typeof this.#renderer.setFonts === "function") this.#renderer.setFonts(files);
+				else if (files.length) throw new Error("Build @braccato/core with native-text to supply fonts");
+			}
+			this.#fonts = files;
+		} catch (error) {
+			this.#emitError("fonts", error);
+		}
+	}
 	get renderer() {
 		return this.#renderer;
 	}

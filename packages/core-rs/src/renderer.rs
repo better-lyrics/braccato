@@ -297,6 +297,8 @@ pub struct TickOptions {
 }
 
 pub enum Event {
+    #[cfg(feature = "webgpu")]
+    GpuError(String),
     LyricsLoaded {
         line_count: usize,
         sync: SyncType,
@@ -324,6 +326,10 @@ pub struct View {
     pub container: HtmlElement,
     pub(crate) gpu: Gpu,
     raster: Rasterizer,
+    #[cfg(feature = "native-text")]
+    pub native: Option<layout::native::Typesetter>,
+    #[cfg(feature = "native-text")]
+    pub missing_font: bool,
 
     lyrics: Vec<Lyric>,
     /// Decorations hung on each line by the host, by line.
@@ -484,6 +490,10 @@ impl View {
         Ok(View {
             host,
             raster: Rasterizer::new(&doc),
+            #[cfg(feature = "native-text")]
+            native: None,
+            #[cfg(feature = "native-text")]
+            missing_font: false,
             doc,
             now: dom::Now::of(&win),
             win,
@@ -582,6 +592,10 @@ impl View {
         if !same_song {
             self.last_lyric = 0.0;
             self.passive = (0.0, None);
+            #[cfg(feature = "native-text")]
+            {
+                self.missing_font = false;
+            }
             self.fresh_song = true;
         }
         self.hung = vec![Hung::default(); lyrics.len()];
@@ -660,7 +674,8 @@ impl View {
             }
             // The opening lines and the final line determine padding. Keep the viewport
             // and its prefetch margin together for a single settle around the current line.
-            let distant = i >= 5 && i + 1 < count && !self.stage && self.lines[i].texture.is_none();
+            let distant =
+                !self.theme.native_text && i >= 5 && i + 1 < count && !self.stage && self.lines[i].texture.is_none();
             if distant
                 && line.rows.last().is_some_and(|row| row.kind == song::RowKind::Romanization)
                 && old.parts != line.parts
@@ -873,7 +888,22 @@ impl View {
     }
 
     /// The element of every line, and of every part in it.
-    pub fn line_elements(&self) -> Vec<(HtmlElement, Vec<HtmlElement>)> {
+    pub fn line_elements(&mut self) -> Vec<(HtmlElement, Vec<HtmlElement>)> {
+        // The compatibility adapter asks for per-part handles. The custom element
+        // never needs them and creates no word or letter elements in native mode.
+        if self.theme.native_text {
+            if let (Some(dom), Some(song)) = (&mut self.dom, &self.song) {
+                for (shell, line) in dom.lines.iter_mut().zip(&song.lines) {
+                    if shell.words.is_empty() {
+                        shell.words.extend(line.parts.iter().map(|p| {
+                            let word = element(&self.doc, "span", "blyrics--word");
+                            word.set_text_content(Some(&p.text));
+                            word
+                        }));
+                    }
+                }
+            }
+        }
         self.dom
             .as_ref()
             .map(|d| d.lines.iter().map(|l| (l.element.clone(), l.words.clone())).collect())
@@ -920,6 +950,10 @@ impl View {
     }
 
     fn drop_song(&mut self) {
+        #[cfg(feature = "native-text")]
+        if let Some(native) = &mut self.native {
+            native.clear();
+        }
         self.deferred_rows.clear();
         self.release_textures();
         self.song = None;
@@ -1071,6 +1105,10 @@ impl View {
     fn read_theme(&mut self) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.theme = Theme::read(&self.container, self.settings.clone(), root_font_px(&self.doc));
+        #[cfg(feature = "native-text")]
+        {
+            self.theme.native_text = self.native.is_some() && !self.missing_font;
+        }
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
         if let Some(url) = &self.theme.highlight_image {
             self.theme.highlight_image_ready = self.raster.images.contains_key(url);
@@ -1451,6 +1489,9 @@ impl View {
     fn reconcile_heights(&mut self) -> bool {
         let (Some(measured), Some(dom)) = (&self.measured, &self.dom) else { return false };
         let sizes = self.outer_sizes();
+        if self.theme.native_text {
+            return sizes == self.outer_sizes;
+        }
         let [host, container, scroller] = sizes;
         if scroller != self.outer_sizes[2] || host.0 != self.outer_sizes[0].0 || container.0 != self.outer_sizes[1].0 {
             return false;
@@ -1543,7 +1584,23 @@ impl View {
         self.read_theme();
         self.measure_viewport();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
-        let mut measured = layout::measure(dom_, song, root_font_px(&self.doc));
+        let root = root_font_px(&self.doc);
+        #[cfg(feature = "native-text")]
+        let mut measured = if let Some(native) = self.native.as_mut().filter(|_| !self.missing_font) {
+            let Some(result) = native.measure(dom_, song, &self.theme, root) else {
+                // Font coverage must never turn a lyric into missing-glyph boxes.
+                native.clear();
+                self.missing_font = true;
+                self.build(true);
+                self.layout(false);
+                return;
+            };
+            result
+        } else {
+            layout::measure(dom_, song, root)
+        };
+        #[cfg(not(feature = "native-text"))]
+        let mut measured = layout::measure(dom_, song, root);
 
         // Room above the first line and below the last so both can reach the target position, handed
         // over as the DOM renderer did: the top only as `--blyrics-padding-top`, for the page's CSS
@@ -1889,6 +1946,15 @@ impl View {
 
     /// Draws the frame at `now_ms`. Returns whether another frame is wanted.
     pub fn frame(&mut self, now_ms: f64) -> bool {
+        #[cfg(feature = "webgpu")]
+        {
+            if let Some(message) = self.gpu.poll() {
+                self.events.push(Event::GpuError(message));
+            }
+            if !self.gpu.is_ready() {
+                return false;
+            }
+        }
         // The scroll events this frame's rendering brought have been dispatched by now.
         self.settling_frames = self.settling_frames.saturating_sub(1);
         // A loader can hold the new song just outside the viewport until the next frame.
@@ -1952,7 +2018,17 @@ impl View {
             let mut ink = match state.pending_ink.take() {
                 Some(ink) => *ink,
                 None => {
-                    let ink = layout::measure_ink(measured, index, dom, song, &self.theme);
+                    #[cfg(feature = "native-text")]
+                    let native = self.native.as_mut().and_then(|n| n.take_line(index, &song.lines[index], &self.theme));
+                    #[cfg(not(feature = "native-text"))]
+                    let native: Option<LineLayout> = None;
+                    let ink = match native {
+                        Some(mut ink) => {
+                            ink.geometry = measured.lines[index];
+                            ink
+                        }
+                        None => layout::measure_ink(measured, index, dom, song, &self.theme),
+                    };
                     // Leave the old line intact if drawing and uploading would run over.
                     // On the next slice consume the measurement before checking time again.
                     if idle_end.is_some_and(|end| self.now.ms() + 0.5 >= end) {
@@ -2724,8 +2800,13 @@ impl View {
             row_h = row_h.max(h);
         }
         let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
-        let (_, atlas_h) = self.gpu.atlas_size_for(used.0, used.1);
-        let atlas_h = atlas_h as f32;
+        #[cfg(not(feature = "webgpu"))]
+        let atlas_y = {
+            let h = self.gpu.atlas_size_for(used.0, used.1).1 as f32;
+            move |y: f32| h - y
+        };
+        #[cfg(feature = "webgpu")]
+        let atlas_y = |y: f32| y;
 
         // The composites: each job's place on the canvas, reading its region of the atlas, whose
         // rows the framebuffer counts from the bottom. A job that did not fit keeps an empty quad.
@@ -2733,15 +2814,16 @@ impl View {
             let job = &self.blur_jobs[*index];
             self.quads[job.composite] = Quad {
                 rect: [region.x, region.y, region.w, region.h],
-                uv: [x + 1.0, atlas_h - (y + 1.0), x + 1.0 + region.w * scale, atlas_h - (y + 1.0 + region.h * scale)],
+                uv: [x + 1.0, atlas_y(y + 1.0), x + 1.0 + region.w * scale, atlas_y(y + 1.0 + region.h * scale)],
                 unlit: [1.0; 4],
                 lit: [1.0; 4],
                 ramp: [0.0, 0.0, 1.0, 0.0],
                 wave: [0.0, 0.0, Quad::BLURRED, 0.0],
             };
         }
+        #[cfg(not(feature = "webgpu"))]
         for region in &mut regions {
-            region.rect[1] = atlas_h - (region.rect[1] + region.rect[3]);
+            region.rect[1] = atlas_y(region.rect[1] + region.rect[3]);
         }
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
@@ -2978,6 +3060,12 @@ fn seek_time(start: f32, shift: f64) -> f64 {
 pub fn event_detail(event: &Event) -> (&'static str, JsValue) {
     let detail = js_sys::Object::new();
     let name = match event {
+        #[cfg(feature = "webgpu")]
+        Event::GpuError(message) => {
+            dom::set(&detail, "phase", &"gpu".into());
+            dom::set(&detail, "error", &JsValue::from_str(message));
+            "braccato:error"
+        }
         Event::LyricsLoaded { line_count, sync } => {
             dom::set(&detail, "lineCount", &JsValue::from(*line_count as u32));
             dom::set(&detail, "syncType", &JsValue::from_str(sync.as_str()));

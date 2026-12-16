@@ -39,6 +39,7 @@ pub struct Part {
     pub lettered: bool,
     pub rtl: bool,
     pub explicit: bool,
+    pub expression: Option<crate::animation::Expression>,
 }
 
 impl Part {
@@ -49,6 +50,7 @@ impl Part {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
+    pub joining: bool,
     pub row: usize,
     pub kind: RowKind,
     /// Indices into `Line::parts`, in order.
@@ -494,6 +496,7 @@ impl<'s> RowBuilder<'s> {
                 } else {
                     let spaced = take_pending(&mut pending_space, kind) && !line.rows[row].groups.is_empty();
                     line.groups.push(Group {
+                        joining: false,
                         row,
                         kind,
                         parts: Vec::new(),
@@ -520,6 +523,7 @@ impl<'s> RowBuilder<'s> {
                     long_word: token.duration_ms > self.settings.long_word_threshold_ms as f64,
                     lettered: false,
                     explicit: token.explicit,
+                    expression: part.expression.clone(),
                     rtl: text::first_strong_direction(token.text) == Some(text::Direction::Rtl)
                         || token.text.chars().any(|c| text::char_direction(c) == Some(text::Direction::Rtl)),
                 });
@@ -551,6 +555,7 @@ impl<'s> RowBuilder<'s> {
             let units = text.encode_utf16().count();
             group.long = units > 2 * threshold && text::grapheme_ranges(&text).len() > 2 * threshold;
             let joining = text::has_joining_script(&text);
+            group.joining = joining;
             let mixed = text::is_mixed_direction(&text);
             let max_letters = self.settings.long_word_max_letters;
             let capped = max_letters > 0 && text::grapheme_ranges(text.trim()).len() > max_letters;

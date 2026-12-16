@@ -1,5 +1,6 @@
-//! Turns a `Song` into invisible DOM, lets the browser lay it out, and reads back where every
-//! letter landed.
+//! Produces `LineLayout` from either browser metrics or the native typesetter.
+//! Native layout uses line shells for document semantics and styling. Glyph
+//! positions, mirroring, wrap boundaries and hit geometry come from Rust.
 //!
 //! The DOM mirrors the DOM renderer's markup (minus its highlight copies), so wrapping, bidi
 //! reordering, font fallback and per-language glyph choice are exactly what CSS produces. It stays in
@@ -20,6 +21,8 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, Document, DomRect, Element, HtmlCanvasElement, HtmlElement, Node, Range};
 
+#[cfg(feature = "native-text")]
+pub mod native;
 pub type Rgba = [f32; 4];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -71,6 +74,8 @@ pub struct TextRun {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ink {
+    #[cfg(feature = "native-text")]
+    Native(native::Shape, f32, f32),
     Text(Vec<TextRun>),
     /// The instrumental note, drawn from its SVG path.
     Note,
@@ -211,6 +216,7 @@ pub struct Slot {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PartStyle {
+    pub bounds: Option<Rect>,
     pub inactive: Rgba,
     pub active: Rgba,
     pub glow: Rgba,
@@ -423,6 +429,14 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
         note: None,
         icon: None,
     };
+    if theme.native_text {
+        set_attr(&el, "data-native-text", "");
+        if line.instrumental {
+            set_attr(&el, "data-instrumental", "true");
+        }
+        semantic_text(&el, line);
+        return dom;
+    }
     if line.instrumental {
         el.class_list().add_1("blyrics--instrumental").ok();
         set_attr(&el, "data-instrumental", "true");
@@ -463,7 +477,11 @@ fn append_rows(doc: &Document, dom: &mut LineDom, line: &Line, theme: &Theme, ro
             word.class_list().add_1("blyrics-explicit").ok();
         }
         let mut letters = Vec::new();
-        if part.lettered {
+        if part.lettered
+            || (!theme.animations.letter.is_empty()
+                && !line.groups[part.group].joining
+                && !line.rows[part.row].bidi_sensitive)
+        {
             word.class_list().add_1("blyrics-word--lettered").ok();
             for (start, end) in text::grapheme_ranges(&part.text) {
                 let letter = element(doc, "span", "blyrics--letter");
@@ -587,6 +605,17 @@ fn add_translation(doc: &Document, dom: &mut LineDom, line: &Line) {
 }
 
 /// A refresh changes a line's language or decorations, never the original words.
+fn semantic_text(el: &HtmlElement, line: &Line) {
+    let mut text = line.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>();
+    if let Some(roman) = &line.romanization {
+        text.push(roman)
+    }
+    if let Some((tr, _)) = &line.translation {
+        text.push(tr)
+    }
+    el.set_text_content(Some(&text.join("\n")));
+}
+
 pub fn refresh_line(doc: &Document, dom: &mut LineDom, before: &Line, line: &Line, theme: &Theme) {
     if before.lang != line.lang {
         if line.lang.is_empty() {
@@ -594,6 +623,11 @@ pub fn refresh_line(doc: &Document, dom: &mut LineDom, before: &Line, line: &Lin
         } else {
             set_attr(&dom.element, "lang", &line.lang);
         }
+    }
+    if theme.native_text {
+        semantic_text(&dom.element, line);
+        dom.words.clear();
+        return;
     }
     if before.translation != line.translation {
         if let Some(old) = dom.translation.take() {
@@ -1175,6 +1209,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         let glow = after_glow(word).unwrap_or(style.glow);
         let halo = glows && glow[3] >= 0.5 / 255.0;
         layout.parts.push(PartStyle {
+            bounds: None,
             inactive: style.color,
             active: style.active,
             glow,
@@ -1189,7 +1224,7 @@ pub fn measure_ink(measured: &Measured, index: usize, dom: &LayoutDom, song: &So
         layout.hover_shadows |= style.hover_shadow();
 
         // The pieces of the word as drawn: its letters, or its text cut where it wraps or reorders.
-        let pieces: Vec<(Rect, String, Option<u16>)> = if part.lettered && !letters.is_empty() {
+        let pieces: Vec<(Rect, String, Option<u16>)> = if !letters.is_empty() {
             letters
                 .iter()
                 .enumerate()

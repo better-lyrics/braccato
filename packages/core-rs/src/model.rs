@@ -26,6 +26,8 @@ pub struct LyricPart {
     /// can style.
     #[serde(default, deserialize_with = "lenient")]
     pub explicit: bool,
+    #[serde(default)]
+    pub expression: Option<crate::animation::Expression>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]

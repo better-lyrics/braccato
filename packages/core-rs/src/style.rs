@@ -434,6 +434,18 @@ pub const CSS: &str = r#"
   margin-right: 0;
 }
 
+/* Rust sets the line height. Keep a selectable transcript for assistive technology. */
+.brs-layout.blyrics-container > .blyrics--line[data-native-text] {
+  display: block !important;
+  contain: strict !important;
+  content-visibility: visible !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 100% !important;
+  white-space: pre !important;
+  overflow: clip !important;
+}
 @media (prefers-reduced-motion: reduce) {
   :where(:root) {
     --blyrics-animate-line-scale: 0;

@@ -53,6 +53,8 @@
 	},
 	"scripts": {
 		"build": "node scripts/shared.mjs && node scripts/run.mjs build",
+		"build:native": "node scripts/shared.mjs && node scripts/run.mjs build:native",
+		"build:webgpu": "node scripts/shared.mjs && node scripts/run.mjs build:webgpu",
 		"build:profiling": "node scripts/run.mjs build:profiling",
 		"lint": "node scripts/run.mjs lint",
 		"test": "node scripts/run.mjs test"

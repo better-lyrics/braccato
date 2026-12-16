@@ -1,10 +1,13 @@
-//! Draws a line's slots into a 2D canvas once, for upload as the line's texture.
+//! Rasterizes a line once. Native masks upload directly from Rust memory.
+//! Browser text, icons and mixed content use a staging canvas.
 //!
 //! The browser's own text engine does the drawing, so shaping, fallback fonts and hinting match the
 //! page. Text is drawn as coverage in the red channel, which the shader tints; glyphs with colours of
 //! their own (emoji) are drawn as they are. Nothing is blurred here: glows and blurred lines are
 //! blurred on the GPU from the same texture (see `gpu.rs`), at whatever radius they have that frame.
 
+#[cfg(feature = "native-text")]
+mod native;
 use crate::dom;
 use crate::layout::{Ink, LineLayout, Placement, Rect, TextRun};
 use crate::theme::TextShadow;
@@ -19,7 +22,26 @@ const MAX_TEXTURE_WIDTH: f32 = 4096.0;
 const SHADOW_AWAY_PX: f32 = 100_000.0;
 const GAP: f32 = 2.0;
 
+/// Premultiplied pixels for direct transfer to either GPU backend.
+pub enum Pixels<'a> {
+    Canvas(&'a HtmlCanvasElement),
+    #[cfg(feature = "native-text")]
+    Rgba(Vec<u8>, u32, u32),
+}
+
+impl Pixels<'_> {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Canvas(canvas) => (canvas.width(), canvas.height()),
+            #[cfg(feature = "native-text")]
+            Self::Rgba(_, w, h) => (*w, *h),
+        }
+    }
+}
+
 pub struct Rasterizer {
+    #[cfg(feature = "native-text")]
+    masks: native::Masks,
     canvas: HtmlCanvasElement,
     context: CanvasRenderingContext2d,
     note: Option<Path2d>,
@@ -41,6 +63,8 @@ impl Rasterizer {
             canvas.get_context_with_context_options("2d", &options).unwrap().unwrap().unchecked_into();
         let has_filter = js_sys::Reflect::has(context.as_ref(), &JsValue::from_str("filter")).unwrap_or(false);
         Rasterizer {
+            #[cfg(feature = "native-text")]
+            masks: Default::default(),
             canvas,
             context,
             note: Path2d::new_with_path_string(NOTE_PATH).ok(),
@@ -51,14 +75,27 @@ impl Rasterizer {
 
     /// Packs and draws every slot of `layout`, recording where each landed. Returns the canvas to
     /// upload, or `None` when the line has nothing to draw.
-    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, page_width: u32) -> Option<&HtmlCanvasElement> {
+    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, page_width: u32) -> Option<Pixels<'_>> {
         if layout.slots.is_empty() {
             return None;
         }
         let (width, height) = pack(layout, dpr, page_width);
-        self.canvas.set_width(width as u32);
-        self.canvas.set_height(height as u32);
+        let (w, h) = (width as u32, height as u32);
+        #[cfg(feature = "native-text")]
+        if layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..))) {
+            return Some(Pixels::Rgba(self.masks.draw(layout, dpr, w, h)?, w, h));
+        }
+        self.canvas.set_width(w);
+        self.canvas.set_height(h);
         let ctx = &self.context;
+        // Only mixed icon/text lines need a canvas to composite their masks.
+        #[cfg(feature = "native-text")]
+        if layout.slots.iter().any(|slot| matches!(slot.ink, Ink::Native(..))) {
+            let pixels = self.masks.draw(layout, dpr, w, h)?;
+            let image =
+                web_sys::ImageData::new_with_u8_clamped_array_and_sh(wasm_bindgen::Clamped(&pixels), w, h).ok()?;
+            ctx.put_image_data(&image, 0., 0.).ok()?;
+        }
         ctx.set_global_composite_operation("lighter").ok();
         ctx.set_text_align("left");
         ctx.set_text_baseline("alphabetic");
@@ -79,6 +116,8 @@ impl Rasterizer {
             let (dx, dy) = ((tex.0 - origin.0) as f64, (tex.1 - origin.1) as f64);
             ctx.set_transform(dpr as f64, 0.0, 0.0, dpr as f64, dx, dy).ok();
             match &slot.ink {
+                #[cfg(feature = "native-text")]
+                Ink::Native(..) => (),
                 Ink::Text(runs) if slot.color => {
                     // Emoji keep their colours: drawn plainly, white where the font leaves it to us.
                     ctx.set_global_composite_operation("source-over").ok();
@@ -103,7 +142,7 @@ impl Rasterizer {
             }
             ctx.restore();
         }
-        Some(&self.canvas)
+        Some(Pixels::Canvas(&self.canvas))
     }
 
     /// Draws `runs` as coverage in `channel`.

@@ -75,3 +75,17 @@ describe("compileRicsToCSS", () => {
 		expect(css.length).toBeGreaterThan(0);
 	});
 });
+
+it("binds RICS keyframes to media time and authored cues", () => {
+	const result = compileRics("@keyframes lift {0%, 100% { opacity: .7; } 45% { transform: translateY(-.1em); } }", {
+		animations: {
+			letter: [{ name: "lift", durationMs: 450, staggerMs: 25, repeat: 2, alternate: true }],
+			syllable: [{ name: "lift", expression: "intensity" }],
+		},
+	});
+	expect(result.errors).toEqual([]);
+	expect(result.css).toContain("@keyframes lift");
+	expect(result.css).toContain("--blyrics-letter-animation: lift 450ms stagger(25ms) 2 alternate;");
+	expect(result.css).toContain("--blyrics-syllable-animation: lift expression(intensity);");
+	expect(compileRics("", { animations: { line: [{ name: "x; color: red" }] } }).errors.length).toBe(1);
+});

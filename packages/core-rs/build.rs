@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-const SHADERS: &[&str] = &["quad", "blur"];
+const SHADERS: &[&str] = &["quad", "blur", "blur_webgpu", "pages"];
 const ENTRY_POINTS: &[(ShaderStage, &str, &str)] =
     &[(ShaderStage::Vertex, "vs_main", "vert"), (ShaderStage::Fragment, "fs_main", "frag")];
 
@@ -41,6 +41,10 @@ fn translate(name: &str, path: &str, out_dir: &Path) -> Result<(), String> {
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .map_err(|e| e.emit_to_string_with_path(&source, path))?;
+
+    if name == "blur_webgpu" || name == "pages" {
+        return Ok(());
+    }
 
     // GLSL name -> (WGSL name, binding), gathered across both stages.
     let mut blocks: BTreeMap<String, Vec<String>> = BTreeMap::new();

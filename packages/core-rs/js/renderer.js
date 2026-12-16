@@ -303,7 +303,18 @@ export function createLyricsRenderer(rendererOptions) {
 			throw new Error("@braccato/core: a renderer stays in the document it was created for");
 		}
 		if (!rust) {
-			rust = new Renderer(nextMount);
+			const next = new Renderer(nextMount);
+			if (rendererOptions.fonts?.length) {
+				try {
+					if (!next.setFonts) throw new Error("Build @braccato/core with native-text to supply fonts");
+					next.setFonts(rendererOptions.fonts);
+				} catch (error) {
+					next.destroy();
+					next.free();
+					throw error;
+				}
+			}
+			rust = next;
 			rust.setLayout(layout);
 			rust.setDecorations(false, false);
 			// Core leaves telling a reader's scroll apart to the host, through noteUserScroll.

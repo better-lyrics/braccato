@@ -3,6 +3,7 @@
 //! `Renderer` is the whole public surface: the custom element in `js/element.js` creates one per
 //! connected element and forwards its properties. Everything else is internal.
 
+pub mod animation;
 pub mod clock;
 pub mod dom;
 pub mod easing;
@@ -259,6 +260,15 @@ impl Renderer {
             }
         }));
 
+        #[cfg(feature = "webgpu")]
+        {
+            let weak = Rc::downgrade(&shared);
+            shared.view.borrow_mut().gpu.start(Rc::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.request_frame();
+                }
+            }));
+        }
         let container: web_sys::EventTarget = shared.view.borrow().container.clone().into();
         let mut listeners = vec![listen(&shared, &container, "click", false, |shared, event| {
             // Unchecked casts: the event may come from another window's realm.
@@ -381,6 +391,36 @@ impl Renderer {
         let other_song = self.shared.view.borrow_mut().set_lyrics(lyrics, options);
         self.observe_after_change();
         Ok(other_song)
+    }
+
+    /// Opt into Rust shaping with ordered SFNT fonts. An empty array restores browser text.
+    #[cfg(feature = "native-text")]
+    #[wasm_bindgen(js_name=setFonts)]
+    pub fn set_fonts(&self, files: js_sys::Array) -> Result<(), JsValue> {
+        let fonts = if files.length() == 0 {
+            None
+        } else {
+            let mut bytes = vec![];
+            let mut total = 0u64;
+            for file in files.iter() {
+                let data = file
+                    .dyn_into::<js_sys::Uint8Array>()
+                    .map_err(|_| JsValue::from_str("Expected Uint8Array fonts"))?;
+                total += data.length() as u64;
+                if total > 64 * 1024 * 1024 {
+                    return Err("Font budget exceeded".into());
+                }
+                bytes.push(data.to_vec());
+            }
+            Some(layout::native::Typesetter::new(bytes).ok_or("Invalid font (expected TTF/OTF)")?)
+        };
+        let mut view = self.shared.view.borrow_mut();
+        view.native = fonts;
+        view.missing_font = false;
+        view.rebuild();
+        drop(view);
+        self.shared.request_frame();
+        Ok(())
     }
 
     /// A theme stylesheet: `--blyrics-*` custom properties, and `blyrics-key = value;` settings in its comments.
@@ -544,10 +584,16 @@ impl Renderer {
     /// the slowest frame and idle slice since the last call.
     pub fn stats(&self) -> JsValue {
         let mut view = self.shared.view.borrow_mut();
+        #[cfg(feature = "native-text")]
+        let native = view.native.is_some() && !view.missing_font;
         let max_cpu_ms = std::mem::take(&mut view.stats.max_cpu_ms);
         let out = js_sys::Object::new();
         dom::set(&out, "frames", &JsValue::from(view.stats.frames as f64));
+        #[cfg(feature = "native-text")]
+        dom::set(&out, "nativeText", &JsValue::from(native));
         dom::set(&out, "cpuMs", &JsValue::from(view.stats.cpu_ms));
+        #[cfg(feature = "webgpu")]
+        dom::set(&out, "backend", &view.gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL));
         dom::set(&out, "drawnFrames", &JsValue::from(view.gpu.drawn as f64));
         dom::set(&out, "maxCpuMs", &JsValue::from(max_cpu_ms));
         dom::set(&out, "maxIdleMs", &JsValue::from(std::mem::take(&mut view.stats.max_idle_ms)));
@@ -657,7 +703,7 @@ impl Renderer {
     #[wasm_bindgen(js_name = lineElements)]
     pub fn line_elements(&self) -> js_sys::Array {
         let out = js_sys::Array::new();
-        for (element, parts) in self.shared.view.borrow().line_elements() {
+        for (element, parts) in self.shared.view.borrow_mut().line_elements() {
             let record = js_sys::Object::new();
             dom::set(&record, "element", &element);
             let list = js_sys::Array::new();

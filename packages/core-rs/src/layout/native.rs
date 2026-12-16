@@ -1,0 +1,578 @@
+//! Shaping has no knowledge of timing. The lookup from logical UTF-8 ranges to
+//! visual clusters happens after wrapping and bidi resolution, including RTL digits.
+use super::*;
+use parley::{
+    Alignment, FontContext, FontData, FontFamily, FontWeight, LayoutContext, LineHeight, OverflowWrap, StyleProperty,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape {
+    pub font: FontData,
+    pub size: f32,
+    pub coords: Vec<i16>,
+    pub glyphs: Vec<(u16, f32, f32)>,
+    pub weight: f32,
+}
+
+#[derive(Default)]
+pub struct Typesetter {
+    fonts: FontContext,
+    families: String,
+    context: LayoutContext<()>,
+    lines: Vec<Option<PendingLine>>,
+    cache: Vec<CachedParagraph>,
+    cursor: usize,
+    text_bytes: usize,
+}
+
+// Keep only the current song's first 512 paragraphs (up to 64 KiB of
+// source). A viewport change only needs to break and align the runs again.
+struct CachedParagraph {
+    text: String,
+    lang: String,
+    families: String,
+    metrics: [f32; 4],
+    layout: parley::Layout<()>,
+}
+
+struct Paragraph<'a> {
+    text: &'a str,
+    lang: &'a str,
+    width: f32,
+    size: f32,
+    weight: f32,
+    leading: f32,
+    spacing: f32,
+    align: Align,
+    families: &'a str,
+}
+
+struct PendingLine {
+    layout: LineLayout,
+    rows: Vec<PendingRow>,
+}
+
+struct PendingRow {
+    ink: RowInk,
+    row: Option<usize>,
+    owner: Owner,
+    y: f32,
+    em: f32,
+}
+
+enum RowInk {
+    Cached(usize),
+    Uncached(Vec<Cluster>),
+}
+
+struct Cluster {
+    start: usize,
+    // Logical offsets and advances of additional graphemes in a ligature.
+    continuations: Vec<(usize, f32)>,
+    advance: f32,
+    x: f32,
+    baseline: f32,
+    rtl: bool,
+    shape: Shape,
+}
+
+impl Typesetter {
+    pub fn new(files: Vec<Vec<u8>>) -> Option<Self> {
+        let mut engine = Self::default();
+        let mut families = Vec::new();
+        for bytes in files {
+            let collection = &mut engine.fonts.collection;
+            let registered = collection.register_fonts(parley::fontique::Blob::new(Arc::new(bytes)), None);
+            if registered.is_empty() {
+                return None;
+            }
+            for (id, _) in registered {
+                let name = collection.family_name(id)?;
+                families.push(format!("'{name}'"));
+            }
+        }
+        if families.is_empty() {
+            return None;
+        }
+        engine.families = families.join(",");
+        Some(engine)
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.cache.clear();
+        self.cursor = 0;
+        self.text_bytes = 0;
+    }
+
+    fn shape(&mut self, p: Paragraph<'_>) -> Option<(RowInk, f32)> {
+        let metrics = [p.size, p.weight, p.leading, p.spacing];
+        let index = self.cursor;
+        self.text_bytes = self.text_bytes.saturating_add(p.text.len());
+        let cacheable = index < 512 && self.text_bytes <= 65536;
+        let hit = cacheable
+            && self.cache.get(index).is_some_and(|entry| {
+                entry.metrics == metrics && entry.text == p.text && entry.lang == p.lang && entry.families == p.families
+            });
+        let mut fresh;
+        let layout = if hit {
+            &mut self.cache[index].layout
+        } else {
+            fresh = {
+                let families = format!("{},{}", p.families, self.families);
+                let mut b = self.context.ranged_builder(&mut self.fonts, p.text, 1., false);
+                b.push_default(FontFamily::Source(families.into()));
+                b.push_default(StyleProperty::FontSize(p.size));
+                b.push_default(StyleProperty::FontWeight(FontWeight::new(p.weight)));
+                b.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(p.leading)));
+                b.push_default(StyleProperty::LetterSpacing(p.spacing));
+                b.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+                b.push_default(StyleProperty::Locale(p.lang.parse().ok()));
+                b.build(p.text)
+            };
+            if cacheable {
+                let entry = CachedParagraph {
+                    text: p.text.into(),
+                    lang: p.lang.into(),
+                    families: p.families.into(),
+                    metrics,
+                    layout: fresh,
+                };
+                if index == self.cache.len() {
+                    self.cache.push(entry);
+                } else {
+                    self.cache[index] = entry;
+                }
+                &mut self.cache[index].layout
+            } else {
+                &mut fresh
+            }
+        };
+        self.cursor += usize::from(cacheable);
+        layout.set_alignment(
+            match p.align {
+                Align::Left => Alignment::Left,
+                Align::Right => Alignment::Right,
+                Align::Center => Alignment::Center,
+            },
+            Default::default(),
+        );
+        layout.break_all_lines(Some(p.width.max(1.)));
+        if !hit && !p.text.trim().is_empty() {
+            let mut covered = false;
+            for line in layout.lines() {
+                for run in line.runs() {
+                    for cluster in run.clusters() {
+                        for glyph in cluster.glyphs() {
+                            if glyph.id == 0 && !p.text[cluster.text_range()].trim().is_empty() {
+                                return None;
+                            }
+                            covered |= glyph.id != 0;
+                        }
+                    }
+                }
+            }
+            if !covered {
+                return None;
+            }
+        }
+        let ink =
+            if cacheable { RowInk::Cached(index) } else { RowInk::Uncached(Self::clusters(layout, p.text, p.weight)) };
+        Some((ink, layout.height()))
+    }
+
+    fn resolve(&self, ink: RowInk) -> Vec<Cluster> {
+        match ink {
+            RowInk::Cached(index) => {
+                let entry = &self.cache[index];
+                Self::clusters(&entry.layout, &entry.text, entry.metrics[1])
+            }
+            RowInk::Uncached(clusters) => clusters,
+        }
+    }
+
+    fn clusters(layout: &parley::Layout<()>, text: &str, weight: f32) -> Vec<Cluster> {
+        let mut result = Vec::new();
+        for line in layout.lines() {
+            let metrics = line.metrics();
+            let mut x = metrics.inline_min_coord + metrics.offset;
+            for run in line.runs() {
+                let coords = run.normalized_coords().iter().map(|c| c.to_bits()).collect::<Vec<_>>();
+                // A ligature is one outline, even when multiple graphemes share it.
+                // Gather its advance in logical order before placing it visually.
+                let mut atoms: Vec<Cluster> = Vec::new();
+                for c in run.clusters() {
+                    if c.is_ligature_continuation() {
+                        if let Some(prev) = atoms.last_mut() {
+                            prev.continuations.push((c.text_range().start, prev.advance));
+                            prev.advance += c.advance();
+                        }
+                        continue;
+                    }
+                    let mut pen = 0.;
+                    let mut glyphs = Vec::new();
+                    for g in c.glyphs() {
+                        glyphs.push((g.id as u16, pen + g.x, g.y));
+                        pen += g.advance;
+                    }
+                    atoms.push(Cluster {
+                        start: c.text_range().start,
+                        continuations: Vec::new(),
+                        advance: c.advance(),
+                        x: 0.,
+                        baseline: metrics.baseline,
+                        rtl: c.is_rtl(),
+                        shape: Shape {
+                            font: run.font().clone(),
+                            size: run.font_size(),
+                            coords: coords.clone(),
+                            glyphs,
+                            weight,
+                        },
+                    });
+                }
+                if run.is_rtl() {
+                    atoms.reverse();
+                }
+                for mut atom in atoms {
+                    atom.x = x;
+                    x += atom.advance;
+                    if !atom.shape.glyphs.is_empty() && !text[atom.start..].starts_with(char::is_whitespace) {
+                        result.push(atom);
+                    }
+                }
+            }
+        }
+        // Slot order is logical, so stagger, swipe progress and timestamps do
+        // not reverse when the line is right-to-left or wraps.
+        result.sort_by_key(|c| c.start);
+        result
+    }
+
+    pub fn measure(&mut self, dom: &LayoutDom, song: &Song, theme: &Theme, root_px: f32) -> Option<Measured> {
+        let container = &dom.container;
+        let css = crate::dom::computed(container);
+        let px = |name| crate::dom::px(&css.get_property_value(name).unwrap_or_default());
+        let left = px("padding-left");
+        let width = (container.client_width() as f32 - left - px("padding-right")).max(1.);
+        let mut y = px("padding-top");
+        let mut lines = Vec::with_capacity(song.lines.len());
+        self.lines.clear();
+        self.cursor = 0;
+        self.text_bytes = 0;
+        for (i, line) in song.lines.iter().enumerate() {
+            let el = &dom.lines[i].element;
+            let layout = self.line(line, el, left, y, width, root_px, theme)?;
+            lines.push(layout.layout.geometry);
+            y += layout.layout.geometry.height;
+            self.lines.push(Some(layout));
+        }
+        self.cache.truncate(self.cursor);
+        // A line shell exposes text and a click target. Its geometry is an output
+        // only. Batch the writes after reading all style inputs.
+        for (shell, geom) in dom.lines.iter().zip(&lines) {
+            let _ =
+                shell.element.style().set_property_with_priority("height", &format!("{}px", geom.height), "important");
+        }
+        let origin = container.get_bounding_client_rect();
+        let credits = dom
+            .credits
+            .as_ref()
+            .map(|p| measure_credits(&dom.range, p, (origin.left() as f32, origin.top() as f32), root_px));
+        Some(Measured {
+            lines,
+            credits,
+            content_height: origin.height() as f32,
+            root_px,
+            hover_shadows: false,
+            color: [1.; 4],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &mut self,
+        line: &Line,
+        el: &HtmlElement,
+        left: f32,
+        top: f32,
+        width: f32,
+        root: f32,
+        theme: &Theme,
+    ) -> Option<PendingLine> {
+        let css = dom::computed(el);
+        let get = |name| css.get_property_value(name).unwrap_or_default();
+        let size = dom::px(&get("font-size")).clamp(1., 256.);
+        let leading = dom::px(&get("line-height")) / size;
+        let leading = if leading > 0. { leading } else { 1.33 };
+        let weight = get("font-weight").parse().unwrap_or(700.);
+        let families = get("font-family");
+        let pad = theme::length_px(get("--blyrics-padding").trim(), size, root).max(0.);
+        let mut y = if pad == 0. && get("--blyrics-padding").is_empty() { root * 2. } else { pad };
+        let bottom = y;
+        let inset = size * 0.25;
+        let align = computed_align(el, line.rtl);
+        let doc = dom::doc_of(el);
+        let active = parse_color(&doc, &get("text-decoration-color"));
+        let inactive = parse_color(&doc, &get("color"));
+        let glow = parse_color(&doc, &get("caret-color"));
+        let past_opacity = theme::fraction(&get("--blyrics-word-past-opacity")).unwrap_or(1.);
+        let rest = Motion::parse(&get("--blyrics-word-rest-transform"));
+        let dim = |mut c: Rgba| {
+            c[3] *= 0.65;
+            c
+        };
+        let mut layout = LineLayout {
+            geometry: LineGeometry {
+                top,
+                left,
+                width,
+                height: 0.,
+                scroll_height: None,
+                font_px: size,
+                origin_x: match align {
+                    Align::Left => 0.,
+                    Align::Center => width / 2.,
+                    Align::Right => width,
+                },
+            },
+            parts: vec![
+                PartStyle {
+                    bounds: None,
+                    inactive,
+                    active,
+                    glow,
+                    em: size,
+                    letters: 0,
+                    atomic: false,
+                    past_opacity,
+                    rest
+                };
+                line.parts.len()
+            ],
+            groups: vec![Rect::default(); line.groups.len()],
+            slots: vec![],
+            inactive,
+            active,
+            static_color: dim(active),
+            romanization_color: dim(active),
+            static_active: None,
+            romanization_active: None,
+            pill_color: [1., 1., 1., 0.145],
+            static_em: size * 0.67,
+            line_box: line_box_style(el, size, root),
+            hover_shadows: false,
+            state_shadows: false,
+        };
+        if line.instrumental {
+            let rect = Rect {
+                x: match align {
+                    Align::Left => inset,
+                    Align::Right => width - size - inset,
+                    Align::Center => (width - size) / 2.,
+                },
+                y,
+                w: size,
+                h: size,
+            };
+            layout.slots.push(Slot {
+                ink: if matches!(theme.instrumental_icon, InstrumentalIcon::Dots) { Ink::Dots } else { Ink::Note },
+                owner: Owner::Note,
+                rect,
+                margin: HALO_MARGIN,
+                halo: true,
+                glyphs: vec![Glyph { rect, letter: None, sweep: Default::default() }],
+                placement: Default::default(),
+                color: false,
+            });
+            y += size;
+        }
+        let mut rows = Vec::new();
+        if let Some(icon) = &line.icon {
+            rows.push((icon.as_str(), line.lang.as_str(), Owner::Icon, None, 1.));
+        }
+        for (index, row) in line.rows.iter().enumerate() {
+            let scale = match row.kind {
+                RowKind::Background(_) => 0.8,
+                RowKind::Romanization => 0.67,
+                _ => 1.,
+            };
+            let lang = if row.kind == RowKind::Romanization { "und-Latn" } else { &line.lang };
+            rows.push((row.text.as_str(), lang, Owner::Romanization, Some(index), scale));
+        }
+        if let Some(roman) = &line.romanization {
+            rows.push((roman.as_str(), "und-Latn", Owner::Romanization, None, 0.67));
+        }
+        if let Some((tr, lang)) = &line.translation {
+            rows.push((tr.as_str(), lang.as_str(), Owner::Translation, None, 0.67));
+        }
+        let mut pending = Vec::with_capacity(rows.len());
+        for (text, lang, owner, row, scale) in rows {
+            let em = size * scale;
+            let (ink, h) = self.shape(Paragraph {
+                text,
+                lang,
+                size: em,
+                weight,
+                width: width - inset * 2.,
+                leading,
+                spacing: dom::px(&get("letter-spacing")),
+                align,
+                families: &families,
+            })?;
+            pending.push(PendingRow { ink, row, owner, y, em });
+            y += h;
+        }
+        layout.geometry.height = (y + bottom).max(size);
+        layout.geometry.scroll_height = Some(layout.geometry.height);
+        Some(PendingLine { layout, rows: pending })
+    }
+
+    /// Only materialize glyphs and sweep cells for the visible window and prefetch
+    /// margin. The cached shaping pass already resolved every row's height.
+    pub fn take_line(&mut self, index: usize, line: &Line, theme: &Theme) -> Option<LineLayout> {
+        let PendingLine { mut layout, rows } = self.lines.get_mut(index)?.take()?;
+        let inset = layout.geometry.font_px * 0.25;
+        for PendingRow { ink, row, owner, y, em } in rows {
+            let clusters = self.resolve(ink);
+            let mut ranges = vec![];
+            if let Some(row) = row.map(|i| &line.rows[i]) {
+                let mut start = 0;
+                for (g, &index) in row.groups.iter().enumerate() {
+                    start += usize::from(row.spaced_before[g]);
+                    for &i in &line.groups[index].parts {
+                        start += line.parts[i].text.len();
+                        ranges.push((start, i));
+                    }
+                }
+            }
+            // A ligature may cover several timed spans. Split its coverage at
+            // caret advances, retaining a common glyph origin for every piece.
+            let mut advances = vec![0.; line.parts.len()];
+            let mut progress = vec![0.; line.parts.len()];
+            let part_for = |offset| ranges.get(ranges.partition_point(|(end, _)| *end <= offset)).map(|p| p.1);
+            let pieces = |start: usize,
+                          advance: f32,
+                          continuations: &[(usize, f32)],
+                          visit: &mut dyn FnMut(Option<usize>, f32, f32, bool)| {
+                let mut part = part_for(start);
+                let mut from = 0.;
+                for &(offset, at) in continuations {
+                    let next = part_for(offset);
+                    if next != part {
+                        visit(part, from, at, false);
+                        part = next;
+                        from = at;
+                    }
+                }
+                visit(part, from, advance, true);
+            };
+            for c in &clusters {
+                pieces(c.start, c.advance, &c.continuations, &mut |part, from, to, _| {
+                    if let Some(i) = part {
+                        advances[i] += to - from;
+                    }
+                });
+            }
+            for c in clusters {
+                let x = c.x + inset;
+                let baseline = c.baseline + y;
+                let mut shape = Some(c.shape);
+                pieces(c.start, c.advance, &c.continuations, &mut |part, from, to, last| {
+                    let (left, right) = if c.rtl { (c.advance - to, c.advance - from) } else { (from, to) };
+                    let cell = Rect { x: x + left, y: baseline - em, w: right - left, h: em * 1.35 };
+                    let mut sweep = SweepMap::default();
+                    let mut letter = None;
+                    let mut slot_owner = owner;
+                    if let Some(i) = part {
+                        let part = &line.parts[i];
+                        let ps = &mut layout.parts[i];
+                        ps.em = em;
+                        ps.bounds = Some(ps.bounds.map_or(cell, |b| b.union(&cell)));
+                        if part.lettered || (!theme.animations.letter.is_empty() && !line.groups[part.group].joining) {
+                            letter = Some(ps.letters);
+                            ps.letters = ps.letters.saturating_add(1);
+                        }
+                        let total = advances[i].max(0.001);
+                        sweep = SweepMap {
+                            x0: cell.x,
+                            x1: cell.right(),
+                            a: progress[i] / total,
+                            w: cell.w / total,
+                            rtl: c.rtl,
+                        };
+                        progress[i] += cell.w;
+                        let group = &mut layout.groups[part.group];
+                        *group = if group.w == 0. { cell } else { group.union(&cell) };
+                        slot_owner = Owner::Part(i);
+                    }
+                    let rect = Rect { x, y: cell.y, w: c.advance, h: cell.h }.expand(em * 0.35, em * 0.35);
+                    let edge = if right == c.advance { rect.right() } else { cell.right() };
+                    let start = if left == 0. { rect.x } else { cell.x };
+                    let glyph_rect = Rect { x: start, w: edge - start, ..rect };
+                    layout.slots.push(Slot {
+                        ink: Ink::Native(
+                            if last { shape.take().unwrap() } else { shape.as_ref().unwrap().clone() },
+                            x,
+                            baseline,
+                        ),
+                        owner: slot_owner,
+                        rect,
+                        margin: 1.,
+                        halo: theme.animate_glow,
+                        glyphs: vec![Glyph { rect: glyph_rect, letter, sweep }],
+                        placement: Default::default(),
+                        color: false,
+                    });
+                });
+            }
+        }
+        Some(layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_invalid_fonts() {
+        assert!(Typesetter::new(vec![]).is_none());
+        assert!(Typesetter::new(vec![b"not a font".to_vec()]).is_none());
+    }
+
+    // Exercise real font tables without shipping or depending on system fonts in CI.
+    #[test]
+    #[ignore = "set BRACCATO_TEST_FONTS to a path list of Latin and Arabic SFNT fonts"]
+    fn mixed_runs_wrap_and_keep_logical_indices() {
+        let paths = std::env::var_os("BRACCATO_TEST_FONTS").unwrap();
+        let files = std::env::split_paths(&paths).map(|p| std::fs::read(p).unwrap()).collect();
+        let mut engine = Typesetter::new(files).unwrap();
+        let shape = |width| Paragraph {
+            text: "abc سنة 2024 hello",
+            lang: "ar",
+            width,
+            size: 32.,
+            weight: 500.,
+            leading: 1.3,
+            spacing: 0.,
+            align: Align::Left,
+            families: "sans-serif",
+        };
+        let (ink, height) = engine.shape(shape(700.)).unwrap();
+        let clusters = engine.resolve(ink);
+        assert!(clusters.windows(2).all(|p| p[0].start < p[1].start));
+        assert!(clusters.windows(2).any(|p| p[0].rtl && p[1].rtl && p[0].x > p[1].x));
+        let digits: Vec<_> = clusters
+            .iter()
+            .filter(|c| shape(700.).text[c.start..].starts_with(|ch: char| ch.is_ascii_digit()))
+            .collect();
+        assert_eq!(digits.len(), 4);
+        assert!(digits.windows(2).all(|p| p[0].x < p[1].x));
+        engine.cursor = 0;
+        let (_, wrapped) = engine.shape(shape(100.)).unwrap();
+        assert_eq!(engine.cache.len(), 1);
+        assert!(wrapped > height);
+    }
+}

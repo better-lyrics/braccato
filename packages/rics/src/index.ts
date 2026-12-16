@@ -1,8 +1,11 @@
+import { type AnimationBindings, animationCss } from "./animations.js";
+export type { AnimationBindings, LyricAnimation } from "./animations.js";
 import { type CompileError, compileWithDetails } from "rics";
 
 export type { CompileError };
 
 export interface CompileOptions {
+	animations?: AnimationBindings;
 	timeout?: number;
 	maxIterations?: number;
 	hardTimeout?: number;
@@ -53,7 +56,7 @@ export function compileRics(sourceCode: string, options: CompileOptions = {}): C
 		}
 
 		return {
-			css: result.css,
+			css: result.css + (options.animations ? animationCss(options.animations) : ""),
 			errors: [],
 			timedOut: false,
 		};

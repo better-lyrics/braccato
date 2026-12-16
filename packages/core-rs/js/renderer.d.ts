@@ -86,6 +86,8 @@ export interface LyricsRendererHost {
 export type LyricsLayout = "scroll" | "stage";
 
 export interface LyricsRendererOptions {
+	/** Ordered TTF/OTF fallback fonts. Requires a native-text build. */
+	fonts?: Uint8Array[];
 	document: Document;
 	window: Window;
 	mount?: HTMLElement;

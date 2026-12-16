@@ -117,5 +117,10 @@ fn shade(in: Varyings) -> vec4<f32> {
     if kind > 1.5 {
         return texel * mix(in.unlit.a, in.lit.a, lit);
     }
-    return mix(in.unlit, in.lit, lit) * texel.r;
+    // Native text uses the otherwise idle wave frequency as a signed weight mix.
+    var coverage = texel.r;
+    if in.ramp.w == 0.0 && in.wave.x != 0.0 {
+        coverage = mix(texel.r, select(texel.b, texel.g, in.wave.x > 0.0), abs(in.wave.x));
+    }
+    return mix(in.unlit, in.lit, lit) * coverage;
 }

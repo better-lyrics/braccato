@@ -319,6 +319,9 @@ fn read_romanization_background(container: &Element) -> RomanizationBackground {
 /// The animation knobs, read from custom properties on the layout container.
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub native_text: bool,
+    pub animations: crate::animation::Animations,
+    pub expression_strength: f32,
     /// The image the instrumental note fills with, when the theme has image highlights on and the
     /// page is not in forced colours, and whether it has loaded (set by the view, which loads it).
     pub highlight_image: Option<String>,
@@ -1046,6 +1049,17 @@ impl Theme {
             if settings.image_highlights && !forced_colors { css_url(&raw("--blyrics-highlight-image")) } else { None };
 
         Theme {
+            native_text: false,
+            animations: if reduced_motion {
+                Default::default()
+            } else {
+                crate::animation::Animations::read(container, raw)
+            },
+            expression_strength: if reduced_motion {
+                0.
+            } else {
+                num("--blyrics-expression-strength", 1.).clamp(0., 2.)
+            },
             highlight_image,
             highlight_image_ready: false,
             target_scroll_ratio: target_override.map(|v| v.clamp(0.0, 1.0)).unwrap_or(settings.target_scroll_ratio),

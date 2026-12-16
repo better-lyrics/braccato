@@ -10,7 +10,11 @@
 
 // -- Lyric data --------------------------------------------
 
+/** Time in [0,1] relative to the part, then amount in [0,1] or pitch in semitones. */
+export type LyricExpression = Partial<Record<"intensity" | "stretch" | "emphasis" | "pitch", [number, number][]>>;
+
 export interface LyricPart {
+	expression?: LyricExpression;
 	startTimeMs: number;
 	words: string;
 	durationMs: number;

@@ -5,6 +5,7 @@
 //   pnpm bench --scenarios kettle:sustain --runs 5 --seconds 20
 //   pnpm bench --save before.json                then, after a change:
 //   pnpm bench --baseline before.json            which prints each number's change and whether it is noise
+//   pnpm bench --expressive --fonts Variable.ttf,NotoSansArabic-Regular.ttf  (demo/public/fonts)
 //   pnpm bench --profile                         adds one CPU-profiled run per scenario (see below)
 //
 // A scenario is `song[:theme[:layout]]`: a song id from demo/song.js, a theme from demo/themes.js
@@ -60,6 +61,8 @@ const { values: args } = parseArgs({
     },
     renderers: { type: "string", default: "rs" },
     timing: { type: "string", default: "syllables" },
+    fonts: { type: "string" },
+    expressive: { type: "boolean" },
     runs: { type: "string", default: "3" },
     seconds: { type: "string", default: "15" },
     warmup: { type: "string", default: "3" },
@@ -332,6 +335,8 @@ interface PageProfile {
   frames: number[] | null;
   gpu: number[] | null;
   quads: number | null;
+  nativeText: boolean;
+  backend: string;
   canvas: string | null;
   songTime: number;
   ended: boolean;
@@ -386,6 +391,8 @@ async function measure(
     theme: scenario.theme,
     layout: scenario.layout,
     timing: args.timing,
+    ...(args.fonts && renderer === "rs" ? { fonts: args.fonts } : {}),
+    ...(args.expressive ? { expressive: "" } : {}),
     mode: renderer,
     t: String(START),
     bench: "",
@@ -439,12 +446,30 @@ async function measure(
 			frames: profile ? Array.from(profile.frames) : null,
 			gpu: profile ? Array.from(profile.gpu) : null,
 			quads: stats?.quads ?? null,
+			nativeText: !!stats?.nativeText,
+			backend: stats?.backend ?? "webgl2",
 			canvas: canvas ? canvas.width + "x" + canvas.height : null,
 			songTime: player.currentTime,
 			ended: player.ended,
 		};
 	})()`);
   if (!result) throw new Reloaded();
+  if (renderer === "rs" && args.fonts && !result.nativeText) {
+    throw new Error("Native text was requested but inactive. Check the wasm build and font coverage.");
+  }
+  if (renderer === "rs" && (args.fonts || args.expressive)) {
+    // Take the snapshot after all counters stop. Submitting a nonempty draw
+    // list does not guarantee successful texture uploads.
+    const visible = await page.evaluate<boolean>(`(() => {
+      const copy = window.compare.rsView.renderer.snapshot();
+      if (!copy) return false;
+      const pixels = copy.getContext("2d").getImageData(0, 0, copy.width, copy.height).data;
+      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 16) return true;
+      return false;
+    })()`);
+    if (!visible) throw new Error("The renderer produced an empty canvas at the end of the sample");
+    console.log(`  ${result.backend} · ${result.nativeText ? "native" : "browser"} text · ${result.quads} quads`);
+  }
   if (result.ended) throw new Error(`${label(scenario, renderer)}: the song ended during the measurement`);
   if (cpuProfile && profileTo) await writeFile(profileTo, JSON.stringify(cpuProfile));
 

@@ -44,6 +44,7 @@ interface MetadataTextContainer {
  * Represents the attributes for a paragraph <p> element.
  */
 interface ParagraphAttributes {
+	expression?: import("@braccato/types").LyricExpression;
 	"@_begin"?: string;
 	"@_end"?: string;
 	"@_key": string;
