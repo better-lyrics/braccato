@@ -218,6 +218,12 @@ pub struct Animations {
 }
 
 impl Animations {
+    pub fn animates_weight(&self) -> bool {
+        [&self.line, &self.word, &self.syllable, &self.letter]
+            .iter()
+            .any(|clips| clips.0.iter().any(|clip| !clip.weight.0.is_empty()))
+    }
+
     pub fn read(container: &Element, raw: impl Fn(&str) -> String) -> Self {
         let names = ["line", "word", "syllable", "letter"].map(|target| raw(&format!("--blyrics-{target}-animation")));
         if names.iter().all(String::is_empty) {

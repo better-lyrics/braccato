@@ -1,14 +1,44 @@
 # Expressive lyrics
 
-The default build supports playback keyframes and lyric expression on the existing browser text path. Two experimental builds add Rust shaping. Pick one build per bundle. All three write the same package entry points in `pkg/`.
+The normal package ships a small immediate renderer and a separate native text module. Both use direct WebGL2. The host controls the font catalog. There is no implicit network access to a font service.
+
+## Automatic native layout
+
+Call `load()` as usual. Prepare native text alongside the first lyrics lookup. Await preparation before creating a view when native layout is required from the first song. To prioritize an immediate first draw, let preparation finish in the background.
+
+```js
+import { load } from "@braccato/core";
+import { enableNativeText } from "@braccato/core/native";
+
+await Promise.all([
+  load(),
+  enableNativeText({
+    fonts: [
+      { url: "/fonts/Primary.woff2" },
+      { url: "/fonts/Arabic.woff2", match: /\p{Script=Arabic}/u },
+      { url: "/fonts/Hebrew.woff2", match: /\p{Script=Hebrew}/u },
+    ],
+    exclude: /\p{Emoji_Presentation}/u,
+    onError: console.warn,
+  }).catch(console.warn),
+]);
+```
+
+Only use trusted, fixed URLs. The optional `wasm` argument accepts the same sources as `load`. Bundlers can resolve the native bytes through `@braccato/core/native/wasm`. The small entry does not import this binary. Each catalog has up to 32 faces. An unmatched face with no `match` pattern loads during preparation. All other faces load on demand from actual text, including late translations. Use stateless regular expressions. One catalog shares pending requests and decoded bytes across views. Individual files are limited to 16 MiB and a renderer accepts up to 64 MiB of decoded font data. Keep catalogs small.
+
+Once ready, native text is the default for newly created views. If the first song beats compilation, the adapter switches at the next song boundary. Use a stable `songKey` for in-place provider updates. A custom element already created with the small renderer keeps it until reconnection. Within a native-capable view, late subsets upgrade existing line shells in place. Failed requests, missing glyphs, excluded scripts and themes declaring a custom font use browser layout. Set `fonts: []` explicitly to keep browser text.
+
+Better Lyrics starts preparation on the first song with metadata. It uses packaged Satoshi and local Noto variable subsets for Arabic, Hebrew, Devanagari, Thai, Cyrillic, Greek, Vietnamese and extended Latin. CJK, emoji and unsupported text keep browser fallback. The Firefox page-world bridge and options preview use the small module. Builds with the older published renderer continue using the browser path until the package pin changes.
+
+## Explicit builds and fonts
 
 | Command from the repo root | Layout | Graphics |
 | --- | --- | --- |
-| `pnpm -C packages/core-rs build` | Browser | Direct WebGL2 |
+| `pnpm -C packages/core-rs build` | Browser plus a separately loadable Rust module | Direct WebGL2 |
 | `pnpm -C packages/core-rs build:native` | Rust when supplied fonts cover the song | Direct WebGL2 |
 | `pnpm -C packages/core-rs build:webgpu` | Same font policy | wgpu with its browser WebGPU backend |
 
-Run the workspace build before building a variant. Running it again restores the small build. Supply trusted TTF or OTF files as ordered byte arrays, up to 64 MiB in total. No fonts ship with the renderer. The experimental WebGPU build needs WebGPU and reports initialization failures via `braccato:error` with phase `gpu`. A host supporting both APIs should choose its bundle before creating the renderer.
+Run the workspace build before building a variant. Running it again restores the two-module package. The following example uses a dedicated native build or a prepared native module. Supply trusted TTF or OTF files as ordered byte arrays, up to 64 MiB in total. No fonts ship with the renderer. The experimental WebGPU build needs WebGPU and reports initialization failures via `braccato:error` with phase `gpu`. A host supporting both APIs should choose its bundle before creating the renderer.
 
 ```js
 const view = document.querySelector("braccato-lyrics");
@@ -72,13 +102,15 @@ A single number is constant. Otherwise supply up to 64 increasing `time:value` p
 
 Parley resolves script runs, fallback, bidi and wrapping before timing is attached. UTF-8 offsets connect visual clusters to logical parts. If a ligature spans several cues, its coverage is split at shaped advances. Native mode keeps text and click targets in line shells for accessibility and scrolling. The host still supplies sizes, computed styles and credit layout. The compatibility adapter creates detached word handles on demand. No hidden letter elements are measured in native mode.
 
-Rust caches up to 512 paragraphs covering up to 64 KiB of source text. On width changes it can rewrap shaped text and defer construction of glyph lists until the lines enter the render window. Swash caches glyph masks by font, glyph, size and variations with an 8 MiB image budget. The atlas stores resting, heavy and light coverage in three channels. The shader blends them for variable weight. This approximation keeps base advances, with no continuous outline interpolation or reshaping on each frame. Stretch offsets neighbouring parts in visual order within a row while wrapping stays fixed. The fill, sweep and glow reuse the deformed quads. Both graphics implementations consume the same draw list, allocator and quad shader.
+Rust caches up to 512 paragraphs covering up to 64 KiB of source text. On width changes it can rewrap shaped text and defer construction of glyph lists until the lines enter the render window. Swash caches glyph masks by font, glyph, size and variations with an 8 MiB image budget. Only lines that can change weight need all three coverage samples. Their atlas entries store resting, heavy and light coverage in three channels. The shader blends them for variable weight. This approximation keeps base advances, with no continuous outline interpolation or reshaping on each frame. Stretch offsets neighbouring parts in visual order within a row while wrapping stays fixed. The fill, sweep and glow reuse the deformed quads. Both graphics implementations consume the same draw list, allocator and quad shader.
 
 ## Checks and measurements
 
 For a native build, put local fonts in the ignored `demo/public/fonts/` directory. The same options work as query parameters on the development compare page. The benchmark checks for active native layout and visible pixels after measuring.
 
 ```sh
+pnpm build
+BRACCATO_TEST_FONTS=/path/Latin.woff2:/path/Arabic.woff2 pnpm exec tsx tooling/browser/native-fonts.ts
 pnpm -C packages/core-rs build:native
 pnpm bench --scenarios kettle:better-lyrics --start 9 --warmup 1.5 --seconds 4 --runs 3 --expressive --fonts Variable.ttf
 BRACCATO_TEST_FONT=demo/public/fonts/Variable.ttf pnpm exec tsx tooling/browser/expressive.ts
@@ -113,3 +145,27 @@ On the same ROG, a separate test replaced a song in a warm view with 100 ten-par
 | Rust with cache and deferred glyphs | 106 | 5.54 ms | 21.09 ms | 6.58 ms |
 
 Deferring glyphs improved resize latency at some cost to the initial draw. Resizing still takes longer than browser layout. The layout-cost check above runs the same kind of workload in a headless, fixed-size harness with three different sets of line numbers. Omit the font variable for the default build. Its mount, refresh rate and element counts differ from the ROG demo. Compare runs within one environment.
+
+### Native optimization follow-up
+
+On the same ROG, the optimized renderer packs actual ink bounds with a filtering margin. Spaces retain their advances. Clusters that move together share a quad within a run. Animated letters, direction changes, clipped ligatures and timing boundaries retain independent quads. The renderer also reuses each part’s transform and colours, and reads cosmetic styles when a line enters the render window.
+
+Chrome with the integrated Intel GPU, direct WebGL2, expressive keyframes, and the extension’s default letter wave disabled. Each version ran three times on Kettle and three times on the mixed-script fixture in alternating order. Values are medians of the six 4-second runs after 1.5 seconds of warm-up. Both versions used the same supplied TTFs. Each run checked native activation and visible pixels. These results exclude font preparation.
+
+| Per frame | Before | Optimized |
+| --- | ---: | ---: |
+| Renderer CPU | 0.0572 ms | 0.0514 ms |
+| GPU | 0.3290 ms | 0.2405 ms |
+| FPS | 239.9 | 240.1 |
+
+The CPU ranges overlap. The GPU ranges in this run were 0.299–0.395 ms before and 0.233–0.276 ms after. A second experiment pairing adjacent Gaussian taps increased median GPU time from 0.244 to 0.263 ms, so the shader retains individual taps. With letter waves enabled the separate trimming and animation cache test measured 0.331 and 0.268 ms respectively before batching.
+
+A fresh interleaved test of the 100-line fixture above used five samples per build.
+
+| Layout | First draw after replacement | First draw after resize |
+| --- | ---: | ---: |
+| Browser | 26.71 ms | 4.50 ms |
+| Previous Rust | 17.43 ms | 6.77 ms |
+| Optimized Rust | 12.44 ms | 5.71 ms |
+
+The direct WebGL2 configuration keeps antialiasing, depth, stencil and drawing buffer preservation off. The page supplies premultiplied glyph coverage. The low-power GPU preference and standard WASM SIMD remain enabled. The results characterize one laptop and two test songs.

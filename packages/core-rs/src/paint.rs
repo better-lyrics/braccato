@@ -616,7 +616,14 @@ pub fn paint_line(
 
     let entry_slide = |entry: f32| Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
     let romanization = DECORATION_EASE.at(placement.romanization_entry);
+    // Native clusters in a timed part share the same word transform, sweep
+    // and colours. Keep one entry on the stack, including for its shadows.
+    let mut previous = None;
     for slot in &layout.slots {
+        #[cfg(feature = "native-text")]
+        if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
+            continue;
+        }
         let (shadow, shadow_share) = match slot.ink {
             Ink::Shadow(_, _, states) if states == ShadowStates::ALL => (true, 1.0),
             Ink::Shadow(_, _, states) => (true, states.share(active, placement.hovered)),
@@ -632,43 +639,56 @@ pub fn paint_line(
                 let group = &line.groups[part.group];
                 let group_rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
                 let bounds = style.bounds.as_ref().unwrap_or(&slot.rect);
-                let (wobble, wobble_centre) = if theme.wobble_per_syllable && !group.joining {
-                    (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(bounds))
-                } else {
-                    let first = &line.parts[group.parts[0]];
-                    let last = &line.parts[group.parts[group.parts.len() - 1]];
-                    let duration = last.end_s() - first.start_s;
-                    (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
-                };
-                let rest = rest_pose(part, style, phase, moment, theme);
-                let clock = part_clock(line, index, theme, moment.lyric, weight);
                 let (pose, word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
-                // The timed words enter with their pill, including their shadows and glows.
-                let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
-                    (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
-                } else {
-                    (line_affine, placement.opacity)
+                let (word_affine, opacity, look, unlit, lit, glow_color) = match previous {
+                    Some((i, result)) if i == index && style.bounds.is_some() && part.group < layout.groups.len() => {
+                        result
+                    }
+                    _ => {
+                        let (wobble, wobble_centre) = if theme.wobble_per_syllable && !group.joining {
+                            (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(bounds))
+                        } else {
+                            let first = &line.parts[group.parts[0]];
+                            let last = &line.parts[group.parts[group.parts.len() - 1]];
+                            let duration = last.end_s() - first.start_s;
+                            (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
+                        };
+                        let rest = rest_pose(part, style, phase, moment, theme);
+                        // The timed words enter with their pill, including their shadows and glows.
+                        let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
+                            (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
+                        } else {
+                            (line_affine, placement.opacity)
+                        };
+                        let word_affine = line_affine
+                            .then(Affine { sx: 1., sy: 1., tx: shift, ty: 0. })
+                            .then(Affine::about(centre(&group_rect), word.motion, style.em))
+                            .then(Affine::about(centre(bounds), pose.motion, style.em))
+                            .then(Affine::about(wobble_centre, wobble, style.em))
+                            .then(Affine::about(centre(&group_rect), rest, style.em));
+                        let opacity = alpha * word.alpha * pose.alpha * past_opacity(part, style, phase, moment, theme);
+                        let look = word_look(part, phase, moment, theme, style.glow);
+
+                        let inactive = match placement.hover_color {
+                            Some((color, share)) if share > 0.0 => mix(style.inactive, color, share),
+                            _ => style.inactive,
+                        };
+                        let (inactive, active) = (filtered(inactive, &placement), filtered(style.active, &placement));
+                        let unlit = premultiply(inactive, opacity);
+                        let lit = premultiply(mix(inactive, active, look.lit), opacity);
+                        let glow_color = premultiply(
+                            filtered(style.glow, &placement),
+                            look.glow_alpha / style.glow[3].max(1e-6) * opacity,
+                        );
+                        let result = (word_affine, opacity, look, unlit, lit, glow_color);
+                        previous = Some((index, result));
+                        result
+                    }
                 };
-                let word_affine = line_affine
-                    .then(Affine { sx: 1., sy: 1., tx: shift, ty: 0. })
-                    .then(Affine::about(centre(&group_rect), word.motion, style.em))
-                    .then(Affine::about(centre(bounds), pose.motion, style.em))
-                    .then(Affine::about(wobble_centre, wobble, style.em))
-                    .then(Affine::about(centre(&group_rect), rest, style.em));
-                let opacity = alpha * word.alpha * pose.alpha * past_opacity(part, style, phase, moment, theme);
                 if shadow {
                     push_shadow(under, slot, word_affine, opacity * shadow_share, &placement);
                     continue;
                 }
-                let look = word_look(part, phase, moment, theme, style.glow);
-
-                let inactive = match placement.hover_color {
-                    Some((color, share)) if share > 0.0 => mix(style.inactive, color, share),
-                    _ => style.inactive,
-                };
-                let (inactive, active) = (filtered(inactive, &placement), filtered(style.active, &placement));
-                let unlit = premultiply(inactive, opacity);
-                let lit = premultiply(mix(inactive, active, look.lit), opacity);
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
                 let glowing = slot.halo && !slot.color && look.glow_alpha > 0.0 && look.glow > 0.0;
@@ -676,16 +696,18 @@ pub fn paint_line(
                     quads: Vec::new(),
                     sigma: theme.glow_radius_px * look.glow * pose.glow * word.glow * line_pose.glow,
                 };
-                let glow_color =
-                    premultiply(filtered(style.glow, &placement), look.glow_alpha / style.glow[3].max(1e-6) * opacity);
                 let peak = if part.long_word { theme.wave_glow } else { 0.0 };
                 for glyph in &slot.glyphs {
                     let (letter, near, custom) = if let Some(i) = glyph.letter {
                         let reach = ((group_rect.w - glyph.rect.w) / 2.).max(1e-3);
                         let outward = ((centre(&glyph.rect).0 - centre(&group_rect).0) / reach).clamp(-1., 1.);
                         let (wave, near) = letter_wave(part, i, style.letters, outward, phase, moment, theme);
-                        let custom =
-                            if live { tracks.letter.sample(Clock { index: i as usize, ..clock }) } else { Pose::REST };
+                        let custom = if live && !tracks.letter.is_empty() {
+                            let clock = part_clock(line, index, theme, moment.lyric, weight);
+                            tracks.letter.sample(Clock { index: i as usize, ..clock })
+                        } else {
+                            Pose::REST
+                        };
                         (wave, near, custom)
                     } else {
                         (Motion::IDENTITY, 0., Pose::REST)
@@ -705,9 +727,10 @@ pub fn paint_line(
                     };
                     #[cfg(not(feature = "native-text"))]
                     let weight = 0.;
+                    let rect = glyph.visible_rect(slot);
                     let quad = Quad {
-                        rect: to_canvas(affine.rect(glyph.rect), &placement),
-                        uv: uv_of(slot, glyph.rect, dpr),
+                        rect: to_canvas(affine.rect(rect), &placement),
+                        uv: uv_of(slot, rect, dpr),
                         unlit: fade_letter(unlit),
                         lit: fade_letter(lit),
                         ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
@@ -772,9 +795,10 @@ pub fn paint_line(
                 }
                 let flat = premultiply(filtered(color, &placement), placement.opacity * entry);
                 for glyph in &slot.glyphs {
+                    let rect = glyph.visible_rect(slot);
                     let quad = Quad {
-                        rect: to_canvas(line_affine.then(slide).rect(glyph.rect), &placement),
-                        uv: uv_of(slot, glyph.rect, dpr),
+                        rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
+                        uv: uv_of(slot, rect, dpr),
                         unlit: flat,
                         lit: flat,
                         ramp: [0.0, 0.0, 1.0, 0.0],

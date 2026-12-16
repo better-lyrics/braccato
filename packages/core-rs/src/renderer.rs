@@ -586,6 +586,11 @@ impl View {
     pub fn set_lyrics(&mut self, lyrics: Vec<Lyric>, options: LyricsOptions) -> bool {
         let same_song = options.song_key.is_some() && options.song_key == self.options.song_key;
         if same_song && self.song.is_some() && !options.no_lyrics && !self.options.no_lyrics {
+            #[cfg(feature = "native-text")]
+            if self.missing_font {
+                self.missing_font = false;
+                self.change_text_layout();
+            }
             self.swap(lyrics, options);
             return false;
         }
@@ -1142,6 +1147,25 @@ impl View {
         self.needs_layout = true;
     }
 
+    /// Swap layout engines without replacing the host’s line handles, changing the
+    /// playback clock or reporting a second song load. Refill the same shells.
+    #[cfg(feature = "native-text")]
+    pub fn change_text_layout(&mut self) {
+        let native = self.native.is_some() && !self.missing_font;
+        self.relayout(true);
+        self.release_textures();
+        if self.theme.native_text == native {
+            return;
+        }
+        self.theme.native_text = native;
+        let (Some(song), Some(dom)) = (&self.song, &mut self.dom) else { return };
+        for (i, (line, shell)) in song.lines.iter().zip(&mut dom.lines).enumerate() {
+            *shell = layout::fill_line(&self.doc, shell.element.clone(), line, i, &self.theme);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.mark_layout(song, self.dom.as_ref().unwrap());
+    }
+
     /// The elements whose size, if it changes, means the layout must be measured again: the
     /// container and every line. Fonts finishing late, a system fallback face or a page rule can each
     /// move text inside a line without changing anything else.
@@ -1591,7 +1615,7 @@ impl View {
                 // Font coverage must never turn a lyric into missing-glyph boxes.
                 native.clear();
                 self.missing_font = true;
-                self.build(true);
+                self.change_text_layout();
                 self.layout(false);
                 return;
             };
@@ -2019,7 +2043,9 @@ impl View {
                 Some(ink) => *ink,
                 None => {
                     #[cfg(feature = "native-text")]
-                    let native = self.native.as_mut().and_then(|n| n.take_line(index, &song.lines[index], &self.theme));
+                    let native = self.native.as_mut().and_then(|n| {
+                        n.take_line(index, &song.lines[index], &self.theme, &dom.lines[index].element, measured.root_px)
+                    });
                     #[cfg(not(feature = "native-text"))]
                     let native: Option<LineLayout> = None;
                     let ink = match native {

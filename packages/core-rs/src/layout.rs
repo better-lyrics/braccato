@@ -173,6 +173,19 @@ pub struct SweepMap {
     pub rtl: bool,
 }
 
+impl Glyph {
+    pub fn visible_rect(&self, _slot: &Slot) -> Rect {
+        #[cfg(feature = "native-text")]
+        if let Some(crop) = _slot.placement.crop {
+            // Preserve the caret boundary of a ligature split across timed parts.
+            let left = crop.x.max(self.rect.x);
+            let right = crop.right().min(self.rect.right());
+            return Rect { x: left, w: (right - left).max(0.), ..crop };
+        }
+        self.rect
+    }
+}
+
 impl SweepMap {
     /// The word-width position of line x.
     pub fn at(&self, x: f32) -> f32 {
@@ -197,6 +210,9 @@ pub struct Placement {
     pub tex: (f32, f32),
     /// The slot's origin in line device pixels, a whole number so texels land on device pixels.
     pub origin: (f32, f32),
+    /// Tight native mask bounds. Glyph geometry stays intact for wave pivots and timing.
+    #[cfg(feature = "native-text")]
+    pub crop: Option<Rect>,
 }
 
 #[derive(Clone, Debug)]
@@ -404,6 +420,10 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
     }
     for name in LINE_ATTRIBUTES {
         let _ = el.remove_attribute(name);
+    }
+    if el.has_attribute("data-native-text") {
+        let _ = el.remove_attribute("data-native-text");
+        let _ = el.style().remove_property("height");
     }
     el.set_class_name("blyrics--line");
     set_attr(&el, "dir", "auto");

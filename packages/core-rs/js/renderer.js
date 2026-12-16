@@ -8,6 +8,7 @@
 // `injectRomanization` rather than written into its element.
 
 import init, { initSync, Renderer } from "../pkg/braccato_core_rs.js";
+import { nativeReady, newView } from "./fonts.js";
 
 // -- Loading --------------------------------------------
 
@@ -234,6 +235,8 @@ export function createLyricsRenderer(rendererOptions) {
 	const given = rendererOptions.host ?? {};
 	let mount = rendererOptions.mount ?? null;
 	let rust = null;
+	let automatic;
+	let songKey;
 	let attached = false;
 	let destroyed = false;
 	let listening = null;
@@ -303,7 +306,10 @@ export function createLyricsRenderer(rendererOptions) {
 			throw new Error("@braccato/core: a renderer stays in the document it was created for");
 		}
 		if (!rust) {
-			const next = new Renderer(nextMount);
+			const created = newView(Renderer, nextMount, rendererOptions.fonts);
+			const next = created.renderer;
+			automatic = created.automatic;
+			automatic?.theme(lastCss ?? "");
 			if (rendererOptions.fonts?.length) {
 				try {
 					if (!next.setFonts) throw new Error("Build @braccato/core with native-text to supply fonts");
@@ -369,10 +375,12 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		hangTranslation(lyricElement, text, language) {
 			const index = indexOf(lyricElement);
+			if (index >= 0) automatic?.decoration(text);
 			return index >= 0 ? rust.hangTranslation(index, text ?? undefined, language ?? undefined) : false;
 		},
 		hangRomanization(lyricElement, text, timed) {
 			const index = indexOf(lyricElement);
+			if (index >= 0) automatic?.decoration(text);
 			return index >= 0 ? rust.hangRomanization(index, text ?? undefined, timed ?? null) : false;
 		},
 		resetClock() {
@@ -458,7 +466,25 @@ export function createLyricsRenderer(rendererOptions) {
 			if (!nextMount) {
 				throw new Error("A lyrics renderer needs a mount: give one to createLyricsRenderer or to setLyrics");
 			}
+			// A cold first song can beat compilation. Upgrade only between songs,
+			// never during a same-key provider update or while a user is reading.
+			if (
+				rust &&
+				!automatic &&
+				rendererOptions.fonts === undefined &&
+				nativeReady() &&
+				(!attached || options.songKey == null || options.songKey !== songKey)
+			) {
+				rust.destroy();
+				rust.free();
+				rust = null;
+				records = [];
+				recordsGeneration = -1;
+				tickKey = "";
+			}
 			ensure(nextMount);
+			songKey = options.songKey;
+			automatic?.song(lyrics, options.noLyrics);
 			const otherSong = rust.setLyrics(lyrics, {
 				noLyrics: options.noLyrics ?? false,
 				language: normalizeLanguage(options.language) || undefined,
@@ -476,6 +502,7 @@ export function createLyricsRenderer(rendererOptions) {
 		setTheme(css) {
 			if (destroyed) return false;
 			lastCss = css;
+			automatic?.theme(css);
 			rust?.setTheme(css);
 			// The Rust renderer keeps the lyrics and rebuilds them itself.
 			return false;
@@ -486,6 +513,7 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		clear() {
 			if (destroyed || !rust) return;
+			automatic?.stop();
 			rust.clear();
 			attached = false;
 			sent = null;
@@ -494,6 +522,7 @@ export function createLyricsRenderer(rendererOptions) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			automatic?.stop();
 			live.delete(view);
 			for (const name of EVENTS) listening?.removeEventListener(name, onEvent);
 			if (pendingPosition !== null) win.cancelAnimationFrame(pendingPosition.frame);
@@ -513,6 +542,7 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		clearOnScreenLyrics() {
 			if (destroyed || !rust || !attached) return false;
+			automatic?.stop();
 			const had = rust.clearOnScreen();
 			syncRecords();
 			return had;

@@ -1,7 +1,7 @@
 //! Keep the resting outline and two weight samples in one atlas texel. A frame
 //! only mixes coverages. Shaping, advances and wrapping remain at the base weight.
-use crate::layout::{Ink, LineLayout};
-use std::collections::HashMap;
+use crate::layout::{Ink, LineLayout, Rect};
+use std::{collections::HashMap, rc::Rc};
 use swash::{
     scale::{image::Image, Render, ScaleContext, Source},
     FontRef,
@@ -18,12 +18,12 @@ struct Key {
 #[derive(Default)]
 pub struct Masks {
     scale: ScaleContext,
-    cache: HashMap<Key, Image>,
+    cache: HashMap<Key, Rc<Image>>,
     bytes: usize,
 }
 
 impl Masks {
-    fn image(&mut self, font: FontRef<'_>, key: Key) -> &Image {
+    fn image(&mut self, font: FontRef<'_>, key: Key) -> &Rc<Image> {
         if self.bytes > 8 * 1024 * 1024 || self.cache.len() >= 8192 {
             self.cache.clear();
             self.bytes = 0;
@@ -37,24 +37,22 @@ impl Masks {
                 .build();
             let image = Render::new(&[Source::Outline]).render(&mut scaler, key.glyph).unwrap_or_default();
             self.bytes += image.data.len();
-            image
+            Rc::new(image)
         })
     }
 
-    pub fn draw(&mut self, layout: &LineLayout, dpr: f32, w: u32, h: u32) -> Option<Vec<u8>> {
-        let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|n| *n <= 64 * 1024 * 1024)?;
-        let mut rgba = vec![0u8; len as usize];
-        for slot in &layout.slots {
+    /// Find the union of ink across weight samples before allocating atlas space.
+    /// Keep a texel apron for linear filtering even at fractional device scales.
+    pub fn prepare(&mut self, layout: &mut LineLayout, dpr: f32) -> Option<Vec<Stamp>> {
+        let mut stamps = Vec::with_capacity(layout.slots.len());
+        for (index, slot) in layout.slots.iter_mut().enumerate() {
             let Ink::Native(shape, x, baseline) = &slot.ink else { continue };
             let font = FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize)?;
             let id = [shape.font.data.id(), shape.font.index as u64];
             let axis = font.variations().find(|a| a.tag() == swash::tag_from_bytes(b"wght"));
-            let placement = slot.placement;
-            let tx = placement.tex.0 as i32;
-            let ty = placement.tex.1 as i32;
-            let right = tx + ((slot.rect.right() + slot.margin) * dpr).ceil() as i32 - placement.origin.0 as i32;
-            let bottom = ty + ((slot.rect.bottom() + slot.margin) * dpr).ceil() as i32 - placement.origin.1 as i32;
-            for channel in 0..if axis.is_some() { 3 } else { 1 } {
+            let variable = shape.dynamic_weight && axis.is_some();
+            let mut bounds: Option<Rect> = None;
+            for channel in 0..if variable { 3 } else { 1 } {
                 let mut coords = shape.coords.clone();
                 if let Some(axis) = &axis {
                     coords.resize(font.variations().len(), 0);
@@ -69,31 +67,57 @@ impl Masks {
                     };
                     let img = self.image(font, key);
                     let p = img.placement;
-                    let x0 = tx + ((x + gx) * dpr - placement.origin.0).round() as i32 + p.left;
-                    let y0 = ty + ((baseline + gy) * dpr - placement.origin.1).round() as i32 - p.top;
-                    for py in 0..p.height as i32 {
-                        let y = y0 + py;
-                        if y < ty || y >= bottom.min(h as i32) {
-                            continue;
-                        }
-                        for px in 0..p.width as i32 {
-                            let x = x0 + px;
-                            if x < tx || x >= right.min(w as i32) {
-                                continue;
-                            }
-                            let offset = (y as usize * w as usize + x as usize) * 4;
-                            let a = img.data[py as usize * p.width as usize + px as usize];
-                            rgba[offset + channel] = rgba[offset + channel].saturating_add(a);
-                            if axis.is_none() {
-                                rgba[offset + 1] = rgba[offset];
-                                rgba[offset + 2] = rgba[offset];
-                            }
-                            rgba[offset + 3] = 255;
-                        }
+                    if p.width == 0 || p.height == 0 {
+                        continue;
                     }
+                    let left = ((x + gx) * dpr).round() + p.left as f32;
+                    let top = ((baseline + gy) * dpr).round() - p.top as f32;
+                    let rect = Rect {
+                        x: (left - 1.) / dpr,
+                        y: (top - 1.) / dpr,
+                        w: (p.width + 2) as f32 / dpr,
+                        h: (p.height + 2) as f32 / dpr,
+                    };
+                    bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
+                    stamps.push(Stamp { index, image: img.clone(), left, top, channel, variable });
                 }
             }
+            slot.placement.crop = Some(bounds.unwrap_or_default());
         }
-        Some(rgba)
+        Some(stamps)
     }
+}
+
+pub struct Stamp {
+    index: usize,
+    image: Rc<Image>,
+    left: f32,
+    top: f32,
+    channel: usize,
+    variable: bool,
+}
+
+pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec<u8>> {
+    let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|n| *n <= 64 * 1024 * 1024)?;
+    let mut rgba = vec![0u8; len as usize];
+    for stamp in stamps {
+        let placement = layout.slots[stamp.index].placement;
+        let x = (placement.tex.0 + stamp.left - placement.origin.0) as usize;
+        let y = (placement.tex.1 + stamp.top - placement.origin.1) as usize;
+        let width = stamp.image.placement.width as usize;
+        let channel = stamp.channel;
+        for (row, source) in stamp.image.data.chunks_exact(width).enumerate() {
+            let start = ((y + row) * w as usize + x) * 4;
+            let dest = rgba.get_mut(start..start + width * 4)?;
+            for (pixel, a) in dest.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                pixel[channel] = pixel[channel].saturating_add(*a);
+                if !stamp.variable {
+                    pixel[1] = pixel[0];
+                    pixel[2] = pixel[0];
+                }
+                pixel[3] = 255;
+            }
+        }
+    }
+    Some(rgba)
 }

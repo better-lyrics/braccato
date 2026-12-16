@@ -13,13 +13,18 @@
 // once Rust is installed, and Cargo already rebuilds only what changed.
 
 import { spawnSync } from "node:child_process";
+import { rmSync } from "node:fs";
 
-const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--out-dir", "pkg", "--no-pack"];
+const wasmPack = (output = "pkg") => ["wasm-pack", "build", "--target", "web", "--out-dir", output, "--no-pack"];
+const WASM_PACK = wasmPack();
 
 const STEPS = {
 	build: {
 		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release"]],
+		run: [
+			[...WASM_PACK, "--release"],
+			[...wasmPack("pkg/native"), "--release", "--features", "native-text"],
+		],
 	},
 	"build:native": {
 		needs: ["cargo", "wasm-pack"],
@@ -68,4 +73,7 @@ if (missing.length > 0) {
 for (const [command, ...args] of step.run) {
 	const result = spawnSync(command, args, { stdio: "inherit" });
 	if (result.status !== 0) process.exit(result.status ?? 1);
+	// wasm-pack adds a nested "*" ignore file that strips the binaries
+	// from npm pack. The package's own .gitignore already excludes pkg/.
+	if (command === "wasm-pack") rmSync(`${args[args.indexOf("--out-dir") + 1]}/.gitignore`, { force: true });
 }

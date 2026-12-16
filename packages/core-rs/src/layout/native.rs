@@ -13,6 +13,7 @@ pub struct Shape {
     pub coords: Vec<i16>,
     pub glyphs: Vec<(u16, f32, f32)>,
     pub weight: f32,
+    pub dynamic_weight: bool,
 }
 
 #[derive(Default)]
@@ -49,7 +50,8 @@ struct Paragraph<'a> {
 }
 
 struct PendingLine {
-    layout: LineLayout,
+    geometry: LineGeometry,
+    slots: Vec<Slot>,
     rows: Vec<PendingRow>,
 }
 
@@ -75,6 +77,18 @@ struct Cluster {
     baseline: f32,
     rtl: bool,
     shape: Shape,
+}
+
+pub fn decode_web_font(mut bytes: &[u8]) -> Option<Vec<u8>> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    if bytes.len() > LIMIT || bytes.len() < 48 || !bytes.starts_with(b"wOF2") {
+        return None;
+    }
+    let size = u32::from_be_bytes(bytes[16..20].try_into().ok()?) as usize;
+    if size == 0 || size > LIMIT {
+        return None;
+    }
+    woff2_patched::convert_woff2_to_ttf(&mut bytes).ok().filter(|out| out.len() <= LIMIT)
 }
 
 impl Typesetter {
@@ -229,6 +243,7 @@ impl Typesetter {
                             coords: coords.clone(),
                             glyphs,
                             weight,
+                            dynamic_weight: false,
                         },
                     });
                 }
@@ -263,10 +278,10 @@ impl Typesetter {
         self.text_bytes = 0;
         for (i, line) in song.lines.iter().enumerate() {
             let el = &dom.lines[i].element;
-            let layout = self.line(line, el, left, y, width, root_px, theme)?;
-            lines.push(layout.layout.geometry);
-            y += layout.layout.geometry.height;
-            self.lines.push(Some(layout));
+            let pending = self.line(line, el, left, y, width, root_px, theme)?;
+            lines.push(pending.geometry);
+            y += pending.geometry.height;
+            self.lines.push(Some(pending));
         }
         self.cache.truncate(self.cursor);
         // A line shell exposes text and a click target. Its geometry is an output
@@ -313,58 +328,20 @@ impl Typesetter {
         let bottom = y;
         let inset = size * 0.25;
         let align = computed_align(el, line.rtl);
-        let doc = dom::doc_of(el);
-        let active = parse_color(&doc, &get("text-decoration-color"));
-        let inactive = parse_color(&doc, &get("color"));
-        let glow = parse_color(&doc, &get("caret-color"));
-        let past_opacity = theme::fraction(&get("--blyrics-word-past-opacity")).unwrap_or(1.);
-        let rest = Motion::parse(&get("--blyrics-word-rest-transform"));
-        let dim = |mut c: Rgba| {
-            c[3] *= 0.65;
-            c
-        };
-        let mut layout = LineLayout {
-            geometry: LineGeometry {
-                top,
-                left,
-                width,
-                height: 0.,
-                scroll_height: None,
-                font_px: size,
-                origin_x: match align {
-                    Align::Left => 0.,
-                    Align::Center => width / 2.,
-                    Align::Right => width,
-                },
+        let mut geometry = LineGeometry {
+            top,
+            left,
+            width,
+            height: 0.,
+            scroll_height: None,
+            font_px: size,
+            origin_x: match align {
+                Align::Left => 0.,
+                Align::Center => width / 2.,
+                Align::Right => width,
             },
-            parts: vec![
-                PartStyle {
-                    bounds: None,
-                    inactive,
-                    active,
-                    glow,
-                    em: size,
-                    letters: 0,
-                    atomic: false,
-                    past_opacity,
-                    rest
-                };
-                line.parts.len()
-            ],
-            groups: vec![Rect::default(); line.groups.len()],
-            slots: vec![],
-            inactive,
-            active,
-            static_color: dim(active),
-            romanization_color: dim(active),
-            static_active: None,
-            romanization_active: None,
-            pill_color: [1., 1., 1., 0.145],
-            static_em: size * 0.67,
-            line_box: line_box_style(el, size, root),
-            hover_shadows: false,
-            state_shadows: false,
         };
+        let mut slots = Vec::new();
         if line.instrumental {
             let rect = Rect {
                 x: match align {
@@ -376,7 +353,7 @@ impl Typesetter {
                 w: size,
                 h: size,
             };
-            layout.slots.push(Slot {
+            slots.push(Slot {
                 ink: if matches!(theme.instrumental_icon, InstrumentalIcon::Dots) { Ink::Dots } else { Ink::Note },
                 owner: Owner::Note,
                 rect,
@@ -424,16 +401,71 @@ impl Typesetter {
             pending.push(PendingRow { ink, row, owner, y, em });
             y += h;
         }
-        layout.geometry.height = (y + bottom).max(size);
-        layout.geometry.scroll_height = Some(layout.geometry.height);
-        Some(PendingLine { layout, rows: pending })
+        geometry.height = (y + bottom).max(size);
+        geometry.scroll_height = Some(geometry.height);
+        Some(PendingLine { geometry, slots, rows: pending })
     }
 
     /// Only materialize glyphs and sweep cells for the visible window and prefetch
     /// margin. The cached shaping pass already resolved every row's height.
-    pub fn take_line(&mut self, index: usize, line: &Line, theme: &Theme) -> Option<LineLayout> {
-        let PendingLine { mut layout, rows } = self.lines.get_mut(index)?.take()?;
+    pub fn take_line(
+        &mut self,
+        index: usize,
+        line: &Line,
+        theme: &Theme,
+        el: &HtmlElement,
+        root: f32,
+    ) -> Option<LineLayout> {
+        let PendingLine { geometry, slots, rows } = self.lines.get_mut(index)?.take()?;
+        // CSS colours and effects do not affect line breaks or scroll height.
+        // Read them only as a line enters the render window.
+        let size = geometry.font_px;
+        let css = dom::computed(el);
+        let get = |name| css.get_property_value(name).unwrap_or_default();
+        let doc = dom::doc_of(el);
+        let active = parse_color(&doc, &get("text-decoration-color"));
+        let inactive = parse_color(&doc, &get("color"));
+        let glow = parse_color(&doc, &get("caret-color"));
+        let past_opacity = theme::fraction(&get("--blyrics-word-past-opacity")).unwrap_or(1.);
+        let rest = Motion::parse(&get("--blyrics-word-rest-transform"));
+        let dim = |mut c: Rgba| {
+            c[3] *= 0.65;
+            c
+        };
+        let mut layout = LineLayout {
+            geometry,
+            parts: vec![
+                PartStyle {
+                    bounds: None,
+                    inactive,
+                    active,
+                    glow,
+                    em: size,
+                    letters: 0,
+                    atomic: false,
+                    past_opacity,
+                    rest
+                };
+                line.parts.len()
+            ],
+            groups: vec![Rect::default(); line.groups.len()],
+            slots,
+            inactive,
+            active,
+            static_color: dim(active),
+            romanization_color: dim(active),
+            static_active: None,
+            romanization_active: None,
+            pill_color: [1., 1., 1., 0.145],
+            static_em: size * 0.67,
+            line_box: line_box_style(el, size, root),
+            hover_shadows: false,
+            state_shadows: false,
+        };
+
         let inset = layout.geometry.font_px * 0.25;
+        let dynamic_weight = theme.animations.animates_weight()
+            || line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")));
         for PendingRow { ink, row, owner, y, em } in rows {
             let clusters = self.resolve(ink);
             let mut ranges = vec![];
@@ -478,7 +510,9 @@ impl Typesetter {
             for c in clusters {
                 let x = c.x + inset;
                 let baseline = c.baseline + y;
-                let mut shape = Some(c.shape);
+                let mut source = c.shape;
+                source.dynamic_weight = dynamic_weight;
+                let mut shape = Some(source);
                 pieces(c.start, c.advance, &c.continuations, &mut |part, from, to, last| {
                     let (left, right) = if c.rtl { (c.advance - to, c.advance - from) } else { (from, to) };
                     let cell = Rect { x: x + left, y: baseline - em, w: right - left, h: em * 1.35 };
@@ -510,8 +544,12 @@ impl Typesetter {
                     let rect = Rect { x, y: cell.y, w: c.advance, h: cell.h }.expand(em * 0.35, em * 0.35);
                     let edge = if right == c.advance { rect.right() } else { cell.right() };
                     let start = if left == 0. { rect.x } else { cell.x };
-                    let glyph_rect = Rect { x: start, w: edge - start, ..rect };
-                    layout.slots.push(Slot {
+                    let glyph_rect = if left == 0. && right == c.advance {
+                        rect
+                    } else {
+                        Rect { x: start, w: edge - start, ..rect }
+                    };
+                    let mut slot = Slot {
                         ink: Ink::Native(
                             if last { shape.take().unwrap() } else { shape.as_ref().unwrap().clone() },
                             x,
@@ -524,12 +562,48 @@ impl Typesetter {
                         glyphs: vec![Glyph { rect: glyph_rect, letter, sweep }],
                         placement: Default::default(),
                         color: false,
-                    });
+                    };
+                    if letter.is_some() || !layout.slots.last_mut().is_some_and(|prev| join(prev, &mut slot)) {
+                        layout.slots.push(slot);
+                    }
                 });
             }
         }
         Some(layout)
     }
+}
+
+/// Adjacent clusters with a common animation and a continuous sweep can
+/// share one texture slot, one quad and one glow. Never join across a wrap,
+/// bidi boundary, font change or the clipped pieces of a timed ligature.
+fn join(prev: &mut Slot, next: &mut Slot) -> bool {
+    if prev.owner != next.owner {
+        return false;
+    }
+    let (Ink::Native(a, x, y), Ink::Native(b, bx, by)) = (&mut prev.ink, &mut next.ink) else { return false };
+    if y != by || a.font != b.font || a.coords != b.coords || a.size != b.size || a.weight != b.weight {
+        return false;
+    }
+    let glyph = &mut prev.glyphs[0];
+    let other = &next.glyphs[0];
+    if glyph.letter.is_some() || glyph.rect != prev.rect || other.rect != next.rect {
+        return false;
+    }
+    let left = &mut glyph.sweep;
+    let right = other.sweep;
+    if matches!(prev.owner, Owner::Part(_)) {
+        let distance = if left.rtl { left.x0 - right.x1 } else { right.x0 - left.x1 };
+        if left.rtl != right.rtl || distance.abs() > 0.001 || (left.a + left.w - right.a).abs() > 0.001 {
+            return false;
+        }
+    }
+    a.glyphs.extend(b.glyphs.drain(..).map(|(id, dx, dy)| (id, (*bx - *x) + dx, dy)));
+    left.x0 = left.x0.min(right.x0);
+    left.x1 = left.x1.max(right.x1);
+    left.w += right.w;
+    prev.rect = prev.rect.union(&next.rect);
+    glyph.rect = prev.rect;
+    true
 }
 
 #[cfg(test)]
@@ -547,7 +621,16 @@ mod tests {
     #[ignore = "set BRACCATO_TEST_FONTS to a path list of Latin and Arabic SFNT fonts"]
     fn mixed_runs_wrap_and_keep_logical_indices() {
         let paths = std::env::var_os("BRACCATO_TEST_FONTS").unwrap();
-        let files = std::env::split_paths(&paths).map(|p| std::fs::read(p).unwrap()).collect();
+        let files = std::env::split_paths(&paths)
+            .map(|p| {
+                let data = std::fs::read(p).unwrap();
+                if data.starts_with(b"wOF2") {
+                    decode_web_font(&data).unwrap()
+                } else {
+                    data
+                }
+            })
+            .collect();
         let mut engine = Typesetter::new(files).unwrap();
         let shape = |width| Paragraph {
             text: "abc سنة 2024 hello",

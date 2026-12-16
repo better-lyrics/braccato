@@ -79,11 +79,13 @@ impl Rasterizer {
         if layout.slots.is_empty() {
             return None;
         }
+        #[cfg(feature = "native-text")]
+        let masks = self.masks.prepare(layout, dpr)?;
         let (width, height) = pack(layout, dpr, page_width);
         let (w, h) = (width as u32, height as u32);
         #[cfg(feature = "native-text")]
         if layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..))) {
-            return Some(Pixels::Rgba(self.masks.draw(layout, dpr, w, h)?, w, h));
+            return Some(Pixels::Rgba(native::draw(layout, &masks, w, h)?, w, h));
         }
         self.canvas.set_width(w);
         self.canvas.set_height(h);
@@ -91,7 +93,7 @@ impl Rasterizer {
         // Only mixed icon/text lines need a canvas to composite their masks.
         #[cfg(feature = "native-text")]
         if layout.slots.iter().any(|slot| matches!(slot.ink, Ink::Native(..))) {
-            let pixels = self.masks.draw(layout, dpr, w, h)?;
+            let pixels = native::draw(layout, &masks, w, h)?;
             let image =
                 web_sys::ImageData::new_with_u8_clamped_array_and_sh(wasm_bindgen::Clamped(&pixels), w, h).ok()?;
             ctx.put_image_data(&image, 0., 0.).ok()?;
@@ -101,7 +103,7 @@ impl Rasterizer {
         ctx.set_text_baseline("alphabetic");
 
         for slot in &layout.slots {
-            let Placement { tex, origin } = slot.placement;
+            let Placement { tex, origin, .. } = slot.placement;
             let region = Rect {
                 x: tex.0,
                 y: tex.1,
@@ -328,10 +330,13 @@ fn set_optional(ctx: &CanvasRenderingContext2d, key: &str, value: &str) {
 fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
     for slot in &layout.slots {
-        let ox = ((slot.rect.x - slot.margin) * dpr).floor();
-        let oy = ((slot.rect.y - slot.margin) * dpr).floor();
-        let w = ((slot.rect.right() + slot.margin) * dpr).ceil() - ox;
-        let h = ((slot.rect.bottom() + slot.margin) * dpr).ceil() - oy;
+        let rect = slot.rect;
+        #[cfg(feature = "native-text")]
+        let rect = slot.placement.crop.unwrap_or(rect);
+        let ox = ((rect.x - slot.margin) * dpr).floor();
+        let oy = ((rect.y - slot.margin) * dpr).floor();
+        let w = ((rect.right() + slot.margin) * dpr).ceil() - ox;
+        let h = ((rect.bottom() + slot.margin) * dpr).ceil() - oy;
         sizes.push((ox, oy, w, h));
     }
     let widest = sizes.iter().map(|s| s.2).fold(0.0, f32::max);
@@ -344,7 +349,8 @@ fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
             y += shelf_height + GAP;
             shelf_height = 0.0;
         }
-        slot.placement = Placement { tex: (x, y), origin: (ox, oy) };
+        slot.placement.tex = (x, y);
+        slot.placement.origin = (ox, oy);
         x += w + GAP;
         used_width = used_width.max(x);
         shelf_height = shelf_height.max(h);

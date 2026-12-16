@@ -21,6 +21,8 @@
 			"types": "./js/element.d.ts",
 			"import": "./js/element.js"
 		},
+		"./native": { "types": "./js/native.d.ts", "import": "./js/native.js" },
+		"./native/wasm": "./pkg/native/braccato_core_rs_bg.wasm",
 		"./wasm": "./pkg/braccato_core_rs_bg.wasm",
 		"./constants": {
 			"types": "./dist/constants.d.ts",
@@ -41,7 +43,17 @@
 		"./styles/*.css": "./dist/styles/*.css",
 		"./package.json": "./package.json"
 	},
-	"files": ["js", "pkg/*.js", "pkg/*.wasm", "pkg/*.d.ts", "dist"],
+	"files": [
+		"EXPRESSIVE.md",
+		"js",
+		"pkg/*.js",
+		"pkg/*.wasm",
+		"pkg/*.d.ts",
+		"pkg/native/*.js",
+		"pkg/native/*.wasm",
+		"pkg/native/*.d.ts",
+		"dist"
+	],
 	"publishConfig": {
 		"access": "public"
 	},

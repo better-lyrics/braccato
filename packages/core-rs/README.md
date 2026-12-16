@@ -103,7 +103,7 @@ Anything the host puts in the container stays ordinary, visible DOM (a footer, b
 anything it puts in the credits (a source card), which moves with the credits on the stage. The
 lines' text is transparent rather than hidden, so it can be selected and copied.
 
-See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, opt-in Rust text layout and the WebGPU build.
+See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, automatic font loading and Rust text layout and the WebGPU build.
 
 ## Theming
 

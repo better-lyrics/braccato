@@ -436,6 +436,9 @@ pub const CSS: &str = r#"
 
 /* Rust sets the line height. Keep a selectable transcript for assistive technology. */
 .brs-layout.blyrics-container > .blyrics--line[data-native-text] {
+  /* No word descendants re-resolve these variables in native layout. */
+  color: var(--blyrics-lyric-inactive-color, rgb(255 255 255 / 0.3));
+  caret-color: var(--blyrics-glow-color, var(--blyrics-highlight-color, rgb(255 255 255 / 0.5)));
   display: block !important;
   contain: strict !important;
   content-visibility: visible !important;

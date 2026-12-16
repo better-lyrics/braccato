@@ -27,6 +27,13 @@ use std::rc::{Rc, Weak};
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, HtmlCanvasElement, HtmlElement, HtmlMediaElement};
 
+/// Decode a trusted, packaged web font once, before sharing the SFNT across views.
+#[cfg(feature = "native-text")]
+#[wasm_bindgen(js_name = decodeWebFont)]
+pub fn decode_web_font(data: &[u8]) -> Result<Vec<u8>, JsValue> {
+    layout::native::decode_web_font(data).ok_or_else(|| "Invalid or oversized WOFF2 font".into())
+}
+
 type IdleCallback = Closure<dyn FnMut(web_sys::IdleDeadline)>;
 type FrameCallback = Closure<dyn FnMut(f64)>;
 type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut()>);
@@ -417,7 +424,7 @@ impl Renderer {
         let mut view = self.shared.view.borrow_mut();
         view.native = fonts;
         view.missing_font = false;
-        view.rebuild();
+        view.change_text_layout();
         drop(view);
         self.shared.request_frame();
         Ok(())

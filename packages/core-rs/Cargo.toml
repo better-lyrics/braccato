@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde-wasm-bindgen = "0.6"
 unicode-segmentation = "1"
 parley = { version = "0.14", default-features = false, features = ["std","complex-scripts"], optional = true }
+woff2-patched = { version = "0.4", optional = true }
 swash = { version = "0.2", optional = true }
 
 wasm-bindgen-futures = { version = "0.4", optional = true }
@@ -27,7 +28,7 @@ send_wrapper = { version = "0.6", optional = true }
 [features]
 webgpu = ["dep:wgpu", "dep:wasm-bindgen-futures", "dep:bytemuck", "dep:send_wrapper"]
 default = []
-native-text = ["dep:parley", "dep:swash"]
+native-text = ["dep:parley", "dep:swash", "dep:woff2-patched"]
 
 [build-dependencies]
 # Only the build script uses naga, to check the WGSL shaders and translate them to GLSL.
