@@ -122,6 +122,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "color",
+ "foldhash",
  "js-sys",
  "naga 30.0.2",
  "parley",

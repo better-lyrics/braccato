@@ -2,6 +2,7 @@
 //! Scale in exactly the same order as Skrifa's unhinted FreeType path, including
 //! rounding the design-space deltas to F26.6 before applying the size.
 use super::{Key, Pen};
+use foldhash::HashMap;
 use skrifa::{
     raw::{
         tables::glyf::{
@@ -13,7 +14,6 @@ use skrifa::{
     },
     GlyphId,
 };
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Templates {

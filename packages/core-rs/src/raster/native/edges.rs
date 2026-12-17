@@ -252,6 +252,78 @@ fn pack_rows(
     Some(data)
 }
 
+// Limit a single eviction to a fraction of the cache. During exact-weight
+// playback, dropping every outline at once can stall the animation frame.
+const SHARDS: usize = 8;
+
+#[derive(Default)]
+pub(super) struct Paths([PathShard; SHARDS]);
+
+#[derive(Default)]
+struct PathShard {
+    // Mark hits so the next sweep can keep frequently drawn outlines.
+    entries: foldhash::HashMap<Key, (Rc<Path>, bool)>,
+    bytes: usize,
+}
+
+impl Paths {
+    fn get_or_draw(&mut self, key: &Key, build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
+        let shard = self.shard(key);
+        let entry = match shard.entries.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut hit) => {
+                let (path, reused) = hit.get_mut();
+                *reused = true;
+                return Some(path.clone());
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
+        let path = Rc::new(build()?);
+        entry.insert((path.clone(), false));
+        shard.account(&path);
+        Some(path)
+    }
+
+    fn shard(&mut self, key: &Key) -> &mut PathShard {
+        // Spread both a changing weight on one letter and many letters at
+        // the same weight. The full key still decides every lookup.
+        let coord = key.coords.first().copied().unwrap_or(0);
+        let pair = (coord as u32) << 16 | u32::from(key.glyph);
+        let index = pair.wrapping_mul(0x9e37_79b9) >> (u32::BITS - SHARDS.ilog2());
+        &mut self.0[index as usize]
+    }
+}
+
+impl PathShard {
+    const BYTES: usize = 8 * 1024 * 1024 / SHARDS;
+    const ENTRIES: usize = 8192 / SHARDS;
+
+    fn account(&mut self, path: &Path) {
+        self.bytes += path.edges.capacity() * size_of::<Edge>();
+        if self.bytes < Self::BYTES && self.entries.len() < Self::ENTRIES {
+            return;
+        }
+
+        // Give reused outlines another pass. Always leave a quarter of the
+        // space free so a hot working set cannot trigger a sweep every miss.
+        let mut bytes = 0;
+        let mut count = 0;
+        self.entries.retain(|_, (path, reused)| {
+            if !*reused || count >= Self::ENTRIES * 3 / 4 {
+                return false;
+            }
+            let size = path.edges.capacity() * size_of::<Edge>();
+            if bytes + size > Self::BYTES * 3 / 4 {
+                return false;
+            }
+            *reused = false;
+            bytes += size;
+            count += 1;
+            true
+        });
+        self.bytes = bytes;
+    }
+}
+
 impl Masks {
     pub(super) fn path<'a>(
         &mut self,
@@ -260,36 +332,27 @@ impl Masks {
         outlines: &mut Option<OutlineGlyphCollection<'a>>,
         animating: bool,
     ) -> Option<Rc<Path>> {
-        if self.path_bytes > 8 * 1024 * 1024 || self.paths.len() >= 8192 {
-            self.paths.clear();
-            self.path_bytes = 0;
-        }
-        let entry = match self.paths.entry(key.clone()) {
-            std::collections::hash_map::Entry::Occupied(hit) => return Some(hit.get().clone()),
-            std::collections::hash_map::Entry::Vacant(entry) => entry,
-        };
-        self.pen.reset();
-        if !animating || !self.templates.draw(font.data, key, &mut self.pen) {
-            // Resolve font tables once per run, on its first miss. Cached
-            // variable contours need no further font table lookups.
-            let collection = match outlines {
-                Some(collection) => collection,
-                None => outlines.insert(OutlineGlyphCollection::new(
-                    &skrifa::FontRef::from_index(font.data, key.font[1] as u32).ok()?,
-                )),
-            };
-            self.coords.clear();
-            self.coords.extend(key.coords.iter().copied().map(NormalizedCoord::from_bits));
-            let location = LocationRef::new(&self.coords);
-            let size = Size::new(f32::from_bits(key.size));
+        self.paths.get_or_draw(key, || {
             self.pen.reset();
-            collection.get(skrifa::GlyphId::from(key.glyph))?.draw((size, location), &mut self.pen).ok()?;
-        }
-        self.pen.close();
-        let path = Rc::new(Path::new(&self.pen)?);
-        self.path_bytes += path.edges.capacity() * size_of::<Edge>();
-        entry.insert(path.clone());
-        Some(path)
+            if !animating || !self.templates.draw(font.data, key, &mut self.pen) {
+                // Resolve font tables once per run, on its first miss. Cached
+                // variable contours need no further font table lookups.
+                let collection = match outlines {
+                    Some(collection) => collection,
+                    None => outlines.insert(OutlineGlyphCollection::new(
+                        &skrifa::FontRef::from_index(font.data, key.font[1] as u32).ok()?,
+                    )),
+                };
+                self.coords.clear();
+                self.coords.extend(key.coords.iter().copied().map(NormalizedCoord::from_bits));
+                let location = LocationRef::new(&self.coords);
+                let size = Size::new(f32::from_bits(key.size));
+                self.pen.reset();
+                collection.get(skrifa::GlyphId::from(key.glyph))?.draw((size, location), &mut self.pen).ok()?;
+            }
+            self.pen.close();
+            Path::new(&self.pen)
+        })
     }
 }
 
@@ -426,6 +489,63 @@ impl Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_key(face: u64) -> Key {
+        Key { font: [face, 0], glyph: 7, ..Key::default() }
+    }
+
+    #[test]
+    fn outline_sweeps_keep_hits_for_one_more_pass_and_leave_queued_paths_valid() {
+        let mut paths = Paths::default();
+        let block = PathShard::BYTES / 4;
+        let draw = || {
+            Some(Path {
+                edges: vec![[1.; 4]; block / size_of::<Edge>()],
+                resident: Cell::default(),
+                min: Point::default(),
+                max: Point::default(),
+            })
+        };
+        // The same glyph in different faces lands in one shard, but each
+        // face needs a distinct outline. Touch only the first one again.
+        let hot = paths.get_or_draw(&cache_key(0), draw).unwrap();
+        let queued = paths.get_or_draw(&cache_key(1), draw).unwrap();
+        let hit = paths.get_or_draw(&cache_key(0), || panic!("redrew a hit")).unwrap();
+        assert!(Rc::ptr_eq(&hot, &hit));
+        assert!(!Rc::ptr_eq(&hot, &queued));
+        for face in 2..4 {
+            paths.get_or_draw(&cache_key(face), draw).unwrap();
+        }
+        let shard = paths.shard(&cache_key(0));
+        assert_eq!((shard.entries.len(), shard.bytes), (1, block));
+        assert!(Rc::ptr_eq(&hot, &shard.entries[&cache_key(0)].0));
+
+        // Without another hit the once-hot entry expires at the next sweep.
+        for face in 4..7 {
+            paths.get_or_draw(&cache_key(face), draw).unwrap();
+        }
+        let shard = paths.shard(&cache_key(0));
+        assert!(shard.entries.is_empty());
+        assert_eq!(shard.bytes, 0);
+        assert_eq!(queued.edges[0], [1.; 4]);
+    }
+
+    #[test]
+    fn even_hot_empty_outlines_leave_room_for_new_glyphs() {
+        let mut paths = Paths::default();
+        let mut pen = Pen::default();
+        pen.reset();
+        for face in 0..PathShard::ENTRIES {
+            let key = cache_key(face as u64);
+            paths.get_or_draw(&key, || Path::new(&pen)).unwrap();
+            if face + 1 < PathShard::ENTRIES {
+                paths.get_or_draw(&key, || panic!("redrew an empty glyph")).unwrap();
+            }
+        }
+        let shard = paths.shard(&cache_key(0));
+        assert_eq!(shard.entries.len(), PathShard::ENTRIES * 3 / 4);
+        assert_eq!(shard.bytes, 0);
+    }
 
     #[test]
     fn outlines_persist_between_submissions_but_not_across_resets() {
