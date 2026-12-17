@@ -1,9 +1,8 @@
 //! Theme keyframes. Resolve CSS once on theme/layout changes, then sample from the
 //! media clock. A track can be evaluated out of order, including after a seek.
 use crate::formula::{Inputs, Program, Window};
-use crate::{dom, easing::Easing, theme::Motion};
-use wasm_bindgen::JsCast;
-use web_sys::{CssKeyframeRule, CssKeyframesRule, CssStyleSheet, Element, HtmlStyleElement};
+use crate::program::{Keyframe, Keyframes};
+use crate::{easing::Easing, theme::Motion};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -104,7 +103,7 @@ struct Clip {
 }
 
 impl Clip {
-    fn read(rule: &CssKeyframesRule, mut args: std::str::SplitWhitespace<'_>) -> Option<Self> {
+    fn read(rule: &[Keyframe], mut args: std::str::SplitWhitespace<'_>) -> Option<Self> {
         let mut clip = Self {
             motion: Track(Vec::new()),
             alpha: Track::default(),
@@ -139,16 +138,17 @@ impl Clip {
                 return None;
             }
         }
-        let keys = rule.css_rules();
-        for i in 0..keys.length().min(256) {
-            let key = keys.item(i)?.unchecked_into::<CssKeyframeRule>();
-            let style = key.style();
-            let get = |name| style.get_property_value(name).unwrap_or_default();
+        for key in rule.iter().take(256) {
+            let get = |name: &str| key.values.get(name).cloned().unwrap_or_default();
             let ease = get("animation-timing-function");
             let easing = if ease.is_empty() { Easing::Linear } else { Easing::parse(&ease) };
             let transform = get("transform");
-            for offset in key.key_text().split(',').take(64) {
-                let at = number(offset.trim().strip_suffix('%')?)? / 100.;
+            for offset in key.offset.split(',').take(64) {
+                let at = match offset.trim() {
+                    "from" => 0.,
+                    "to" => 1.,
+                    value => number(value.strip_suffix('%')?)? / 100.,
+                };
                 clip.motion.push(at, (!transform.is_empty()).then(|| Motion::parse(&transform)), easing);
                 clip.alpha.push(at, number(&get("opacity")), easing);
                 clip.glow.push(at, number(&get("--blyrics-glow-multiplier")), easing);
@@ -375,23 +375,10 @@ impl Animations {
         [&self.line, &self.word, &self.syllable, &self.letter].into_iter().any(Clips::animates_weight)
     }
 
-    pub fn read(container: &Element, raw: impl Fn(&str) -> String) -> Self {
+    pub fn read(rules: &Keyframes, raw: impl Fn(&str) -> String) -> Self {
         let names = ["line", "word", "syllable", "letter"].map(|target| raw(&format!("--blyrics-{target}-animation")));
         if names.iter().all(String::is_empty) {
             return Self::default();
-        }
-        let sheet = dom::doc_of(container)
-            .get_element_by_id("blyrics-custom-style")
-            .and_then(|el| el.dyn_into::<HtmlStyleElement>().ok())
-            .and_then(|el| el.sheet())
-            .and_then(|s| s.unchecked_into::<CssStyleSheet>().css_rules().ok());
-        let mut rules = std::collections::HashMap::new();
-        if let Some(sheet) = sheet {
-            for i in 0..sheet.length() {
-                if let Some(rule) = sheet.item(i).and_then(|r| r.dyn_into::<CssKeyframesRule>().ok()) {
-                    rules.insert(rule.name(), rule);
-                }
-            }
         }
         let [line, word, syllable, letter] = names.map(|names| {
             Clips(

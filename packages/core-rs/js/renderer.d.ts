@@ -7,10 +7,18 @@ export type { Lyric, LyricPart, LyricSyncType };
 /** What `load` and `loadSync` take: an address, a response, bytes, or a compiled module. */
 export type WasmSource = string | URL | Request | Response | BufferSource | WebAssembly.Module;
 
+export interface FontOptions {
+	fonts: { url: string; match?: RegExp; family?: string }[];
+	themeFonts?: { fontOrigins: string[]; stylesheetOrigins: string[] };
+	/** Resolve packaged unicode subsets locally. Text must never be sent to a font provider. */
+	subsets?: (text: string, language?: string) => Promise<string[]>;
+	onError?: (error: unknown) => void;
+}
+
 /** Loads the wasm. Resolves once renderers can be created; later calls return the same promise. */
-export function load(source?: WasmSource): Promise<void>;
+export function load(source?: WasmSource, fonts?: FontOptions): Promise<void>;
 /** Loads the wasm from bytes or a compiled module, without waiting. */
-export function loadSync(module: BufferSource | WebAssembly.Module): void;
+export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions): void;
 /** Whether `createLyricsRenderer` can be called. */
 export function isLoaded(): boolean;
 
@@ -86,6 +94,8 @@ export interface LyricsRendererHost {
 export type LyricsLayout = "scroll" | "stage";
 
 export interface LyricsRendererOptions {
+	/** Ordered TTF/OTF fallback fonts. */
+	fonts?: Uint8Array[];
 	document: Document;
 	window: Window;
 	mount?: HTMLElement;

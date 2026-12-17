@@ -30,7 +30,7 @@ const STEPS = {
 		needs: ["cargo", "rustfmt", "cargo-clippy"],
 		run: [
 			["cargo", "fmt", "--check"],
-			// The wasm target: the renderer's code only compiles there.
+			["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"],
 		],
 	},

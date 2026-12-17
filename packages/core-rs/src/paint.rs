@@ -239,7 +239,8 @@ fn push_line_box(
     under.push(rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px));
 }
 
-/// Draw backgrounds directly using premultiplied colours.
+/// Draw backgrounds directly, keeping decorated native lines on the same
+/// mask upload path as plain text. Colours are already premultiplied.
 fn rounded_box(
     rect: Rect,
     affine: Affine,
@@ -703,12 +704,18 @@ pub(crate) fn paint_line(
 
     let entry_slide = |entry: f32| Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
     let romanization = DECORATION_EASE.at(placement.romanization_entry);
-    // Fragments of a timed part share the same word transform, sweep
+    // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
     let mut glow_part = None;
     let mut previous = None;
     for slot in &layout.slots {
+        if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
+            if matches!(slot.owner, Owner::Part(_)) && !matches!(slot.ink, Ink::Shadow(..)) {
+                changes.by_ref().take(slot.glyphs.len()).for_each(drop);
+            }
+            continue;
+        }
         let (shadow, shadow_share) = match slot.ink {
             Ink::Shadow(_, _, states) if states == ShadowStates::ALL => (true, 1.0),
             Ink::Shadow(_, _, states) => (true, states.share(active, placement.hovered)),
@@ -814,7 +821,7 @@ pub(crate) fn paint_line(
                     } else {
                         (0, 0.)
                     };
-                    let rect = glyph.rect;
+                    let rect = glyph.visible_rect(slot);
                     let mut uv = uv_of(slot, rect, dpr);
                     let offset = strip as f32 * slot.placement.weight_stride;
                     uv[1] += offset;
@@ -854,8 +861,6 @@ pub(crate) fn paint_line(
                     push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme);
                 }
             }
-            // Drawn by `push_note`, with the note it fills.
-            Owner::NoteImage => {}
             Owner::Pill | Owner::Translation | Owner::Romanization | Owner::Credits | Owner::Icon => {
                 let sung = |rest: Rgba, to: Option<Rgba>| match to {
                     Some(to) if active > 0.0 => mix(rest, to, active),
@@ -894,7 +899,7 @@ pub(crate) fn paint_line(
                     continue;
                 }
                 for glyph in &slot.glyphs {
-                    let rect = glyph.rect;
+                    let rect = glyph.visible_rect(slot);
                     let quad = Quad {
                         rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
                         uv: uv_of(slot, rect, dpr),
@@ -1025,20 +1030,6 @@ fn push_note(
     // The fill's surface is antialiased over one device pixel.
     let (ramp, wave) = surface_ramp(slot, texels_per_unit, 0.0);
 
-    // With image highlights the fill is the image, glow and all, in its own colours.
-    if let Some(image) = layout.slots.iter().find(|s| s.owner == Owner::NoteImage) {
-        let (ramp, wave) = surface_ramp(image, texels_per_unit, 0.0);
-        let outer = image.rect.expand(image.margin, image.margin);
-        out.push(Quad {
-            rect: to_canvas(affine.rect(outer), placement),
-            uv: uv_of(image, outer, dpr),
-            unlit: [0.0; 4],
-            lit: [0.0, 0.0, 0.0, opacity * placement.opacity],
-            ramp,
-            wave: [wave[0], wave[1], Quad::COLOR, 0.0],
-        });
-        return;
-    }
     let lit = premultiply(highlight(layout.active, placement, theme.active_gain), opacity * placement.opacity);
     let fill = Quad { rect: canvas_rect, uv, unlit: [0.0; 4], lit, ramp, wave: [wave[0], wave[1], Quad::TEXT, 0.0] };
     // Its glow is the filled part blurred by 5 units, as the DOM renderer's SVG blur was. Until the
@@ -1136,58 +1127,6 @@ fn push_dots(
 const NOTE_BOTTOM_UNITS: f32 = 21.0;
 /// The fill's glow in the DOM renderer was an SVG blur with a standard deviation of 5 view-box units.
 const NOTE_GLOW_UNITS: f32 = 5.0;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn placement(saturate: f32, brightness: f32) -> Placement {
-        Placement {
-            x: 0.0,
-            y: 0.0,
-            dpr: 1.0,
-            opacity: 1.0,
-            translation_entry: 1.0,
-            romanization_entry: 1.0,
-            translation_dy: 0.0,
-            hover_scale: (1.0, 0.0),
-            hover_color: None,
-            hovered: 0.0,
-            saturate,
-            brightness,
-            hdr: false,
-            rest_scale: 1.0,
-            scale_x: 1.,
-            weight: None,
-            snap: true,
-        }
-    }
-
-    #[test]
-    fn gain_is_linear_light_and_only_affects_hdr_rgb() {
-        let mut at = placement(1., 1.);
-        let color = [1., 0.5, 0.01, 0.25];
-        assert_eq!(highlight(color, &at, 2.), color);
-        at.hdr = true;
-        assert_eq!(highlight(color, &at, 1.), color);
-        let boosted = highlight(color, &at, 2.);
-        for (actual, expected) in boosted.into_iter().zip([1.353256, 0.685836, 0.02, 0.25]) {
-            assert!((actual - expected).abs() < 0.00001);
-        }
-    }
-
-    #[test]
-    fn line_filters_work_as_css_filters() {
-        let red = [1.0, 0.0, 0.0, 0.5];
-        assert_eq!(filtered(red, &placement(1.0, 1.0)), red);
-        // saturate(0) leaves the luminance, as grey; the alpha is untouched.
-        let grey = filtered(red, &placement(0.0, 1.0));
-        assert!(grey[..3].iter().all(|c| (c - 0.213).abs() < 1e-6));
-        assert_eq!(grey[3], 0.5);
-        // brightness() scales the channels, clamped.
-        assert_eq!(filtered([0.4, 0.8, 0.2, 1.0], &placement(1.0, 1.5)), [0.6, 1.0, 0.3, 1.0]);
-    }
-}
 
 fn word_pulse(line: &Line, group: &crate::song::Group, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
     let (time, fade) = match phase {
@@ -1380,4 +1319,89 @@ fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, w
         }
     }
     poses
+}
+
+/// Credits: static text at the resting line scale.
+pub(crate) fn paint_static(
+    out: &mut Vec<Quad>,
+    layout: &LineLayout,
+    color: crate::layout::Rgba,
+    placement: Placement,
+    scale: f32,
+) {
+    let alpha = color[3] * placement.opacity;
+    let flat = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
+    let cy = layout.geometry.height / 2.0;
+    for slot in &layout.slots {
+        for glyph in &slot.glyphs {
+            let r = glyph.rect;
+            let x = r.x * scale;
+            let y = cy + (r.y - cy) * scale;
+            let p = slot.placement;
+            out.push(Quad {
+                rect: [x + placement.x, y + placement.y, r.w * scale, r.h * scale],
+                uv: [
+                    r.x * placement.dpr - p.origin.0 + p.tex.0,
+                    r.y * placement.dpr - p.origin.1 + p.tex.1,
+                    r.right() * placement.dpr - p.origin.0 + p.tex.0,
+                    r.bottom() * placement.dpr - p.origin.1 + p.tex.1,
+                ],
+                unlit: flat,
+                lit: flat,
+                ramp: [0.0, 0.0, 1.0, 0.0],
+                wave: [0.0, 0.0, Quad::TEXT, 0.0],
+            });
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placement(saturate: f32, brightness: f32) -> Placement {
+        Placement {
+            x: 0.0,
+            y: 0.0,
+            dpr: 1.0,
+            opacity: 1.0,
+            translation_entry: 1.0,
+            romanization_entry: 1.0,
+            translation_dy: 0.0,
+            hover_scale: (1.0, 0.0),
+            hover_color: None,
+            hovered: 0.0,
+            saturate,
+            brightness,
+            hdr: false,
+            rest_scale: 1.0,
+            scale_x: 1.,
+            weight: None,
+            snap: true,
+        }
+    }
+
+    #[test]
+    fn gain_is_linear_light_and_only_affects_hdr_rgb() {
+        let mut at = placement(1., 1.);
+        let color = [1., 0.5, 0.01, 0.25];
+        assert_eq!(highlight(color, &at, 2.), color);
+        at.hdr = true;
+        assert_eq!(highlight(color, &at, 1.), color);
+        let boosted = highlight(color, &at, 2.);
+        for (actual, expected) in boosted.into_iter().zip([1.353256, 0.685836, 0.02, 0.25]) {
+            assert!((actual - expected).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn line_filters_work_as_css_filters() {
+        let red = [1.0, 0.0, 0.0, 0.5];
+        assert_eq!(filtered(red, &placement(1.0, 1.0)), red);
+        // saturate(0) leaves the luminance, as grey; the alpha is untouched.
+        let grey = filtered(red, &placement(0.0, 1.0));
+        assert!(grey[..3].iter().all(|c| (c - 0.213).abs() < 1e-6));
+        assert_eq!(grey[3], 0.5);
+        // brightness() scales the channels, clamped.
+        assert_eq!(filtered([0.4, 0.8, 0.2, 1.0], &placement(1.0, 1.5)), [0.6, 1.0, 0.3, 1.0]);
+    }
 }

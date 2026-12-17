@@ -8,6 +8,7 @@
 // `injectRomanization` rather than written into its element.
 
 import init, { initSync, Renderer } from "../pkg/braccato_core_rs.js";
+import { configureFonts, newView } from "./fonts.js";
 
 // -- Loading --------------------------------------------
 
@@ -19,20 +20,21 @@ let loaded = false;
  * to this module), a `Response`, bytes or a compiled `WebAssembly.Module`. Resolves once renderers can
  * be created; later calls return the same promise.
  */
-export function load(source) {
+export function load(source, fonts) {
 	ready ??= init(source === undefined ? undefined : { module_or_path: source }).then(() => {
 		loaded = true;
 	});
-	return ready;
+	return fonts ? ready.then(() => configureFonts(fonts)) : ready;
 }
 
 /** Loads the wasm from bytes or a compiled module without waiting. */
-export function loadSync(module) {
+export function loadSync(module, fonts) {
 	if (!loaded) {
 		initSync({ module });
 		loaded = true;
 		ready ??= Promise.resolve();
 	}
+	if (fonts) configureFonts(fonts);
 }
 
 /** Whether `createLyricsRenderer` can be called. */
@@ -136,14 +138,25 @@ class PartRecord {
 	#view;
 	#line;
 	#index;
-	lyricElement;
+	#handle;
+	text;
 	animations = [];
 
-	constructor(view, line, index, element) {
+	constructor(view, line, index, text) {
 		this.#view = view;
 		this.#line = line;
 		this.#index = index;
-		this.lyricElement = element;
+		this.text = text;
+	}
+
+	// Only the compatibility API can request a word element. It stays detached.
+	get lyricElement() {
+		if (!this.#handle) {
+			this.#handle = this.#line.lyricElement.ownerDocument.createElement("span");
+			this.#handle.className = "blyrics--word";
+			this.#handle.textContent = this.text;
+		}
+		return this.#handle;
 	}
 
 	get time() {
@@ -177,10 +190,11 @@ class LineRecord {
 		this.lyricElement = element;
 	}
 
-	setParts(elements) {
-		const same =
-			elements.length === this.parts.length && elements.every((element, i) => element === this.parts[i].lyricElement);
-		if (!same) this.parts = elements.map((element, i) => new PartRecord(this.#view, this, i, element));
+	setParts(words) {
+		for (let i = 0; i < words.length; i++) {
+			if (this.parts[i]?.text !== words[i]) this.parts[i] = new PartRecord(this.#view, this, i, words[i]);
+		}
+		this.parts.length = words.length;
 	}
 
 	get time() {
@@ -234,6 +248,8 @@ export function createLyricsRenderer(rendererOptions) {
 	const given = rendererOptions.host ?? {};
 	let mount = rendererOptions.mount ?? null;
 	let rust = null;
+	let automatic;
+
 	let attached = false;
 	let destroyed = false;
 	let listening = null;
@@ -303,12 +319,25 @@ export function createLyricsRenderer(rendererOptions) {
 			throw new Error("@braccato/core: a renderer stays in the document it was created for");
 		}
 		if (!rust) {
-			rust = new Renderer(nextMount);
+			const created = newView(Renderer, nextMount, rendererOptions.fonts);
+			const next = created.renderer;
+			automatic = created.automatic;
+			if (rendererOptions.fonts?.length) {
+				try {
+					next.setFonts(rendererOptions.fonts);
+				} catch (error) {
+					next.destroy();
+					next.free();
+					throw error;
+				}
+			}
+			rust = next;
 			rust.setLayout(layout);
 			rust.setDecorations(false, false);
 			// Core leaves telling a reader's scroll apart to the host, through noteUserScroll.
 			rust.setScrollDetection(false);
 			if (lastCss !== null) rust.setTheme(lastCss);
+			automatic?.theme(lastCss ?? "");
 			scrollElement = undefined;
 		} else if (nextMount !== mount || !attached) {
 			rust.setHost(nextMount);
@@ -358,10 +387,12 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		hangTranslation(lyricElement, text, language) {
 			const index = indexOf(lyricElement);
+			if (index >= 0) automatic?.decoration(text);
 			return index >= 0 ? rust.hangTranslation(index, text ?? undefined, language ?? undefined) : false;
 		},
 		hangRomanization(lyricElement, text, timed) {
 			const index = indexOf(lyricElement);
+			if (index >= 0) automatic?.decoration(text);
 			return index >= 0 ? rust.hangRomanization(index, text ?? undefined, timed ?? null) : false;
 		},
 		resetClock() {
@@ -448,6 +479,7 @@ export function createLyricsRenderer(rendererOptions) {
 				throw new Error("A lyrics renderer needs a mount: give one to createLyricsRenderer or to setLyrics");
 			}
 			ensure(nextMount);
+			automatic?.song(lyrics, options.noLyrics, undefined, options.language);
 			const otherSong = rust.setLyrics(lyrics, {
 				noLyrics: options.noLyrics ?? false,
 				language: normalizeLanguage(options.language) || undefined,
@@ -466,6 +498,7 @@ export function createLyricsRenderer(rendererOptions) {
 			if (destroyed) return false;
 			lastCss = css;
 			rust?.setTheme(css);
+			automatic?.theme(css);
 			// The Rust renderer keeps the lyrics and rebuilds them itself.
 			return false;
 		},
@@ -475,6 +508,7 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		clear() {
 			if (destroyed || !rust) return;
+			automatic?.stop();
 			rust.clear();
 			attached = false;
 			sent = null;
@@ -483,6 +517,7 @@ export function createLyricsRenderer(rendererOptions) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			automatic?.stop();
 			live.delete(view);
 			for (const name of EVENTS) listening?.removeEventListener(name, onEvent);
 			if (pendingPosition !== null) win.cancelAnimationFrame(pendingPosition.frame);
@@ -502,6 +537,7 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		clearOnScreenLyrics() {
 			if (destroyed || !rust || !attached) return false;
+			automatic?.stop();
 			const had = rust.clearOnScreen();
 			syncRecords();
 			return had;

@@ -75,6 +75,15 @@ window.start = ({ hostFirst = false, playing = true, synced = true, words = fals
   const step = synced ? ${STEP_S * 1000} : 0;
   view.setLyrics(Array.from({ length: lines }, (_, i) => {
     const line = { startTimeMs: i * step, durationMs: step, words: "line number " + i + " of the song" };
+    if(window.identifyRows){
+      const row=n=>"I".repeat(n);
+      if(!words)return {...line,words:row(10+i%8)};
+      const first=row(40)+" ",second=row(36);
+      return {...line,words:first+second,parts:[
+        {words:first,startTimeMs:line.startTimeMs,durationMs:step/2},
+        {words:second,startTimeMs:line.startTimeMs+step/2,durationMs:step/2}
+      ]};
+    }
     if (!words) return line;
     const first = "the first of the two rows that line " + i + " has ";
     const second = "and the second row of it that follows below";

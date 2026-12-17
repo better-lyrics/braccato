@@ -8,16 +8,12 @@ const font = readFileSync(file).toString("base64");
 
 runCheck(async check => {
   const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const { Renderer } = await import("/pkg/braccato_core_rs.js");
+    const { Renderer,decodeWebFont } = await import("/pkg/braccato_core_rs.js");
     const mount = document.getElementById("mount");
     const results = {};
     const view = new Renderer(mount);
-    const theme = \`@font-face {
-      font-family: TestFace;
-      src: url("data:font/woff2;base64,${font}") format("woff2");
-      font-weight: 100 900;
-    }
-    .blyrics-container {
+    view.setFonts([decodeWebFont(Uint8Array.from(atob("${font}"),c=>c.charCodeAt(0)))]);
+    const theme = \`    .blyrics-container {
       --blyrics-font-family: TestFace;
       --blyrics-font-size: 64px;
       --blyrics-font-weight: 450;
@@ -33,8 +29,6 @@ runCheck(async check => {
       --blyrics-timing-offset: 0s;
     }\`;
     view.setTheme(theme);
-    const faces = await document.fonts.load("450 64px TestFace");
-    results["theme font loads from CSS"] = faces.length === 1 && faces[0].status === "loaded";
     const frame = async time => {
       view.setTime(time, false);
       for (let i=0; i<10; i++) await new Promise(requestAnimationFrame);

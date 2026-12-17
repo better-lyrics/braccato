@@ -1,5 +1,5 @@
 // A click during a glide seeks to what the canvas showed there, and only clicks that mean a line
-// seek. The screenshots' colours say what is drawn under each click.
+// seek. The screenshots' strokes say what is drawn under each click.
 //
 //   pnpm exec tsx tooling/browser/click-seek.ts
 
@@ -10,47 +10,25 @@ const ALT = 1;
 const WORD_SHIFT_S = 0.15;
 const LINE_SHIFT_S = 0.115;
 
-const PALETTE = [
-  [255, 0, 0],
-  [0, 255, 0],
-  [0, 0, 255],
-  [255, 255, 0],
-  [255, 0, 255],
-  [0, 255, 255],
-  [255, 255, 255],
-  [255, 128, 0],
-];
-
 interface Point {
   x: number;
   y: number;
-  /** The palette's index: the line's number modulo its length, or the row of a line of words. */
-  colour: number;
+  id: number;
 }
 
-/** Colours each line, or with `words` each of a line's two rows, by its first word. */
+// Encode the line or word index in the number of vertical strokes. Decode the
+// actual pixels independently of scrolling, hit testing and the transcript.
 async function paint(check: Check, words: boolean) {
-  const colour = (index: number) => {
-    const rgb = `rgb(${PALETTE[index]})`;
-    return `{--blyrics-lyric-inactive-color:${rgb};--blyrics-lyric-active-color:${rgb}}`;
-  };
-  const rules = words
-    ? [
-        `.blyrics-word-group:first-child .blyrics--word${colour(0)}`,
-        `.blyrics-word-group:not(:first-child) .blyrics--word${colour(1)}`,
-      ]
-    : Array.from(
-        { length: 40 },
-        (_, i) =>
-          `.blyrics--line[data-line-number="${i}"],.blyrics--line[data-line-number="${i}"] .blyrics--word${colour(i % PALETTE.length)}`
-      );
   const css =
-    ".blyrics-container{--blyrics-font-size:26px;--blyrics-padding:18px;--blyrics-scale:1;" +
-    `--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}${rules.join("")}`;
-  await check.evaluate(`document.getElementById("theme").textContent = ${JSON.stringify(css)}`);
+    ".blyrics-container{--blyrics-font-size:26px;--blyrics-padding:18px;--blyrics-scale:1;--blyrics-active-scale:1;" +
+    "--blyrics-lyric-inactive-color:white;--blyrics-lyric-active-color:white;--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}" +
+    "#mount{width:500px}";
+  await check.evaluate(
+    `window.identifyRows=true;window.wordRows=${words};document.getElementById("theme").textContent=${JSON.stringify(css)}`
+  );
 }
 
-/** The first solid pixel of each coloured row on the screen. */
+/** The first solid pixel of each marked row on the screen. */
 async function drawn(check: Check): Promise<Point[]> {
   const png = await check.screenshot();
   return check.evaluate(`(async () => {
@@ -58,18 +36,19 @@ async function drawn(check: Check): Promise<Point[]> {
     const context = new OffscreenCanvas(image.width, image.height).getContext("2d");
     context.drawImage(image, 0, 0);
     const { data } = context.getImageData(0, 0, image.width, image.height);
-    const palette = ${JSON.stringify(PALETTE)};
-    const points = [];
-    let previous = -1;
-    for (let y = 8; y < 692; y += 2) {
-      let found = null;
-      for (let x = 6; x < 700 && !found; x++) {
-        const at = (Math.round(y * devicePixelRatio) * image.width + Math.round(x * devicePixelRatio)) * 4;
-        const colour = palette.findIndex(rgb => rgb.every((value, i) => Math.abs(value - data[at + i]) < 12));
-        if (colour >= 0 && !document.elementFromPoint(x, y)?.closest("#host-content")) found = { x, y, colour };
+    const points=[];
+    let previous=-1;
+    for(let y=8;y<692;y+=2){
+      let count=0,first=0,inside=false;
+      for(let x=0;x<Math.round(500*devicePixelRatio);x++){
+        const at=(Math.round(y*devicePixelRatio)*image.width+x)*4;
+        const lit=data[at]>150&&data[at+1]>150&&data[at+2]>150;
+        if(lit&&!inside){count++;first||=x/devicePixelRatio;}
+        inside=lit;
       }
-      if (found && found.colour !== previous) points.push(found);
-      previous = found ? found.colour : -1;
+      const id=window.wordRows?(count===40?0:count===36?1:-1):count>=10&&count<=17?count-10:-1;
+      if(id>=0&&id!==previous&&!document.elementFromPoint(first,y)?.closest("#host-content"))points.push({x:first,y:y+6,id});
+      previous=id;
     }
     return points;
   })()`);
@@ -82,7 +61,7 @@ async function click(check: Check, { x, y }: Point, modifiers = 0): Promise<numb
   return check.evaluate<number | null>("takeSeek()");
 }
 
-const lineOf = (timeS: number) => Math.round((timeS + LINE_SHIFT_S) / STEP_S) % PALETTE.length;
+const lineOf = (timeS: number) => Math.round((timeS + LINE_SHIFT_S) / STEP_S) % 8;
 /** Parts are timed word by word: the second half of a line's time is its second row. */
 const rowOf = (timeS: number) => ((timeS + WORD_SHIFT_S + 0.02) % STEP_S >= STEP_S / 2 ? 1 : 0);
 
@@ -111,7 +90,9 @@ async function clickDuringGlides(check: Check, name: string, glides: Glides) {
     if (glides.undrawnMs) await check.evaluate(`passUndrawn(${glides.undrawnMs})`);
     const seeked = await click(check, point, glides.modifiers);
     clicks++;
-    if (seeked === null || glides.seekedTo(seeked) !== point.colour) wrong++;
+    if (seeked === null || glides.seekedTo(seeked) !== point.id) {
+      wrong++;
+    }
   }
   check.expect(name, clicks === glides.rounds && wrong === 0, `${wrong} wrong of ${clicks}`);
 }
@@ -132,7 +113,7 @@ runCheck(async check => {
   await check.start({ playing: false });
   const still = (await drawn(check))[2];
   const stillSeek = await click(check, still);
-  check.expect("click with nothing gliding", stillSeek !== null && lineOf(stillSeek) === still.colour);
+  check.expect("click with nothing gliding", stillSeek !== null && lineOf(stillSeek) === still.id);
 
   await check.start({}, 1700);
   await check.evaluate("seek(-8)");

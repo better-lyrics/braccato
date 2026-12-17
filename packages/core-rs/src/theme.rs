@@ -1,17 +1,9 @@
-//! Everything a theme can change, read once per theme from the page's CSS.
-//!
-//! A theme is two things, as it was for the DOM renderer: `blyrics-key = value;` settings in the
-//! comments of a stylesheet, and `--blyrics-*` custom properties the stylesheet sets. The custom
-//! properties are read from the computed style of the layout container, so they cascade the usual
-//! way. Colours are not read here: they are resolved per element during layout (see `layout.rs`), so
-//! a selector that colours one word differently still works.
-
-use crate::dom;
+//! Resolve the supplied renderer properties once per state change.
 use crate::easing::Easing;
 use crate::formula::{Inputs, Program};
-use crate::layout::{read_color, Rgba};
-use crate::scroll::{LineScrollTimings, Side, TIMED_DISTANCE};
-use web_sys::Element;
+use crate::layout::Rgba;
+use crate::program::{read_color, Keyframes, Typography};
+use crate::scroll::{LineScrollTimings, Side};
 
 /// A 2D transform made of translations and scales only, which is all the word and letter keyframes
 /// use. Translations are kept in both em and px so they can be resolved against each word's size.
@@ -135,19 +127,6 @@ pub fn length_px(text: &str, em_px: f32, root_px: f32) -> f32 {
 }
 
 /// Seconds from a CSS time ("0.166s", "750ms").
-/// The address in a single CSS `url()`, as the DOM renderer accepted it: not gradients or lists.
-pub fn css_url(value: &str) -> Option<String> {
-    let inner =
-        value.trim().strip_prefix("url(").or_else(|| value.trim().strip_prefix("URL("))?.strip_suffix(')')?.trim();
-    let unquoted = match inner.as_bytes().first() {
-        Some(b'"') => inner.strip_prefix('"')?.strip_suffix('"')?,
-        Some(b'\'') => inner.strip_prefix('\'')?.strip_suffix('\'')?,
-        _ if inner.contains(|c: char| c.is_whitespace() || "'\"()".contains(c)) => return None,
-        _ => inner,
-    };
-    (!unquoted.is_empty()).then(|| unquoted.to_string())
-}
-
 pub fn parse_seconds(text: &str) -> Option<f32> {
     let text = text.trim();
     if let Some(ms) = text.strip_suffix("ms") {
@@ -160,7 +139,8 @@ pub fn parse_seconds(text: &str) -> Option<f32> {
 }
 
 /// The `blyrics-key = value;` settings in a theme's comments.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CommentSettings {
     pub target_scroll_ratio: f32,
     pub early_scroll_consider_s: f32,
@@ -172,8 +152,6 @@ pub struct CommentSettings {
     pub disable_richsync: bool,
     pub line_synced_delay_ms: f32,
     pub hide_credits: bool,
-    /// The instrumental note fills with the theme's `--blyrics-highlight-image`.
-    pub image_highlights: bool,
     pub swipe_lead_ratio: f32,
     pub swipe_duration_ratio: f32,
     pub passive_scroll_enabled: bool,
@@ -197,7 +175,6 @@ impl Default for CommentSettings {
             disable_richsync: false,
             line_synced_delay_ms: 50.0,
             hide_credits: false,
-            image_highlights: false,
             swipe_lead_ratio: 0.1,
             swipe_duration_ratio: 1.6,
             passive_scroll_enabled: true,
@@ -226,7 +203,7 @@ impl CommentSettings {
         settings
     }
 
-    fn apply(&mut self, key: &str, value: &str) {
+    pub(crate) fn apply(&mut self, key: &str, value: &str) {
         let float = |fallback: f32| value.parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(fallback);
         let flag = value.eq_ignore_ascii_case("true");
         match key {
@@ -239,7 +216,6 @@ impl CommentSettings {
             "blyrics-disable-richsync" => self.disable_richsync = flag,
             "blyrics-line-synced-animation-delay" => self.line_synced_delay_ms = float(50.0),
             "blyrics-hide-credits" => self.hide_credits = flag,
-            "blyrics-image-highlights" => self.image_highlights = flag,
             "blyrics-swipe-lead-ratio" => self.swipe_lead_ratio = float(0.1),
             "blyrics-swipe-duration-ratio" => self.swipe_duration_ratio = float(1.6),
             "blyrics-passive-scroll-enabled" => self.passive_scroll_enabled = flag,
@@ -256,55 +232,12 @@ impl CommentSettings {
     }
 }
 
-/// What a theme's stylesheet does to the romanization's box, when it sets no
-/// `--blyrics-romanized-bg-color`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum RomanizationBackground {
-    /// Leaves the DOM renderer's faint box alone.
-    Default,
-    /// Takes it away (`background: none`).
-    None,
-    /// Fills it with a colour, as CSS writes it.
-    Color(String),
-}
-
-/// The DOM renderer's romanization background, which `style.rs` gives the probe too, so an
-/// untouched one reads as the default whether or not the page loads that stylesheet.
-pub const DEFAULT_ROMANIZATION_BACKGROUND: &str = "rgba(255, 255, 255, 0.05)";
-
-/// What the theme's stylesheet paints behind romanizations. The renderer's own boxes paint nothing,
-/// so this reads a probe line in the container that keeps the page's paint, and takes it out again.
-fn read_romanization_background(container: &Element) -> RomanizationBackground {
-    let doc = dom::doc_of(container);
-    let line = dom::element(&doc, "div", "blyrics--line brs-probe");
-    dom::set_style(&line, "position", "absolute");
-    dom::set_style(&line, "visibility", "hidden");
-    let pill = dom::element(&doc, "span", "blyrics--romanized");
-    dom::append(&line, &pill);
-    dom::append(container, &line);
-    let style = dom::computed(&pill);
-    let get = |name: &str| style.get_property_value(name).unwrap_or_default().trim().to_string();
-    let (color, image) = (get("background-color"), get("background-image"));
-    line.remove();
-    let clear = read_color(&doc, &color).is_none_or(|c| c[3] <= 0.0);
-    if color == DEFAULT_ROMANIZATION_BACKGROUND || (clear && image != "none" && !image.is_empty()) {
-        RomanizationBackground::Default
-    } else if clear {
-        RomanizationBackground::None
-    } else {
-        RomanizationBackground::Color(color)
-    }
-}
-
 /// The animation knobs, read from custom properties on the layout container.
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub typography: Typography,
     pub animations: crate::animation::Animations,
     pub expression_strength: f32,
-    /// The image the instrumental note fills with, when the theme has image highlights on and the
-    /// page is not in forced colours, and whether it has loaded (set by the view, which loads it).
-    pub highlight_image: Option<String>,
-    pub highlight_image_ready: bool,
     pub settings: CommentSettings,
     /// Per-view override of the target scroll ratio.
     pub target_scroll_ratio: f32,
@@ -374,8 +307,6 @@ pub struct Theme {
     /// How long each line's autoscroll glide takes, and its easing.
     pub line_scroll: LineScrollTimings,
     /// What the stylesheet paints behind romanizations.
-    pub romanization_background: RomanizationBackground,
-
     pub credits_opacity: f32,
     pub credits_focused_opacity: f32,
     pub credits_fade_s: f32,
@@ -883,7 +814,7 @@ pub fn parse_text_shadows(value: &str, em_px: f32, root_font_px: f32, current_co
 
 /// `text` cut at `separator` (or any whitespace, for a space) outside parentheses, pieces trimmed
 /// and empty ones dropped.
-fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let mut pieces = Vec::new();
     let (mut depth, mut start) = (0i32, 0usize);
     for (i, c) in text.char_indices() {
@@ -972,80 +903,49 @@ pub const LINE_SCROLL_SETTINGS: [(&str, &str); 9] = [
 
 const TRAILING_DURATION: &str = "calc(750ms + log(var(--blyrics-line-scroll-abs-relative-index) + 2, 2.71828) * 80ms + (var(--blyrics-line-scroll-abs-relative-index) + 1) * 20ms)";
 
-/// Each side's glide timings, resolved the way the DOM renderer resolved them: on an element in
-/// the container that carries the settings and the line's side and distance as custom properties,
-/// read back as its computed `transition-duration` and `transition-timing-function`. A side's own
-/// setting wins over the shared one only with `differential` (no reduced motion).
 fn read_line_scroll(
-    container: &Element,
+    raw: impl Fn(&str) -> String,
     settings: &CommentSettings,
     differential: bool,
     lyric_easing: &str,
     fallback: Easing,
 ) -> LineScrollTimings {
-    let doc = dom::doc_of(container);
-    let probes = dom::element(&doc, "div", "brs-scroll-probe");
-    dom::set_style(&probes, "display", "none");
-    let mut cells = Vec::new();
-    for side in Side::ALL {
-        let distances = if side == Side::Active { 0..=0 } else { 1..=TIMED_DISTANCE };
-        for distance in distances {
-            let cell = dom::element(&doc, "div", "");
-            for (name, default) in LINE_SCROLL_SETTINGS {
-                let set = settings.line_scroll.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
-                let value = set.unwrap_or(default);
-                if !value.is_empty() {
-                    dom::set_style(&cell, &format!("--{name}"), value);
-                }
-            }
-            let signed = if side == Side::Above { -(distance as i64) } else { distance as i64 };
-            dom::set_style(&cell, "--blyrics-line-scroll-side", side.name());
-            dom::set_style(&cell, "--blyrics-line-scroll-relative-index", &signed.to_string());
-            dom::set_style(&cell, "--blyrics-line-scroll-abs-relative-index", &distance.to_string());
-            let own = |what: &str, shared: String| {
-                if differential {
-                    format!("var(--blyrics-line-scroll-{}-{what}, {shared})", side.name())
-                } else {
-                    shared
-                }
-            };
-            let duration = own("duration", "var(--blyrics-line-scroll-duration, 750ms)".into());
-            let easing = own(
-                "start-easing",
-                format!("var(--blyrics-line-scroll-start-easing, var(--blyrics-line-scroll-timing-function, {lyric_easing}))"),
-            );
-            dom::set_style(&cell, "transition-duration", &duration);
-            dom::set_style(&cell, "transition-timing-function", &easing);
-            dom::append(&probes, &cell);
-            cells.push(((side, distance), cell));
+    let mut props = crate::program::Properties::default();
+    props.insert("--blyrics-lyric-scroll-timing-function".into(), lyric_easing.into());
+    for (name, default) in LINE_SCROLL_SETTINGS {
+        let key = format!("--{name}");
+        let value =
+            settings.line_scroll.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_else(|| raw(&key));
+        if !value.is_empty() || !default.is_empty() {
+            props.insert(key, if value.is_empty() { default.to_string() } else { value });
         }
     }
-    dom::append(container, &probes);
-    let read: Vec<((Side, usize), (f64, Easing))> = cells
-        .iter()
-        .map(|(key, cell)| {
-            let style = dom::computed(cell);
-            let first = |property: &str| {
-                let value = style.get_property_value(property).unwrap_or_default();
-                split_top_level(&value, ',').first().map(|v| v.to_string()).unwrap_or_default()
-            };
-            // As the DOM renderer did: a missing, invalid or nonpositive duration is 750ms.
-            let ms = parse_seconds(&first("transition-duration")).map(|s| s as f64 * 1000.0).filter(|ms| *ms > 0.0);
-            let easing = first("transition-timing-function");
-            (*key, (ms.unwrap_or(750.0), if easing.is_empty() { fallback } else { Easing::parse(&easing) }))
-        })
-        .collect();
-    probes.remove();
     LineScrollTimings::from_fn(|side, distance| {
-        read.iter().find(|(key, _)| *key == (side, distance)).map(|(_, timing)| *timing).unwrap_or((750.0, fallback))
+        let signed = if side == Side::Above { -(distance as i64) } else { distance as i64 };
+        props.insert("--blyrics-line-scroll-relative-index".into(), signed.to_string());
+        props.insert("--blyrics-line-scroll-abs-relative-index".into(), distance.to_string());
+        let read = |field: &str| {
+            let own = format!("--blyrics-line-scroll-{}-{field}", side.name());
+            let shared = format!("--blyrics-line-scroll-{field}");
+            let key = if differential && props.contains_key(&own) { own } else { shared };
+            crate::program::resolve(&props, &key)
+        };
+        let duration =
+            crate::program::duration_ms(&read("duration")).filter(|ms| ms.is_finite() && *ms > 0.).unwrap_or(750.);
+        let easing = read("start-easing");
+        (duration, if easing.is_empty() { fallback } else { Easing::parse(&easing) })
     })
 }
 
 impl Theme {
-    /// Reads every knob off `container`'s computed style.
-    pub fn read(container: &Element, settings: CommentSettings, root_font_px: f32) -> Theme {
-        let style = dom::computed(container);
-        let raw = |name: &str| style.get_property_value(name).unwrap_or_default().trim().to_string();
+    pub fn resolve(
+        settings: CommentSettings,
+        root_font_px: f32,
+        viewport: (f32, f32),
+        reduced_motion: bool,
+        keys: &Keyframes,
+        raw: impl Fn(&str) -> String + Copy,
+    ) -> Theme {
         let flag = |name: &str| {
             let value = raw(name);
             match value.as_str() {
@@ -1090,39 +990,19 @@ impl Theme {
             }
         };
 
-        let reduced_motion = dom::win_of(container)
-            .match_media("(prefers-reduced-motion: reduce)")
-            .ok()
-            .flatten()
-            .map(|query| query.matches())
-            .unwrap_or(false);
-
         let scroll_easing = ease("--blyrics-lyric-scroll-timing-function", Easing::Bezier(0.86, 0.0, 0.2, 1.0));
         let target_override = raw("--blyrics-target-scroll-pos-ratio").parse::<f32>().ok().filter(|v| v.is_finite());
         let glow_to = raw("--blyrics-highlight-glow-radius-to");
         let glow_rests_invisible = glow_to.is_empty() || length_px("--blyrics-highlight-glow-radius-to", 0.0) == 0.0;
 
-        let forced_colors = dom::win_of(container)
-            .match_media("(forced-colors: active)")
-            .ok()
-            .flatten()
-            .is_some_and(|query| query.matches());
-        let highlight_image =
-            if settings.image_highlights && !forced_colors { css_url(&raw("--blyrics-highlight-image")) } else { None };
-
         Theme {
-            animations: if reduced_motion {
-                Default::default()
-            } else {
-                crate::animation::Animations::read(container, raw)
-            },
+            typography: Typography::read(raw, root_font_px, viewport),
+            animations: if reduced_motion { Default::default() } else { crate::animation::Animations::read(keys, raw) },
             expression_strength: if reduced_motion {
                 0.
             } else {
                 num("--blyrics-expression-strength", 1.).clamp(0., 2.)
             },
-            highlight_image,
-            highlight_image_ready: false,
             target_scroll_ratio: target_override.map(|v| v.clamp(0.0, 1.0)).unwrap_or(settings.target_scroll_ratio),
             animate_line_scale: flag("--blyrics-animate-line-scale"),
             animate_wobble: flag("--blyrics-animate-word-wobble"),
@@ -1190,9 +1070,8 @@ impl Theme {
                 let lyric_easing = raw("--blyrics-lyric-scroll-timing-function");
                 let lyric_easing =
                     if lyric_easing.is_empty() { "cubic-bezier(0.86, 0, 0.2, 1)" } else { &lyric_easing };
-                read_line_scroll(container, &settings, !reduced_motion, lyric_easing, scroll_easing)
+                read_line_scroll(raw, &settings, !reduced_motion, lyric_easing, scroll_easing)
             },
-            romanization_background: read_romanization_background(container),
 
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
@@ -1243,9 +1122,9 @@ impl Theme {
                 }
             },
             line_hover: LineHover {
-                color: read_color(&dom::doc_of(container), &raw("--blyrics-line-hover-color")),
-                bg: read_color(&dom::doc_of(container), &raw("--blyrics-line-hover-bg-color")),
-                border: read_color(&dom::doc_of(container), &raw("--blyrics-line-hover-border-color")),
+                color: read_color(&raw("--blyrics-line-hover-color")),
+                bg: read_color(&raw("--blyrics-line-hover-bg-color")),
+                border: read_color(&raw("--blyrics-line-hover-border-color")),
                 ..LineHover::parse(
                     &raw("--blyrics-line-hover-opacity"),
                     &raw("--blyrics-line-hover-blur"),
@@ -1275,7 +1154,7 @@ impl Theme {
                     value => Some(Easing::parse(value)),
                 },
             },
-            backing_color: read_color(&dom::doc_of(container), &raw("--blyrics-backing-color")),
+            backing_color: read_color(&raw("--blyrics-backing-color")),
             ring_wave_s: secs("--blyrics-ring-wave-duration", 0.7),
             ring_lobes: num("--blyrics-ring-lobes", 9.).round().clamp(1., 12.),
             ring_amplitude: num("--blyrics-ring-amplitude", 0.8).clamp(0., 1.1),

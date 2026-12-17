@@ -7,51 +7,20 @@
 use crate::clock::Clock;
 use crate::dom::{self, element, set_style};
 use crate::easing::Easing;
-use crate::gpu::{BlurInput, BlurRegion, Gpu, LineTexture, Quad};
-use crate::layout::{self, LayoutDom, LineDom, LineGeometry, LineLayout, Measured, Owner, Rect};
+use crate::gpu::{Gpu, LineTexture, Quad};
+use crate::layout::{self, LayoutDom, LineDom, LineGeometry, LineLayout, Measured, Owner};
 use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
 use crate::paint::{self, Moment, Phase, Placement};
 use crate::profile::{self, Profile};
 use crate::raster::Rasterizer;
 use crate::scroll::{self, AutoScroll, Curve, ScrollLine, ScrollParams, Viewport};
-use crate::song::{self, Decorations, Hung, Song};
+use crate::song::{self, Decorations, Hung, Line, Song};
 use crate::stage::{self, Role};
 use crate::style;
 use crate::theme::{CommentSettings, Theme};
 use crate::theme::{LineDistance, LineLook};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Document, Element, HtmlCanvasElement, HtmlElement, HtmlMediaElement, Window};
-
-/// A blur narrower than this many device pixels is not worth blurring: drawn as it is.
-const MIN_BLUR_PX: f32 = 1.0;
-
-/// Something drawn blurred this frame: quads already placed on the line pages, the blur's standard
-/// deviation in CSS pixels, and which canvas quad is its composite.
-struct BlurJob {
-    upload: u64,
-    quads: std::ops::Range<usize>,
-    /// Apply the line glide to the composite so the cached source geometry stays stable.
-    dy: f32,
-    whole_line: bool,
-    sigma: f32,
-    composite: usize,
-}
-
-/// The atlas scale for a blur of `sigma_px` device pixels: as coarse as keeps at least 1.5 texels
-/// per sigma, by powers of two so it lands on mip levels.
-fn coarseness(sigma_px: f32) -> f32 {
-    2f32.powi((sigma_px.max(0.5) / 1.5).log2().floor().max(0.0) as i32)
-}
-
-/// The Gaussian to apply at scale `ds`: averaging down and filtering back up already widen the blur
-/// by about ds^2 / 4 in variance, which comes out of it.
-fn blur_sigma(sigma_px: f32, ds: f32) -> f32 {
-    if ds > 1.0 {
-        (sigma_px * sigma_px - ds * ds / 4.0).max(sigma_px * sigma_px / 4.0).sqrt()
-    } else {
-        sigma_px
-    }
-}
 
 /// How often a bound media element's time is read while none of its events says it changed.
 const MEDIA_READ_MS: f64 = 100.0;
@@ -119,15 +88,6 @@ struct PaintCache {
     quads: Vec<Quad>,
     under: Vec<Quad>,
     blurs: Vec<paint::Blur>,
-}
-
-/// Moves quads down by `dy`.
-fn shift(quads: &mut [Quad], dy: f32) {
-    if dy != 0.0 {
-        for quad in quads {
-            quad.rect[1] += dy;
-        }
-    }
 }
 
 /// A value easing from `from` to `to` since `since_ms`.
@@ -328,6 +288,8 @@ pub struct View {
     pub container: HtmlElement,
     pub(crate) gpu: Gpu,
     raster: Rasterizer,
+    pub typesetter: layout::native::Typesetter,
+    program: crate::program::ThemeProgram,
 
     lyrics: Vec<Lyric>,
     /// Decorations hung on each line by the host, by line.
@@ -347,8 +309,6 @@ pub struct View {
     lines: Vec<LineState>,
     /// Replaced each frame. Refresh visible textures before preparing nearby lines.
     ink_queue: Vec<(usize, bool)>,
-    /// Timed romanizations can add thousands of words. Build distant rows in idle batches.
-    deferred_rows: Vec<(usize, song::Line)>,
     credits_texture: Option<LineTexture>,
     /// Counts changes to what lines are painted from (the theme, the song, its layout, the pixel
     /// ratio), so a line's `PaintCache` from before one is not used.
@@ -370,7 +330,6 @@ pub struct View {
     pub own_scroll_detection: bool,
     prior: Option<Prior>,
     /// Image-highlight addresses already asked for, loaded or not.
-    images_asked: std::collections::HashSet<String>,
     /// A rebuild of the lyrics on hand queued for the next frame, and whether it slides what moved.
     pending_refresh: Option<bool>,
     /// Bumped whenever the line elements change, so a host holding them knows to read them again.
@@ -432,12 +391,7 @@ pub struct View {
     pub resized: bool,
     outer_sizes: [(f64, f64); 3],
     just_built: bool,
-    /// The canvas's quads this frame, in the order they are drawn.
-    quads: Vec<Quad>,
-    /// What is drawn blurred this frame (see `gpu.rs`), and scratch space for a line's paint.
-    blur_jobs: Vec<BlurJob>,
-    blur_quads: Vec<Quad>,
-    blur_regions: Vec<BlurInput>,
+    compositor: crate::compositor::Compositor,
     line_quads: Vec<Quad>,
     line_under: Vec<Quad>,
     line_blurs: Vec<paint::Blur>,
@@ -485,10 +439,12 @@ impl View {
         host.append_child(&container).map_err(|_| "append container")?;
         let gpu = Gpu::new(&canvas)?;
         let settings = CommentSettings::default();
-        let theme = Theme::read(&container, settings.clone(), root_font_px(&doc));
+        let theme = crate::program::ThemeProgram::default().theme(root_font_px(&doc));
         Ok(View {
             host,
-            raster: Rasterizer::new(&doc),
+            raster: Rasterizer::default(),
+            typesetter: layout::native::Typesetter::bundled(),
+            program: Default::default(),
             doc,
             now: dom::Now::of(&win),
             win,
@@ -509,7 +465,6 @@ impl View {
             measured: None,
             lines: Vec::new(),
             ink_queue: Vec::new(),
-            deferred_rows: Vec::new(),
             credits_texture: None,
             paint_epoch: 0,
             credits_focus: Tween::default(),
@@ -520,7 +475,6 @@ impl View {
             settling_frames: 0,
             own_scroll_detection: true,
             prior: None,
-            images_asked: Default::default(),
             pending_refresh: None,
             generation: 0,
             stage_roles: Vec::new(),
@@ -557,10 +511,7 @@ impl View {
             resized: false,
             outer_sizes: [(0.0, 0.0); 3],
             just_built: false,
-            quads: Vec::new(),
-            blur_jobs: Vec::new(),
-            blur_quads: Vec::new(),
-            blur_regions: Vec::new(),
+            compositor: Default::default(),
             line_quads: Vec::new(),
             line_under: Vec::new(),
             line_blurs: Vec::new(),
@@ -659,40 +610,23 @@ impl View {
         let mut song = self.build_song();
         self.apply_time_overrides(&mut song);
         self.relayout(settle);
-        self.deferred_rows.clear();
-        let count = song.lines.len();
         for (i, line) in song.lines.into_iter().enumerate() {
             let old = &self.song.as_ref().unwrap().lines[i];
             if old == &line {
                 continue;
             }
-            // The opening lines and the final line determine padding. Keep the viewport
-            // and its prefetch margin together for a single settle around the current line.
-            let distant = i >= 5 && i + 1 < count && !self.stage && self.lines[i].texture.is_none();
-            if distant
-                && line.rows.last().is_some_and(|row| row.kind == song::RowKind::Romanization)
-                && old.parts != line.parts
-            {
-                self.deferred_rows.push((i, line));
-            } else {
-                self.replace_row(i, line);
-            }
+            self.replace_row(i, line);
         }
-        self.deferred_rows.reverse();
     }
 
     /// Puts `song` on screen in place of the one there, given where each new line came from.
     fn apply_song(&mut self, song: Song, origins: &[Option<usize>], settle: bool) {
-        self.deferred_rows.clear();
         self.settle_scrolls();
         let now = self.now.ms();
         let (Some(old_song), Some(old_dom)) = (self.song.take(), self.dom.take()) else { return };
         let scroll_top = self.scroll_top();
         let old_measured = self.measured.take();
         let mut old_states: Vec<Option<LineState>> = std::mem::take(&mut self.lines).into_iter().map(Some).collect();
-        if let Some(last) = old_dom.lines.last() {
-            let _ = last.element.class_list().remove_1("brs-last-line");
-        }
         let mut old_lines: Vec<Option<LineDom>> = old_dom.lines.into_iter().map(Some).collect();
         for line in old_lines.iter().flatten() {
             line.element.remove();
@@ -778,7 +712,7 @@ impl View {
             self.stage_roles.clear();
         }
         layout::mark_container(&container, &song);
-        let dom_ = LayoutDom { container, lines, credits, range: old_dom.range };
+        let dom_ = LayoutDom { container, lines, credits };
         self.mark_layout(&song, &dom_);
         self.prior = Some(Prior {
             layouts: prior,
@@ -851,15 +785,6 @@ impl View {
                 None => return,
             },
         }
-        if let Some((_, pending)) = self.deferred_rows.iter_mut().find(|(i, _)| *i == index) {
-            if let Some(part) = part {
-                if let Some(word) = pending.parts.get_mut(part) {
-                    word.start_s = start_s;
-                }
-            } else {
-                pending.start_s = start_s;
-            }
-        }
         self.time_overrides.retain(|o| (o.line, o.part) != (index, part));
         self.time_overrides.push(TimeOverride { line: index, part, start_s });
     }
@@ -880,12 +805,12 @@ impl View {
         }
     }
 
-    /// The element of every line, and of every part in it.
-    pub fn line_elements(&self) -> Vec<(HtmlElement, Vec<HtmlElement>)> {
+    pub fn line_elements(&self) -> impl Iterator<Item = (&HtmlElement, &Line)> {
         self.dom
-            .as_ref()
-            .map(|d| d.lines.iter().map(|l| (l.element.clone(), l.words.clone())).collect())
-            .unwrap_or_default()
+            .iter()
+            .flat_map(|d| &d.lines)
+            .zip(self.song.iter().flat_map(|song| &song.lines))
+            .map(|(shell, line)| (&shell.element, line))
     }
 
     pub fn line_index(&self, element: &Element) -> Option<usize> {
@@ -928,7 +853,7 @@ impl View {
     }
 
     fn drop_song(&mut self) {
-        self.deferred_rows.clear();
+        self.typesetter.clear();
         self.release_textures();
         self.song = None;
         self.measured = None;
@@ -978,6 +903,7 @@ impl View {
         });
         style_el.set_text_content(Some(css));
         self.settings = CommentSettings::parse(css);
+        self.program = crate::program::ThemeProgram::from_stylesheet(css);
         self.needs_build = true;
     }
 
@@ -1079,28 +1005,29 @@ impl View {
 
     fn read_theme(&mut self) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
-        self.theme = Theme::read(&self.container, self.settings.clone(), root_font_px(&self.doc));
+        let css = dom::computed(&self.container);
+        let preference = |query: &str| self.win.match_media(query).ok().flatten().is_some_and(|m| m.matches());
+        self.theme = Theme::resolve(
+            self.settings.clone(),
+            root_font_px(&self.doc),
+            (
+                self.win.inner_width().ok().and_then(|x| x.as_f64()).unwrap_or_default() as f32,
+                self.win.inner_height().ok().and_then(|x| x.as_f64()).unwrap_or_default() as f32,
+            ),
+            preference("(prefers-reduced-motion: reduce)"),
+            &self.program.keyframes,
+            |name| {
+                let value = css.get_property_value(name).unwrap_or_default();
+                if value.trim().is_empty() {
+                    crate::program::resolve(&self.program.values, name)
+                } else {
+                    value.trim().into()
+                }
+            },
+        );
         self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1.)
             && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
-        if let Some(url) = &self.theme.highlight_image {
-            self.theme.highlight_image_ready = self.raster.images.contains_key(url);
-        }
-    }
-
-    /// An image the theme wants that has not been loaded or asked for yet; asking marks it asked.
-    pub fn take_wanted_image(&mut self) -> Option<String> {
-        let url = self.theme.highlight_image.clone()?;
-        if self.raster.images.contains_key(&url) || !self.images_asked.insert(url.clone()) {
-            return None;
-        }
-        Some(url)
-    }
-
-    /// An image finished loading: lines are measured and drawn again with it.
-    pub fn image_loaded(&mut self, url: String, image: web_sys::HtmlImageElement) {
-        self.raster.images.insert(url, image);
-        self.needs_layout = true;
     }
 
     /// Measures again on the next frame, and with `settle` slides the lines that moved from where
@@ -1115,15 +1042,13 @@ impl View {
         self.needs_layout = true;
     }
 
-    /// The elements whose size, if it changes, means the layout must be measured again: the
-    /// container and every line. Fonts finishing late, a system fallback face or a page rule can each
-    /// move text inside a line without changing anything else.
+    pub fn fonts_changed(&mut self) {
+        self.relayout(true);
+        self.release_textures();
+    }
+
     pub fn observed_elements(&self) -> Vec<Element> {
-        let mut elements: Vec<Element> = vec![self.container.clone().into()];
-        if let Some(dom_) = &self.dom {
-            elements.extend(dom_.lines.iter().map(|line| line.element.clone().into()));
-        }
-        elements
+        vec![self.container.clone().into()]
     }
 
     pub fn take_built(&mut self) -> bool {
@@ -1294,7 +1219,10 @@ impl View {
                 .slots
                 .iter()
                 .filter_map(|slot| match slot.owner {
-                    Owner::Part(p) => Some((p, slot.rect)),
+                    Owner::Part(p) => {
+                        let sweep = slot.glyphs.first()?.sweep;
+                        Some((p, layout::Rect { x: sweep.x0, w: sweep.x1 - sweep.x0, ..slot.rect }))
+                    }
                     _ => None,
                 })
                 .min_by(|a, b| distance(a.1, px, py).total_cmp(&distance(b.1, px, py)));
@@ -1330,7 +1258,6 @@ impl View {
     /// Builds the lines from scratch. `keep_host` keeps what the host added to the container and to
     /// the credits; new lyrics clear it, as the DOM renderer does.
     fn build(&mut self, keep_host: bool) {
-        self.deferred_rows.clear();
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if !keep_host {
             // Another song: its lines may be put where no `pointerleave` was sent from.
@@ -1402,8 +1329,15 @@ impl View {
     /// Identify the last lyric explicitly. Using :nth-last-child makes inserting and removing
     /// a theme probe invalidate the style of every line in the song.
     fn mark_layout(&self, song: &Song, dom_: &LayoutDom) {
-        if let Some(last) = dom_.lines.last() {
-            let _ = last.element.class_list().add_1("brs-last-line");
+        let seekable = !self.stage && !song.no_lyrics && song.sync != SyncType::None;
+        for (shell, line) in dom_.lines.iter().zip(&song.lines) {
+            if seekable && !line.blank && !line.instrumental {
+                dom::set_attr(&shell.element, "role", "button");
+                dom::set_attr(&shell.element, "tabindex", "0");
+            } else {
+                let _ = shell.element.remove_attribute("role");
+                let _ = shell.element.remove_attribute("tabindex");
+            }
         }
         let container = &self.container;
         if !self.stage {
@@ -1456,77 +1390,15 @@ impl View {
         [size(&self.host), size(&self.container), self.scroller.as_ref().map(size).unwrap_or_default()]
     }
 
-    /// A skipped line taking on its real height moves everything below it. Only that line
-    /// needs new ink. In particular, don't discard the work just done ahead of a scroll.
-    /// Return false for a viewport change or anything other than interior height corrections.
-    fn reconcile_heights(&mut self) -> bool {
-        let (Some(measured), Some(dom)) = (&self.measured, &self.dom) else { return false };
-        let sizes = self.outer_sizes();
-        let [host, container, scroller] = sizes;
-        if scroller != self.outer_sizes[2] || host.0 != self.outer_sizes[0].0 || container.0 != self.outer_sizes[1].0 {
-            return false;
-        }
-        let origin = self.container.get_bounding_client_rect();
-        let mut lines = measured.lines.clone();
-        let mut shift = 0.0;
-        let mut changed = false;
-        for (index, (line, geometry)) in dom.lines.iter().zip(&mut lines).enumerate() {
-            let rect = line.element.get_bounding_client_rect();
-            geometry.top += shift;
-            // Margins, alignment or padding may have changed along with the heights.
-            if rect.width() as f32 != geometry.width
-                || ((rect.left() - origin.left()) as f32 - geometry.left).abs() > 0.1
-                || ((rect.top() - origin.top()) as f32 - geometry.top).abs() > 0.1
-            {
-                return false;
-            }
-            let height = rect.height() as f32;
-            if height != geometry.height {
-                // The opening lines and last line never use estimates (see style.rs).
-                if self.stage || index < 5 || index + 1 == measured.lines.len() {
-                    return false;
-                }
-                changed = true;
-                shift += height - geometry.height;
-                geometry.height = height;
-                geometry.scroll_height = None;
-            }
-        }
-        if !changed {
-            // ResizeObserver also reports the sizes our own layout just set.
-            return sizes == self.outer_sizes;
-        }
-        // Short songs may need extra padding to fill the viewport.
-        if container.1 < self.viewport.height as f64
-            || measured.content_height < self.viewport.height
-            || (container.1 as f32 - measured.content_height - shift).abs() > 0.1
-        {
-            return false;
-        }
-
-        self.scroll_changed();
-        let prior = Prior::capture(measured, self.scroll_top());
-        let mut measured = self.measured.take().unwrap();
-        for ((state, old), new) in self.lines.iter_mut().zip(&measured.lines).zip(&lines) {
-            if old.height != new.height {
-                state.needs_ink = true;
-                state.pending_ink = None;
-            }
-        }
-        measured.lines = lines;
-        if let Some(credits) = &mut measured.credits {
-            credits.geometry.top += shift;
-        }
-        measured.content_height = container.1 as f32;
-        self.outer_sizes = sizes;
-        self.measure_viewport();
-        self.settle(&prior, &measured);
-        self.measured = Some(measured);
-        self.autoscroll.force = true;
-        true
+    fn reconcile_heights(&self) -> bool {
+        self.outer_sizes() == self.outer_sizes
     }
 
     fn layout(&mut self, resize_only: bool) {
+        self.layout_pass(resize_only, true);
+    }
+
+    fn layout_pass(&mut self, resize_only: bool, allow_reflow: bool) {
         self.ink_queue.clear();
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.scroll_changed();
@@ -1534,14 +1406,12 @@ impl View {
         if self.song.is_none() || self.dom.is_none() {
             return;
         }
-        // Lines the page is not rendering measure as nothing at the origin, which every scroll
-        // target would then be read off. The measurement waits until they are on the screen.
-        if self.container.get_client_rects().length() == 0 {
+        // A hidden host has no viewport yet.
+        if self.container.client_width() == 0 {
             self.needs_layout = true;
             return;
         }
-        // As a reader scrolls, the browser replaces estimated heights with real ones.
-        // Those notifications must not restart the grace period that ignores reader input.
+        // A resize while reading must not restart the scroll grace period.
         if !resize_only {
             self.settle_scrolls();
         }
@@ -1555,7 +1425,25 @@ impl View {
         self.measure_viewport();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
         let root = root_font_px(&self.doc);
-        let mut measured = layout::measure(dom_, song, root);
+        let padding = |name: &str| dom::px(&dom::computed_value(&self.container, name));
+        let old_top = padding("padding-top");
+        let width = self.container.client_width();
+        let left = padding("padding-left");
+        let viewport = layout::native::Viewport {
+            width: (width as f32 - left - padding("padding-right")).max(1.),
+            left,
+            top: old_top,
+            stage: self.stage,
+        };
+        let Some(mut measured) = self.typesetter.measure(viewport, song, &self.theme, root) else {
+            return;
+        };
+        for (shell, line) in dom_.lines.iter().zip(&measured.lines) {
+            set_style(&shell.element, "height", &format!("{}px", line.height));
+        }
+        if let (Some(shell), Some(credits)) = (&dom_.credits, &measured.credits) {
+            set_style(shell, "height", &format!("{}px", credits.geometry.height));
+        }
 
         // Room above the first line and below the last so both can reach the target position, handed
         // over as the DOM renderer did: the top only as `--blyrics-padding-top`, for the page's CSS
@@ -1564,8 +1452,7 @@ impl View {
         // `--blyrics-padding-bottom` and inline, where no theme can take it away. The DOM renderer
         // set them on the root; here they go on the host, which the container inherits them from,
         // so two views in one document do not overwrite each other's.
-        let padding = |name: &str| dom::px(&dom::computed_value(&self.container, name));
-        let old_top = padding("padding-top");
+
         let _ = self.container.style().remove_property("padding-top");
         if !self.stage {
             let host = self.host.clone();
@@ -1584,10 +1471,10 @@ impl View {
                     .filter(|c| c.height > 0.0)
                     .or(measured.lines.last())
                     .unwrap();
-                let old_bottom = padding("padding-bottom");
+
                 // The top spacer cancels out of the distance from the last line to the
                 // bottom. Only short songs need a layout read between the two writes.
-                let content = measured.content_height - old_bottom - old_top;
+                let content = measured.content_height - old_top;
                 let fill = if content < vh {
                     publish("--blyrics-padding-top", top);
                     vh - content - padding("padding-top")
@@ -1616,18 +1503,17 @@ impl View {
         for line in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
             line.top += shift;
         }
-        measured.content_height = self.container.get_bounding_client_rect().height() as f32;
-        if self.stage {
-            // On the stage a line scales about its centre, or the side its singer stands on.
-            for (layout, line_dom) in measured.lines.iter_mut().zip(&dom_.lines) {
-                layout.origin_x = match line_dom.element.get_attribute("data-stage-side").as_deref() {
-                    Some("left") => 0.0,
-                    Some("right") => layout.width,
-                    _ => layout.width / 2.0,
-                };
-            }
-        }
+        measured.content_height += shift + padding("padding-bottom");
         self.measure_viewport();
+
+        // Publishing native line heights and scroll padding can introduce a
+        // scrollbar. Break cached paragraphs once more at the final width,
+        // before saving outer_sizes would hide the change from ResizeObserver.
+        if allow_reflow && width != self.container.client_width() {
+            self.prior = Some(prior);
+            self.layout_pass(resize_only, false);
+            return;
+        }
 
         for state in &mut self.lines {
             state.needs_ink = true;
@@ -1808,7 +1694,7 @@ impl View {
                 set_style(&self.canvas, property, &value);
             }
             self.set_pixel_ratio(window.device_pixel_ratio() as f32);
-            self.gpu.resize(&self.canvas, width, height, self.dpr);
+            self.gpu.resize(width, height, self.dpr);
             return;
         }
         // Only clear stage styles when leaving the stage. Removing the margin on every
@@ -1832,7 +1718,7 @@ impl View {
         set_style(&self.canvas, "margin-left", &format!("{}px", -self.bleed_left));
         set_style(&self.canvas, "margin-bottom", &format!("{}px", -height));
         self.set_pixel_ratio(window.device_pixel_ratio() as f32);
-        self.gpu.resize(&self.canvas, width, height, self.dpr);
+        self.gpu.resize(width, height, self.dpr);
     }
 
     /// Lines rasterized at another ratio would draw blurred or oversized: they are drawn again.
@@ -1967,11 +1853,16 @@ impl View {
     fn prepare_line(&mut self, song: &Song, index: usize, visible: bool, now_ms: f64, idle_end: Option<f64>) {
         let state = &mut self.lines[index];
         if state.needs_ink {
-            let (Some(measured), Some(dom)) = (&mut self.measured, &self.dom) else { return };
+            let Some(measured) = &mut self.measured else {
+                return;
+            };
             let mut ink = match state.pending_ink.take() {
                 Some(ink) => *ink,
                 None => {
-                    let ink = layout::measure_ink(measured, index, dom, song, &self.theme);
+                    let Some(mut ink) = self.typesetter.take_line(index, &song.lines[index], &self.theme) else {
+                        return;
+                    };
+                    ink.geometry = measured.lines[index];
                     // Leave the old line intact if drawing and uploading would run over.
                     // On the next slice consume the measurement before checking time again.
                     if idle_end.is_some_and(|end| self.now.ms() + 0.5 >= end) {
@@ -1998,20 +1889,14 @@ impl View {
             state.needs_ink = false;
         }
         if state.texture.is_none() {
-            if let Some(canvas) =
-                state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, self.gpu.packing_width()))
-            {
+            if let Some(canvas) = state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, &self.gpu)) {
                 state.texture = self.gpu.upload_line(canvas);
             }
         }
     }
 
     pub fn has_idle_work(&self) -> bool {
-        self.on_page
-            && !self.hidden
-            && !self.needs_layout
-            && !self.needs_build
-            && (!self.ink_queue.is_empty() || !self.deferred_rows.is_empty())
+        self.on_page && !self.hidden && !self.needs_layout && !self.needs_build && !self.ink_queue.is_empty()
     }
 
     /// Use idle time only for the most recent frame. Even on a busy page, finish one visible
@@ -2021,20 +1906,6 @@ impl View {
             return false;
         }
         let start = self.now.ms();
-        // Separate reads and writes. Distant DOM updates can change heights as a reader
-        // approaches them. ResizeObserver handles those corrections like any other resize.
-        if !self.deferred_rows.is_empty() && !self.ink_queue.last().is_some_and(|&(_, visible)| visible) {
-            while let Some((index, line)) = self.deferred_rows.pop() {
-                self.replace_row(index, line);
-                if self.now.ms() - start >= IDLE_SLICE_MS
-                    || deadline.is_some_and(|d| !d.did_timeout() && d.time_remaining() < 1.0)
-                {
-                    break;
-                }
-            }
-            self.stats.max_idle_ms = self.stats.max_idle_ms.max(self.now.ms() - start);
-            return true;
-        }
         let Some(song) = self.song.take() else { return false };
         let mut redraw = false;
         while let Some(&(index, visible)) = self.ink_queue.last() {
@@ -2156,7 +2027,7 @@ impl View {
                 let _ = self.container.remove_attribute("data-credits-focused");
             }
             // A theme can colour the credits by the focus, as it does their opacity.
-            let text = self.dom.as_ref().and_then(|d| d.credits.as_ref()).and_then(|c| c.first_element_child());
+
             let credits = self.measured.as_mut().and_then(|m| m.credits.as_mut());
             if self.theme.reduced_motion
                 || self.theme.credits_fade_s == 0.0
@@ -2167,11 +2038,8 @@ impl View {
             } else {
                 self.credits_focus.aim(target, now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
             }
-            if let (Some(text), Some(credits)) = (text, credits) {
-                let color = layout::parse_color(&self.doc, &dom::computed_value(&text, "color"));
-                let opacity = layout::own_opacity(&text);
+            if let Some(credits) = credits {
                 self.credits_color_from = credits.static_color;
-                credits.static_color = [color[0], color[1], color[2], color[3] * opacity];
             }
         }
 
@@ -2219,9 +2087,9 @@ impl View {
             && (self.started || self.autoscroll.force || first)
             && self.autoscroll.needs_tick(jumped || first, reached_new, credits_due)
         {
-            if let (Some(measured), Some(dom)) = (&mut self.measured, &self.dom) {
+            if let Some(measured) = &self.measured {
                 let offset = self.host_top_in_scroll;
-                let mut lines: Vec<ScrollLine> = song
+                let lines: Vec<ScrollLine> = song
                     .lines
                     .iter()
                     .zip(&measured.lines)
@@ -2245,16 +2113,6 @@ impl View {
                     early_consider_s: self.settings.early_scroll_consider_s,
                     ending_threshold_s: self.settings.lyric_ending_threshold_s,
                 };
-                let mut focused = AutoScroll::focused(&lines, scroll_time, params.early_consider_s);
-                if focused.is_empty() && !lines.is_empty() {
-                    focused.push(0);
-                }
-                for i in focused {
-                    let geometry = &mut measured.lines[i];
-                    lines[i].height = *geometry.scroll_height.get_or_insert_with(|| {
-                        layout::scroll_height(&song.lines[i], &dom.lines[i], geometry.height, measured.root_px)
-                    });
-                }
                 if let Some(plan) = self.autoscroll.tick(
                     &lines,
                     credits,
@@ -2360,9 +2218,7 @@ impl View {
         // Draw.
         let canvas_top = if self.stage { 0.0 } else { self.canvas_top_at(self.scroll_top()) };
         self.profile.lap(profile::Phase::Update);
-        self.quads.clear();
-        self.blur_jobs.clear();
-        self.blur_quads.clear();
+        self.compositor.clear();
         let view_h = self.canvas_size.1;
         self.ink_queue.clear();
         // When playback is taking us forward, keep less behind us. Leaving three
@@ -2558,11 +2414,16 @@ impl View {
                 );
                 if frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
-                    self.gpu.release(state.texture.take().unwrap());
-                    state.texture = self
-                        .raster
-                        .draw_line(layout, self.dpr, self.gpu.packing_width())
-                        .and_then(|pixels| self.gpu.upload_line(pixels));
+                    let patched =
+                        self.raster.patch_line(layout, self.dpr, &mut self.gpu, state.texture.as_mut().unwrap());
+
+                    if !patched {
+                        self.gpu.release(state.texture.take().unwrap());
+                        state.texture = self
+                            .raster
+                            .draw_line(layout, self.dpr, &self.gpu)
+                            .and_then(|pixels| self.gpu.upload_line(pixels));
+                    }
                     self.profile.lap(profile::Phase::Raster);
                 }
                 let Some(texture) = &state.texture else { continue };
@@ -2583,42 +2444,7 @@ impl View {
                 (&self.line_under, &self.line_quads, &self.line_blurs)
             };
             let upload = state.texture.as_ref().unwrap().upload;
-            let mut queue_blur = |canvas: &mut Vec<Quad>, first, end, sigma, whole_line| {
-                self.blur_jobs.push(BlurJob {
-                    upload,
-                    quads: first..end,
-                    dy,
-                    whole_line,
-                    sigma,
-                    composite: canvas.len(),
-                });
-                canvas.push(Quad::default());
-            };
-            // All jobs share one allocation. Pack whole lines before the glows that
-            // change width on every beat, while preserving canvas stacking order.
-            if line_blur * self.dpr >= MIN_BLUR_PX {
-                let first = self.blur_quads.len();
-                self.blur_quads.extend_from_slice(under);
-                for blur in blurs {
-                    self.blur_quads.extend_from_slice(&blur.quads);
-                }
-                self.blur_quads.extend_from_slice(quads);
-                queue_blur(&mut self.quads, first, self.blur_quads.len(), line_blur, true);
-                continue;
-            }
-            let start = self.quads.len();
-            self.quads.extend_from_slice(under);
-            for blur in blurs {
-                if blur.sigma * self.dpr >= MIN_BLUR_PX {
-                    let first = self.blur_quads.len();
-                    self.blur_quads.extend_from_slice(&blur.quads);
-                    queue_blur(&mut self.quads, first, self.blur_quads.len(), blur.sigma, false);
-                } else {
-                    self.quads.extend_from_slice(&blur.quads);
-                }
-            }
-            self.quads.extend_from_slice(quads);
-            shift(&mut self.quads[start..], dy);
+            self.compositor.line(upload, dy, line_blur, self.dpr, (under, quads, blurs));
         }
 
         // Credits.
@@ -2641,7 +2467,7 @@ impl View {
             if stage_opacity > 0.001 && y + credits.geometry.height > 0.0 && y < view_h {
                 if self.credits_texture.is_none() {
                     self.profile.lap(profile::Phase::Paint);
-                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, self.gpu.packing_width()) {
+                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, &self.gpu) {
                         self.credits_texture = self.gpu.upload_line(canvas);
                     }
                     self.profile.lap(profile::Phase::Raster);
@@ -2654,7 +2480,7 @@ impl View {
                 let color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * progress);
                 moving |= self.credits_focus.moving(now_ms, self.theme.credits_fade_s);
                 if let Some(texture) = &self.credits_texture {
-                    let first = self.quads.len();
+                    let first = self.compositor.quads.len();
                     let opacity = if self.stage { stage_opacity * self.theme.credits_focused_opacity } else { opacity };
                     let placement = Placement {
                         x: self.bleed_left + credits.geometry.left,
@@ -2675,8 +2501,8 @@ impl View {
                         scale_x: 1.,
                         snap: false,
                     };
-                    paint_static(&mut self.quads, credits, color, placement, self.theme.rest_scale);
-                    texture.place(&mut self.quads[first..]);
+                    paint::paint_static(&mut self.compositor.quads, credits, color, placement, self.theme.rest_scale);
+                    texture.place(&mut self.compositor.quads[first..]);
                 }
             }
         }
@@ -2690,10 +2516,10 @@ impl View {
 
         // Pop the most important job first, even when scrolling backwards.
         self.ink_queue.sort_unstable_by_key(|&(i, visible)| (visible, self.lines[i].sung, std::cmp::Reverse(i)));
-        self.submit();
+        self.compositor.submit(&mut self.gpu, self.dpr);
         self.drawn_ms = now_ms;
         self.profile.lap(profile::Phase::Submit);
-        self.stats.quads = self.quads.len();
+        self.stats.quads = self.compositor.quads.len();
         self.stats.resident = self.lines.iter().filter(|l| l.texture.is_some()).count();
         self.stats.texture_bytes = self.gpu.page_bytes();
 
@@ -2737,95 +2563,6 @@ fn effect_strength(effects: (f32, f32, f64), now_ms: f64) -> f32 {
 impl View {
     fn effect_strength(&self, now_ms: f64) -> f32 {
         effect_strength(self.effects, now_ms)
-    }
-
-    /// Draws the frame: the blur jobs into the atlas and blurred there, then the canvas, where each
-    /// job is one quad of the atlas in the place its quads would have been.
-    fn submit(&mut self) {
-        let dpr = self.dpr;
-        // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
-        const ROW_WIDTH: f32 = 1024.0;
-        let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
-        self.blur_regions.clear();
-        let mut unplaced = Vec::new();
-        let jobs = self.blur_jobs.iter().enumerate();
-        let lines = jobs.clone().filter(|(_, job)| job.whole_line);
-        let glows = jobs.filter(|(_, job)| !job.whole_line);
-        for (job_index, job) in lines.chain(glows) {
-            let source = &mut self.blur_quads[job.quads.clone()];
-            let sigma_px = job.sigma * dpr;
-            // What the job covers, and three sigma around it where the blur still shows.
-            let mut region = source
-                .iter()
-                .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
-                .reduce(|a, b| a.union(&b))
-                .unwrap_or_default();
-            region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
-            // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
-            // until it fits; its blur hides the difference.
-            let mut ds = coarseness(sigma_px);
-            let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
-            while (size(ds).0 > ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
-                ds *= 2.0;
-            }
-            let scale = dpr / ds;
-            let (w, h) = size(ds);
-            if x + w > ROW_WIDTH {
-                (x, y, row_h) = (0.0, y + row_h, 0.0);
-            }
-            if w > ROW_WIDTH || y + h > crate::gpu::MAX_ATLAS as f32 {
-                unplaced.push(job_index);
-                continue;
-            }
-            let mip = ds.log2();
-            if ds > 1.0 {
-                self.gpu.require_mip(job.upload, mip as u32);
-            }
-            for q in source {
-                q.rect = [
-                    (q.rect[0] - region.x) * scale + x + 1.0,
-                    (q.rect[1] - region.y) * scale + y + 1.0,
-                    q.rect[2] * scale,
-                    q.rect[3] * scale,
-                ];
-                q.wave[3] = mip;
-            }
-            self.blur_regions.push(BlurInput {
-                upload: job.upload,
-                quads: job.quads.clone(),
-                region: BlurRegion { rect: [x, y, w, h], params: [blur_sigma(sigma_px, ds) / ds, 0.0, 0.0, 0.0] },
-            });
-            self.quads[job.composite] = Quad {
-                rect: [region.x, region.y + job.dy, region.w, region.h],
-                uv: [x + 1.0, y + 1.0, x + 1.0 + region.w * scale, y + 1.0 + region.h * scale],
-                wave: [0.0, 0.0, Quad::BLURRED, 0.0],
-                ..Default::default()
-            };
-            x += w;
-            row_h = row_h.max(h);
-        }
-        let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
-        // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
-        // not at all.
-        if !unplaced.is_empty() {
-            unplaced.sort_unstable();
-            let mut quads = Vec::with_capacity(self.quads.len());
-            let mut next = unplaced.iter().map(|&i| &self.blur_jobs[i]).peekable();
-            for (index, quad) in self.quads.iter().enumerate() {
-                match next.peek() {
-                    Some(job) if job.composite == index => {
-                        let start = quads.len();
-                        quads.extend_from_slice(&self.blur_quads[job.quads.clone()]);
-                        shift(&mut quads[start..], job.dy);
-                        next.next();
-                    }
-                    _ => quads.push(*quad),
-                }
-            }
-            self.quads = quads;
-        }
-
-        self.gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used);
     }
 
     /// Down the lyrics at a fixed pace per line, a pause at the bottom, a quick return to the top, a
@@ -2967,37 +2704,12 @@ fn decoration_entry(decorated_ms: f64, now_ms: f64, theme: &Theme) -> f32 {
     (((now_ms - decorated_ms) / DECORATION_ENTRY_MS) as f32).clamp(0.0, 1.0)
 }
 
-/// Credits: static text at the resting line scale.
-fn paint_static(out: &mut Vec<Quad>, layout: &LineLayout, color: layout::Rgba, placement: Placement, scale: f32) {
-    let alpha = color[3] * placement.opacity;
-    let flat = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
-    let cy = layout.geometry.height / 2.0;
-    for slot in &layout.slots {
-        for glyph in &slot.glyphs {
-            let r = glyph.rect;
-            let x = r.x * scale;
-            let y = cy + (r.y - cy) * scale;
-            let p = slot.placement;
-            out.push(Quad {
-                rect: [x + placement.x, y + placement.y, r.w * scale, r.h * scale],
-                uv: [
-                    r.x * placement.dpr - p.origin.0 + p.tex.0,
-                    r.y * placement.dpr - p.origin.1 + p.tex.1,
-                    r.right() * placement.dpr - p.origin.0 + p.tex.0,
-                    r.bottom() * placement.dpr - p.origin.1 + p.tex.1,
-                ],
-                unlit: flat,
-                lit: flat,
-                ramp: [0.0, 0.0, 1.0, 0.0],
-                wave: [0.0, 0.0, Quad::TEXT, 0.0],
-            });
-        }
-    }
-}
-
 fn distance(rect: layout::Rect, x: f32, y: f32) -> f32 {
-    let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-    ((cx - x).powi(2) + (cy - y).powi(2)).sqrt()
+    // Joined runs may have very different widths. Measure to the nearest
+    // advance on the baseline, excluding the rasterizer's extra ink margin.
+    let dx = (rect.x - x).max(x - rect.right()).max(0.);
+    let dy = rect.y + rect.h * 0.5 - y;
+    dx * dx + dy * dy
 }
 
 fn root_font_px(doc: &Document) -> f32 {

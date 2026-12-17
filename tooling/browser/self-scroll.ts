@@ -11,10 +11,8 @@ const LINE = Math.floor(AT_S / STEP_S);
 /** Line LINE drawn red, every other line blue. */
 const THEME =
   ".blyrics-container{--blyrics-font-size:26px;--blyrics-scale:1;--blyrics-active-scale:1;" +
-  "--blyrics-lyric-inactive-color:rgb(0,0,255);--blyrics-lyric-active-color:rgb(0,0,255);" +
-  "--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}" +
-  `.blyrics--line[data-line-number="${LINE}"],.blyrics--line[data-line-number="${LINE}"] .blyrics--word` +
-  "{--blyrics-lyric-inactive-color:rgb(255,0,0);--blyrics-lyric-active-color:rgb(255,0,0)}";
+  "--blyrics-lyric-inactive-color:blue;--blyrics-lyric-active-color:red;" +
+  "--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}";
 
 /** The first and last screen rows, in CSS pixels, with red drawn in them. */
 async function red(check: Check): Promise<{ top: number; bottom: number } | null> {

@@ -6,16 +6,12 @@ runCheck(async check => {
     const mount = document.getElementById("mount");
     const results = {};
     const view = new Renderer(mount);
-    const writeTexture = GPUQueue.prototype.writeTexture;
+
     const pipeline = GPURenderPassEncoder.prototype.setPipeline;
-    let uploads = 0, blurs = 0;
+    let blurs = 0;
     GPURenderPassEncoder.prototype.setPipeline = function(next) {
       if (next.label === "blur") blurs++;
       return pipeline.call(this, next);
-    };
-    GPUQueue.prototype.writeTexture = function(...args) {
-      uploads++;
-      return writeTexture.apply(this, args);
     };
     const pixels = () => {
       const copy = view.snapshot();
@@ -41,9 +37,9 @@ runCheck(async check => {
           const data = pixels();
           if (previousUploads !== undefined) {
             const key = stages + " refreshes masks only for exact weights";
-            results[key] = results[key] !== false && ((uploads > previousUploads) === (stages === "exact"));
+            results[key] = results[key] !== false && ((view.stats().gpuGlyphs > previousUploads) === (stages === "exact"));
           }
-          previousUploads = uploads;
+          previousUploads = view.stats().gpuGlyphs;
           if (!first) first = data;
           else if (time === .25) {
             let ink = 0, error = 0;
@@ -69,11 +65,11 @@ runCheck(async check => {
       blurs = 0;
       view.setTime(.15,false);
       await wait(15);
-      const before = uploads;
+      const before = view.stats().lineUploads;
       view.setTime(.35,false);
       await wait(10);
-      const delta = uploads - before;
-      results["only the singing line is uploaded"] = delta > 0 && delta === 1;
+      const delta = view.stats().lineUploads - before;
+      results["only the singing line is uploaded"] = delta === 1;
       const frame = pixels();
       const passes = blurs;
       const drawn = view.stats().drawnFrames;
@@ -83,7 +79,7 @@ runCheck(async check => {
         frame.length === repeat.length && frame.every((v,i) => repeat[i] === v);
     } finally {
       GPURenderPassEncoder.prototype.setPipeline = pipeline;
-      GPUQueue.prototype.writeTexture = writeTexture;
+
       view.destroy();
       view.free();
     }

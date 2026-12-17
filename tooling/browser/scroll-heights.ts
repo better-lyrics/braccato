@@ -1,32 +1,30 @@
-// Resolving an estimated height above the current line must preserve its location and
-// cached ink. A width change still needs fresh word measurements.
-// pnpm exec tsx tooling/browser/scroll-heights.ts [path/to/core-rs]
+// The host consumes line heights and never supplies word or letter geometry.
 import { runCheck, sleep, STEP_S } from "./harness";
 
 runCheck(async check => {
   await check.start({ at: 15 * STEP_S, playing: false, words: true });
   const initial = await check.evaluate<number>(`(() => {
     const scroller = document.getElementById("scroller");
-    const line = i => scroller.querySelector('.blyrics--line[data-line-number="' + i + '"]');
-    const before = line(8), current = line(15);
-    const word = current.querySelector(".blyrics--word");
-    const style = window.getComputedStyle.bind(window);
-    let reads = 0;
-    window.getComputedStyle = (el, pseudo) => {
-      if (el === word) reads++;
-      return style(el, pseudo);
+    const line = scroller.querySelector('[data-line-number="15"]');
+    let reads=0;
+    for(const [obj,prop] of [[Range.prototype,"getClientRects"],[Range.prototype,"getBoundingClientRect"],
+      [CanvasRenderingContext2D.prototype,"measureText"],[CanvasRenderingContext2D.prototype,"fillText"]]){
+      const old=obj[prop];
+      obj[prop]=function(...args){reads++;return old.apply(this,args);};
+    }
+    const get=Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect=function(){
+      if(this.closest(".blyrics--line"))reads++;
+      return get.call(this);
     };
-    window.position = () => ({ top: current.getBoundingClientRect().top, reads });
-    const top = position().top;
-    before.style.setProperty("height", (before.getBoundingClientRect().height + 100) + "px", "important");
-    return top;
+    window.position=()=>({reads,height:line.offsetHeight,words:line.querySelectorAll(".blyrics--word").length});
+    const height=line.offsetHeight;
+    scroller.style.width="350px";
+    return height;
   })()`);
-  await sleep(750);
-  const after = await check.evaluate<{ top: number; reads: number }>("position()");
-  check.expect("the followed line holds still", Math.abs(initial - after.top) < 1, initial + " to " + after.top);
-  check.expect("a height correction reuses the followed line's ink", after.reads === 0, String(after.reads));
-  await check.evaluate('document.getElementById("scroller").style.width = "480px"');
-  await sleep(750);
-  const reads = await check.evaluate<number>("position().reads");
-  check.expect("a narrower viewport remeasures the words", reads > after.reads, String(reads));
+  await sleep(1000);
+  const after = await check.evaluate<{ reads: number; height: number; words: number }>("position()");
+  check.expect("Rust wraps the lyrics at the new width", after.height > initial, initial + " to " + after.height);
+  check.expect("no text measurements or canvas glyphs", after.reads === 0);
+  check.expect("no word elements in the transcript", after.words === 0);
 });

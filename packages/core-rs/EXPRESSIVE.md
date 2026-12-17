@@ -1,29 +1,33 @@
 # Expressive lyrics
 
-Use WebGPU in a secure context. The browser shapes and wraps the lyrics, Canvas 2D rasterizes the text, and Rust samples the theme and sends the visible quads to WebGPU.
+Rust shapes, wraps and paints glyphs for both web and [offscreen rendering](README.md#render-a-png-without-a-browser).
+Use WebGPU in a secure context for the web package.
 
 ## Fonts
 
-Use CSS to supply a font to the document that hosts the renderer. A theme can include a top-level `@font-face` or put an `@import` before its other rules. Include fallback families for scripts the font does not cover.
+Supply ordered SFNT byte arrays through `element.fonts` or `createLyricsRenderer({ fonts, ... })`.
+For automatic loading, configure the host before creating views.
 
-```css
-@font-face {
-  font-family: "Lyrics";
-  src: url("/fonts/lyrics.woff2") format("woff2");
-  font-weight: 100 900;
-  font-display: swap;
-}
-
-.blyrics-container {
-  --blyrics-font-family: "Lyrics", sans-serif;
-}
+```js
+await load(undefined, {
+  fonts: [
+    { url: "/fonts/primary.woff2" },
+    { url: "/fonts/arabic.woff2", match: /\p{Script=Arabic}/u },
+  ],
+  themeFonts: {
+    fontOrigins: ["https://fonts.gstatic.com"],
+    stylesheetOrigins: ["https://fonts.googleapis.com"],
+  },
+});
 ```
 
-The browser applies the document’s font and cross-origin policies. A late font load triggers a new measurement. The same font stack applies to layout and rasterization.
+Requests for external theme fonts require explicit origins. Use an upright HTTPS `@font-face`
+or a leading `@import` and select the family with `--blyrics-font-family`.
+The host matches script coverage locally and reflows with available fonts as downloads finish.
 
 ## Theme keyframes
 
-Set the following CSS through the element's `theme` or the adapter's `setTheme`. Use top-level keyframes. The browser parses CSS on theme changes. Rust samples the resulting property tracks at the current media time, including after a backwards seek.
+Set the following CSS through the element's `theme` or the adapter's `setTheme`. Use top-level keyframes. Rust imports tracks on theme changes. Rust samples the resulting property tracks at the current media time, including after a backwards seek.
 
 ```css
 .blyrics-container {
@@ -114,9 +118,9 @@ A single number is constant. Otherwise supply up to 64 increasing `time:value` p
 
 ## Layout, animation and GPU boundaries
 
-The transparent lyrics DOM supplies browser text metrics, bidirectional ordering, selection and hit targets. Rust maps measured fragments to the timed parts. Width pulses shift neighbours in visual order within each row. Animation preserves the measured line breaks. The fill, sweep and glow share the transformed quads.
+Rust maps shaped clusters to the timed parts. Width pulses shift neighbours in visual order within each row. Animation preserves the measured line breaks. The fill, sweep and glow share the transformed quads.
 
-Canvas 2D draws sampled weights into texture strips. Adjacent strips share an endpoint so the shader can blend both samples with a single texture read. Exact mode redraws a line when its requested weights change. WebGPU reuses unchanged blur regions and generates smaller texture levels only when a blur needs them.
+The GPU rasterizes outlines into texture pages. Exact mode updates the glyphs whose requested weights changed. WebGPU reuses unchanged blur regions and generates smaller texture levels only when a blur needs them.
 
 ## Checks and measurements
 
