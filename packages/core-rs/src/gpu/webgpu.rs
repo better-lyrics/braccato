@@ -503,6 +503,7 @@ struct Context {
     blur_layout: wgpu::BindGroupLayout,
     downsample_layout: wgpu::BindGroupLayout,
     quad_to_canvas: wgpu::RenderPipeline,
+    text_to_canvas: wgpu::RenderPipeline,
     quad_to_atlas: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
@@ -793,16 +794,20 @@ impl Context {
         };
         // Colours are premultiplied throughout.
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let quad_to_canvas = pipeline(Spec {
-            label: "quads onto the canvas",
-            layout: &quad_pipeline_layout,
-            module: &quad_module,
-            fragment: "fs_main",
-            buffers: &quad_buffers,
-            strip: true,
-            format,
-            blend: over,
-        });
+        let canvas_pipeline = |label, fragment| {
+            pipeline(Spec {
+                label,
+                layout: &quad_pipeline_layout,
+                module: &quad_module,
+                fragment,
+                buffers: &quad_buffers,
+                strip: true,
+                format,
+                blend: over,
+            })
+        };
+        let quad_to_canvas = canvas_pipeline("quads onto the canvas", "fs_main");
+        let text_to_canvas = canvas_pipeline("text onto the canvas", "fs_text");
         let quad_to_atlas = pipeline(Spec {
             label: "quads into the atlas",
             layout: &quad_pipeline_layout,
@@ -942,6 +947,7 @@ impl Context {
             blur_layout,
             downsample_layout,
             quad_to_canvas,
+            text_to_canvas,
             quad_to_atlas,
             blur,
             clear_blur,
@@ -1901,6 +1907,7 @@ impl Gpu {
                 bindings,
                 quad_to_atlas,
                 quad_to_canvas,
+                text_to_canvas,
                 blur,
                 clear_blur,
                 instances,
@@ -1908,6 +1915,10 @@ impl Gpu {
                 pages,
                 ..
             } = &*context;
+            // Keep the canvas in one ordered draw. Most frames only need the
+            // red mask and the finished blur atlas, even as exact weights change.
+            let canvas_pipeline =
+                if !hdr && canvas.iter().all(Quad::text_or_blur) { text_to_canvas } else { quad_to_canvas };
             let writes = |pass| timer.as_ref().and_then(|t| t.writes(pass));
             let transparent = Some(wgpu::Color::TRANSPARENT);
             if let Some((x, y)) = tiles {
@@ -1960,7 +1971,7 @@ impl Gpu {
             if let Some(view) = &view {
                 let mut pass = render_pass(&mut encoder, view, transparent, writes(last));
                 if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
-                    pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
+                    pass.set_pipeline(if hdr { quad_to_atlas } else { canvas_pipeline });
                     pass.set_bind_group(0, bind, &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     #[cfg(target_arch = "wasm32")]
@@ -1984,7 +1995,7 @@ impl Gpu {
                 let view = texture.texture.create_view(&Default::default());
                 let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
                 if !canvas.is_empty() {
-                    pass.set_pipeline(quad_to_canvas);
+                    pass.set_pipeline(canvas_pipeline);
                     pass.set_bind_group(0, bindings.band.as_ref().unwrap(), &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     pass.draw(0..4, 0..canvas.len() as u32);

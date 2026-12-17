@@ -84,23 +84,48 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     return out;
 }
 
-@fragment
-fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
-    var fade = clamp(min(in.fade.x, in.fade.y), 0.0, 1.0);
+fn fade(in: Varyings) -> f32 {
+    var opacity = clamp(min(in.fade.x, in.fade.y), 0.0, 1.0);
     if globals.fade.x < 0.0 {
         var a = globals.stops[0].xy;
-        fade = globals.stops[4].w;
+        opacity = globals.stops[4].w;
         for (var i = 1u; i < 10u; i++) {
             let pair = globals.stops[i / 2u];
             let b = select(pair.xy, pair.zw, i % 2u == 1u);
             if in.fade.x < b.x {
-                fade = mix(a.y, b.y, clamp((in.fade.x-a.x)/max(b.x-a.x,1e-6),0.0,1.0));
+                opacity = mix(a.y, b.y, clamp((in.fade.x-a.x)/max(b.x-a.x,1e-6),0.0,1.0));
                 break;
             }
             a = b;
         }
     }
-    return shade(in) * fade;
+    return opacity;
+}
+
+fn blurred(in: Varyings) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(blur_atlas));
+    return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
+}
+
+fn tint(in: Varyings, coverage: f32) -> vec4<f32> {
+    let lit = clamp(dot(in.texel, in.ramp.xy) + in.ramp.z, 0.0, 1.0);
+    return mix(in.unlit, in.lit, lit) * coverage;
+}
+
+// Quad::text_or_blur guarantees a single mask sample at level zero or a finished blur.
+@fragment
+fn fs_text(in: Varyings) -> @location(0) vec4<f32> {
+    if in.wave.z == 3.0 {
+        return blurred(in) * fade(in);
+    }
+    let size = vec2<f32>(textureDimensions(line_pages));
+    let coverage = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(in.wave.z / 4.0), 0.0).r;
+    return tint(in, coverage) * fade(in);
+}
+
+@fragment
+fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
+    return shade(in) * fade(in);
 }
 
 // Clockwise from twelve o'clock. Work in the icon's 24-unit view box.
@@ -144,8 +169,7 @@ fn shade(in: Varyings) -> vec4<f32> {
     // Keep the two common cases out of the branches for procedural shapes
     // and the note's moving wave. The kind is constant across the quad.
     if in.wave.z == 3.0 {
-        let size = vec2<f32>(textureDimensions(blur_atlas));
-        return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
+        return blurred(in);
     }
     let layer = floor(in.wave.z / 4.0);
     let kind = in.wave.z - layer * 4.0;
@@ -154,8 +178,7 @@ fn shade(in: Varyings) -> vec4<f32> {
         // The red mask is the resting weight. A signed blend selects either neighbour.
         let mask = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
         let coverage = mix(mask.r, select(mask.b, mask.g, in.wave.x > 0.0), abs(in.wave.x));
-        let lit = clamp(dot(in.texel, in.ramp.xy) + in.ramp.z, 0.0, 1.0);
-        return mix(in.unlit, in.lit, lit) * coverage;
+        return tint(in, coverage);
     }
 
     if in.wave.z == -4.0 { return mix(in.unlit, in.lit, dot(in.texel, in.ramp.xy)); }
