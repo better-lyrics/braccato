@@ -180,17 +180,20 @@ impl Template {
             F26Dot6::from_bits(F26Dot6::from_bits(scaled.to_bits()).to_i32())
         };
         scaled.clear();
-        let mut map = |p: &Point<i32>, x: i32, y: i32| scaled.push(Point::new(apply(p.x, x), apply(p.y, y)));
+        let map = |p: &Point<i32>, x: i32, y: i32| Point::new(apply(p.x, x), apply(p.y, y));
         if first.interpolate.is_empty() && second.is_none_or(|(_, r)| r.interpolate.is_empty()) {
             if let Some((b, last)) = second {
-                for ((p, x), y) in self.points.iter().zip(&first.deltas).zip(&last.deltas) {
+                scaled.extend(self.points.iter().zip(&first.deltas).zip(&last.deltas).map(|((p, x), y)| {
                     let add = |x: i32, y: i32| x.wrapping_mul(a).wrapping_add(y.wrapping_mul(b));
-                    map(p, add(x.x, y.x), add(x.y, y.y));
-                }
+                    map(p, add(x.x, y.x), add(x.y, y.y))
+                }));
             } else {
-                for (p, x) in self.points.iter().zip(&first.deltas) {
-                    map(p, x.x.wrapping_mul(a), x.y.wrapping_mul(a));
-                }
+                scaled.extend(
+                    self.points
+                        .iter()
+                        .zip(&first.deltas)
+                        .map(|(p, x)| map(p, x.x.wrapping_mul(a), x.y.wrapping_mul(a))),
+                );
             }
         } else {
             scratch.clear();
@@ -203,9 +206,7 @@ impl Template {
                 }
                 last.adjust(scratch, b);
             }
-            for (p, d) in self.points.iter().zip(scratch) {
-                map(p, d.x, d.y);
-            }
+            scaled.extend(self.points.iter().zip(scratch).map(|(p, d)| map(p, d.x, d.y)));
         }
         outline_to_path(scaled, &self.flags, &self.contours, PathContourStart::default(), pen)
     }

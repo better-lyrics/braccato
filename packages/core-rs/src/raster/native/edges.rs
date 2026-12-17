@@ -213,10 +213,7 @@ fn pack_rows(
     let mut total = headers;
     // Count starts and ends. Steep and vertical edges cost two writes
     // even if they cross the entire glyph.
-    for (&[_, ay, _, by], span) in edges.iter().zip(spans.iter_mut()) {
-        let (hi, lo) = if ay > by { (ay, by) } else { (by, ay) };
-        let first = ((top - hi) as usize).min(height);
-        let last = ((top - lo).ceil() as usize).min(height);
+    let mut record = |first: usize, last: usize, span: &mut (u16, u16)| {
         if last < first {
             return None;
         }
@@ -224,6 +221,44 @@ fn pack_rows(
         counts[last] -= 1;
         *span = (first as u16, last as u16);
         total += last - first;
+        Some(())
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (edges_left, spans_left) = {
+        use core::arch::wasm32::*;
+
+        let (groups, rest) = edges.as_chunks::<4>();
+        let (packed, tail) = spans[..edges.len()].as_chunks_mut::<4>();
+        // Classify four edges before updating the shared row counts.
+        // pmax(b, a) and pmin(a, b) make the same choices as the scalar
+        // comparison below, including ties and unordered coordinates.
+        let limit = u32x4_splat(height as u32);
+        let rows = |y| u32x4_min(limit, u32x4_trunc_sat_f32x4(y));
+        for (c, dest) in groups.iter().zip(packed) {
+            let a = f32x4(c[0][1], c[1][1], c[2][1], c[3][1]);
+            let b = f32x4(c[0][3], c[1][3], c[2][3], c[3][3]);
+            let first = rows(f32x4_sub(f32x4_splat(top), f32x4_pmax(b, a)));
+            let last = rows(f32x4_ceil(f32x4_sub(f32x4_splat(top), f32x4_pmin(a, b))));
+            let span = |x, y| (x as usize, y as usize);
+            let lanes = [
+                span(u32x4_extract_lane::<0>(first), u32x4_extract_lane::<0>(last)),
+                span(u32x4_extract_lane::<1>(first), u32x4_extract_lane::<1>(last)),
+                span(u32x4_extract_lane::<2>(first), u32x4_extract_lane::<2>(last)),
+                span(u32x4_extract_lane::<3>(first), u32x4_extract_lane::<3>(last)),
+            ];
+            for ((first, last), span) in lanes.into_iter().zip(dest) {
+                record(first, last, span)?;
+            }
+        }
+        (rest, tail)
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let (edges_left, spans_left) = (edges, &mut spans[..]);
+    for (&[_, ay, _, by], span) in edges_left.iter().zip(spans_left) {
+        let (hi, lo) = if ay > by { (ay, by) } else { (by, ay) };
+        let first = ((top - hi) as usize).min(height);
+        let last = ((top - lo).ceil() as usize).min(height);
+        record(first, last, span)?;
     }
     if total > 16384 {
         return None;
