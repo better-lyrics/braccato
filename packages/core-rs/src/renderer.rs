@@ -2069,6 +2069,7 @@ impl View {
             self.windows.phase_lines(song, &self.lines, lyric.min(scroll_time), (lyric + prepare).max(scroll_time));
         let first_possible = phases.start;
         let mut unchanged = !jumped;
+        let mut between_phrases = true;
         for index in phases.clone() {
             let line = &song.lines[index];
             let end = scroll::sung_until(song, index);
@@ -2099,6 +2100,12 @@ impl View {
             let sung = state.phase == Phase::Live && lyric >= line.start_s;
             if jumped || !sung {
                 state.held_pulse = None;
+            }
+            // If the final part is still ahead we can bypass all the pose
+            // checks below. Out-of-order and overlapping parts need the full
+            // check once that part finishes.
+            if sung && line.parts.last().is_some_and(|part| lyric < part.end_s()) {
+                between_phrases = false;
             }
             if sung && line.instrumental && self.theme.instrumental_icon == crate::theme::InstrumentalIcon::Ring {
                 moving |= self.ring_motion.moving(now_ms, 0.4);
@@ -2319,7 +2326,7 @@ impl View {
         });
         // The clock, phase transitions and scroll planner still run at display
         // refresh. Skip only the drawing work between two stationary poses.
-        let held = song.sync == SyncType::Synced
+        let held = between_phrases
             && animating
             && playing
             && !moving
