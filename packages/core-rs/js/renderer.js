@@ -110,22 +110,26 @@ function normalizeLanguage(language) {
 
 /** Hangs a translation on a line. A translation that only repeats the line is not shown. */
 export function injectTranslation(_doc, lyricElement, text, language) {
-	owner(lyricElement)?.view.hangTranslation(lyricElement, text, normalizeLanguage(language));
+	const match = owner(lyricElement);
+	if (match) match.view.hangTranslation(match.index, text, normalizeLanguage(language));
 }
 
 /** Hangs a romanization on a line, swept by `timedRomanization` when it has timed parts. */
 export function injectRomanization(_doc, lyricElement, _lineData, text, timedRomanization = null) {
-	owner(lyricElement)?.view.hangRomanization(lyricElement, text, timedRomanization);
+	const match = owner(lyricElement);
+	if (match) match.view.hangRomanization(match.index, text, timedRomanization);
 }
 
 /** Takes a line's translation off. Answers whether it had one. */
 export function removeTranslation(lyricElement) {
-	return owner(lyricElement)?.view.hangTranslation(lyricElement, null) ?? false;
+	const match = owner(lyricElement);
+	return match ? match.view.hangTranslation(match.index, null) : false;
 }
 
 /** Takes a line's romanization off. Answers whether it had one. */
 export function removeRomanization(lyricElement, _lineData) {
-	return owner(lyricElement)?.view.hangRomanization(lyricElement, null) ?? false;
+	const match = owner(lyricElement);
+	return match ? match.view.hangRomanization(match.index, null) : false;
 }
 
 // -- Line records --------------------------------------------
@@ -391,15 +395,13 @@ export function createLyricsRenderer(rendererOptions) {
 			const index = indexOf(lyricElement);
 			if (index >= 0 && Number.isFinite(value)) rust.setStart(index, part, value);
 		},
-		hangTranslation(lyricElement, text, language) {
-			const index = indexOf(lyricElement);
-			if (index >= 0) automatic?.decoration(text);
-			return index >= 0 ? rust.hangTranslation(index, text ?? undefined, language ?? undefined) : false;
+		hangTranslation(index, text, language) {
+			automatic?.decoration(text);
+			return rust.hangTranslation(index, text ?? undefined, language ?? undefined);
 		},
-		hangRomanization(lyricElement, text, timed) {
-			const index = indexOf(lyricElement);
-			if (index >= 0) automatic?.decoration(text);
-			return index >= 0 ? rust.hangRomanization(index, text ?? undefined, timed ?? null) : false;
+		hangRomanization(index, text, timed) {
+			automatic?.decoration(text);
+			return rust.hangRomanization(index, text ?? undefined, timed ?? null);
 		},
 		resetClock() {
 			sent = null;

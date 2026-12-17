@@ -795,7 +795,7 @@ impl View {
             self.stage_roles.clear();
         }
         layout::mark_container(&container, &song);
-        let dom_ = LayoutDom { container, lines, credits };
+        let dom_ = LayoutDom::new(container, lines, credits);
         self.mark_layout(&song, &dom_);
         self.prior = Some(Prior {
             layouts: prior,
@@ -899,7 +899,7 @@ impl View {
     }
 
     pub fn line_index(&self, element: &Element) -> Option<usize> {
-        self.dom.as_ref()?.lines.iter().position(|l| l.element.is_same_node(Some(element)))
+        self.dom.as_ref()?.line_index(element)
     }
 
     pub fn has_song(&self) -> bool {
