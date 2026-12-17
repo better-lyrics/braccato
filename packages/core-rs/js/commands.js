@@ -36,7 +36,7 @@ function bind(device, program, ...resources) {
 
 function begin(encoder, view, keep = false) {
 	return encoder.beginRenderPass({
-		colorAttachments: [{ view, loadOp: keep ? "load" : "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }],
+		colorAttachments: [{ view, loadOp: keep ? "load" : "clear", storeOp: "store" }],
 	});
 }
 
@@ -57,7 +57,21 @@ function present(groups, encoder, texture, globals, offset, count) {
 		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur);
 		targets.set(globals, target);
 	}
-	const pass = begin(encoder, texture.createView());
+	// A texture attachment saves a JS view object on each presentation.
+	// Older implementations reject it during Web IDL conversion, before
+	// recording any commands. Retry on the same encoder, once per device.
+	let pass;
+	if (programs.needsView) {
+		pass = begin(encoder, texture.createView());
+	} else {
+		try {
+			pass = begin(encoder, texture);
+		} catch (error) {
+			if (!(error instanceof TypeError)) throw error;
+			programs.needsView = true;
+			pass = begin(encoder, texture.createView());
+		}
+	}
 	draw(pass, text, target, buffer, offset, count);
 	pass.end();
 	device.queue.submit([encoder.finish()]);
@@ -69,7 +83,7 @@ export function textBindings(programs, pages, atlas, buffer) {
 
 export function submitText(groups, texture, globals, data, count) {
 	const { device } = groups.programs;
-	device.queue.writeBuffer(groups.buffer, 0, data);
+	device.queue.writeBuffer(groups.buffer, 0, data.buffer, data.byteOffset, data.byteLength);
 	present(groups, device.createCommandEncoder(), texture, globals, 0, count);
 }
 
@@ -89,7 +103,7 @@ export function submitGlow(groups, texture, globals, data, x, y, depth, count) {
 	const { device, glow, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
-	device.queue.writeBuffer(buffer, 0, data);
+	device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, data.byteLength);
 	const encoder = device.createCommandEncoder();
 	const compute = encoder.beginComputePass();
 	compute.setPipeline(glow);
@@ -164,8 +178,8 @@ export function submitMasks(
 	const { programs, buffer, edges, atlas, scratch, coverage, jobs, wipe, across, down } = groups;
 	const { device, stride, effects } = programs;
 	const { masks, compose, clear, filter, region } = effects;
-	device.queue.writeBuffer(buffer, 0, data);
-	if (layer) device.queue.writeBuffer(edges, offset, records);
+	device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, data.byteLength);
+	if (layer) device.queue.writeBuffer(edges, offset, records.buffer, records.byteOffset, records.byteLength);
 	const encoder = device.createCommandEncoder();
 	if (layer) {
 		const page = begin(encoder, layer, true);

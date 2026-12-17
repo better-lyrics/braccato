@@ -12,6 +12,18 @@ runCheck(async check => {
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;
     const original = proto.setPipeline;
+    const encoder = GPUCommandEncoder.prototype;
+    const begin = encoder.beginRenderPass;
+    let rejected = 0;
+    if (plain) {
+      encoder.beginRenderPass = function(descriptor) {
+        if (descriptor.colorAttachments[0]?.view instanceof GPUTexture) {
+          rejected++;
+          throw new TypeError("requires an explicit view");
+        }
+        return begin.call(this, descriptor);
+      };
+    }
     let batched = 0, general = 0, masks = 0, clears = 0, failNext = false;
     proto.setPipeline = function(pipeline) {
       if (pipeline.label === "glyph masks") masks++;
@@ -62,6 +74,7 @@ runCheck(async check => {
       const retry = pixels(.35);
       const next = pixels(.65);
       return {
+        ...plain ? { "an older browser needs only one retry with a view": rejected === 1 } : {},
         "playback uses the expected batch": prepared && fast === 2 && expected.some((x,i) => x !== other[i]),
         "a rejected batch falls back for this frame and the next": !failNext && batched === fast + 1 && general === 2,
         "the fallback preserves pixels including the failed frame":
@@ -71,6 +84,7 @@ runCheck(async check => {
     } finally {
       thaw();
       proto.setPipeline = original;
+      if (plain) encoder.beginRenderPass = begin;
       view.destroy();
       view.free();
     }
