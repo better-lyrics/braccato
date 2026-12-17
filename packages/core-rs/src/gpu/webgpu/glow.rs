@@ -116,7 +116,7 @@ pub(super) fn pack(upload: &mut Vec<u8>, jobs: &[Quad], regions: &[BlurInput], d
         region.params[1] = offset as f32;
         region.params[2] = n as f32;
         offset += n as u64 * QUAD_BYTES / 16;
-        x = x.max((region.rect[2] as u32).div_ceil(32));
+        x = x.max((region.rect[2] as u32).div_ceil(16));
         y = y.max((region.rect[3] as u32).div_ceil(24));
         upload.extend_from_slice(as_bytes(&[region]));
     }
@@ -204,6 +204,21 @@ mod tests {
         gpu.draw(&canvas, &jobs, &regions, (1024, 256), false);
         assert!(gpu.compact_glows([&jobs[..2], &jobs[2..]].into_iter()));
         gpu.draw(&canvas, &jobs, &regions, (110, 43), true);
+        assert!(gpu.context.as_ref().unwrap().tiled);
+        assert!(gpu.readback().unwrap() == partial);
+
+        // Keep the same two visible quads in the first job, with the
+        // second in the last column-mask bit and transparent ones between.
+        let mut dense = [jobs[0]; MAX_GLYPHS + 1];
+        for item in &mut dense[1..MAX_GLYPHS - 1] {
+            item.ramp = [0.; 4];
+        }
+        dense[MAX_GLYPHS - 1] = jobs[1];
+        dense[MAX_GLYPHS] = jobs[2];
+        let mut regions = regions;
+        regions[0].quads = 0..MAX_GLYPHS;
+        regions[1].quads = MAX_GLYPHS..MAX_GLYPHS + 1;
+        gpu.draw(&canvas, &dense, &regions, (110, 43), true);
         assert!(gpu.context.as_ref().unwrap().tiled);
         assert!(gpu.readback().unwrap() == partial);
     }

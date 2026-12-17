@@ -18,13 +18,16 @@ function pipeline(device, label, module, format, stride, blend, vertex = "vs_mai
 	});
 }
 
-export function textPipelines(device, format, source, stride) {
+// Pass byte offsets and lengths directly to writeBuffer to avoid making a
+// typed array for each upload. Read memory.buffer at the call site because
+// growing Wasm memory replaces the buffer. Each write copies synchronously.
+export function textPipelines(device, format, source, stride, memory) {
 	const module = device.createShaderModule({ code: source });
 	const text = pipeline(device, "batched text", module, format, stride, over, "vs_text", "fs_text");
 	const filter = { magFilter: "linear", minFilter: "linear" };
 	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
 	const blur = device.createSampler(filter);
-	return { device, module, stride, text, line, blur };
+	return { device, module, stride, text, line, blur, memory };
 }
 
 function bind(device, program, ...resources) {
@@ -81,9 +84,9 @@ export function textBindings(programs, pages, atlas, buffer) {
 	return { programs, pages, atlas, buffer, targets: new Map() };
 }
 
-export function submitText(groups, texture, globals, data, count) {
+export function submitText(groups, texture, globals, pointer, length, count) {
 	const { device } = groups.programs;
-	device.queue.writeBuffer(groups.buffer, 0, data.buffer, data.byteOffset, data.byteLength);
+	device.queue.writeBuffer(groups.buffer, 0, groups.programs.memory.buffer, pointer, length);
 	present(groups, device.createCommandEncoder(), texture, globals, 0, count);
 }
 
@@ -98,19 +101,19 @@ export function glowBindings(programs, pages, atlas, buffer, code, size) {
 	return { programs, pages, atlas, buffer, source, targets: new Map() };
 }
 
-export function submitGlow(groups, texture, globals, data, x, y, depth, count) {
+export function submitGlow(groups, texture, globals, pointer, length, x, y, depth, count) {
 	const { programs, buffer, source } = groups;
 	const { device, glow, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
-	device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, data.byteLength);
+	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
 	const compute = encoder.beginComputePass();
 	compute.setPipeline(glow);
 	compute.setBindGroup(0, source);
 	compute.dispatchWorkgroups(x, y, depth);
 	compute.end();
-	present(groups, encoder, texture, globals, data.byteLength - count * stride, count);
+	present(groups, encoder, texture, globals, length - count * stride, count);
 }
 
 // The single-channel coverage pass uses source alpha to clear stale ink.
@@ -166,8 +169,10 @@ export function submitMasks(
 	texture,
 	globals,
 	layer,
-	data,
-	records,
+	pointer,
+	length,
+	edgesPtr,
+	edgesLength,
 	offset,
 	ranges,
 	count,
@@ -178,8 +183,8 @@ export function submitMasks(
 	const { programs, buffer, edges, atlas, scratch, coverage, jobs, wipe, across, down } = groups;
 	const { device, stride, effects } = programs;
 	const { masks, compose, clear, filter, region } = effects;
-	device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, data.byteLength);
-	if (layer) device.queue.writeBuffer(edges, offset, records.buffer, records.byteOffset, records.byteLength);
+	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
+	if (layer) device.queue.writeBuffer(edges, offset, programs.memory.buffer, edgesPtr, edgesLength);
 	const encoder = device.createCommandEncoder();
 	if (layer) {
 		const page = begin(encoder, layer, true);

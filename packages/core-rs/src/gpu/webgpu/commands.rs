@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(raw_module = "../js/commands.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = textPipelines)]
-    fn programs(device: &JsValue, format: &str, text: &str, stride: u32) -> Result<JsValue, JsValue>;
+    fn programs(device: &JsValue, format: &str, text: &str, stride: u32, memory: &JsValue) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = textBindings)]
     fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
         -> Result<JsValue, JsValue>;
@@ -17,7 +17,8 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        data: &[u8],
+        pointer: u32,
+        length: u32,
         count: u32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = glowBindings)]
@@ -34,7 +35,8 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        data: &[u8],
+        pointer: u32,
+        length: u32,
         x: u32,
         y: u32,
         depth: u32,
@@ -60,8 +62,10 @@ extern "C" {
         texture: &JsValue,
         globals: &JsValue,
         layer: Option<&JsValue>,
-        data: &[u8],
-        records: &[u8],
+        pointer: u32,
+        length: u32,
+        edges_ptr: u32,
+        edges_length: u32,
         offset: u32,
         ranges: &[u32],
         count: u32,
@@ -141,7 +145,7 @@ impl Context {
             let (Some((edges, _)), Some(atlas)) = (&self.glyph_data, &self.atlas) else {
                 return false;
             };
-            let records = as_bytes(&self.geometry.pending);
+            let records: &[u8] = as_bytes(&self.geometry.pending);
             if pages.pipelines.format != wgpu::TextureFormat::R8Unorm
                 || self.atlas_format != wgpu::TextureFormat::Rgba16Float
                 || self.lines.len() > MAX_LINES
@@ -168,7 +172,14 @@ impl Context {
                     _ => return None,
                 };
                 self.commands = Commands::Ready(
-                    programs(self.device.as_webgpu()?.as_ref(), format, QUAD_SHADER, QUAD_BYTES as u32).ok()?,
+                    programs(
+                        self.device.as_webgpu()?.as_ref(),
+                        format,
+                        QUAD_SHADER,
+                        QUAD_BYTES as u32,
+                        &wasm_bindgen::memory(),
+                    )
+                    .ok()?,
                 );
             }
             let Commands::Ready(program) = &self.commands else { return None };
@@ -205,8 +216,10 @@ impl Context {
                         Some(index) => Some(pages.targets[index as usize][0].as_webgpu()?.as_ref()),
                         None => None,
                     },
-                    draw.upload,
-                    records,
+                    draw.upload.as_ptr() as u32,
+                    draw.upload.len() as u32,
+                    records.as_ptr() as u32,
+                    records.len() as u32,
                     self.geometry.offset() as u32,
                     ranges,
                     count,
@@ -233,7 +246,15 @@ impl Context {
                         .ok()?,
                     ));
                 }
-                submit_text(&groups.text.as_ref()?.1, texture.as_ref(), globals.as_ref(), draw.upload, count).ok()
+                submit_text(
+                    &groups.text.as_ref()?.1,
+                    texture.as_ref(),
+                    globals.as_ref(),
+                    draw.upload.as_ptr() as u32,
+                    draw.upload.len() as u32,
+                    count,
+                )
+                .ok()
             } else {
                 let (x, y) = draw.tiles?;
                 if groups.glow.is_none() {
@@ -253,7 +274,8 @@ impl Context {
                     groups.glow.as_ref()?,
                     texture.as_ref(),
                     globals.as_ref(),
-                    draw.upload,
+                    draw.upload.as_ptr() as u32,
+                    draw.upload.len() as u32,
                     x,
                     y,
                     draw.dirty,

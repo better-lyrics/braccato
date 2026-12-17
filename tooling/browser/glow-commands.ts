@@ -9,6 +9,7 @@ runCheck(async check => {
     const atlas = ${mode === "blur atlas" || mode === "exact weights"};
     const plain = ${mode === "text only"};
     const core = await import("/pkg/braccato_core_rs.js");
+    const { memory } = await core.default();
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;
     const original = proto.setPipeline;
@@ -66,6 +67,8 @@ runCheck(async check => {
       pixels(.15);
       masks = clears = batched = 0;
       const expected = pixels(.35);
+      // Existing command groups must upload from the new Wasm buffer.
+      memory.grow(1);
       const other = pixels(.65);
       const fast = batched;
       const prepared = masks === (exact ? 2 : 0) && clears === (atlas ? 2 : 0);

@@ -1,22 +1,26 @@
 // Small, single-colour text glows. One workgroup composites the source and
-// filters a 32 x 24 tile. Keep the six-texel halo on both sides until the
-// corresponding pass has consumed it. The two scalar arrays take 10.7 KiB.
+// filters a 16 x 24 tile. Keep the six-texel halo on both sides until the
+// corresponding pass has consumed it. The three arrays take 6.3 KiB.
 @group(0) @binding(0) var<storage, read> data: array<vec4<f32>>;
 @group(0) @binding(1) var pages: texture_2d_array<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var result: texture_storage_2d<rgba16float, write>;
-var<workgroup> source: array<f32, 1584>; // 44 x 36
-var<workgroup> across: array<f32, 1152>; // 32 x 36
+var<workgroup> source: array<f32, 1008>; // 28 x 36
+var<workgroup> across: array<f32, 576>; // 16 x 36
+var<workgroup> columns: array<u32, 28>;
 
 // Same ramp and page coordinates as quad.wgsl. All glyphs share one
 // premultiplied colour, so we can apply it after both Gaussian passes.
-fn ink(p: vec2<f32>, offset: u32, count: u32, inv: vec2<f32>, alpha: f32) -> f32 {
+fn ink(p: vec2<f32>, offset: u32, inside: u32, inv: vec2<f32>, alpha: f32) -> f32 {
     var coverage = 0.;
-    for (var i = 0u; i < count; i++) {
+    var bits = inside;
+    while bits != 0u {
+        let i = firstTrailingBit(bits);
+        bits &= bits - 1u;
         let base = offset + i * 6u;
         let rect = data[base];
         let local = p - rect.xy;
-        if all(local >= vec2(0.)) && all(local < rect.zw) {
+        if local.y >= 0. && local.y < rect.w {
             let uv = data[base + 1u];
             let ramp = data[base + 4u];
             let wave = data[base + 5u];
@@ -29,28 +33,43 @@ fn ink(p: vec2<f32>, offset: u32, count: u32, inv: vec2<f32>, alpha: f32) -> f32
     return coverage;
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(128)
 fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     // A BlurRegion per dirty job, followed by their contiguous Quad lists.
     let region = data[group.z * 2u];
     let params = data[group.z * 2u + 1u];
-    let start = group.xy * vec2(32u, 24u);
+    let start = group.xy * vec2(16u, 24u);
     let size = vec2<u32>(region.zw);
     if any(start >= size) { return; }
-    let block = min(size - start, vec2(32u, 24u));
+    let block = min(size - start, vec2(16u, 24u));
     let sigma = max(params.x, 0.01);
     let offset = u32(params.y);
     let color = data[offset + 3u];
     let inv = 1. / vec2<f32>(textureDimensions(pages));
     let delta = vec2<i32>(start) - vec2<i32>(6);
+
+    // Every row samples the same x coordinates. Share the horizontal
+    // tests, then consume the set bits in draw order (at most 16 glyphs).
+    if lane < 28u {
+        let x = f32(i32(lane) + delta.x) + region.x + 0.5;
+        var bits = 0u;
+        for (var i = 0u; i < u32(params.z); i++) {
+            let rect = data[offset + i * 6u];
+            let local = x - rect.x;
+            if local >= 0. && local < rect.z { bits |= 1u << i; }
+        }
+        columns[lane] = bits;
+    }
+    workgroupBarrier();
+
     // The source is inset by three sigma. Neighbouring regions must
     // contribute zero even when the job is smaller than one tile.
     let pad = vec2<i32>(i32(floor(sigma * 3.)));
-    for (var j = lane; j < 1584u; j += 256u) {
-        let p = vec2<i32>(i32(j % 44u), i32(j / 44u)) + delta;
+    for (var j = lane; j < 1008u; j += 128u) {
+        let p = vec2<i32>(i32(j % 28u), i32(j / 28u)) + delta;
         var value = 0.;
         if all(p >= pad) && all(p < vec2<i32>(size) - pad) {
-            value = ink(vec2<f32>(p) + region.xy + 0.5, offset, u32(params.z), inv, color.a);
+            value = ink(vec2<f32>(p) + region.xy + 0.5, offset, columns[j % 28u], inv, color.a);
         }
         source[j] = value;
     }
@@ -65,8 +84,8 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     let a = select(vec3(0.), exp(k * k * factor), k <= vec3(reach));
     let b = select(vec3(0.), exp(h * h * factor), h <= vec3(reach));
     let scale = 1. / (1. + 2. * dot(a + b, vec3(1.)));
-    for (var j = lane; j < 1152u; j += 256u) {
-        let p = j / 32u * 44u + j % 32u + 6u;
+    for (var j = lane; j < 576u; j += 128u) {
+        let p = j / 16u * 28u + j % 16u + 6u;
         var v = source[p];
         v += a.x * (source[p - 1u] + source[p + 1u]);
         v += a.y * (source[p - 2u] + source[p + 2u]);
@@ -77,17 +96,30 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
         across[j] = v * scale;
     }
     workgroupBarrier();
-    for (var j = lane; j < 768u; j += 256u) {
-        let xy = vec2(j % 32u, j / 32u);
-        if any(xy >= block) { continue; }
-        let p = j + 6u * 32u;
-        var v = across[p];
-        v += a.x * (across[p - 32u] + across[p + 32u]);
-        v += a.y * (across[p - 64u] + across[p + 64u]);
-        v += a.z * (across[p - 96u] + across[p + 96u]);
-        v += b.x * (across[p - 128u] + across[p + 128u]);
-        v += b.y * (across[p - 160u] + across[p + 160u]);
-        v += b.z * (across[p - 192u] + across[p + 192u]);
-        textureStore(result, vec2<u32>(region.xy) + start + xy, color * (v * scale));
-    }
+
+    // Each lane writes three adjacent rows. Their 39 taps share just
+    // 15 samples. Keep the same pairings and accumulation order as above.
+    let xy = vec2(lane % 16u, (lane / 16u) * 3u);
+    if any(xy >= block) { return; }
+    let p = xy.y * 16u + xy.x;
+    let r0 = rows(p);
+    let r1 = rows(p + 48u);
+    let r2 = rows(p + 96u);
+    let r3 = rows(p + 144u);
+    let r4 = rows(p + 192u);
+    var v = r2;
+    v += a.x * (vec3(r1.z, r2.xy) + vec3(r2.yz, r3.x));
+    v += a.y * (vec3(r1.yz, r2.x) + vec3(r2.z, r3.xy));
+    v += a.z * (r1 + r3);
+    v += b.x * (vec3(r0.z, r1.xy) + vec3(r3.yz, r4.x));
+    v += b.y * (vec3(r0.yz, r1.x) + vec3(r3.z, r4.xy));
+    v += b.z * (r0 + r4);
+    let at = vec2<u32>(region.xy) + start + xy;
+    textureStore(result, at, color * (v.x * scale));
+    if xy.y + 1u < block.y { textureStore(result, at + vec2(0u, 1u), color * (v.y * scale)); }
+    if xy.y + 2u < block.y { textureStore(result, at + vec2(0u, 2u), color * (v.z * scale)); }
+}
+
+fn rows(p: u32) -> vec3<f32> {
+    return vec3(across[p], across[p + 16u], across[p + 32u]);
 }
