@@ -248,15 +248,15 @@ fn pack_rows(
     };
     for (&[ax, ay, bx, by], &(first, last)) in edges.iter().zip(spans.iter()) {
         let (first, last) = (first as usize, last as usize);
-        let (mut x, mut y, end_x, end_y, sign) = if by > ay { (bx, by, ax, ay, 1.) } else { (ax, ay, bx, by, -1.) };
         // A segment shorter than a pixel often needs no intersection.
         // A rounded (top - end_y) can land exactly on a row boundary,
         // so compare the actual endpoint before skipping the clip.
         let mut boundary = top - (first + 1) as f32;
-        if first + 1 == last && end_y >= boundary {
+        if first + 1 == last && ay >= boundary && by >= boundary {
             emit(first, ax, bx, by - ay);
             continue;
         }
+        let (mut x, mut y, end_x, end_y, sign) = if by > ay { (bx, by, ax, ay, 1.) } else { (ax, ay, bx, by, -1.) };
         let slope = (bx - ax) / (by - ay);
         for i in first..last {
             let (next_x, next_y) =
