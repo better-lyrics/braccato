@@ -680,6 +680,11 @@ impl Context {
                 },
                 count: None,
             };
+        // The text vertex shader normalizes texel coordinates at each corner.
+        let quad_texture = |binding, dimension| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ..texture_entry(binding, dimension, true)
+        };
         let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -700,9 +705,9 @@ impl Context {
             label: Some("quad"),
             entries: &[
                 globals_entry,
-                texture_entry(1, wgpu::TextureViewDimension::D2Array, true),
+                quad_texture(1, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(2),
-                texture_entry(3, wgpu::TextureViewDimension::D2, true),
+                quad_texture(3, wgpu::TextureViewDimension::D2),
                 sampler_entry(4),
             ],
         });
@@ -752,6 +757,7 @@ impl Context {
             label: &'static str,
             layout: &'a wgpu::PipelineLayout,
             module: &'a wgpu::ShaderModule,
+            vertex: &'static str,
             fragment: &'static str,
             buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
             strip: bool,
@@ -764,7 +770,7 @@ impl Context {
                 layout: Some(spec.layout),
                 vertex: wgpu::VertexState {
                     module: spec.module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(spec.vertex),
                     compilation_options: Default::default(),
                     buffers: spec.buffers,
                 },
@@ -794,11 +800,12 @@ impl Context {
         };
         // Colours are premultiplied throughout.
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let canvas_pipeline = |label, fragment| {
+        let canvas_pipeline = |label, vertex, fragment| {
             pipeline(Spec {
                 label,
                 layout: &quad_pipeline_layout,
                 module: &quad_module,
+                vertex,
                 fragment,
                 buffers: &quad_buffers,
                 strip: true,
@@ -806,12 +813,13 @@ impl Context {
                 blend: over,
             })
         };
-        let quad_to_canvas = canvas_pipeline("quads onto the canvas", "fs_main");
-        let text_to_canvas = canvas_pipeline("text onto the canvas", "fs_text");
+        let quad_to_canvas = canvas_pipeline("quads onto the canvas", "vs_main", "fs_main");
+        let text_to_canvas = canvas_pipeline("text onto the canvas", "vs_text", "fs_text");
         let quad_to_atlas = pipeline(Spec {
             label: "quads into the atlas",
             layout: &quad_pipeline_layout,
             module: &quad_module,
+            vertex: "vs_main",
             fragment: "fs_main",
             buffers: &quad_buffers,
             strip: true,
@@ -823,6 +831,7 @@ impl Context {
                 label,
                 layout: &blur_pipeline_layout,
                 module: &blur_module,
+                vertex: "vs_main",
                 fragment,
                 buffers: &region_buffers,
                 strip: true,
@@ -862,6 +871,7 @@ impl Context {
                     label: "glyph masks",
                     layout: &glyph_layout,
                     module: &glyph_module,
+                    vertex: "vs_main",
                     fragment: "fs_main",
                     buffers: &[],
                     strip: true,
@@ -872,6 +882,7 @@ impl Context {
                     label: "a line's mip levels",
                     layout: &downsample_pipeline_layout,
                     module: &pages_module,
+                    vertex: "vs_main",
                     fragment: "fs_downsample",
                     buffers: &[],
                     strip: false,

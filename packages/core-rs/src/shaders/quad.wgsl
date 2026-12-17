@@ -59,8 +59,7 @@ struct Varyings {
     @location(5) fade: vec2<f32>,
 }
 
-@vertex
-fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
+fn project(instance: Instance, vertex: u32) -> Varyings {
     let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
     var out: Varyings;
     let pos = instance.rect.xy + corner * instance.rect.zw;
@@ -84,16 +83,21 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     return out;
 }
 
-fn fade(in: Varyings) -> f32 {
-    var opacity = clamp(min(in.fade.x, in.fade.y), 0.0, 1.0);
+@vertex
+fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
+    return project(instance, vertex);
+}
+
+fn fade(edges: vec2<f32>) -> f32 {
+    var opacity = clamp(min(edges.x, edges.y), 0.0, 1.0);
     if globals.fade.x < 0.0 {
         var a = globals.stops[0].xy;
         opacity = globals.stops[4].w;
         for (var i = 1u; i < 10u; i++) {
             let pair = globals.stops[i / 2u];
             let b = select(pair.xy, pair.zw, i % 2u == 1u);
-            if in.fade.x < b.x {
-                opacity = mix(a.y, b.y, clamp((in.fade.x-a.x)/max(b.x-a.x,1e-6),0.0,1.0));
+            if edges.x < b.x {
+                opacity = mix(a.y, b.y, clamp((edges.x-a.x)/max(b.x-a.x,1e-6),0.0,1.0));
                 break;
             }
             a = b;
@@ -113,19 +117,45 @@ fn tint(in: Varyings, coverage: f32) -> vec4<f32> {
 }
 
 // Quad::text_or_blur guarantees a single mask sample at level zero or a finished blur.
+// The texture coordinates and highlight ramp are affine across the quad. Interpolate
+// both from the corners, leaving the clamp until after interpolation.
+struct TextVaryings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv_ramp: vec3<f32>,
+    @location(1) @interpolate(flat) unlit: vec4<f32>,
+    @location(2) @interpolate(flat) lit: vec4<f32>,
+    @location(3) @interpolate(flat) layer: i32, // -1 for the blur atlas
+    @location(4) fade: vec2<f32>,
+}
+
+@vertex
+fn vs_text(instance: Instance, @builtin(vertex_index) vertex: u32) -> TextVaryings {
+    let quad = project(instance, vertex);
+    let blur = quad.wave.z == 3.0;
+    let size = select(textureDimensions(line_pages), textureDimensions(blur_atlas), blur);
+    let ramp = dot(quad.texel, quad.ramp.xy) + quad.ramp.z;
+    var out: TextVaryings;
+    out.position = quad.position;
+    out.uv_ramp = vec3<f32>(quad.texel / vec2<f32>(size), ramp);
+    out.unlit = quad.unlit;
+    out.lit = quad.lit;
+    out.layer = select(i32(quad.wave.z * 0.25), -1, blur);
+    out.fade = quad.fade;
+    return out;
+}
+
 @fragment
-fn fs_text(in: Varyings) -> @location(0) vec4<f32> {
-    if in.wave.z == 3.0 {
-        return blurred(in) * fade(in);
+fn fs_text(in: TextVaryings) -> @location(0) vec4<f32> {
+    if in.layer < 0 {
+        return textureSampleLevel(blur_atlas, blur_sampler, in.uv_ramp.xy, 0.0) * fade(in.fade);
     }
-    let size = vec2<f32>(textureDimensions(line_pages));
-    let coverage = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(in.wave.z / 4.0), 0.0).r;
-    return tint(in, coverage) * fade(in);
+    let coverage = textureSampleLevel(line_pages, line_sampler, in.uv_ramp.xy, in.layer, 0.0).r;
+    return mix(in.unlit, in.lit, clamp(in.uv_ramp.z, 0.0, 1.0)) * coverage * fade(in.fade);
 }
 
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
-    return shade(in) * fade(in);
+    return shade(in) * fade(in.fade);
 }
 
 // Clockwise from twelve o'clock. Work in the icon's 24-unit view box.
