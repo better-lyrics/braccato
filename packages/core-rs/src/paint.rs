@@ -611,6 +611,33 @@ pub struct Blur {
     pub sigma: f32,
 }
 
+impl Blur {
+    /// Some themes use nearly transparent glows on short words. Even if
+    /// every letter overlaps, a sum below a quarter of one 8-bit step
+    /// cannot light a pixel. A normalized blur only averages that source.
+    /// Check the final premultiplied colours, including per-letter gains.
+    fn visible(&self, hdr: bool) -> bool {
+        if hdr {
+            return true;
+        }
+        let mut budget = 1. / 1024.;
+        for quad in &self.quads {
+            if quad.lit[3] > budget || quad.wave[2] != Quad::TEXT || quad.unlit != [0.; 4] {
+                return true;
+            }
+            let mut peak = 0f32;
+            for value in quad.lit {
+                if !(0.0..=budget).contains(&value) {
+                    return true;
+                }
+                peak = peak.max(value);
+            }
+            budget -= peak;
+        }
+        false
+    }
+}
+
 /// Evaluate the motions once. Direct rendering resolves weights before
 /// rasterization, since changing the outline can change its atlas bounds.
 pub(crate) struct Frame<'a> {
@@ -1160,6 +1187,7 @@ pub(crate) fn paint_line(
             }
         }
     }
+    blurs.retain(|blur| blur.visible(placement.hdr));
 }
 
 /// A single procedural quad follows the actual instrumental interval, even
@@ -1651,6 +1679,23 @@ pub(crate) fn paint_static(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_skip_text_glows_that_stay_below_an_sdr_step_even_in_overlap() {
+        let faint = Quad { lit: [0.0001; 4], wave: [0., 0., Quad::TEXT, 0.], ..Default::default() };
+        let mut glow = Blur { quads: vec![faint; 8], sigma: 4. };
+        assert!(!glow.visible(false));
+        assert!(glow.visible(true));
+        glow.quads.extend([faint; 2]);
+        assert!(glow.visible(false));
+        glow.quads.truncate(1);
+        glow.quads[0].lit[1] = 0.01;
+        assert!(glow.visible(false));
+        glow.quads[0] = Quad { unlit: [1.; 4], ..faint };
+        assert!(glow.visible(false));
+        glow.quads[0] = Quad { wave: [0., 0., Quad::COLOR, 0.], ..faint };
+        assert!(glow.visible(false));
+    }
 
     fn placement(saturate: f32, brightness: f32) -> Placement {
         Placement {
