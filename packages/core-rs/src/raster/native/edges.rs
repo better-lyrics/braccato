@@ -8,12 +8,20 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use swash::{
-    scale::outline::Outline,
-    zeno::{Command, PathData, Placement, Point},
+    zeno::{Placement, Point},
     FontRef,
 };
 
+use skrifa::{
+    instance::{LocationRef, NormalizedCoord, Size},
+    outline::OutlinePen,
+    OutlineGlyphCollection,
+};
+pub(super) mod variable;
 type Edge = [f32; 4];
+
+const MAX_EDGES: usize = 1024;
+const MAX_SIDE: usize = 1024;
 
 pub(super) struct Path {
     edges: Vec<Edge>,
@@ -35,120 +43,250 @@ impl Path {
         }
     }
 
-    fn new(outline: &Outline) -> Option<Self> {
-        let bounds = outline.bounds();
-        let mut edges = Vec::with_capacity(outline.points().len().min(1024));
-        let mut start = Point::default();
-        let mut from = start;
-        // The maximum deviation from each chord is bounded by max |P''| / (8 n²).
-        let steps = |curvature: f32| (curvature / (8. * 0.05)).sqrt().ceil().clamp(1., 64.) as usize;
-        for command in outline.path().commands() {
-            let origin = from;
-            let mut line = |to: Point| {
-                if to.y != from.y {
-                    edges.push([from.x, from.y, to.x, to.y]);
-                }
-                from = to;
-            };
-            match command {
-                Command::MoveTo(p) => {
-                    start = p;
-                    from = p;
-                }
-                Command::LineTo(p) => line(p),
-                Command::Close => line(start),
-                Command::QuadTo(c, p) => {
-                    let n = steps(2. * (origin - c * 2. + p).length());
-                    for i in 1..=n {
-                        let t = i as f32 / n as f32;
-                        let s = 1. - t;
-                        line(origin * (s * s) + c * (2. * s * t) + p * (t * t));
-                    }
-                }
-                Command::CurveTo(c, d, p) => {
-                    let n = steps(6. * (origin - c * 2. + d).length().max((c - d * 2. + p).length()));
-                    for i in 1..=n {
-                        let t = i as f32 / n as f32;
-                        let s = 1. - t;
-                        line(origin * (s * s * s) + c * (3. * s * s * t) + d * (3. * s * t * t) + p * (t * t * t));
-                    }
-                }
-            }
-            // Bound fragment loop cost. Unusually complex outlines use the CPU path.
-            if edges.len() > 1024 {
-                return None;
-            }
-        }
-        let top = bounds.max.y.ceil();
-        let height = top - bounds.min.y.floor();
-        if !(0.0..=1024.).contains(&height) || bounds.width() > 1024. {
+    fn new(pen: &Pen) -> Option<Self> {
+        // Some non-whitespace clusters include an empty outline, e.g. a
+        // zero-width formatting glyph. Keep it on the same path as its run.
+        let (min, max) = if pen.min.x > pen.max.x { (Point::default(), Point::default()) } else { (pen.min, pen.max) };
+        let top = max.y.ceil();
+        let height = top - min.y.floor();
+        if !(0.0..=MAX_SIDE as f32).contains(&height) || max.x - min.x > MAX_SIDE as f32 || pen.edges.len() > MAX_EDGES
+        {
             return None;
         }
-        Some(Self {
-            resident: Cell::default(),
-            edges: bands(&edges, top, height as usize)?,
-            min: bounds.min,
-            max: bounds.max,
-        })
+        Some(Self { resident: Cell::default(), edges: bands(&pen.edges, top, height as usize)?, min, max })
     }
 }
 
-/// Each four-row band starts with an offset and count. A long edge can
-/// cross several bands. Count first to avoid an allocation for each band.
-fn bands(edges: &[Edge], top: f32, height: usize) -> Option<Vec<Edge>> {
-    let count = height.div_ceil(4);
-    let mut data = vec![[0.; 4]; count];
-    let rows = |[_, a, _, b]: Edge| {
-        let start = ((top - a.max(b)) as usize / 4).min(count);
-        let end = (((top - a.min(b)) * 0.25).ceil() as usize).min(count);
-        start..end
-    };
-    for &edge in edges {
-        for i in rows(edge) {
-            data[i][1] += 1.;
+/// Swash draws unhinted Skrifa outlines into a list of commands. Stream
+/// those same commands into the edge builder, retaining only its scratch
+/// allocation. Include control points in the bounds, as Swash does.
+#[derive(Default)]
+pub(super) struct Pen {
+    edges: Vec<Edge>,
+    start: Point,
+    from: Point,
+    min: Point,
+    max: Point,
+    open: bool,
+}
+impl Pen {
+    fn reset(&mut self) {
+        self.edges.clear();
+        self.min = Point::new(f32::MAX, f32::MAX);
+        self.max = Point::new(f32::MIN, f32::MIN);
+        self.open = false;
+    }
+    fn point(&mut self, x: f32, y: f32) -> Point {
+        // Wasm selects keep the current bound for a NaN without the
+        // extra NaN handling in Rust's floating-point min and max.
+        self.min.x = if x < self.min.x { x } else { self.min.x };
+        self.min.y = if y < self.min.y { y } else { self.min.y };
+        self.max.x = if x > self.max.x { x } else { self.max.x };
+        self.max.y = if y > self.max.y { y } else { self.max.y };
+        Point::new(x, y)
+    }
+    fn line(&mut self, to: Point) {
+        // The extra entry signals an oversized path for CPU fallback.
+        if to.y != self.from.y && self.edges.len() <= MAX_EDGES {
+            self.edges.push([self.from.x, self.from.y, to.x, to.y]);
+        }
+        self.from = to;
+    }
+}
+// The maximum deviation from each chord is bounded by max |P''| / (8 n²).
+fn steps(curvature: f32) -> usize {
+    (curvature / (8. * 0.05)).sqrt().ceil().clamp(1., 64.) as usize
+}
+// All quadratics with the same subdivision count share these coefficients.
+// Store only interior points for the common counts (1.4 KiB).
+const TABLE_STEPS: usize = 16;
+const fn quadratic(i: usize, n: usize) -> [f32; 3] {
+    let t = i as f32 / n as f32;
+    let s = 1. - t;
+    [s * s, 2. * s * t, t * t]
+}
+const fn terms(n: usize) -> usize {
+    n * (n - 1) / 2
+}
+const QUADRATICS: [[f32; 3]; terms(TABLE_STEPS)] = {
+    let mut values = [[0.; 3]; terms(TABLE_STEPS)];
+    let mut n = 2;
+    while n <= TABLE_STEPS {
+        let mut i = 1;
+        while i < n {
+            values[terms(n - 1) + i - 1] = quadratic(i, n);
+            i += 1;
+        }
+        n += 1;
+    }
+    values
+};
+
+impl OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.close();
+        self.start = self.point(x, y);
+        self.from = self.start;
+        self.open = true;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let to = self.point(x, y);
+        self.line(to);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let origin = self.from;
+        let c = self.point(cx, cy);
+        let p = self.point(x, y);
+        let n = steps(2. * (origin - c * 2. + p).length());
+        if (1..=TABLE_STEPS).contains(&n) {
+            let end = terms(n);
+            for &[a, b, d] in &QUADRATICS[end + 1 - n..end] {
+                self.line(origin * a + c * b + p * d);
+            }
+        } else {
+            for i in 1..n {
+                let [a, b, d] = quadratic(i, n);
+                self.line(origin * a + c * b + p * d);
+            }
+        }
+        self.line(p);
+    }
+    fn curve_to(&mut self, cx: f32, cy: f32, dx: f32, dy: f32, x: f32, y: f32) {
+        let origin = self.from;
+        let c = self.point(cx, cy);
+        let d = self.point(dx, dy);
+        let p = self.point(x, y);
+        let n = steps(6. * (origin - c * 2. + d).length().max((c - d * 2. + p).length()));
+        for i in 1..n {
+            let t = i as f32 / n as f32;
+            let s = 1. - t;
+            self.line(origin * (s * s * s) + c * (3. * s * s * t) + d * (3. * s * t * t) + p * (t * t * t));
+        }
+        self.line(p);
+    }
+    fn close(&mut self) {
+        if self.open {
+            self.line(self.start);
+            self.open = false;
         }
     }
-    let mut total = count;
-    for band in &mut data {
-        total += band[1] as usize;
-        band[0] = total as f32;
+}
+
+/// Each row stores line crossings clipped in Y. Two headers fit into
+/// one record. Fragment coverage then depends on the pixel's X only.
+fn bands(edges: &[Edge], top: f32, height: usize) -> Option<Vec<Edge>> {
+    // Small lyric glyphs fit both scratch arrays in a little over 1 KiB.
+    // The same packing logic also handles oversized and complex outlines.
+    if height <= 128 && edges.len() <= 160 {
+        pack_rows(edges, top, height, &mut [0; 129], &mut [(0, 0); 160])
+    } else {
+        pack_rows(edges, top, height, &mut [0; MAX_SIDE + 1], &mut [(0, 0); MAX_EDGES])
     }
-    if total > 8192 {
+}
+
+fn pack_rows(
+    edges: &[Edge],
+    top: f32,
+    height: usize,
+    counts: &mut [i32],
+    spans: &mut [(u16, u16)],
+) -> Option<Vec<Edge>> {
+    let headers = height.div_ceil(2);
+    let mut total = headers;
+    // Count starts and ends. Steep and vertical edges cost two writes
+    // even if they cross the entire glyph.
+    for (&[_, ay, _, by], span) in edges.iter().zip(spans.iter_mut()) {
+        let (hi, lo) = if ay > by { (ay, by) } else { (by, ay) };
+        let first = ((top - hi) as usize).min(height);
+        let last = ((top - lo).ceil() as usize).min(height);
+        if last < first {
+            return None;
+        }
+        counts[first] += 1;
+        counts[last] -= 1;
+        *span = (first as u16, last as u16);
+        total += last - first;
+    }
+    if total > 16384 {
         return None;
     }
-    data.resize(total, [0.; 4]);
-    for &edge in edges {
-        for i in rows(edge) {
-            data[i][0] -= 1.;
-            let index = data[i][0] as usize;
-            data[index] = edge;
+    let mut data = vec![[0.; 4]; total];
+    let mut offset = headers;
+    let mut n = 0;
+    for (i, row) in counts[..height].iter_mut().enumerate() {
+        n += *row;
+        let header = &mut data[i / 2];
+        header[i % 2 * 2] = offset as f32;
+        header[i % 2 * 2 + 1] = n as f32;
+        offset += n as usize;
+        *row = offset as i32;
+    }
+    // Fill from the end of each row, reusing the counters as cursors.
+    let mut emit = |row: usize, x: f32, next_x: f32, h: f32| {
+        let (l, r) = if x < next_x { (x, next_x) } else { (next_x, x) };
+        let width = r - l;
+        counts[row] -= 1;
+        data[counts[row] as usize] = [l, r, h, h / if width > 0.000001 { width } else { 0.000001 }];
+    };
+    for (&[ax, ay, bx, by], &(first, last)) in edges.iter().zip(spans.iter()) {
+        let (first, last) = (first as usize, last as usize);
+        let (mut x, mut y, end_x, end_y, sign) = if by > ay { (bx, by, ax, ay, 1.) } else { (ax, ay, bx, by, -1.) };
+        // A segment shorter than a pixel often needs no intersection.
+        // A rounded (top - end_y) can land exactly on a row boundary,
+        // so compare the actual endpoint before skipping the clip.
+        let mut boundary = top - (first + 1) as f32;
+        if first + 1 == last && end_y >= boundary {
+            emit(first, ax, bx, by - ay);
+            continue;
+        }
+        let slope = (bx - ax) / (by - ay);
+        for i in first..last {
+            let (next_x, next_y) =
+                if boundary > end_y { (ax + (boundary - ay) * slope, boundary) } else { (end_x, end_y) };
+            emit(i, x, next_x, (y - next_y) * sign);
+            (x, y) = (next_x, next_y);
+            boundary -= 1.;
         }
     }
     Some(data)
 }
 
 impl Masks {
-    pub(super) fn path(&mut self, font: FontRef<'_>, mut key: Key) -> Option<Rc<Path>> {
-        key.phase = 0;
-        if let Some(path) = self.paths.get(&key) {
+    pub(super) fn path<'a>(
+        &mut self,
+        font: FontRef<'a>,
+        key: &Key,
+        outlines: &mut Option<OutlineGlyphCollection<'a>>,
+        animating: bool,
+    ) -> Option<Rc<Path>> {
+        if let Some(path) = self.paths.get(key) {
             return Some(path.clone());
         }
-        let mut scaler = self
-            .scale
-            .builder_with_id(font, key.font)
-            .size(f32::from_bits(key.size))
-            .normalized_coords(&key.coords)
-            .build();
-        if !scaler.scale_outline_into(key.glyph, &mut self.outline) {
-            return None;
+        self.pen.reset();
+        if !animating || !self.templates.draw(font.data, key, &mut self.pen) {
+            // Resolve font tables once per run, on its first miss. Cached
+            // variable contours need no further font table lookups.
+            let collection = match outlines {
+                Some(collection) => collection,
+                None => outlines.insert(OutlineGlyphCollection::new(
+                    &skrifa::FontRef::from_index(font.data, key.font[1] as u32).ok()?,
+                )),
+            };
+            self.coords.clear();
+            self.coords.extend(key.coords.iter().copied().map(NormalizedCoord::from_bits));
+            let location = LocationRef::new(&self.coords);
+            let size = Size::new(f32::from_bits(key.size));
+            self.pen.reset();
+            collection.get(skrifa::GlyphId::from(key.glyph))?.draw((size, location), &mut self.pen).ok()?;
         }
-        let path = Rc::new(Path::new(&self.outline)?);
+        self.pen.close();
+        let path = Rc::new(Path::new(&self.pen)?);
         if self.path_bytes > 8 * 1024 * 1024 || self.paths.len() >= 8192 {
             self.paths.clear();
             self.path_bytes = 0;
         }
         self.path_bytes += path.edges.capacity() * size_of::<Edge>();
-        self.paths.insert(key, path.clone());
+        self.paths.insert(key.clone(), path.clone());
         Some(path)
     }
 }
@@ -309,14 +447,70 @@ mod tests {
 
     #[test]
     fn bands_cover_each_intersected_row_once_in_either_direction() {
-        let top = [1., 9., 2., 5.];
-        let bottom = [2., 0., 1., 5.];
-        let long = [4., 8.5, 6., 0.25];
-        let data = bands(&[top, bottom, long], 9., 9).unwrap();
-        for (row, expected) in [[long, top], [long, bottom], [long, bottom]].iter().enumerate() {
-            let [start, len, ..] = data[row];
-            assert_eq!(&data[start as usize..(start + len) as usize], expected);
+        let top = [1., 5., 2., 3.];
+        let bottom = [2., 0., 1., 3.];
+        let long = [4., 4.5, 6., 0.25];
+        let data = bands(&[top, bottom, long], 5., 5).unwrap();
+        for row in 0..5 {
+            let header = data[row / 2];
+            let start = header[row % 2 * 2] as usize;
+            let len = header[row % 2 * 2 + 1] as usize;
+            assert_eq!(len, 2);
+            let long = data[start];
+            assert_eq!(long[2], [-0.5, -1., -1., -1., -0.75][row]);
+            assert!(long[0] >= 4. && long[1] <= 6.);
+            let other = data[start + 1];
+            assert_eq!(other[2], if row < 2 { -1. } else { 1. });
+            assert!(other[0] >= 1. && other[1] <= 2.);
         }
+    }
+
+    #[test]
+    fn band_boundaries_include_only_nonempty_intersections() {
+        let cases = [0., 0.125, 1.9999, 2., 2.0001, 4., 6.5, 7., 8., 10.];
+        for a in cases {
+            for b in cases {
+                if a == b {
+                    continue;
+                }
+                let edge = [0., a, 1., b];
+                let data = bands(&[edge], 10., 10).unwrap();
+                for row in 0..10 {
+                    let header = data[row / 2];
+                    let offset = header[row % 2 * 2] as usize;
+                    let count = header[row % 2 * 2 + 1];
+                    let top = 10. - row as f32;
+                    let hit = a.max(b) > top - 1. && a.min(b) < top;
+                    assert_eq!(count, if hit { 1. } else { 0. });
+                    if hit {
+                        let [l, r, h, k] = data[offset];
+                        assert!((0.0..=1.).contains(&l) && r >= l && r <= 1.000001);
+                        assert_eq!(h, (b - (top - 1.)).clamp(0., 1.) - (a - (top - 1.)).clamp(0., 1.));
+                        assert_eq!(k, h / (r - l).max(0.000001));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pen_closes_contours_bounds_controls_and_reuses_empty_paths() {
+        let mut pen = Pen::default();
+        pen.reset();
+        pen.move_to(1., 2.);
+        pen.line_to(2., 4.);
+        pen.move_to(3., 1.);
+        pen.quad_to(5., 5., 4., 3.);
+        pen.close();
+        let path = Path::new(&pen).unwrap();
+        assert_eq!(path.min, Point::new(1., 1.));
+        assert_eq!(path.max, Point::new(5., 5.));
+        assert_eq!(pen.edges[1], [2., 4., 1., 2.]);
+        assert_eq!(pen.edges.last(), Some(&[4., 3., 3., 1.]));
+        pen.reset();
+        let empty = Path::new(&pen).unwrap();
+        assert_eq!(empty.placement(0).width, 0);
+        assert!(empty.edges.is_empty());
     }
 
     #[test]
@@ -334,17 +528,73 @@ mod tests {
         }
         let font = FontRef::from_index(&data, 0).unwrap();
         let mut masks = Masks::default();
+        let mut outlines = None;
         for c in ['A', 'g', 'í', 'o', 'W'] {
             let glyph = font.charmap().map(c);
             assert_ne!(glyph, 0);
             let key = |phase| Key { phase, font: [0, 0], size: 32.5_f32.to_bits(), coords: Vec::new(), glyph };
-            let path = masks.path(font, key(0)).unwrap();
+            let path = masks.path(font, &key(0), &mut outlines, false).unwrap();
             for phase in 0..4 {
-                assert!(Rc::ptr_eq(&path, &masks.path(font, key(phase)).unwrap()));
+                assert!(Rc::ptr_eq(&path, &masks.path(font, &key(0), &mut outlines, false).unwrap()));
                 let a = path.placement(phase);
                 let b = masks.image(font, key(phase)).placement;
                 assert_eq!((a.left, a.top, a.width, a.height), (b.left, b.top, b.width, b.height), "{c} phase {phase}");
             }
         }
+    }
+
+    #[test]
+    fn cached_variations_match_font_scaler() {
+        let paths = std::env::var_os("BRACCATO_TEST_FONTS").unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fonts/noto-sans-latin-wght-normal.woff2")
+                .into_os_string()
+        });
+        let mut total = 0;
+        for path in std::env::split_paths(&paths) {
+            let mut data = std::fs::read(&path).unwrap();
+            if data.starts_with(b"wOF2") {
+                data = crate::layout::native::decode_web_font(&data).unwrap();
+            }
+            let f = FontRef::from_index(&data, 0).unwrap();
+            let Some(axis) = f.variations().find_by_tag(swash::tag_from_bytes(b"wght")) else { continue };
+            if f.variations().len() != 1 {
+                continue;
+            }
+            let font = skrifa::FontRef::from_index(&data, 0).unwrap();
+            let outlines = OutlineGlyphCollection::new(&font);
+            let mut templates = variable::Templates::default();
+            let (mut pen, mut direct) = (Pen::default(), Pen::default());
+            let mut tested = 0;
+
+            for glyph in 0..f.metrics(&[]).glyph_count {
+                for size in [27.25f32, 51.382, 111.425] {
+                    for weight in [100f32, 245.45, 312.50, 411.234, 512.73, 571.921, 638.7856, 763.66, 826.888, 900.] {
+                        let coord = axis.normalize(weight);
+                        let key = Key { phase: 0, font: [0, 0], size: size.to_bits(), coords: vec![coord], glyph };
+                        pen.reset();
+                        if templates.draw(&data, &key, &mut pen) {
+                            pen.close();
+                            let coords = [NormalizedCoord::from_bits(coord)];
+                            let loc = LocationRef::new(&coords);
+                            direct.reset();
+                            outlines
+                                .get(skrifa::GlyphId::from(glyph))
+                                .unwrap()
+                                .draw((Size::new(size), loc), &mut direct)
+                                .unwrap();
+                            direct.close();
+                            tested += 1;
+                            assert_eq!(pen.min, direct.min, "glyph {glyph} at {size} {weight}");
+                            assert_eq!(pen.max, direct.max, "glyph {glyph} at {size} {weight}");
+                            assert_eq!(pen.edges, direct.edges, "glyph {glyph} at {size} {weight}");
+                        }
+                    }
+                }
+            }
+
+            total += tested;
+        }
+        assert!(total > 0);
     }
 }

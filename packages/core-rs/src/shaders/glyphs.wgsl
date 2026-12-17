@@ -33,28 +33,22 @@ fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Ve
 
 @fragment
 fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
-    let band = vec2<u32>(record(in.edges.x + u32(-in.local.y * 0.25)).xy);
+    let row = u32(-in.local.y);
+    let header = record(in.edges.x + row / 2u);
+    let band = vec2<u32>(select(header.xy, header.zw, (row & 1u) != 0u));
     let first = in.edges.x + band.x;
     let channel = in.edges.y;
-    let pixel = floor(in.local) + in.origin;
+    let x = floor(in.local.x) + in.origin.x;
     var area = 0.;
     for (var i = first; i < first + band.y; i++) {
         let edge = record(i);
-        let a = edge.xy - pixel;
-        let b = edge.zw - pixel;
-        let lo = max(min(a.y, b.y), 0.);
-        let hi = min(max(a.y, b.y), 1.);
-        if hi <= lo { continue; }
-        // Integrate the signed area to the right of this edge inside the
-        // pixel. Opposite winding cancels counters, e.g. the hole in "o".
-        let xs = a.x + (vec2(lo, hi) - a.y) * ((b.x-a.x)/(b.y-a.y));
-        let l = min(xs.x, xs.y);
-        let r = max(xs.x, xs.y);
-        let span = max(r-l, 0.000001);
-        let before = clamp(-l / span, 0., 1.);
-        let after = clamp((r-1.) / span, 0., 1.);
+        let l = edge.x - x;
+        let r = edge.y - x;
+        // The signed height times the average width of the trapezoid
+        // inside the pixel, corrected for its left and right overhang.
         let mid = 1. - 0.5 * (clamp(l, 0., 1.) + clamp(r, 0., 1.));
-        area += sign(b.y-a.y) * (hi-lo) * (before + (1.-before-after) * mid);
+        let overhang = max(-l, 0.) * (1. - mid) - max(r - 1., 0.) * mid;
+        area += edge.z * mid + edge.w * overhang;
     }
     let coverage = abs(area);
     if channel == 3u { return vec4(vec3(coverage), 1.); }
