@@ -1,18 +1,10 @@
-//! Shared draw list, texture placements and atlas allocator. Backend selection
-//! happens at compile time so WebGL users do not download wgpu.
-#[cfg(not(feature = "webgpu"))]
-mod webgl;
-#[cfg(not(feature = "webgpu"))]
-pub use webgl::Gpu;
-#[cfg(feature = "webgpu")]
+//! Draw lists, texture placements and atlas allocation for WebGPU.
 mod webgpu;
-#[cfg(feature = "webgpu")]
 pub use webgpu::Gpu;
 
-/// One instanced quad. The layout is mirrored by the attribute pointers in `instance_stream`.
+/// One instanced quad. The layout is mirrored by the vertex attributes in the quad pipeline.
 #[repr(C)]
-#[cfg_attr(feature = "webgpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Quad {
     /// x, y, width, height in canvas CSS pixels (in atlas texels while drawn into the atlas).
     pub rect: [f32; 4],
@@ -49,10 +41,9 @@ impl Quad {
 
 /// One region of the atlas to blur in one direction.
 #[repr(C)]
-#[cfg_attr(feature = "webgpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BlurRegion {
-    /// x, y, width, height in atlas texels, rows counted from the bottom as the framebuffer has them.
+    /// x, y, width, height in atlas texels, rows counted from the top.
     pub rect: [f32; 4],
     /// Standard deviation in texels, then padding. The direction comes from the pass's `Globals`.
     pub params: [f32; 4],

@@ -85,7 +85,7 @@ On `master` it is still `@braccato/core` 1.x, where its fixes go.
   or theme setting the emitted package lacks. Renaming public API breaks the build until both are
   updated; adding it should update both too.
 
-## `@braccato/core` 2 is the Rust + WebGL2 rewrite
+## `@braccato/core` 2 is the Rust + WebGPU rewrite
 
 `packages/core-rs` is `@braccato/core` from 2.0. It renders the same lyrics as the DOM renderer from
 one canvas, behind 1.x's `createLyricsRenderer` interface (see its README), and is what Better Lyrics
@@ -101,10 +101,8 @@ with Rust installed, check that the notice did not appear.
   with warnings as errors.
 - The demo's compare page imports core-rs's `pkg/` by path, and nothing rebuilds it: run
   `pnpm -C packages/core-rs build` (or `build:profiling`, for named CPU profiles) after a Rust edit.
-- The shader is `src/shaders/quad.wgsl`. `build.rs` validates it with naga and writes GLSL ES 3.00
-  into `OUT_DIR`, together with the uniform block and sampler names naga chose; `gpu.rs` binds by
-  those generated constants, so never hard-code a `_group_0_binding_*` name. naga is a
-  build-dependency only and must stay out of `[dependencies]`.
+- The shaders live in `src/shaders/*.wgsl`. The build script validates them with naga, which
+  must stay a build dependency. Check bindings against the pipelines in `src/gpu/webgpu.rs`.
 - Rust doc comments are copied into the generated JavaScript as block comments, so one containing
   `*/` breaks the glue file. Write theme settings as `blyrics-key = value;` in docs.
 - Performance is measured with `pnpm bench` (`tooling/bench.ts`, options in its header): save a

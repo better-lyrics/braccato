@@ -3,7 +3,7 @@ name = "braccato-core-rs"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "The braccato lyrics renderer, drawn with WebGL2 from Rust."
+description = "The braccato lyrics renderer, drawn with WebGPU from Rust."
 license = "MIT"
 
 [lib]
@@ -24,15 +24,14 @@ zerovec = { version = "0.11", default-features = false, optional = true }
 woff2-patched = { version = "0.4", optional = true }
 swash = { version = "0.2", optional = true }
 
-wasm-bindgen-futures = { version = "0.4", optional = true }
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "webgpu"], optional = true }
+wasm-bindgen-futures = { version = "0.4" }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "webgpu"] }
 
-bytemuck = { version = "1", features = ["derive"], optional = true }
-send_wrapper = { version = "0.6", optional = true }
+bytemuck = { version = "1", features = ["derive"] }
+send_wrapper = { version = "0.6" }
 
 [features]
 gpu-raster = ["native-text"]
-webgpu = ["dep:wgpu", "dep:wasm-bindgen-futures", "dep:bytemuck", "dep:send_wrapper"]
 default = []
 native-text = [
   "dep:parley", "dep:swash", "dep:woff2-patched", "dep:icu_collections",
@@ -43,18 +42,16 @@ full-dictionaries = ["native-text", "parley/complex-scripts"]
 [build-dependencies]
 icu_provider = { version = "2.4", default-features = false, optional = true }
 icu_segmenter = { version = "~2.4.0", default-features = false, features = ["compiled_data"], optional = true }
-# Only the build script uses naga, to check the WGSL shaders and translate them to GLSL.
-naga = { version = "30", default-features = false, features = ["wgsl-in", "glsl-out"] }
+# Only the build script uses naga, to validate the WGSL shaders.
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 
 [dependencies.web-sys]
 version = "0.3"
 features = [
   "console", "Window", "IdleDeadline", "IdleRequestOptions", "Document", "Element", "HtmlElement", "HtmlCanvasElement",
-  "CanvasRenderingContext2d", "TextMetrics", "WebGl2RenderingContext", "WebGlProgram",
-  "WebGlShader", "WebGlBuffer", "WebGlTexture", "WebGlUniformLocation",
-  "WebGlVertexArrayObject", "Node", "Text", "Range", "DomRect", "DomRectList",
-  "CssRuleList", "CssKeyframeRule", "CssKeyframesRule", "CssStyleSheet", "StyleSheet", "CssStyleDeclaration", "Performance", "MediaQueryList", "Path2d", "DomTokenList", "TreeWalker", "DomMatrix", "HtmlMediaElement", "Event", "EventTarget", "CustomEvent", "CustomEventInit", "MouseEvent", "Selection", "ResizeObserver", "ResizeObserverEntry", "FontFaceSet", "HtmlStyleElement", "HtmlHeadElement", "AddEventListenerOptions", "ImageData", "HtmlCollection", "WebGlQuery", "HtmlImageElement", "IntersectionObserver", "WebGlFramebuffer",
-]
+  "CanvasRenderingContext2d", "TextMetrics",
+  "Node", "Text", "Range", "DomRect", "DomRectList",
+  "CssRuleList", "CssKeyframeRule", "CssKeyframesRule", "CssStyleSheet", "StyleSheet", "CssStyleDeclaration", "Performance", "MediaQueryList", "Path2d", "DomTokenList", "TreeWalker", "DomMatrix", "HtmlMediaElement", "Event", "EventTarget", "CustomEvent", "CustomEventInit", "MouseEvent", "Selection", "ResizeObserver", "ResizeObserverEntry", "FontFaceSet", "HtmlStyleElement", "HtmlHeadElement", "AddEventListenerOptions", "ImageData", "HtmlCollection", "HtmlImageElement", "IntersectionObserver", ]
 
 [profile.release]
 opt-level = 3

@@ -13,6 +13,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { headlessFlags } from "./headless";
 
 /** How far apart the lines start, and how long each is, in seconds. */
 export const STEP_S = 1.6;
@@ -124,7 +125,12 @@ window.snapshot = () => view.renderer.snapshot();
 window.switchSong = async ({ playOn = 30, ...options }) => {
   const tickAt = loadNextSong(options);
   let furthest = 0, recording = true;
-  const record = () => { furthest = Math.max(furthest, scroller.scrollTop); if (recording) requestAnimationFrame(record) };
+  const record = () => {
+    // A pending callback can run after the jump to playOn on slow adapters.
+    if (!recording) return;
+    furthest = Math.max(furthest, scroller.scrollTop);
+    requestAnimationFrame(record);
+  };
   requestAnimationFrame(record);
   const wait = ms => new Promise(done => setTimeout(done, ms));
   ticker = setInterval(() => tickAt(0, false), 20);
@@ -210,8 +216,7 @@ async function openBrowser() {
     findChrome(),
     [
       `--user-data-dir=${profile}`,
-      "--headless=new",
-      "--enable-unsafe-swiftshader",
+      ...headlessFlags,
       "--remote-debugging-port=0",
       "--force-device-scale-factor=1.333",
       "--no-first-run",

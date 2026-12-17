@@ -33,7 +33,7 @@ runCheck(async check => {
       view.setTime(2, false);
       for (let i=0; i<20; i++) await new Promise(requestAnimationFrame);
       const heights = [...mount.querySelectorAll(".blyrics--line")].map(el=>el.getBoundingClientRect().height);
-      // A newly created WebGL context can still be waiting for its first frame.
+      // A newly created WebGPU context can still be waiting for its first frame.
       // Retry only blank snapshots, never a rendered comparison that differs.
       let canvas, pixels;
       for (let attempt=0; attempt<8; attempt++) {

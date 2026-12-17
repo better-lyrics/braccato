@@ -20,7 +20,7 @@ export function resetPlaybackClock(): void;
 export function resumeAllAutoscroll(): void;
 /**
  * A 2D copy of what the renderer drawing on `canvas` shows now, styled like it, or null when no
- * renderer here draws on it. A WebGL canvas clones blank, so a host cloning the page uses this.
+ * renderer here draws on it. A WebGPU canvas clones blank, so a host cloning the page uses this.
  */
 export function snapshotCanvas(canvas: HTMLCanvasElement): HTMLCanvasElement | null;
 /** The canvas the renderer that built `container` draws on, or null. */

@@ -5,4 +5,4 @@
 "@braccato/rics": minor
 ---
 
-Animate lines, words, syllables and letters with theme keyframes and optional timed TTML expression curves. Add experimental builds for Rust shaping with supplied fonts and WebGPU.
+Animate lines, words, syllables and letters with theme keyframes and optional timed TTML expression curves. Shape text in Rust with supplied fonts.

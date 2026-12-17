@@ -1,4 +1,4 @@
-//! Prepare the line segments consumed by both GPU coverage shaders.
+//! Prepare the line segments consumed by the GPU coverage shader.
 //! Keep scaled outlines in font coordinates so all four x phases share an entry.
 use super::{Glyph, Key, Masks, Stamp};
 use crate::layout::LineLayout;

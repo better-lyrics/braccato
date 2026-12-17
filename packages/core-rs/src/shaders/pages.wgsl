@@ -5,7 +5,7 @@
 // the scissor to keep to the line's space. The layer comes in as the instance index, so one bind
 // group of the pages serves every layer.
 //
-// wgpu hands it to WebGPU as it is, or translates it for WebGL2; build.rs checks it first.
+// build.rs validates this source before wgpu passes it to WebGPU.
 
 // One mip level of the pages, every layer: the level above the one drawn.
 @group(0) @binding(0) var finer: texture_2d_array<f32>;

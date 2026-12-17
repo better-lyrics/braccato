@@ -1,4 +1,4 @@
-//! braccato's lyrics renderer, drawn with WebGL2.
+//! braccato's lyrics renderer, drawn with WebGPU.
 //!
 //! `Renderer` is the whole public surface: the custom element in `js/element.js` creates one per
 //! connected element and forwards its properties. Everything else is internal.
@@ -269,7 +269,6 @@ impl Renderer {
             }
         }));
 
-        #[cfg(feature = "webgpu")]
         {
             let weak = Rc::downgrade(&shared);
             shared.view.borrow_mut().gpu.start(Rc::new(move || {
@@ -603,7 +602,6 @@ impl Renderer {
         #[cfg(feature = "native-text")]
         dom::set(&out, "nativeText", &JsValue::from(native));
         dom::set(&out, "cpuMs", &JsValue::from(view.stats.cpu_ms));
-        #[cfg(feature = "webgpu")]
         dom::set(&out, "backend", &view.gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL));
         #[cfg(feature = "gpu-raster")]
         dom::set(&out, "gpuGlyphs", &JsValue::from(view.gpu.glyph_instances as f64));
@@ -785,7 +783,7 @@ impl Renderer {
     }
 
     /// A copy of what the view shows now, on a 2D canvas the same size, styled like the view's: for
-    /// a host that clones the page to animate it away, where a WebGL canvas clones blank. The frame
+    /// a host that clones the page to animate it away, where a WebGPU canvas clones blank. The frame
     /// is drawn and copied in one go, while the drawing buffer still holds it.
     pub fn snapshot(&self) -> Option<HtmlCanvasElement> {
         let now = self.shared.now.ms();

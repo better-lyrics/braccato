@@ -31,19 +31,11 @@ const STEPS = {
 		],
 	},
 	"build:native": native,
-	"build:webgl-raster": native,
 	"build:cpu-raster": {
 		needs: ["cargo", "wasm-pack"],
 		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries"]],
 	},
-	"build:gpu-raster": {
-		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries,webgpu,gpu-raster"]],
-	},
-	"build:webgpu": {
-		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries,webgpu"]],
-	},
+	"build:gpu-raster": native,
 	"build:profiling": {
 		needs: ["cargo", "wasm-pack"],
 		run: [[...WASM_PACK, "--profiling"]],

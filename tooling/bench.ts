@@ -49,6 +49,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { headlessFlags } from "./browser/headless";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEMO = join(ROOT, "demo");
@@ -290,7 +291,7 @@ async function startChrome(): Promise<{ cdp: Cdp; page: Page }> {
       `--window-size=${WIDTH},${HEIGHT}`,
       // The same screen every time: its refresh rate and pixel ratio change every number.
       "--window-position=0,0",
-      ...(args.headless ? ["--headless=new"] : []),
+      ...(args.headless ? headlessFlags : []),
       ...args["chrome-flag"],
       "about:blank",
     ],
@@ -457,7 +458,7 @@ async function measure(
 			quads: stats?.quads ?? null,
 			nativeText: !!stats?.nativeText,
 			gpuGlyphs: stats?.gpuGlyphs ?? null,
-			backend: stats?.backend ?? "webgl2",
+			backend: stats?.backend ?? "unavailable",
 			canvas: canvas ? canvas.width + "x" + canvas.height : null,
 			songTime: player.currentTime,
 			ended: player.ended,

@@ -297,7 +297,6 @@ pub struct TickOptions {
 }
 
 pub enum Event {
-    #[cfg(feature = "webgpu")]
     GpuError(String),
     LyricsLoaded {
         line_count: usize,
@@ -977,7 +976,7 @@ impl View {
         self.stage_roles.clear();
         self.options.song_key = None;
         self.generation = self.generation.wrapping_add(1);
-        self.gpu.draw(&[], &[], &[], (0, 0), 0);
+        self.gpu.draw(&[], &[], &[], (0, 0));
     }
 
     /// Moves the view into `host`: the canvas and the container go with it.
@@ -1989,14 +1988,11 @@ impl View {
 
     /// Draws the frame at `now_ms`. Returns whether another frame is wanted.
     pub fn frame(&mut self, now_ms: f64) -> bool {
-        #[cfg(feature = "webgpu")]
-        {
-            if let Some(message) = self.gpu.poll() {
-                self.events.push(Event::GpuError(message));
-            }
-            if !self.gpu.is_ready() {
-                return false;
-            }
+        if let Some(message) = self.gpu.poll() {
+            self.events.push(Event::GpuError(message));
+        }
+        if !self.gpu.is_ready() {
+            return false;
         }
         // The scroll events this frame's rendering brought have been dispatched by now.
         self.settling_frames = self.settling_frames.saturating_sub(1);
@@ -2844,7 +2840,6 @@ impl View {
         regions.clear();
         placed.clear();
         let mut unplaced: Vec<usize> = Vec::new();
-        let mut mip_upload = 0;
         for (job_index, job) in self.blur_jobs.iter().enumerate() {
             let sigma_px = job.sigma * dpr;
             // What the job covers, and three sigma around it where the blur still shows.
@@ -2872,8 +2867,6 @@ impl View {
                 continue;
             }
             if ds > 1.0 {
-                mip_upload = mip_upload.max(job.upload);
-                #[cfg(feature = "webgpu")]
                 self.gpu.require_mip(job.upload, ds.log2() as u32);
             }
             for quad in &job.quads {
@@ -2893,30 +2886,17 @@ impl View {
             row_h = row_h.max(h);
         }
         let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
-        #[cfg(not(feature = "webgpu"))]
-        let atlas_y = {
-            let h = self.gpu.atlas_size_for(used.0, used.1).1 as f32;
-            move |y: f32| h - y
-        };
-        #[cfg(feature = "webgpu")]
-        let atlas_y = |y: f32| y;
-
-        // The composites: each job's place on the canvas, reading its region of the atlas, whose
-        // rows the framebuffer counts from the bottom. A job that did not fit keeps an empty quad.
+        // Each composite reads its job's region of the atlas. An unplaced job keeps an empty quad.
         for (index, [x, y, _, _], scale, region) in &placed {
             let job = &self.blur_jobs[*index];
             self.quads[job.composite] = Quad {
                 rect: [region.x, region.y, region.w, region.h],
-                uv: [x + 1.0, atlas_y(y + 1.0), x + 1.0 + region.w * scale, atlas_y(y + 1.0 + region.h * scale)],
+                uv: [x + 1.0, y + 1.0, x + 1.0 + region.w * scale, y + 1.0 + region.h * scale],
                 unlit: [1.0; 4],
                 lit: [1.0; 4],
                 ramp: [0.0, 0.0, 1.0, 0.0],
                 wave: [0.0, 0.0, Quad::BLURRED, 0.0],
             };
-        }
-        #[cfg(not(feature = "webgpu"))]
-        for region in &mut regions {
-            region.rect[1] = atlas_y(region.rect[1] + region.rect[3]);
         }
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
@@ -2935,7 +2915,7 @@ impl View {
             self.quads = quads;
         }
 
-        self.gpu.draw(&self.quads, &job_quads, &regions, used, mip_upload);
+        self.gpu.draw(&self.quads, &job_quads, &regions, used);
         self.submit_scratch = (job_quads, regions, placed);
     }
 
@@ -3153,7 +3133,6 @@ fn seek_time(start: f32, shift: f64) -> f64 {
 pub fn event_detail(event: &Event) -> (&'static str, JsValue) {
     let detail = js_sys::Object::new();
     let name = match event {
-        #[cfg(feature = "webgpu")]
         Event::GpuError(message) => {
             dom::set(&detail, "phase", &"gpu".into());
             dom::set(&detail, "error", &JsValue::from_str(message));

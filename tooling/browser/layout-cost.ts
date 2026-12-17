@@ -1,4 +1,4 @@
-// Run against either WebGL build. Supply an outline Latin TTF for the native path.
+// Run against either WebGPU module. Supply an outline Latin TTF for the native path.
 // Compare medians on the same machine. Refresh rate affects time to the first draw.
 import { readFileSync } from "node:fs";
 import { runCheck } from "./harness";

@@ -20,7 +20,7 @@
 //!    a whole line) is drawn with the ordinary quads into a region of the atlas, scaled down so its
 //!    standard deviation spans 1.5 to 3 texels. The quads read the line pages' mip level for that
 //!    scale, so the shrinking averages properly.
-//! 2. Every region is blurred across, then down, by the blur pipeline (`src/shaders/blur_webgpu.wgsl`), one
+//! 2. Every region is blurred across, then down, by the blur pipeline (`src/shaders/blur.wgsl`), one
 //!    instanced draw per direction for all of them.
 //! 3. Each region is drawn onto the canvas as one quad, scaled back up with bilinear filtering.
 //!
@@ -51,7 +51,7 @@ const REGION_BYTES: u64 = std::mem::size_of::<BlurRegion>() as u64;
 
 /// The shaders, as written: build.rs has checked them.
 const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
-const BLUR_SHADER: &str = include_str!("../shaders/blur_webgpu.wgsl");
+const BLUR_SHADER: &str = include_str!("../shaders/blur.wgsl");
 const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 
 /// `Globals` in the shaders: the target's size, padded to 16 bytes.
@@ -192,9 +192,8 @@ pub struct Gpu {
 }
 
 /// GPU time per frame, from timestamp queries, when profiling is on and the browser allows them.
-/// The frame's passes write their own timestamps, each pass a pair of queries in the frame's slot,
-/// and they are read back a few frames late, when the buffer they were copied to maps. A frame's
-/// time runs from the first pass's start to the last pass's end.
+/// Time the main submission from its first mask, mip or composite pass through the canvas.
+/// Earlier uploads and exceptional mid-frame flushes are outside this span.
 struct Timer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -204,8 +203,7 @@ struct Timer {
     timings: Rc<RefCell<Timings>>,
     /// The slot this frame writes into, if one was free.
     active: Option<usize>,
-    /// The passes this frame has timed, a bit each: the slot still holds older frames' others.
-    written: Cell<u8>,
+    started: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -218,21 +216,10 @@ struct Timings {
 
 /// Frames timed at once: past that, a frame goes untimed until a readback lands.
 const TIMER_SLOTS: usize = 8;
-/// The passes a frame can have, in order: the blur jobs, the two blur passes, the canvas.
-const PASSES: u32 = 4;
-const SLOT_QUERIES: u32 = PASSES * 2;
+const SLOT_QUERIES: u32 = 2;
 const SLOT_BYTES: u64 = SLOT_QUERIES as u64 * 8;
 /// Where each slot's resolved timestamps go in the resolve buffer: WebGPU wants 256-byte steps.
 const RESOLVE_STRIDE: u64 = 256;
-
-/// Which of a frame's passes is which, for its timestamps.
-#[derive(Clone, Copy)]
-enum Pass {
-    Jobs = 0,
-    Across = 1,
-    Down = 2,
-    Canvas = 3,
-}
 
 impl Timer {
     fn new(device: &wgpu::Device) -> Timer {
@@ -264,63 +251,50 @@ impl Timer {
             free: Rc::new(RefCell::new((0..TIMER_SLOTS).rev().collect())),
             timings: Rc::default(),
             active: None,
-            written: Cell::new(0),
+            started: Cell::new(false),
         }
     }
 
     fn begin(&mut self) {
         self.active = self.free.borrow_mut().pop();
-        self.written.set(0);
+        self.started.set(false);
     }
 
-    /// Where `pass` writes its timestamps this frame, if the frame is timed.
-    fn writes(&self, pass: Pass) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        let first = self.active? as u32 * SLOT_QUERIES + pass as u32 * 2;
-        self.written.set(self.written.get() | 1 << pass as u8);
+    fn writes(&self, canvas: bool) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let first = self.active? as u32 * SLOT_QUERIES;
+        let start = !self.started.replace(true);
+        if !start && !canvas {
+            return None;
+        }
         Some(wgpu::RenderPassTimestampWrites {
             query_set: &self.queries,
-            beginning_of_pass_write_index: Some(first),
-            end_of_pass_write_index: Some(first + 1),
+            beginning_of_pass_write_index: start.then_some(first),
+            end_of_pass_write_index: canvas.then_some(first + 1),
         })
     }
 
-    /// Copies the frame's timestamps out. The slot and the passes timed, to read once the frame is
-    /// submitted.
-    fn end(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<(usize, u8)> {
+    fn end(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
         let slot = self.active.take()?;
-        let written = self.written.get();
-        if written == 0 {
-            self.free.borrow_mut().push(slot);
-            return None;
-        }
         let first = slot as u32 * SLOT_QUERIES;
         let offset = RESOLVE_STRIDE * slot as u64;
         encoder.resolve_query_set(&self.queries, first..first + SLOT_QUERIES, &self.resolve, offset);
         encoder.copy_buffer_to_buffer(&self.resolve, offset, &self.readback[slot], 0, SLOT_BYTES);
-        Some((slot, written))
+        Some(slot)
     }
 
-    fn read(&self, (slot, written): (usize, u8)) {
+    fn read(&self, slot: usize) {
         let state = SendWrapper::new((self.readback[slot].clone(), self.free.clone(), self.timings.clone()));
         self.readback[slot].slice(..).map_async(wgpu::MapMode::Read, move |result| {
             let (buffer, free, timings) = &*state;
             if result.is_ok() {
                 // A pass the browser could not time reads as zeros.
-                let stamps: Vec<(u64, u64)> = buffer
-                    .slice(..)
-                    .get_mapped_range()
-                    .ok()
-                    .map(|data| {
-                        let at = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
-                        (0..PASSES as usize)
-                            .map(|p| if written & 1 << p != 0 { (at(p * 2), at(p * 2 + 1)) } else { (0, 0) })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let span = buffer.slice(..).get_mapped_range().ok().and_then(|data| {
+                    let start = u64::from_le_bytes(data[..8].try_into().unwrap());
+                    let end = u64::from_le_bytes(data[8..].try_into().unwrap());
+                    (start > 0 && end > start).then(|| end - start)
+                });
                 buffer.unmap();
-                let timed = stamps.iter().filter(|(b, e)| *b > 0 && e > b);
-                let span = timed.clone().map(|s| s.0).min().zip(timed.map(|s| s.1).max());
-                if let Some(ns) = span.map(|(b, e)| e - b) {
+                if let Some(ns) = span {
                     let ms = ns as f64 / 1e6;
                     let mut timings = timings.borrow_mut();
                     timings.average_ms = timings.average_ms * 0.9 + ms * 0.1;
@@ -334,6 +308,42 @@ impl Timer {
     }
 }
 
+/// One line's reserved scissor rectangle and instance range in the frame's edge buffer.
+#[cfg(feature = "gpu-raster")]
+struct MaskLine {
+    layer: u32,
+    at: (u32, u32),
+    held: (u32, u32),
+    instances: std::ops::Range<u32>,
+}
+
+/// Keep one page viewport and rebase each line's positions and edge references.
+/// The shader fetches instance i at 1 + 2*i, even after an odd number of edges.
+#[cfg(feature = "gpu-raster")]
+fn append_mask(
+    records: &mut Vec<[f32; 4]>,
+    data: &[[f32; 4]],
+    count: u32,
+    at: (u32, u32),
+    page: (u32, u32),
+) -> std::ops::Range<u32> {
+    if records.is_empty() {
+        records.push([page.0 as f32, page.1 as f32, 0., 0.]);
+    }
+    if records.len().is_multiple_of(2) {
+        records.push([0.; 4]);
+    }
+    let base = records.len() - 1;
+    records.extend_from_slice(&data[1..]);
+    for pair in records[base + 1..base + 1 + 2 * count as usize].as_chunks_mut::<2>().0 {
+        pair[0][0] += at.0 as f32;
+        pair[0][1] += at.1 as f32;
+        pair[1][0] += base as f32;
+    }
+    let start = base as u32 / 2;
+    start..start + count
+}
+
 /// Everything made from the device: what a frame draws with, and what it draws from.
 struct Context {
     // Held for the surface's sake.
@@ -344,8 +354,6 @@ struct Context {
     config: wgpu::SurfaceConfiguration,
     /// Whether the surface holds `config`.
     configured: bool,
-    /// "webgpu".
-    backend: &'static str,
     /// Set by the device-lost callback.
     lost: Arc<AtomicBool>,
 
@@ -360,6 +368,10 @@ struct Context {
     glyphs: wgpu::RenderPipeline,
     #[cfg(feature = "gpu-raster")]
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    #[cfg(feature = "gpu-raster")]
+    records: Vec<[f32; 4]>,
+    #[cfg(feature = "gpu-raster")]
+    lines: Vec<MaskLine>,
     downsample: wgpu::RenderPipeline,
 
     /// The quad's four corners, shared by every draw.
@@ -405,7 +417,7 @@ async fn connect(canvas: HtmlCanvasElement, wake: Rc<dyn Fn()>) -> Result<Contex
     // client over; the answer to a failed request is a fresh adapter, so there is a second try.
     let mut webgpu = String::new();
     for _ in 0..2 {
-        match connect_with(wgpu::Backends::BROWSER_WEBGPU, &canvas).await {
+        match request_device(&canvas).await {
             Ok(connected) => return Context::new(connected, wake),
             Err(error) => webgpu = error,
         }
@@ -419,9 +431,9 @@ async fn connect(_canvas: HtmlCanvasElement, _wake: Rc<dyn Fn()>) -> Result<Cont
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn connect_with(backends: wgpu::Backends, canvas: &HtmlCanvasElement) -> Result<Connected, String> {
+async fn request_device(canvas: &HtmlCanvasElement) -> Result<Connected, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
+        backends: wgpu::Backends::BROWSER_WEBGPU,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let surface_of = |instance: &wgpu::Instance| {
@@ -469,7 +481,6 @@ impl Context {
             flag.store(true, Ordering::Relaxed);
             wake();
         });
-        let backend = "webgpu";
 
         let caps = surface.get_capabilities(&adapter);
         // The shaders blend in the colours' own values, as the page does, not in linear light. The
@@ -683,7 +694,7 @@ impl Context {
             pipeline(Spec {
                 label: "glyph masks",
                 layout: &layout("glyphs", &[&inputs]),
-                module: &module("glyphs", include_str!(concat!(env!("OUT_DIR"), "/glyphs.wgsl"))),
+                module: &module("glyphs", include_str!("../shaders/glyphs.wgsl")),
                 fragment: "fs_main",
                 buffers: &[],
                 strip: true,
@@ -759,7 +770,6 @@ impl Context {
             surface,
             config,
             configured: false,
-            backend,
             lost,
             quad_layout,
             blur_layout,
@@ -772,6 +782,10 @@ impl Context {
             glyphs,
             #[cfg(feature = "gpu-raster")]
             glyph_data: None,
+            #[cfg(feature = "gpu-raster")]
+            records: Vec::new(),
+            #[cfg(feature = "gpu-raster")]
+            lines: Vec::new(),
             downsample,
             corners,
             line_sampler,
@@ -801,7 +815,7 @@ impl Context {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            // WebGL2 binds a texture as what it was made: an array, even while it has one layer.
+            // Bind even a single layer as a texture array.
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -856,6 +870,8 @@ impl Context {
 
     /// Doubles the pages' layers, keeping every line where it is, mip levels and all.
     fn grow_pages(&mut self) -> Option<()> {
+        #[cfg(feature = "gpu-raster")]
+        self.flush_records();
         let old = self.pages.as_ref()?;
         let (width, height, count) = (old.shelves.width, old.shelves.height, old.shelves.layers.len() as u32);
         if count >= MAX_LAYERS {
@@ -887,9 +903,85 @@ impl Context {
         Some(())
     }
 
+    /// Preserve ordering before a page copy, a CPU upload or a bounded batch rollover.
+    #[cfg(feature = "gpu-raster")]
+    fn flush_records(&mut self) {
+        if !self.lines.is_empty() {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            self.record_masks(&mut encoder);
+            self.queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Write all edge lists once. Render consecutive lines on the same page layer in
+    /// one pass, retaining clear/draw order for shelf allocations reused in this frame.
+    #[cfg(feature = "gpu-raster")]
+    fn record_masks(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let pages = self.pages.as_ref().unwrap();
+        let bytes = as_bytes(&self.records);
+        let size = bytes.len() as u64;
+        if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("glyph edges"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glyph edges"),
+                layout: &self.glyphs.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            });
+            self.glyph_data = Some((buffer, group));
+        }
+        let (buffer, group) = self.glyph_data.as_ref().unwrap();
+        self.queue.write_buffer(buffer, 0, bytes);
+
+        let mut i = 0;
+        while i < self.lines.len() {
+            let layer = self.lines[i].layer;
+            let mut pass = render_pass(
+                encoder,
+                &pages.targets[layer as usize][0],
+                None,
+                self.timer.as_ref().and_then(|t| t.writes(false)),
+            );
+            while i < self.lines.len() && self.lines[i].layer == layer {
+                let MaskLine { at, held, instances, .. } = &self.lines[i];
+                pass.set_scissor_rect(at.0, at.1, held.0, held.1);
+                pass.set_pipeline(&self.clear_page);
+                pass.draw(0..3, 0..1);
+                pass.set_pipeline(&self.glyphs);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..4, instances.clone());
+                i += 1;
+            }
+        }
+        self.records.clear();
+        self.lines.clear();
+    }
+
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
     /// it may hold a line released earlier. The first blur that needs a smaller level builds it.
     fn place_line(&mut self, source: Pixels<'_>, layer: u32, at: (u32, u32), held: (u32, u32)) {
+        #[cfg(feature = "gpu-raster")]
+        if let Pixels::Edges(data, count, ..) = source {
+            // At most 16 MiB of pending records, well within exact f32 index range.
+            // A single line is bounded to 8 MiB by the edge packer.
+            if self.records.len() + data.len() + 1 > 1 << 20 {
+                self.flush_records();
+            }
+            let pages = self.pages.as_ref().unwrap();
+            let instances =
+                append_mask(&mut self.records, &data, count, at, (pages.shelves.width, pages.shelves.height));
+            self.lines.push(MaskLine { layer, at, held, instances });
+            return;
+        }
+        #[cfg(feature = "gpu-raster")]
+        self.flush_records();
         let Some(pages) = self.pages.as_ref() else { return };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -897,31 +989,6 @@ impl Context {
             pass.set_scissor_rect(at.0, at.1, held.0, held.1);
             pass.set_pipeline(&self.clear_page);
             pass.draw(0..3, 0..1);
-            #[cfg(feature = "gpu-raster")]
-            if let Pixels::Edges(data, count, w, h) = &source {
-                let bytes = as_bytes(data);
-                let size = bytes.len() as u64;
-                if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
-                    let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("glyph edges"),
-                        size: size.next_power_of_two(),
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("glyph edges"),
-                        layout: &self.glyphs.get_bind_group_layout(0),
-                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
-                    });
-                    self.glyph_data = Some((buffer, group));
-                }
-                let (buffer, group) = self.glyph_data.as_ref().unwrap();
-                self.queue.write_buffer(buffer, 0, bytes);
-                pass.set_viewport(at.0 as f32, at.1 as f32, *w as f32, *h as f32, 0., 1.);
-                pass.set_pipeline(&self.glyphs);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..4, 0..*count);
-            }
         }
         self.queue.submit([encoder.finish()]);
         let (width, height) = source.size();
@@ -952,7 +1019,12 @@ impl Context {
         for line in &mut pages.mips {
             let LineMips { at, held, layer, .. } = *line;
             for level in line.ready + 1..=line.wanted {
-                let mut pass = render_pass(encoder, &pages.targets[layer as usize][level as usize], None, None);
+                let mut pass = render_pass(
+                    encoder,
+                    &pages.targets[layer as usize][level as usize],
+                    None,
+                    self.timer.as_ref().and_then(|t| t.writes(false)),
+                );
                 pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
                 pass.set_pipeline(&self.downsample);
                 pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
@@ -1159,7 +1231,7 @@ impl Gpu {
 
     /// "webgpu", once there is a device.
     pub fn backend(&self) -> Option<&'static str> {
-        self.context.as_ref().map(|c| c.backend)
+        self.is_ready().then_some("webgpu")
     }
 
     #[cfg(feature = "gpu-raster")]
@@ -1281,6 +1353,11 @@ impl Gpu {
         self.changed = true;
         if let Some(context) = self.context.as_mut() {
             context.pages = None;
+            #[cfg(feature = "gpu-raster")]
+            {
+                context.lines.clear();
+                context.records.clear();
+            }
             context.bindings = Bindings::default();
         }
     }
@@ -1324,14 +1401,7 @@ impl Gpu {
     /// Draws a frame: `jobs` into the atlas, sized at least `atlas_used`, `regions` of it blurred,
     /// and `canvas` onto the canvas. A frame that would draw exactly what the canvas already shows is
     /// skipped, so a still view costs neither the GPU nor the browser's WebGPU calls anything.
-    pub fn draw(
-        &mut self,
-        canvas: &[Quad],
-        jobs: &[Quad],
-        regions: &[BlurRegion],
-        atlas_used: (u32, u32),
-        _mip_upload: u64,
-    ) {
+    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurRegion], atlas_used: (u32, u32)) {
         let size = self.canvas_px;
         let changed = std::mem::take(&mut self.changed);
         let Some(context) = self.context.as_mut() else { return };
@@ -1362,6 +1432,8 @@ impl Gpu {
             && (context.config.width, context.config.height) == size
             && context.shown_atlas == atlas_size
             && upload == context.shown;
+        #[cfg(feature = "gpu-raster")]
+        let same = same && context.lines.is_empty();
         if same {
             context.upload = upload;
             return;
@@ -1402,6 +1474,8 @@ impl Gpu {
         }
 
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        #[cfg(feature = "gpu-raster")]
+        context.record_masks(&mut encoder);
         if blurring {
             context.prepare_mips(&mut encoder);
         }
@@ -1415,7 +1489,7 @@ impl Gpu {
             if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
                 (blurring, atlas.as_ref(), bindings.jobs.as_ref(), bindings.blur.as_ref())
             {
-                let mut pass = render_pass(&mut encoder, &atlas.views[0], transparent, writes(Pass::Jobs));
+                let mut pass = render_pass(&mut encoder, &atlas.views[0], transparent, writes(false));
                 pass.set_pipeline(quad_to_atlas);
                 pass.set_bind_group(0, jobs_bind, &[]);
                 pass.set_vertex_buffer(0, corners.slice(..));
@@ -1426,8 +1500,7 @@ impl Gpu {
                 // where the canvas reads it. Each pass writes every texel the next reads, so neither
                 // keeps what was there.
                 for (index, (from, to)) in [(0usize, 1usize), (1, 0)].into_iter().enumerate() {
-                    let pass_kind = [Pass::Across, Pass::Down][index];
-                    let mut pass = render_pass(&mut encoder, &atlas.views[to], transparent, writes(pass_kind));
+                    let mut pass = render_pass(&mut encoder, &atlas.views[to], transparent, None);
                     pass.set_pipeline(blur);
                     pass.set_bind_group(0, &blur_binds[from], &[]);
                     pass.set_vertex_buffer(0, corners.slice(..));
@@ -1436,7 +1509,7 @@ impl Gpu {
                     pass.draw(0..4, 0..regions.len() as u32);
                 }
             }
-            let mut pass = render_pass(&mut encoder, &view, transparent, writes(Pass::Canvas));
+            let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
             if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
                 pass.set_pipeline(quad_to_canvas);
                 pass.set_bind_group(0, bind, &[]);
@@ -1460,6 +1533,22 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gpu-raster")]
+    #[test]
+    fn mask_instances_preserve_earlier_lines_and_relative_band_offsets() {
+        let mut records = Vec::new();
+        let line = [[20., 10., 0., 0.], [1., 2., 3., 4.], [3., 1., 0., 0.], [1., 1., 0., 0.], [5.; 4], [6.; 4]];
+        for (n, x, start) in [(6, 0, 0), (5, 20, 3), (6, 40, 5)] {
+            assert_eq!(append_mask(&mut records, &line[..n], 1, (x, 8), (128, 64)), start..start + 1);
+        }
+        assert_eq!(records[0], [128., 64., 0., 0.]);
+        for (i, x) in [(1, 1.), (7, 21.), (11, 41.)] {
+            assert_eq!(records[i], [x, 10., 3., 4.]);
+            assert_eq!(records[i + 1], [(i + 2) as f32, 1., 0., 0.]);
+            assert_eq!(&records[i + 2..i + 4], &line[3..5]);
+        }
+    }
 
     #[test]
     fn premultiplying_scales_colour_by_alpha_and_leaves_opaque_pixels() {

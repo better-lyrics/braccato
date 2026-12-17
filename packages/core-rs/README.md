@@ -1,6 +1,6 @@
 # @braccato/core 2
 
-The braccato lyrics renderer rewritten in Rust and drawn with WebGL2. From 2.0, this is
+The braccato lyrics renderer rewritten in Rust and drawn with WebGPU. From 2.0, this is
 `@braccato/core`, in beta under the npm `beta` tag (`npm i @braccato/core@beta`) while `latest` stays
 on 1.x. It shows the same lyrics the same way as the 1.x DOM renderer ([`packages/core`](../core),
 kept in this repo as the private `@braccato/core-dom`): the same layout and wrapping, syllable sweep, glow, word
@@ -12,6 +12,11 @@ The glow is the one from 1.16.11, restored in PR #112: a single drop shadow of t
 radius shrinks from `--blyrics-highlight-glow-radius-from` to nothing.
 
 ## Use
+
+Use a secure context with WebGPU available. Adapter and device requests run asynchronously.
+Listen on the mount for `braccato:error` with `event.detail.phase === "gpu"` to show a message
+if the browser cannot provide a device. The renderer retries after device loss. Both browser
+and native text use WebGPU for compositing.
 
 ### As 1.x's renderer
 
@@ -103,12 +108,12 @@ Anything the host puts in the container stays ordinary, visible DOM (a footer, b
 anything it puts in the credits (a source card), which moves with the credits on the stage. The
 lines' text is transparent rather than hidden, so it can be selected and copied.
 
-See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, automatic font loading and Rust text layout and the WebGPU build.
+See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, automatic font loading, and Rust text layout.
 
 ## Theming
 
 The browser wraps and measures each lyric line in a transparent copy of the 1.x markup.
-WebGL draws the visible text on a canvas. Keep selectors that set fonts, spacing or theme
+WebGPU draws the visible text on a canvas. Keep selectors that set fonts, spacing or theme
 variables on those elements. For example, this rule limits the glow to held words.
 
 ```css
@@ -419,7 +424,7 @@ lines become available in `view.lines` as their rows finish.
 
 Browser text is drawn with Canvas 2D and copied into the line pages, an array texture with mipmaps.
 The native module shapes text in Rust and rasterizes glyph outlines directly into these pages with
-WebGL2. It can fall back to CPU masks without changing shaping or line breaks. The shader tints the
+WebGPU. It can fall back to CPU masks without changing shaping or line breaks. The shader tints the
 resulting coverage. Exact weight animations redraw a line when its weight changes. Other lines reuse
 their cached textures. See [GPU glyph rasterization](EXPRESSIVE.md#gpu-glyph-rasterization).
 
@@ -432,21 +437,13 @@ Glows, the instrumental note's glow and blurred lines are real Gaussian blurs of
 letters behind the sweep, the filled part of the note), made on the GPU each frame. What is to be
 blurred is drawn with the same quads into an atlas, scaled down so its standard deviation spans 1.5
 to 3 texels and reading the matching mip level, blurred across and then down with an instanced pass
-each, and drawn back onto the canvas as one quad among the rest. Six glowing words cost about 0.1 ms
-of GPU time. After line updates, compositing uses at most four draws for the blur jobs, the two
-blur passes, and the canvas. The atlas is only drawn and blurred again when what it blurs changes,
-and a frame whose quads are the ones the canvas already shows draws nothing: the canvas keeps its
-picture. Lines at rest are not painted again either, only moved with the scroll.
+each, and drawn back onto the canvas as one quad among the rest. After line updates, compositing uses at most four draws for the blur jobs, the two
+blur passes, and the canvas. A frame with unchanged instances, textures and viewport skips the draw.
 
-The shader is written in WGSL. `build.rs` parses and validates it with naga, a build-dependency
-only, and writes GLSL ES 3.00 for WebGL2, so a shader mistake fails `cargo build` with naga's report
-rather than showing up as a compile log in the browser. naga renames the uniform buffer and the
-textures, and the build script writes those names out as Rust constants for `gpu.rs` to bind by.
-Compositing reads its instances from one buffer, with attributes set up once. A frame uploads
-that buffer once and makes only the WebGL calls that change something. On a slow
-machine a call costs more than most of the work it asks for. Texture sizes come from
-`textureDimensions` in the shader, and the small uniform buffers are written when the canvas
-resizes or its fade changes.
+The shaders are written in WGSL and validated at build time by naga. Each frame packs changed
+native glyph masks into one storage buffer with distinct edge offsets for each line. Consecutive
+lines on one layer share a render pass. Normally the masks, mip levels, blur and canvas share one
+queue submission. Page growth, CPU uploads and oversized batches can flush pending work earlier.
 
 | File | What it holds |
 | ---- | ------------- |
@@ -459,32 +456,19 @@ resizes or its fade changes.
 | `src/stage.rs` | The stage layout's roles and motion |
 | `src/clock.rs` | Smoothing the media clock between reports |
 | `src/shaders/*.wgsl` | The glyph, quad and blur shaders, in WGSL |
-| `build.rs` | Validates the WGSL with naga and writes GLSL ES 3.00 and its resource names at build time |
-| `src/gpu.rs` | WebGL2: the programs, instance buffers, the line pages and their allocator, the blur atlas |
+| `build.rs` | Validates the WGSL with naga |
+| `src/gpu.rs`, `src/gpu/webgpu.rs` | WebGPU pipelines, instance buffers, the line pages and their allocator, the blur atlas |
 | `src/renderer.rs` | The view: state, a frame, events |
 | `src/profile.rs` | Per-frame timings by phase, for `takeProfile()` and `pnpm bench` |
 | `src/lib.rs` | The `Renderer` exported to JavaScript, and its event wiring |
 | `js/element.js` | The custom element |
 
-## Cost
+## Benchmarks and profiles
 
-Measured with `pnpm bench` on an Intel Arc iGPU (Meteor Lake) in Chrome: a 1632 × 1000 canvas at
-device pixel ratio 1.33, 240 Hz, the song playing. Medians of three 15 s runs:
-
-| Demo song | Renderer CPU per frame, mean / p99 | GPU per frame |
-| --------- | ---------------------------------- | ------------- |
-| Kettle | 0.063 / 0.125 ms | 0.13 ms |
-| Kettle, Sustain theme (lines blurred by distance) | 0.075 / 0.140 ms | 0.41 ms |
-| The Steps (long glowing words) | 0.065 / 0.145 ms | 0.18 ms |
-| Kettle, stage layout | 0.049 / 0.100 ms | 0.07 ms |
-
-At 240 Hz that is about 1.5% of a core and 3 to 10% of the GPU. A line costs about 1 ms more on the
-frame it is rasterized, as it scrolls into view. In Better Lyrics on YouTube Music, counting the whole
-page with the video playing, the main thread was 13 to 14% busy against 40 to 45% for
-`@braccato/core` 1.21.6, Chrome's renderer process used 32 to 34% of a core against 70 to 77%, and
-its GPU process 38 to 39% against 51%.
-
-### Benchmarks and profiles
+Use `pnpm bench --headless` for offscreen checks. The Linux headless configuration uses software
+rendering. To measure hardware, check the active adapter and run on an isolated display. Collect
+live playback separately with profiling disabled. GPU timing spans the first render pass through
+the canvas in the main submission. Separate uploads and early flushes fall outside that interval.
 
 `pnpm bench:scroll` profiles a 120-line song with timed words, translation and romanization in
 headless Chrome. It follows ten automatic line changes at 600 ms per line, then scrolls 120
@@ -516,7 +500,7 @@ Each row reports the median and range over the first 800 ms of each change.
 - `firstDraw` measures time to the first frame with lyric quads. `firstVisible` also waits for the
   first word's box to enter the viewport.
 
-Headless Chrome uses software WebGL. Compare the same machine and browser under similar load.
+Compare the same machine and browser under similar load.
 Use a high refresh display to check actual presentation. The benchmark also verifies that all
 timed romanization words eventually reach the DOM, including offscreen rows.
 

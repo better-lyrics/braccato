@@ -73,7 +73,7 @@ function owner(lyricElement) {
 
 /**
  * A 2D copy of what the renderer drawing on `canvas` shows now, styled like it, or null when no
- * renderer here draws on it. For a host that clones the page to animate it away: a WebGL canvas
+ * renderer here draws on it. For a host that clones the page to animate it away: a WebGPU canvas
  * clones blank.
  */
 export function snapshotCanvas(canvas) {

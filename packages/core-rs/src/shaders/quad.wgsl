@@ -6,7 +6,7 @@
 // is decided per fragment from four numbers: the colour where it is unlit, the colour where it is
 // lit, a ramp across the texture that says how lit each texel is, and which kind of texel it reads.
 //
-// build.rs checks this file and translates it to GLSL ES 3.00 for WebGL2. The instance layout must
+// build.rs validates this WGSL. The instance layout must
 // match `Quad` in gpu.rs, attribute for attribute.
 
 struct Globals {

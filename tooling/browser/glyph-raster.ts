@@ -1,4 +1,3 @@
-// Compare the default native module with the same module after a glyph shader failure.
 // BRACCATO_TEST_FONTS=Variable.woff2:Arabic.woff2 pnpm exec tsx tooling/browser/glyph-raster.ts
 import { readFileSync } from "node:fs";
 import { delimiter } from "node:path";
@@ -14,79 +13,71 @@ runCheck(async check => {
     await native.default();
     const fonts = ${JSON.stringify(fonts)}.map(s => native.decodeWebFont(Uint8Array.from(atob(s), c => c.charCodeAt(0))));
     const mount = document.getElementById("mount");
-    const results = { "rejected the glyph shader": false };
-    const create = gpu => {
-      if (gpu) return new native.Renderer(mount);
-      // The glyph vertex shader fetches records by instance ID. The other
-      // programs read vertex attributes and must still link successfully.
-      const proto = WebGL2RenderingContext.prototype;
-      const getParameter = proto.getShaderParameter;
-      proto.getShaderParameter = function(shader, name) {
-        if (name === this.COMPILE_STATUS && this.getShaderSource(shader).includes("gl_InstanceID")) {
-          results["rejected the glyph shader"] = true;
-          return false;
-        }
-        return getParameter.call(this, shader, name);
-      };
-      try { return new native.Renderer(mount); }
-      finally { proto.getShaderParameter = getParameter; }
+    const results = {};
+    const view = new native.Renderer(mount);
+    const submit = GPUQueue.prototype.submit;
+    let submits = 0;
+    GPUQueue.prototype.submit = function(commands) {
+      submits++;
+      return submit.call(this, commands);
     };
-    const render = async gpu => {
-      const view = create(gpu);
+    const pixels = () => {
+      const copy = view.snapshot();
+      return copy.getContext("2d").getImageData(0,0,copy.width,copy.height).data;
+    };
+    const wait = async n => { for (let i=0;i<n;i++) await new Promise(requestAnimationFrame); };
+    try {
       view.setFonts(fonts);
-      const frames = [];
       for (const stages of ["9", "exact"]) {
         view.setTheme(".blyrics-container { --blyrics-font-size: 48px; --blyrics-font-weight: 450; " +
           "--blyrics-word-pulse-weight: 400; --blyrics-word-pulse-scope: letter; " +
           "--blyrics-font-weight-stages: " + stages + "; }");
-        const words = "Glow صباح الخير 123";
-        view.setLyrics([{ words, startTimeMs:0, durationMs:5000,
-          parts:[{ words, startTimeMs:0, durationMs:2000 }] }], {});
-        let masks;
+        view.setLyrics(["Glow صباح الخير 123","Under the moon","Hello again"].map(words => ({
+          words, startTimeMs:0, durationMs:5000, parts:[{ words, startTimeMs:0, durationMs:2000 }]
+        })), {});
+        for (let i=0;i<120 && !view.stats().drawnFrames;i++) await wait(1);
+        const stats = view.stats();
+        if (!stats.nativeText || stats.backend !== "webgpu") throw Error("Expected native text and WebGPU");
+        const timed = view.setProfiling(true);
+        let masks, first;
         for (const time of [.25, .95, .25]) {
+          const before = view.stats().drawnFrames;
+          submits = 0;
           view.setTime(time,false);
-          for (let i=0;i<10;i++) await new Promise(requestAnimationFrame);
-          const copy = view.snapshot();
-          frames.push(copy.getContext("2d").getImageData(0,0,copy.width,copy.height).data);
+          await wait(10);
+          const data = pixels();
           const stats = view.stats();
-          if (!stats.nativeText) throw Error("Native layout unavailable");
-          if (gpu) {
-            if (!stats.gpuGlyphs) throw Error("Expected GPU masks in the default native module.");
-            if (masks !== undefined) {
-              const key = stages + " refreshes masks only for exact weights";
-              results[key] = results[key] !== false && ((stats.gpuGlyphs > masks) === (stages === "exact"));
+          if (!stats.gpuGlyphs) throw Error("Expected GPU masks in the default native module.");
+          if (masks !== undefined) {
+            const key = stages + " refreshes masks only for exact weights";
+            results[key] = results[key] !== false && ((stats.gpuGlyphs > masks) === (stages === "exact"));
+            const batch = stages + " one submission per draw";
+            results[batch] = results[batch] !== false && submits === stats.drawnFrames - before && submits > 0;
+          }
+          masks = stats.gpuGlyphs;
+          if (!first) first = data;
+          else if (time === .25) {
+            let ink = 0, error = 0;
+            for (let j=3;j<data.length;j+=4) {
+              ink += first[j];
+              error += Math.abs(first[j]-data[j]);
             }
-            masks = stats.gpuGlyphs;
-          } else if (stats.gpuGlyphs !== 0) throw Error("Expected CPU fallback");
+            results[stages+" seek restores coverage"] = ink>0 && data.length===first.length && error/ink<.02;
+          }
         }
+        if (timed) results[stages+" GPU timer"] = view.takeProfile().gpu.some(ms => ms>0);
       }
-      if (gpu) {
-        // Switching to browser text must restore the texture units and premultiplied blend state.
-        const count = view.stats().gpuGlyphs;
-        view.setFonts([]);
-        view.setTime(1.25,false);
-        for (let i=0;i<10;i++) await new Promise(requestAnimationFrame);
-        const copy = view.snapshot();
-        const pixels = copy.getContext("2d").getImageData(0,0,copy.width,copy.height).data;
-        results["browser text after GPU masks"] = !view.stats().nativeText && view.stats().gpuGlyphs === count &&
-          pixels.some((v,i) => i%4===3 && v>100);
-        const gl = view.canvas.getContext("webgl2");
-        results["WebGL state"] = gl.getError() === gl.NO_ERROR;
-      }
+      const count = view.stats().gpuGlyphs;
+      view.setFonts([]);
+      view.setTime(1.25,false);
+      await wait(10);
+      const data = pixels();
+      results["browser text after GPU masks"] = !view.stats().nativeText && view.stats().gpuGlyphs === count &&
+        data.some((v,i) => i%4===3 && v>100);
+    } finally {
+      GPUQueue.prototype.submit = submit;
       view.destroy();
       view.free();
-      return frames;
-    };
-    const expected = await render(false);
-    const actual = await render(true);
-    for (const [i,pixels] of actual.entries()) {
-      const reference = expected[i];
-      let ink=0, error=0;
-      for(let j=3;j<pixels.length;j+=4) {
-        ink+=reference[j];
-        error+=Math.abs(reference[j]-pixels[j]);
-      }
-      results["frame "+i+" coverage"] = ink>0 && pixels.length===reference.length && error/ink<.02;
     }
     return results;
   })()`);
