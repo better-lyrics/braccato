@@ -188,15 +188,19 @@ impl Clip {
             if !(0.0..=self.repeat as f32).contains(&t) {
                 return Pose::REST;
             }
-            let iteration = (t.floor() as u16).min(self.repeat - 1);
-            let pos = t - iteration as f32;
-            if self.alternate && iteration % 2 == 1 {
-                1. - pos
-            } else {
-                pos
-            }
+            self.iteration_progress(t)
         };
         self.at(progress, clock.weight)
+    }
+
+    fn iteration_progress(&self, t: f32) -> f32 {
+        let iteration = (t.floor() as u16).min(self.repeat - 1);
+        let pos = t - iteration as f32;
+        if self.alternate && iteration % 2 == 1 {
+            1. - pos
+        } else {
+            pos
+        }
     }
 
     fn at(&self, progress: f32, weight: f32) -> Pose {
@@ -282,6 +286,23 @@ impl Schedule<'_> {
 }
 
 impl Clips {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn empty_duration(&self) -> f32 {
+        self.0.iter().fold(0., |end, binding| match binding {
+            Binding::Keyframes(c) => end.max(c.delay + c.duration.unwrap_or(0.) * c.repeat as f32),
+            _ => end,
+        })
+    }
+
+    pub(crate) fn empty_pose(&self, elapsed: f32, weight: f32) -> Pose {
+        self.0.iter().fold(Pose::REST, |pose, binding| {
+            let Binding::Keyframes(c) = binding else { return pose };
+            let Some(duration) = c.duration else { return pose };
+            let t = ((elapsed - c.delay) / duration.max(0.001)).clamp(0., c.repeat as f32);
+            pose.compose(c.at(c.iteration_progress(t), weight))
+        })
+    }
+
     pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
         let Binding::Keyframes(first) = self.0.first()? else {
             return None;
@@ -364,6 +385,7 @@ impl Clips {
 
 #[derive(Clone, Debug, Default)]
 pub struct Animations {
+    pub empty: Clips,
     pub line: Clips,
     pub word: Clips,
     pub syllable: Clips,
@@ -376,11 +398,12 @@ impl Animations {
     }
 
     pub fn read(rules: &Keyframes, raw: impl Fn(&str) -> String) -> Self {
-        let names = ["line", "word", "syllable", "letter"].map(|target| raw(&format!("--blyrics-{target}-animation")));
+        let names =
+            ["empty", "line", "word", "syllable", "letter"].map(|target| raw(&format!("--blyrics-{target}-animation")));
         if names.iter().all(String::is_empty) {
             return Self::default();
         }
-        let [line, word, syllable, letter] = names.map(|names| {
+        let [empty, line, word, syllable, letter] = names.map(|names| {
             Clips(
                 names
                     .split(',')
@@ -407,7 +430,7 @@ impl Animations {
                     .collect(),
             )
         });
-        Self { line, word, syllable, letter }
+        Self { empty, line, word, syllable, letter }
     }
 }
 
@@ -591,6 +614,12 @@ mod tests {
         };
         clip.alpha.push(0., Some(0.), Easing::Linear);
         clip.alpha.finish(1.);
+        let empty = Clips(vec![Binding::Keyframes(Box::new(clip.clone()))]);
+        assert_eq!(empty.empty_duration(), 2.25);
+        assert_eq!(empty.empty_pose(0., 400.).alpha, 0.);
+        assert_eq!(empty.empty_pose(1.25, 400.).alpha, 1.);
+        assert_eq!(empty.empty_pose(4., 400.).alpha, 0.);
+        assert_eq!(empty.empty_pose(0.75, 400.).alpha, 0.5);
         clip.weight.push(0.5, Some(Some(900.)), Easing::Linear);
         clip.weight.finish(None);
         let curve = Expression([("intensity".into(), vec![[0., 0.], [0.5, 1.], [1., 0.]])].into());

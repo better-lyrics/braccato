@@ -309,6 +309,8 @@ impl Renderer {
             let plain = self.timeline.is_some() || sync == SyncType::None;
             let distance = if live || plain { 0. } else { i as f32 - focus as f32 };
             let moment = Moment {
+                empty_elapsed: (song.no_lyrics && !theme.reduced_motion && !theme.animations.empty.is_empty())
+                    .then_some(time),
                 frame,
                 distance,
                 lyric,
@@ -319,7 +321,13 @@ impl Renderer {
             let mut d = LineDistance::new(distance, line.start_s, end, lyric);
             let effects = &theme.line_effects;
             d.inputs = Inputs::for_line(line, lyric, distance, effects.uses_cues(), frame);
-            let look = if plain { crate::theme::LineLook::PLAIN } else { effects.at(d) };
+            let look = if plain {
+                crate::theme::LineLook::PLAIN
+            } else if phase == Phase::Live && lyric < line.start_s {
+                theme.lead_in(effects.at(d))
+            } else {
+                effects.at(d)
+            };
             let placement = Placement {
                 x: g.left,
                 y: 0.,
@@ -402,6 +410,39 @@ mod tests {
         program::ThemeProgram,
         song::{build_song, Decorations},
     };
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn empty_message_fills_both_ends_and_seeks() {
+        let program: ThemeProgram = serde_json::from_str(
+            r#"{
+          "values":{"--blyrics-empty-animation":"fade 2s"},
+          "keyframes":{"fade":[
+            {"offset":"0%","values":{"opacity":"0"}},
+            {"offset":"50%","values":{"opacity":"1"}},
+            {"offset":"100%","values":{"opacity":"0"}}
+          ]}
+        }"#,
+        )
+        .unwrap();
+        let theme = program.theme(10.);
+        let song = build_song(
+            &[Lyric { words: "Empty".into(), ..Default::default() }],
+            &[],
+            &crate::model::LyricsOptions { no_lyrics: true, ..Default::default() },
+            &theme.settings,
+            Decorations::default(),
+        );
+        let mut r = pollster::block_on(Renderer::new(song, theme, Typesetter::bundled(), (256, 192), 10.)).unwrap();
+        let mut visible = |time| {
+            r.render(time).unwrap();
+            r.readback().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0)
+        };
+        assert!(!visible(0.));
+        assert!(visible(1.));
+        assert!(!visible(3.));
+        assert!(visible(1.));
+    }
 
     #[test]
     #[ignore = "requires a native wgpu adapter"]

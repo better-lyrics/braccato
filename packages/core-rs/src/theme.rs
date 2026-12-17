@@ -253,6 +253,8 @@ pub struct Theme {
     pub decoration_duration_s: f32,
     pub decoration_easing: Easing,
     pub decoration_offset: Motion,
+    pub decoration_top: bool,
+    pub decoration_reveal: f32,
     pub translation_delay_s: f32,
     pub reduced_motion: bool,
 
@@ -328,6 +330,9 @@ pub struct Theme {
     /// lyrics or a reader scrolls (`--blyrics-line-opacity-browsing`), using the browsing transition.
     pub line_opacity_browsing: Option<f32>,
     pub line_blur_browsing: Option<f32>,
+    pub lead_opacity: Option<f32>,
+    pub lead_blur: Option<f32>,
+    pub browsing_blur_timing: (f32, Easing),
     pub browsing_timing: (f32, Easing),
     pub browsing_active_border: Option<Rgba>,
     pub browsing_scale: Option<f32>,
@@ -383,6 +388,12 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub(crate) fn lead_in(&self, mut look: LineLook) -> LineLook {
+        look.opacity = self.lead_opacity.unwrap_or(look.opacity);
+        look.blur = self.lead_blur.unwrap_or(look.blur);
+        look
+    }
+
     pub fn dynamic_weight(&self) -> bool {
         self.pulse.weight != 0. || !self.line_effects.weight.is_empty() || self.animations.animates_weight()
     }
@@ -1013,6 +1024,10 @@ impl Theme {
                 Easing::parse(&value)
             }
         };
+        let browsing_timing = (
+            secs("--blyrics-line-browsing-duration", secs("--blyrics-line-hover-duration", 0.2)),
+            ease("--blyrics-line-browsing-easing", ease("--blyrics-line-hover-easing", Easing::EASE)),
+        );
         let motion = |name: &str, fallback: &str| {
             let value = raw(name);
             Motion::parse(if value.is_empty() { fallback } else { &value })
@@ -1061,6 +1076,8 @@ impl Theme {
             animate_instrumental: flag("--blyrics-animate-instrumental"),
             decoration_duration_s: secs("--blyrics-decoration-duration", 0.35),
             decoration_easing: ease("--blyrics-decoration-easing", Easing::Bezier(0.25, 1., 0.5, 1.)),
+            decoration_top: raw("--blyrics-decoration-origin") == "top",
+            decoration_reveal: length_px("--blyrics-decoration-reveal", 0.).clamp(0., 10000.),
             decoration_offset: motion("--blyrics-decoration-from", "translateY(-0.4em)"),
             translation_delay_s: parse_seconds(&raw("--blyrics-translation-delay")).unwrap_or(0.).max(0.),
             animate_decoration_entry: raw("--blyrics-animate-decoration-entry") != "0",
@@ -1186,9 +1203,15 @@ impl Theme {
                     root_font_px,
                 )
             },
-            browsing_timing: (
-                secs("--blyrics-line-browsing-duration", secs("--blyrics-line-hover-duration", 0.2)),
-                ease("--blyrics-line-browsing-easing", ease("--blyrics-line-hover-easing", Easing::EASE)),
+            lead_opacity: fraction(&raw("--blyrics-line-lead-opacity")),
+            lead_blur: parse_list(&raw("--blyrics-line-lead-blur"), root_font_px)
+                .first()
+                .copied()
+                .map(|v| v.clamp(0., 128.)),
+            browsing_timing,
+            browsing_blur_timing: (
+                secs("--blyrics-line-browsing-blur-duration", browsing_timing.0),
+                ease("--blyrics-line-browsing-blur-easing", browsing_timing.1),
             ),
             browsing_active_border: read_color(&raw("--blyrics-line-browsing-active-border-color")),
             browsing_scale: raw("--blyrics-line-browsing-scale")
@@ -1477,6 +1500,23 @@ mod tests {
         assert_eq!(effects.scale_at(away(9.0)), Some(0.8));
         assert_eq!(effects.scale_at(away(-1.0)), None, "no list before: the theme's resting scale");
         assert!(!effects.is_empty());
+    }
+
+    #[test]
+    fn lead_in_and_browsing_channels_are_independent() {
+        let mut p = crate::program::ThemeProgram::default();
+        for (key, value) in [
+            ("lead-opacity", "0.8"),
+            ("lead-blur", "3px"),
+            ("browsing-duration", "0.2s"),
+            ("browsing-blur-duration", "350ms"),
+        ] {
+            p.values.insert(format!("--blyrics-line-{key}"), value.into());
+        }
+        let theme = p.theme(10.);
+        let lead = theme.lead_in(LineLook::PLAIN);
+        assert_eq!((lead.opacity, lead.blur), (0.8, 3.));
+        assert_eq!((theme.browsing_timing.0, theme.browsing_blur_timing.0), (0.2, 0.35));
     }
 
     #[test]

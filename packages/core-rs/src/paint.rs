@@ -35,6 +35,7 @@ pub enum Phase {
 /// The moment being drawn.
 #[derive(Clone, Copy, Debug)]
 pub struct Moment {
+    pub empty_elapsed: Option<f32>,
     pub frame: crate::formula::FrameInputs,
     pub distance: f32,
     /// Lyric time, seconds.
@@ -511,6 +512,11 @@ fn push_shadow(under: &mut Vec<Quad>, slot: &Slot, affine: Affine, alpha: f32, p
     });
 }
 
+fn reveal_rect(mut rect: Rect, bottom: f32) -> Option<Rect> {
+    rect.h = rect.h.min(bottom - rect.y);
+    (rect.h > 0.).then_some(rect)
+}
+
 fn uv_of(slot: &Slot, rect: Rect, dpr: f32) -> [f32; 4] {
     let p = slot.placement;
     [
@@ -575,7 +581,9 @@ impl<'a> Frame<'a> {
         } else {
             Vec::new()
         };
-        let line_pose = if live && !tracks.line.is_empty() {
+        let line_pose = if let Some(elapsed) = moment.empty_elapsed {
+            tracks.empty.empty_pose(elapsed, weight)
+        } else if live && !tracks.line.is_empty() {
             tracks.line.sample(Clock {
                 weight,
                 elapsed: moment.lyric - line.start_s,
@@ -730,6 +738,19 @@ pub(crate) fn paint_line(
         let k = 1. - entry;
         Affine { sx: 1. + (from.sx - 1.) * k, sy: 1. + (from.sy - 1.) * k, tx: x * k, ty: y * k }
     };
+    let mut tops = [f32::INFINITY; 2];
+    if (theme.decoration_top || theme.decoration_reveal > 0.)
+        && (placement.romanization_entry < 1. || placement.translation_entry < 1.)
+    {
+        for slot in &layout.slots {
+            let index = match slot.owner {
+                Owner::Romanization | Owner::Pill => 0,
+                Owner::Translation => 1,
+                _ => continue,
+            };
+            tops[index] = tops[index].min(slot.rect.y);
+        }
+    }
     let romanization = theme.decoration_easing.at(placement.romanization_entry);
     // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
@@ -951,6 +972,11 @@ pub(crate) fn paint_line(
                     _ => 1.0,
                 };
                 let mut slide = entry_slide(entry);
+                let top = tops[usize::from(slot.owner == Owner::Translation)];
+                let entering = entry < 1. && top.is_finite();
+                if entering && theme.decoration_top {
+                    slide.ty += top * (1. - slide.sy);
+                }
                 if slot.owner == Owner::Translation {
                     slide.ty += placement.translation_dy;
                 }
@@ -971,7 +997,11 @@ pub(crate) fn paint_line(
                     continue;
                 }
                 for glyph in &slot.glyphs {
-                    let rect = glyph.visible_rect(slot);
+                    let mut rect = glyph.visible_rect(slot);
+                    if entering && theme.decoration_reveal > 0. {
+                        let Some(crop) = reveal_rect(rect, top + theme.decoration_reveal * entry) else { continue };
+                        rect = crop;
+                    }
                     let quad = Quad {
                         rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
                         uv: uv_of(slot, rect, dpr),
@@ -1463,6 +1493,14 @@ mod tests {
             weight: None,
             snap: true,
         }
+    }
+
+    #[test]
+    fn secondary_reveal_clips_glyphs_at_the_moving_edge() {
+        let rect = Rect { x: 4., y: 12., w: 10., h: 8. };
+        assert!(reveal_rect(rect, 11.).is_none());
+        assert_eq!(reveal_rect(rect, 16.).unwrap().h, 4.);
+        assert_eq!(reveal_rect(rect, 21.).unwrap().h, 8.);
     }
 
     #[test]

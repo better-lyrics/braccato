@@ -71,6 +71,7 @@ struct LineState {
     /// How far the line has eased to the theme's browsing opacity, 0 to 1: toward 1 while the
     /// pointer is over the lyrics or a reader scrolls, unless the line is being sung.
     browse: Tween,
+    browse_blur: Tween,
     held_pulse: Option<f32>,
     /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
     sung: bool,
@@ -366,6 +367,7 @@ pub struct View {
     /// Another song was put up and has not been scrolled to yet: its first layout puts the scroll
     /// where it starts, at once, wherever the old song had it.
     fresh_song: bool,
+    empty_since: Option<f64>,
 
     pub scroller: Option<Element>,
     /// The scroller's `scrollTop`, as last read. Reading it can make the browser lay the page out,
@@ -496,6 +498,7 @@ impl View {
             started: false,
             last_lyric: 0.0,
             fresh_song: false,
+            empty_since: None,
             scroller: None,
             scroll_cache: Default::default(),
             autoscroll: AutoScroll::default(),
@@ -540,6 +543,9 @@ impl View {
         if same_song && self.song.is_some() && !options.no_lyrics && !self.options.no_lyrics {
             self.swap(lyrics, options);
             return false;
+        }
+        if !same_song || self.options.no_lyrics != options.no_lyrics {
+            self.empty_since = None;
         }
         if !same_song {
             self.last_lyric = 0.0;
@@ -897,6 +903,10 @@ impl View {
         );
     }
     pub fn set_program(&mut self, css: &str, program: crate::program::ThemeProgram, environment: crate::program::Host) {
+        let key = "--blyrics-empty-animation";
+        if self.program.values.get(key) != program.values.get(key) {
+            self.empty_since = None;
+        }
         self.track_velocity = program.values.values().any(|v| v.contains("scroll.velocity"));
         if self.theme_css.as_deref() != Some(css) {
             self.theme_css = Some(css.to_string());
@@ -1902,7 +1912,11 @@ impl View {
         self.last_lyric = lyric;
         let wave = playing && self.theme.animate_instrumental && !self.theme.reduced_motion;
         self.ring_motion.aim(if wave { 1. } else { 0. }, now_ms, 0.4, Easing::EASE_OUT);
+        let empty = &self.theme.animations.empty;
+        let empty_elapsed = (song.no_lyrics && !self.theme.reduced_motion && !empty.is_empty())
+            .then(|| ((now_ms - *self.empty_since.get_or_insert(now_ms)) * 0.001) as f32);
         let moment = Moment {
+            empty_elapsed,
             frame: crate::formula::FrameInputs {
                 time: reading.time_s as f32,
                 rate: rate as f32,
@@ -1920,7 +1934,7 @@ impl View {
         // Phases.
         let prepare = if playing { PREPARE_S } else { 0.0 };
         let exit_ms = paint::exit_ms(&self.theme);
-        let mut moving = false;
+        let mut moving = empty_elapsed.is_some_and(|t| t < empty.empty_duration());
         let mut reached_new = false;
         for (index, line) in song.lines.iter().enumerate() {
             let end = scroll::sung_until(song, index);
@@ -2114,6 +2128,7 @@ impl View {
         // Lines other than the sung and hovered ones ease to the browsing opacity while the pointer
         // is over the lyrics or a reader scrolls.
         let browse_timing = self.theme.browsing_timing;
+        let blur_timing = self.theme.browsing_blur_timing;
         let browsing_opacity = self.theme.line_opacity_browsing.filter(|_| !self.stage && !song.no_lyrics);
         let browsing_blur = self.theme.line_blur_browsing.filter(|_| !self.stage && !song.no_lyrics);
         let has_browsing = !self.stage && !song.no_lyrics && self.theme.tracks_browsing();
@@ -2208,6 +2223,10 @@ impl View {
                 // to prepare its animation; it is sung from its start.
                 let target = if browsing && !state.sung { 1.0 } else { 0.0 };
                 state.browse.aim(target, now_ms, browse_timing.0, browse_timing.1);
+                if browsing_blur.is_some() {
+                    state.browse_blur.aim(target, now_ms, blur_timing.0, blur_timing.1);
+                    moving |= state.browse_blur.moving(now_ms, blur_timing.0);
+                }
                 if state.browse.moving(now_ms, browse_timing.0) {
                     moving = true;
                 }
@@ -2245,7 +2264,6 @@ impl View {
                 let mut distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
                 distance.inputs = crate::formula::Inputs::for_line(line, lyric, focus_lines, line_cues, moment.frame);
                 look = effects.at(distance).scaled(strength);
-                opacity *= look.opacity;
                 if !line.instrumental {
                     if let Some(width) = effects.scale_x.at(distance) {
                         scale_x += (width.clamp(0.25, 2.) - 1.) * strength;
@@ -2256,6 +2274,10 @@ impl View {
                     rest_scale += (scale - rest_scale) * strength;
                 }
             }
+            if !self.stage && state.phase == Phase::Live && lyric < line.start_s {
+                look = self.theme.lead_in(look);
+            }
+            opacity *= look.opacity;
             let mut line_blur = look.blur;
             if has_browsing {
                 let share = state.browse.at(now_ms, browse_timing.0, browse_timing.1) * (1.0 - hovered);
@@ -2263,9 +2285,10 @@ impl View {
                     if let Some(to) = browsing_opacity {
                         opacity += (to - opacity) * share;
                     }
-                    if let Some(to) = browsing_blur {
-                        line_blur += (to - line_blur) * share;
-                    }
+                }
+                if let Some(to) = browsing_blur {
+                    let blur = state.browse_blur.at(now_ms, blur_timing.0, blur_timing.1) * (1. - hovered);
+                    line_blur += (to - line_blur) * blur;
                 }
             }
             if hovered > 0.0 {
@@ -2353,7 +2376,7 @@ impl View {
             let texture = state.texture.as_ref().unwrap();
             // Keep scrolling out of the atlas coordinates. Adding and then subtracting
             // a fractional glide would spoil byte-for-byte blur cache hits.
-            let idle = state.phase == Phase::Idle;
+            let idle = state.phase == Phase::Idle && empty_elapsed.is_none();
             let (dy, at) = if !placement.snap { (y, Placement { y: 0.0, ..placement }) } else { (0.0, placement) };
             let cached = state.painted.as_ref().filter(|cache| {
                 idle && cache.epoch == self.paint_epoch && cache.spot == texture.spot() && cache.placement == at
