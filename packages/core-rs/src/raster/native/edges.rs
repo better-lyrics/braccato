@@ -910,6 +910,43 @@ mod tests {
     }
 
     #[test]
+    fn font_tables_follow_the_blob_and_collection_index() {
+        use crate::layout::{
+            native::{Typesetter, Viewport},
+            Ink,
+        };
+
+        let theme = crate::program::ThemeProgram::default().theme(10.);
+        let lyric = crate::model::Lyric { words: "W".into(), duration_ms: 1000., ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let mut fonts = Typesetter::bundled();
+        fonts.measure(Viewport { width: 640., top: 0., left: 0., stage: false }, &song, &theme, 10.).unwrap();
+        let mut layout = fonts.take_line(0, &song.lines[0], &theme).unwrap();
+        let Ink::Native(shape, ..) = &layout.slots[0].ink else { unreachable!() };
+        let original = shape.font.clone();
+        let mut other = original.clone();
+        other.data = parley::fontique::Blob::new(std::sync::Arc::new(original.data.as_ref().to_vec()));
+        let mut invalid = other.clone();
+        invalid.index = u32::MAX;
+        let mut masks = Masks::default();
+        let mut sample = |font| {
+            let Ink::Native(shape, ..) = &mut layout.slots[0].ink else { unreachable!() };
+            shape.font = font;
+            let stamps = masks.prepare(&mut layout, 1., true, None)?;
+            let face = masks.face?;
+            Some((face.key, stamps[0].left, stamps[0].top))
+        };
+        let a = sample(original.clone()).unwrap();
+        assert_eq!(a, sample(original.clone()).unwrap());
+        let b = sample(other).unwrap();
+        assert_ne!(a.0, b.0);
+        assert!(sample(invalid).is_none());
+        let again = sample(original).unwrap();
+        assert_ne!(b.0, again.0);
+        assert_eq!((a.1, a.2), (again.1, again.2));
+    }
+
+    #[test]
     fn repeated_exact_weights_keep_each_phase_and_base_advance() {
         use crate::layout::{
             native::{Typesetter, Viewport},

@@ -8,7 +8,7 @@ use std::{
     rc::{Rc, Weak},
 };
 use swash::{
-    proxy::MetricsProxy,
+    proxy::{MetricsProxy, VariationsProxy},
     scale::{image::Image, outline::Outline, ScaleContext},
     zeno::{Mask, Origin, Scratch},
     FontRef,
@@ -81,8 +81,20 @@ impl Samples {
     }
 }
 
+// Keep one face's table offsets between weight updates. The ID includes the
+// face index for collections. Proxies own no slices into the font itself.
+#[derive(Clone, Copy)]
+struct Face {
+    id: [u64; 2],
+    offset: u32,
+    key: swash::CacheKey,
+    variations: VariationsProxy,
+    metrics: MetricsProxy,
+}
+
 #[derive(Default)]
 pub struct Masks {
+    face: Option<Face>,
     samples: Samples,
     scale: ScaleContext,
     outline: Outline,
@@ -170,11 +182,27 @@ impl Masks {
                     outlines = None;
                     rest = None;
                     normalized = None;
-                    let font = FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize)?;
-                    let mut variations = font.variations();
+                    let data = shape.font.data.as_ref();
+                    let cached = match self.face {
+                        Some(face) if face.id == id => face,
+                        _ => {
+                            let font = FontRef::from_index(data, shape.font.index as usize)?;
+                            let face = Face {
+                                id,
+                                offset: font.offset,
+                                key: font.key,
+                                variations: VariationsProxy::from_font(&font),
+                                metrics: MetricsProxy::from_font(&font),
+                            };
+                            self.face = Some(face);
+                            face
+                        }
+                    };
+                    let font = FontRef { data, offset: cached.offset, key: cached.key };
+                    let mut variations = cached.variations.materialize(&font);
                     let axes = variations.len();
                     let axis = variations.find(|a| a.tag() == swash::tag_from_bytes(b"wght"));
-                    let info = (font, axis, axes, MetricsProxy::from_font(&font));
+                    let info = (font, axis, axes, cached.metrics);
                     face = Some((id, info));
                     info
                 }
