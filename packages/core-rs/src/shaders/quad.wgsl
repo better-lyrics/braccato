@@ -25,8 +25,6 @@ struct Globals {
 @group(0) @binding(4) var blur_sampler: sampler;
 
 struct Instance {
-    // The quad's corner, 0 or 1 on each axis, from the shared corner buffer.
-    @location(0) corner: vec2<f32>,
     // x, y, width, height, in the units of `globals.viewport`.
     @location(1) rect: vec4<f32>,
     // u0, v0, u1, v1 in texels of the texture: of the page, or of the atlas.
@@ -58,10 +56,11 @@ struct Varyings {
 }
 
 @vertex
-fn vs_main(instance: Instance) -> Varyings {
+fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
+    let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
     var out: Varyings;
-    let pos = instance.rect.xy + instance.corner * instance.rect.zw;
-    out.texel = mix(instance.uv.xy, instance.uv.zw, instance.corner);
+    let pos = instance.rect.xy + corner * instance.rect.zw;
+    out.texel = mix(instance.uv.xy, instance.uv.zw, corner);
     out.unlit = instance.unlit;
     out.lit = instance.lit;
     out.ramp = instance.ramp;
@@ -136,14 +135,13 @@ fn shade(in: Varyings) -> vec4<f32> {
     }
     let layer = floor(in.wave.z / 4.0);
     let kind = in.wave.z - layer * 4.0;
-    var texel: vec4<f32>;
     if kind > 2.5 {
+        // The source quads already applied the line opacity and highlight.
         let size = vec2<f32>(textureDimensions(blur_atlas));
-        texel = textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
-    } else {
-        let size = vec2<f32>(textureDimensions(line_pages).xy);
-        texel = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
+        return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
     }
+    let size = vec2<f32>(textureDimensions(line_pages).xy);
+    let texel = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
 
     var ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
     if in.ramp.w != 0.0 {
@@ -151,7 +149,7 @@ fn shade(in: Varyings) -> vec4<f32> {
     }
     let lit = clamp(ramp, 0.0, 1.0);
 
-    // Its own colours (an emoji, the blur atlas), faded with the line.
+    // Its own colours (an emoji), faded with the line.
     if kind > 1.5 {
         return texel * mix(in.unlit.a, in.lit.a, lit);
     }

@@ -367,8 +367,6 @@ struct Context {
     clear_page: wgpu::RenderPipeline,
     downsample: wgpu::RenderPipeline,
 
-    /// The quad's four corners, shared by every draw.
-    corners: wgpu::Buffer,
     /// A frame's instances: see `Gpu::draw`.
     instances: Stream,
     /// The instances being gathered for this frame, and those of the frame the canvas shows, with
@@ -544,7 +542,7 @@ impl Context {
         });
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur"),
-            entries: &[globals_entry, texture_entry(1, wgpu::TextureViewDimension::D2, false)],
+            entries: &[globals_entry, texture_entry(1, wgpu::TextureViewDimension::D2, true), sampler_entry(2)],
         });
         let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("downsample"),
@@ -573,20 +571,17 @@ impl Context {
         let downsample_pipeline_layout = layout("downsample", &[&downsample_layout]);
         let clear_pipeline_layout = layout("clear", &[]);
 
-        const CORNER: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x2];
         const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
             1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
         ];
         const REGION: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
-        let corner_buffer =
-            wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &CORNER };
         let instances = |stride: u64, attributes: &'static [wgpu::VertexAttribute]| wgpu::VertexBufferLayout {
             array_stride: stride,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes,
         };
-        let quad_buffers = [Some(corner_buffer.clone()), Some(instances(QUAD_BYTES, &QUAD))];
-        let region_buffers = [Some(corner_buffer), Some(instances(REGION_BYTES, &REGION))];
+        let quad_buffers = [Some(instances(QUAD_BYTES, &QUAD))];
+        let region_buffers = [Some(instances(REGION_BYTES, &REGION))];
 
         struct Spec<'a> {
             label: &'static str,
@@ -689,12 +684,6 @@ impl Context {
             blend: None,
         });
 
-        use wgpu::util::DeviceExt;
-        let corners = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("corners"),
-            contents: as_bytes(&[0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
         let sampler = |label: &'static str, mipmaps: wgpu::MipmapFilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -752,7 +741,6 @@ impl Context {
             blur_cache: BlurCache::default(),
             clear_page,
             downsample,
-            corners,
             line_sampler,
             blur_sampler,
             empty,
@@ -979,6 +967,10 @@ impl Context {
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: self.atlas_globals.buffer.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.blur_sampler),
+                        },
                     ],
                 })
             };
@@ -1409,7 +1401,6 @@ impl Gpu {
                 quad_to_canvas,
                 blur,
                 clear_blur,
-                corners,
                 instances,
                 timer,
                 pages,
@@ -1425,14 +1416,12 @@ impl Gpu {
                 if partial {
                     pass.set_pipeline(clear_blur);
                     pass.set_bind_group(0, &blur_binds[1], &[]);
-                    pass.set_vertex_buffer(0, corners.slice(..));
-                    pass.set_vertex_buffer(1, instances.buffer.slice(regions_at..regions_at + regions_bytes));
+                    pass.set_vertex_buffer(0, instances.buffer.slice(regions_at..regions_at + regions_bytes));
                     pass.draw(0..4, 0..dirty_count);
                 }
                 pass.set_pipeline(quad_to_atlas);
                 pass.set_bind_group(0, jobs_bind, &[]);
-                pass.set_vertex_buffer(0, corners.slice(..));
-                pass.set_vertex_buffer(1, instances.buffer.slice(jobs_at..regions_at));
+                pass.set_vertex_buffer(0, instances.buffer.slice(jobs_at..regions_at));
                 pass.draw(0..4, 0..job_count);
                 drop(pass);
                 // Across from the first texture into the second, then down back into the first,
@@ -1442,9 +1431,8 @@ impl Gpu {
                         render_pass(&mut encoder, &atlas.views[to], if to == 0 { clear } else { transparent }, None);
                     pass.set_pipeline(blur);
                     pass.set_bind_group(0, &blur_binds[from], &[]);
-                    pass.set_vertex_buffer(0, corners.slice(..));
                     let start = regions_at + regions_bytes * index as u64;
-                    pass.set_vertex_buffer(1, instances.buffer.slice(start..start + regions_bytes));
+                    pass.set_vertex_buffer(0, instances.buffer.slice(start..start + regions_bytes));
                     pass.draw(0..4, 0..dirty_count);
                 }
             }
@@ -1452,8 +1440,7 @@ impl Gpu {
             if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
                 pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
                 pass.set_bind_group(0, bind, &[]);
-                pass.set_vertex_buffer(0, corners.slice(..));
-                pass.set_vertex_buffer(1, instances.buffer.slice(..jobs_at));
+                pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
                 pass.draw(0..4, 0..canvas.len() as u32);
             }
         }
