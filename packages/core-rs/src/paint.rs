@@ -873,17 +873,47 @@ pub(crate) fn paint_line(
             }
             Owner::Note => {
                 let swell = swell(line, phase, moment, theme);
-                let pulse =
-                    Affine::scale_about(centre(&slot.rect), 1.0 + (theme.instrumental_pulse_scale - 1.0) * swell);
+                let mut pivot = centre(&slot.rect);
+                if theme.instrumental_pulse_bottom {
+                    pivot.1 = slot.rect.y + slot.rect.h;
+                }
+                let pulse = Affine::scale_about(pivot, 1.0 + (theme.instrumental_pulse_scale - 1.0) * swell);
                 let affine = line_affine.then(pulse);
                 let idle = theme.instrumental_idle_opacity;
                 let shown =
                     if idle < 1.0 { idle + (1.0 - idle) * active_share(line, phase, moment, theme) } else { 1.0 };
+                let from = if phase == Phase::Live && !theme.reduced_motion && theme.animate_instrumental {
+                    theme.instrumental_pulse_from
+                } else {
+                    1.
+                };
                 let placement = Placement {
-                    opacity: placement.opacity * shown * (1.0 + (theme.instrumental_pulse_opacity - 1.0) * swell),
+                    opacity: placement.opacity * shown * (from + (theme.instrumental_pulse_opacity - from) * swell),
                     ..placement
                 };
-                if slot.ink == Ink::Ring {
+                if matches!(slot.ink, Ink::Native(..)) && theme.instrumental_pulse_glow.is_some() {
+                    let share = active_share(line, phase, moment, theme);
+                    let c = mix(layout.inactive, layout.active, share);
+                    let ink = premultiply(filtered(c, &placement), placement.opacity);
+                    let q = Quad {
+                        rect: to_canvas(affine.rect(slot.rect), &placement),
+                        uv: uv_of(slot, slot.rect, dpr),
+                        unlit: ink,
+                        lit: ink,
+                        wave: [0., 0., Quad::TEXT, 0.],
+                        ..Default::default()
+                    };
+                    if let Some(color) =
+                        theme.instrumental_pulse_glow.filter(|_| swell > 0. && theme.instrumental_pulse_radius > 0.)
+                    {
+                        let glow = premultiply(filtered(color, &placement), placement.opacity * swell);
+                        blurs.push(Blur {
+                            quads: vec![Quad { unlit: glow, lit: glow, ..q }],
+                            sigma: theme.instrumental_pulse_radius * 0.5,
+                        });
+                    }
+                    out.push(q);
+                } else if slot.ink == Ink::Ring {
                     push_ring(out, affine.rect(slot.rect), layout, line, phase, moment, &placement, theme);
                 } else if slot.ink == Ink::Dots {
                     push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme);
@@ -958,13 +988,15 @@ fn push_ring(
     placement: &Placement,
     theme: &Theme,
 ) {
+    let duration =
+        (line.duration_s * theme.ring_scale - theme.ring_trim).max(if theme.ring_trim > 0. { 0.2 } else { 0.001 });
     let progress = match phase {
         Phase::Idle => 0.,
-        Phase::Live => ((moment.lyric - line.start_s) / line.duration_s.max(0.001)).clamp(0., 1.),
+        Phase::Live => ((moment.lyric - line.start_s - theme.ring_delay) / duration).clamp(0., 1.),
         Phase::Exiting { .. } => 1.,
     };
-    let remaining = (1. - progress) * line.duration_s;
-    let settle = Easing::EASE_IN_OUT.at(remaining / (0.4 * line.duration_s).clamp(0.001, 0.8));
+    let remaining = (1. - progress) * duration;
+    let settle = Easing::EASE_IN_OUT.at(remaining / (0.4 * duration).clamp(0.001, 0.8));
     let amplitude = theme.ring_amplitude * settle * moment.ring_motion;
     let angle = ((moment.lyric - line.start_s) / theme.ring_wave_s).rem_euclid(1.) * std::f32::consts::TAU;
     let rect = to_canvas(rect, placement);
@@ -972,10 +1004,16 @@ fn push_ring(
         out.push(Quad {
             rect,
             uv: [-12., -12., 12., 12.],
-            unlit: premultiply(filtered(layout.inactive, placement), placement.opacity),
-            lit: premultiply(highlight(layout.active, placement, theme.active_gain), placement.opacity),
-            ramp: [progress, angle, amplitude, theme.ring_lobes],
-            wave: [24. / (rect[2] * placement.dpr), 0., Quad::RING, 0.],
+            unlit: premultiply(
+                filtered(theme.ring_track_color.unwrap_or(layout.inactive), placement),
+                placement.opacity,
+            ),
+            lit: premultiply(
+                highlight(theme.ring_arc_color.unwrap_or(layout.active), placement, theme.active_gain),
+                placement.opacity,
+            ),
+            ramp: [progress, if theme.ring_reverse { -angle } else { angle }, amplitude, theme.ring_lobes],
+            wave: [24. / (rect[2] * placement.dpr), theme.ring_gap, Quad::RING, theme.ring_stroke * 0.5],
         });
     }
 }
@@ -1077,7 +1115,10 @@ fn push_note(
 /// The icon's scale goes toward `--blyrics-instrumental-pulse-scale` and its opacity toward
 /// `--blyrics-instrumental-pulse-opacity` with it.
 fn swell(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    let still = theme.instrumental_pulse_scale == 1.0 && theme.instrumental_pulse_opacity == 1.0;
+    let still = theme.instrumental_pulse_glow.is_none()
+        && theme.instrumental_pulse_from == 1.
+        && theme.instrumental_pulse_scale == 1.0
+        && theme.instrumental_pulse_opacity == 1.0;
     if still || theme.reduced_motion || !theme.animate_instrumental {
         return 0.0;
     }

@@ -135,7 +135,9 @@ impl Compositor {
                     q.rect[2] * scale,
                     q.rect[3] * scale,
                 ];
-                q.wave[3] = mip;
+                if q.wave[2] != Quad::RING {
+                    q.wave[3] = mip;
+                }
             }
             self.blur_regions.push(BlurInput {
                 upload: job.upload,

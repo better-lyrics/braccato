@@ -478,13 +478,21 @@ impl Typesetter {
         } else {
             style.size
         };
-        let leading = if line.instrumental { style.instrumental_leading } else { style.leading };
+        let blank = theme.blank_icon.as_deref().filter(|_| line.blank && !self.no_lyrics);
+        let leading = if blank.is_some() {
+            theme.blank_leading
+        } else if line.instrumental {
+            style.instrumental_leading
+        } else {
+            style.leading
+        };
         let weight = if self.no_lyrics { style.message_weight } else { style.weight };
         let families = &style.family;
         let mut y = if stage.is_some() {
             0.1 * size
         } else if line.instrumental {
             style.instrumental_padding
+                + if theme.instrumental_icon == InstrumentalIcon::Ring { theme.ring_margin } else { 0. }
         } else {
             style.padding
         };
@@ -519,7 +527,9 @@ impl Typesetter {
         };
         let mut slots = Vec::new();
         let mut rows = Vec::new();
-        if let (true, InstrumentalIcon::Text(text)) = (line.instrumental, &theme.instrumental_icon) {
+        if let Some(text) = blank {
+            rows.push((text, line.lang.as_str(), Owner::Note, None, RowKind::Main));
+        } else if let (true, InstrumentalIcon::Text(text)) = (line.instrumental, &theme.instrumental_icon) {
             rows.push((text.as_str(), line.lang.as_str(), Owner::Note, None, RowKind::Main));
         } else if line.instrumental {
             let rect = Rect {
@@ -552,6 +562,9 @@ impl Typesetter {
             rows.push((icon.as_str(), line.lang.as_str(), Owner::Icon, None, RowKind::Main));
         }
         for (index, row) in line.rows.iter().enumerate() {
+            if blank.is_some() && row.text.trim().is_empty() {
+                continue;
+            }
             let lang = if row.kind == RowKind::Romanization { "und-Latn" } else { &line.lang };
             rows.push((row.text.as_str(), lang, Owner::Romanization, Some(index), row.kind));
         }

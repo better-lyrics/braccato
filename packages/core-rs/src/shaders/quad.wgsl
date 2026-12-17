@@ -92,13 +92,13 @@ fn ring(in: Varyings) -> vec4<f32> {
     let radius = 9.5;
     let r = length(in.texel);
     let aa = max(in.wave.x, 0.001);
-    if abs(r - radius) > 2.2 + aa { return vec4<f32>(0.0); }
+    if abs(r - radius) > 1.1 + in.wave.w + aa { return vec4<f32>(0.0); }
     let end = in.ramp.x * tau;
     let angle = atan2(in.texel.x, -in.texel.y);
     let theta = select(angle, angle + tau, angle < 0.0);
     // Unwrap at the middle of the empty arc so both ends have round caps.
     let a = select(theta, theta - tau, theta > (end + tau) * 0.5);
-    let gap = min(3.6 / radius, in.ramp.x * 10.5);
+    let gap = min(in.wave.y / radius, in.ramp.x * 100.0 / radius);
     let track_end = tau - gap;
     let track_start = min(track_end, end + gap);
     let track_a = select(theta, theta + tau, theta < end * 0.5);
@@ -117,7 +117,7 @@ fn ring(in: Varyings) -> vec4<f32> {
         if i > -3 { dist2 = min(dist2, dot(nearest, nearest)); }
         last = point;
     }
-    let arc = clamp(0.5 + (1.0 - sqrt(dist2)) / aa, 0.0, 1.0) * min(1.0, in.ramp.x * 200.0);
+    let arc = clamp(0.5 + (in.wave.w - sqrt(dist2)) / aa, 0.0, 1.0) * min(1.0, in.ramp.x * 200.0);
     return in.lit * arc + in.unlit * track * (1.0 - arc * in.lit.a);
 }
 

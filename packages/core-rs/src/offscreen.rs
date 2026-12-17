@@ -400,6 +400,51 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native wgpu adapter"]
+    fn ring_timing_and_text_pulses_seek_without_history() {
+        for icon in ["ring", r#""A""#] {
+            let mut program = ThemeProgram::default();
+            for (name, value) in [
+                ("instrumental-icon", icon),
+                ("ring-delay", "1s"),
+                ("ring-trim", "0.8s"),
+                ("ring-arc-color", "#ffaaaa"),
+                ("ring-track-color", "#aa1111"),
+                ("instrumental-pulse-duration", "1.5s"),
+                ("instrumental-pulse-from-opacity", "0.6"),
+                ("instrumental-pulse-glow-radius", "8px"),
+                ("instrumental-pulse-glow-color", "white"),
+            ] {
+                if icon == "ring" && name.starts_with("instrumental-pulse") {
+                    continue;
+                }
+                program.values.insert(format!("--blyrics-{name}"), value.into());
+            }
+            let theme = program.theme(10.);
+            let lyrics = [Lyric { start_time_ms: 1., is_instrumental: true, duration_ms: 5000., ..Default::default() }];
+            let song = build_song(
+                &lyrics,
+                &[],
+                &Default::default(),
+                &theme.settings,
+                Decorations { translations: false, romanizations: false },
+            );
+            let mut r = pollster::block_on(Renderer::new(song, theme, Typesetter::bundled(), (256, 192), 10.)).unwrap();
+            let mut frame = |time| {
+                r.render(time).unwrap();
+                r.readback().unwrap()
+            };
+            let start = frame(0.25);
+            assert!(start.iter().any(|&x| x != 0));
+            if icon == "ring" {
+                assert!(start == frame(0.75));
+            }
+            assert!(start != frame(2.25));
+            assert!(start == frame(0.25));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
     fn renders_without_a_window() {
         let lyrics: Vec<Lyric>=serde_json::from_str(r#"[{"words":"First light","startTimeMs":0,"durationMs":1500,"parts":[{"words":"First ","startTimeMs":0,"durationMs":750},{"words":"light","startTimeMs":750,"durationMs":750}]}]"#).unwrap();
         let theme = ThemeProgram::default().theme(10.);

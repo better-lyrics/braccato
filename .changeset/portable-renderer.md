@@ -7,3 +7,5 @@ Shape, wrap and draw lyrics in Rust with a shared wgpu pipeline. Render offscree
 Themes can also set per-singer colors and alignment, responsive type sizes, empty-state typography, timed word opacity, stacked text shadows and separate timing for filter and opacity changes. The offscreen example accepts `--page-width` for viewport-relative lengths.
 
 Add layered linear and elliptical gradients behind the scrollable panel or current line and adjust line margins independently of padding.
+
+Choose separate ring arc and track colors, stroke width, gap and playback timing. Text notes support a glow at the peak of the beat and an optional symbol for blank rows.
