@@ -62,16 +62,17 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     }
     workgroupBarrier();
 
-    // The source is inset by three sigma. Neighbouring regions must
-    // contribute zero even when the job is smaller than one tile.
-    let pad = vec2<i32>(i32(floor(sigma * 3.)));
-    for (var j = lane; j < 1008u; j += 128u) {
+    // The source is inset by three sigma on each side.
+    // Both filters can leave missing source rows at the workgroup's
+    // initial zero. Only the vertical pass spreads ink across rows.
+    let pad = i32(floor(sigma * 3.));
+    let first = u32(max(0, pad - delta.y));
+    let limit = u32(clamp(i32(size.y) - pad - delta.y, 0, 36));
+    for (var j = lane + first * 28u; j < limit * 28u; j += 128u) {
         let p = vec2<i32>(i32(j % 28u), i32(j / 28u)) + delta;
-        var value = 0.;
-        if all(p >= pad) && all(p < vec2<i32>(size) - pad) {
-            value = ink(vec2<f32>(p) + region.xy + 0.5, offset, columns[j % 28u], inv, color.a);
+        if p.x >= pad && p.x < i32(size.x) - pad {
+            source[j] = ink(vec2<f32>(p) + region.xy + 0.5, offset, columns[j % 28u], inv, color.a);
         }
-        source[j] = value;
     }
     workgroupBarrier();
 
@@ -84,7 +85,7 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     let a = select(vec3(0.), exp(k * k * factor), k <= vec3(reach));
     let b = select(vec3(0.), exp(h * h * factor), h <= vec3(reach));
     let scale = 1. / (1. + 2. * dot(a + b, vec3(1.)));
-    for (var j = lane; j < 576u; j += 128u) {
+    for (var j = lane + first * 16u; j < limit * 16u; j += 128u) {
         let p = j / 16u * 28u + j % 16u + 6u;
         var v = source[p];
         v += a.x * (source[p - 1u] + source[p + 1u]);
