@@ -91,6 +91,20 @@ impl AutoScroll {
         *self = AutoScroll { force: true, ..AutoScroll::default() };
     }
 
+    pub fn follows(&self, index: usize) -> bool {
+        self.committed.contains(&index)
+    }
+
+    /// Skip building a song's worth of geometry between scroll targets. A pinned
+    /// line can release at its end or at the overlap threshold, even mid-glide.
+    pub fn needs_tick(&self, jumped: bool, reached_new: bool, credits_focused: bool) -> bool {
+        self.pinned.is_some() || self.retarget(jumped, reached_new, credits_focused)
+    }
+
+    fn retarget(&self, jumped: bool, reached_new: bool, credits_focused: bool) -> bool {
+        jumped || reached_new || self.force || credits_focused != self.credits_focused
+    }
+
     /// The first line the last scroll followed.
     pub fn followed(&self) -> Option<usize> {
         self.committed.first().copied()
@@ -135,7 +149,7 @@ impl AutoScroll {
             return None;
         }
         let focused = Self::focused(lines, s, params.early_consider_s);
-        let reached_new = focused.iter().any(|&i| s >= lines[i].start_s && !self.committed.contains(&i));
+        let reached_new = focused.iter().any(|&i| s >= lines[i].start_s && !self.follows(i));
         let followed: Vec<usize> = if focused.is_empty() { vec![0] } else { focused };
         let lead = *followed.last().unwrap();
 
@@ -144,7 +158,6 @@ impl AutoScroll {
         let last_sung = lines.iter().rposition(|l| !l.instrumental);
         let credits_focused =
             credits.is_some_and(|c| c.height > 0.0) && last_sung.is_some_and(|i| s >= lines[i].end_s());
-        let credits_changed = credits_focused != self.credits_focused;
 
         let sung: Vec<usize> = followed
             .iter()
@@ -153,13 +166,12 @@ impl AutoScroll {
             .collect();
         let pinned_finished = self.pinned.is_some_and(|p| !sung.contains(&p) || s >= lines[p].end_s());
 
-        let must_commit = jumped || reached_new || credits_changed || pinned_finished || self.force;
-        if !must_commit {
+        if !pinned_finished && !self.retarget(jumped, reached_new, credits_focused) {
             return None;
         }
         self.force = false;
         self.credits_focused = credits_focused;
-        self.committed = followed.clone();
+        self.committed = followed;
 
         let target_offset = view.height * params.ratio;
         let visible_bottom = view.height - view.inset_bottom;
@@ -379,6 +391,21 @@ mod tests {
         assert_eq!(plan.lead, 2);
         // Nothing new: no second scroll.
         assert!(scroll.tick(&lines, None, 4.1, &params, view, 150.0, false).is_none());
+    }
+
+    #[test]
+    fn a_pinned_duet_can_change_target_without_a_new_line_starting() {
+        let lines = [line(0., 100.), line(0.4, 300.)];
+        let params = ScrollParams { ratio: 0.5, early_consider_s: 0.54, ending_threshold_s: 0.5 };
+        let view = Viewport { height: 200., max_scroll: 1000., ..Default::default() };
+        let mut scroll = AutoScroll::default();
+        let first = scroll.tick(&lines, None, 0., &params, view, 0., true).unwrap();
+        assert!(scroll.follows(0) && scroll.follows(1));
+        assert!(scroll.needs_tick(false, false, false));
+        let second = scroll.tick(&lines, None, 1.6, &params, view, first.to, false).unwrap();
+        assert!(second.to > first.to);
+        assert!(!scroll.needs_tick(false, false, false));
+        assert!(scroll.needs_tick(false, false, true));
     }
 
     #[test]

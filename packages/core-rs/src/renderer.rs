@@ -29,7 +29,10 @@ const MIN_BLUR_PX: f32 = 1.0;
 /// deviation in CSS pixels, and which canvas quad is its composite.
 struct BlurJob {
     upload: u64,
-    quads: Vec<Quad>,
+    quads: std::ops::Range<usize>,
+    /// Apply the line glide to the composite so the cached source geometry stays stable.
+    dy: f32,
+    whole_line: bool,
     sigma: f32,
     composite: usize,
 }
@@ -350,9 +353,6 @@ pub struct View {
     /// Counts changes to what lines are painted from (the theme, the song, its layout, the pixel
     /// ratio), so a line's `PaintCache` from before one is not used.
     paint_epoch: u32,
-    /// `submit`'s lists, kept between frames: the jobs' quads in the atlas, their regions, and where
-    /// each was placed (job, atlas rect, scale, region on the canvas).
-    submit_scratch: SubmitScratch,
     /// How far the credits have brightened, from the theme's resting look to its focused look.
     credits_focus: Tween,
     /// The colour at the opposite end of the fade from the measured text.
@@ -436,6 +436,8 @@ pub struct View {
     quads: Vec<Quad>,
     /// What is drawn blurred this frame (see `gpu.rs`), and scratch space for a line's paint.
     blur_jobs: Vec<BlurJob>,
+    blur_quads: Vec<Quad>,
+    blur_regions: Vec<BlurInput>,
     line_quads: Vec<Quad>,
     line_under: Vec<Quad>,
     line_blurs: Vec<paint::Blur>,
@@ -510,7 +512,6 @@ impl View {
             deferred_rows: Vec::new(),
             credits_texture: None,
             paint_epoch: 0,
-            submit_scratch: Default::default(),
             credits_focus: Tween::default(),
             credits_color_from: [0.0; 4],
             credits_curves: Vec::new(),
@@ -558,6 +559,8 @@ impl View {
             just_built: false,
             quads: Vec::new(),
             blur_jobs: Vec::new(),
+            blur_quads: Vec::new(),
+            blur_regions: Vec::new(),
             line_quads: Vec::new(),
             line_under: Vec::new(),
             line_blurs: Vec::new(),
@@ -2109,8 +2112,14 @@ impl View {
         let prepare = if playing { PREPARE_S } else { 0.0 };
         let exit_ms = paint::exit_ms(&self.theme);
         let mut moving = false;
+        let mut reached_new = false;
         for (index, line) in song.lines.iter().enumerate() {
             let end = sung_until(song, index);
+            // This window includes every started line eligible for scrolling. Its
+            // extra 50 ms only makes us recheck a just-ended line in tick.
+            if scroll_time >= line.start_s && scroll_time < end && !self.autoscroll.follows(index) {
+                reached_new = true;
+            }
             let in_window = animating && lyric + prepare >= line.start_s && lyric < end;
             let stale = lyric > end + self.theme.fade_out_s + 0.05 && lyric >= line.start_s;
             let state = &mut self.lines[index];
@@ -2201,11 +2210,14 @@ impl View {
         let first = fresh && synced;
         // Whether autoscroll moved this frame, which has the glide's start to draw.
         let mut committed = false;
+        let credits_due = scroll_time >= last_end
+            && self.measured.as_ref().and_then(|m| m.credits.as_ref()).is_some_and(|c| c.geometry.height > 0.);
         if self.on_page
             && (animating || first)
             && following
             && !self.stage
             && (self.started || self.autoscroll.force || first)
+            && self.autoscroll.needs_tick(jumped || first, reached_new, credits_due)
         {
             if let (Some(measured), Some(dom)) = (&mut self.measured, &self.dom) {
                 let offset = self.host_top_in_scroll;
@@ -2350,6 +2362,7 @@ impl View {
         self.profile.lap(profile::Phase::Update);
         self.quads.clear();
         self.blur_jobs.clear();
+        self.blur_quads.clear();
         let view_h = self.canvas_size.1;
         self.ink_queue.clear();
         // When playback is taking us forward, keep less behind us. Leaving three
@@ -2359,6 +2372,7 @@ impl View {
         let mut last_line_offset = 0.0;
         let pointed = self.pointed_line(song, now_ms);
         let tracks_hover = self.tracks_hover();
+        let strength = if effects_on { self.effect_strength(now_ms) } else { 0. };
         for (index, line) in song.lines.iter().enumerate() {
             let Some(measured) = &self.measured else { return false };
             let layout = &measured.lines[index];
@@ -2385,6 +2399,37 @@ impl View {
                     (rest + scroll::pixel_shift(rest, self.dpr) + offset, 1.0)
                 }
             };
+            // The line under the pointer eases to the theme's hover look.
+            let hover = self.theme.line_hover;
+            let target = if pointed == Some(index) { 1.0 } else { 0.0 };
+            state.hover.aim(target, now_ms, hover.duration_s, hover.easing);
+            let hovered = if self.stage || song.no_lyrics || !tracks_hover {
+                0.0
+            } else {
+                if state.hover.moving(now_ms, hover.duration_s) {
+                    moving = true;
+                }
+                state.hover.at(now_ms, hover.duration_s, hover.easing)
+            };
+            if browsing_opacity.is_some() {
+                // The lines being sung now, not the ones autoscroll last followed, which stand
+                // still while a reader has paused it. A line is live a little before it starts,
+                // to prepare its animation; it is sung from its start.
+                let target = if browsing && !state.sung { 1.0 } else { 0.0 };
+                state.browse.aim(target, now_ms, hover_timing.0, hover_timing.1);
+                if state.browse.moving(now_ms, hover_timing.0) {
+                    moving = true;
+                }
+            }
+            // Advance transitions even for distant lines, but skip all their paint work.
+            if y + layout.height < -view_h * keep_above || y > view_h * (1.0 + EVICT_VIEWPORTS) {
+                state.previous = None;
+                state.pending_ink = None;
+                if let Some(texture) = state.texture.take() {
+                    self.gpu.release(texture);
+                }
+                continue;
+            }
             let mut look = LineLook::PLAIN;
             let mut rest_scale = self.theme.rest_scale;
             let mut scale_x = 1.;
@@ -2407,7 +2452,6 @@ impl View {
                 let until = if index + 1 < song.lines.len() { sung_until(song, index) } else { line.end_s() + 0.05 };
                 let mut distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
                 distance.inputs = crate::formula::Inputs::for_line(line, lyric, focus_lines, line_cues, moment.frame);
-                let strength = effect_strength(self.effects, now_ms);
                 look = effects.at(distance).scaled(strength);
                 opacity *= look.opacity;
                 if !line.instrumental {
@@ -2421,28 +2465,7 @@ impl View {
                 }
             }
             let mut line_blur = look.blur;
-            // The line under the pointer eases to the theme's hover look.
-            let hover = self.theme.line_hover;
-            let target = if pointed == Some(index) { 1.0 } else { 0.0 };
-            state.hover.aim(target, now_ms, hover.duration_s, hover.easing);
-            let hovered = if self.stage || song.no_lyrics || !tracks_hover {
-                0.0
-            } else {
-                if state.hover.moving(now_ms, hover.duration_s) {
-                    moving = true;
-                }
-                state.hover.at(now_ms, hover.duration_s, hover.easing)
-            };
             if let Some(to) = browsing_opacity {
-                // The lines being sung now, not the ones autoscroll last followed, which stand
-                // still while a reader has paused it. A line is live a little before it starts,
-                // to prepare its animation; it is sung from its start.
-                let is_sung = state.phase == Phase::Live && lyric >= line.start_s;
-                let target = if browsing && !is_sung { 1.0 } else { 0.0 };
-                state.browse.aim(target, now_ms, hover_timing.0, hover_timing.1);
-                if state.browse.moving(now_ms, hover_timing.0) {
-                    moving = true;
-                }
                 let share = state.browse.at(now_ms, hover_timing.0, hover_timing.1) * (1.0 - hovered);
                 if share > 0.0 {
                     opacity += (to - opacity) * share;
@@ -2460,15 +2483,6 @@ impl View {
             let margin = layout.font_px;
             let visible = opacity > 0.001 && y + layout.height + margin > 0.0 && y - margin < view_h;
             let near = y + layout.height > -view_h * PREFETCH_VIEWPORTS && y < view_h * (1.0 + PREFETCH_VIEWPORTS);
-            let far = y + layout.height < -view_h * keep_above || y > view_h * (1.0 + EVICT_VIEWPORTS);
-            if far {
-                state.previous = None;
-                state.pending_ink = None;
-                if let Some(texture) = state.texture.take() {
-                    self.gpu.release(texture);
-                }
-                continue;
-            }
             if state.needs_ink || state.texture.is_none() && state.ink.as_ref().is_some_and(|i| !i.slots.is_empty()) {
                 if !visible {
                     if near && !committed && self.settling_frames == 0 {
@@ -2522,22 +2536,19 @@ impl View {
                 snap: self.stage,
             };
             let texture = state.texture.as_ref().unwrap();
-            // An idle line is painted with its top at 0 and moved down after, so a scroll's glide
-            // reuses what it painted.
+            // Keep scrolling out of the atlas coordinates. Adding and then subtracting
+            // a fractional glide would spoil byte-for-byte blur cache hits.
             let idle = state.phase == Phase::Idle;
-            let (dy, at) =
-                if idle && !placement.snap { (y, Placement { y: 0.0, ..placement }) } else { (0.0, placement) };
+            let (dy, at) = if !placement.snap { (y, Placement { y: 0.0, ..placement }) } else { (0.0, placement) };
             let cached = state.painted.as_ref().filter(|cache| {
                 idle && cache.epoch == self.paint_epoch && cache.spot == texture.spot() && cache.placement == at
             });
-            self.line_quads.clear();
-            self.line_under.clear();
-            self.line_blurs.clear();
-            if let Some(cache) = cached {
-                self.line_quads.extend_from_slice(&cache.quads);
-                self.line_under.extend_from_slice(&cache.under);
-                self.line_blurs.extend(cache.blurs.iter().cloned());
+            let (under, quads, blurs) = if let Some(cache) = cached {
+                (&cache.under, &cache.quads, &cache.blurs)
             } else {
+                self.line_quads.clear();
+                self.line_under.clear();
+                self.line_blurs.clear();
                 let frame = paint::Frame::new(
                     line,
                     layout,
@@ -2569,44 +2580,45 @@ impl View {
                     under: self.line_under.clone(),
                     blurs: self.line_blurs.clone(),
                 });
-            }
-            let texture = state.texture.as_ref().unwrap();
-            shift(&mut self.line_quads, dy);
-            shift(&mut self.line_under, dy);
-            for blur in &mut self.line_blurs {
-                shift(&mut blur.quads, dy);
-            }
-            // A line the theme blurs for its distance is drawn whole into the atlas, glows and all.
-            if line_blur * self.dpr >= MIN_BLUR_PX {
-                let mut quads: Vec<Quad> = self.line_under.clone();
-                quads.extend(self.line_blurs.drain(..).flat_map(|b| b.quads));
-                quads.extend_from_slice(&self.line_quads);
+                (&self.line_under, &self.line_quads, &self.line_blurs)
+            };
+            let upload = state.texture.as_ref().unwrap().upload;
+            let mut queue_blur = |canvas: &mut Vec<Quad>, first, end, sigma, whole_line| {
                 self.blur_jobs.push(BlurJob {
-                    upload: texture.upload,
-                    quads,
-                    sigma: line_blur,
-                    composite: self.quads.len(),
+                    upload,
+                    quads: first..end,
+                    dy,
+                    whole_line,
+                    sigma,
+                    composite: canvas.len(),
                 });
-                self.quads.push(Quad::default());
+                canvas.push(Quad::default());
+            };
+            // All jobs share one allocation. Pack whole lines before the glows that
+            // change width on every beat, while preserving canvas stacking order.
+            if line_blur * self.dpr >= MIN_BLUR_PX {
+                let first = self.blur_quads.len();
+                self.blur_quads.extend_from_slice(under);
+                for blur in blurs {
+                    self.blur_quads.extend_from_slice(&blur.quads);
+                }
+                self.blur_quads.extend_from_slice(quads);
+                queue_blur(&mut self.quads, first, self.blur_quads.len(), line_blur, true);
                 continue;
             }
-            // Shadows go under everything of the line, and glows under its text: blurred, or as they
-            // are once too small to blur.
-            self.quads.extend_from_slice(&self.line_under);
-            for blur in self.line_blurs.drain(..) {
+            let start = self.quads.len();
+            self.quads.extend_from_slice(under);
+            for blur in blurs {
                 if blur.sigma * self.dpr >= MIN_BLUR_PX {
-                    self.blur_jobs.push(BlurJob {
-                        upload: texture.upload,
-                        quads: blur.quads,
-                        sigma: blur.sigma,
-                        composite: self.quads.len(),
-                    });
-                    self.quads.push(Quad::default());
+                    let first = self.blur_quads.len();
+                    self.blur_quads.extend_from_slice(&blur.quads);
+                    queue_blur(&mut self.quads, first, self.blur_quads.len(), blur.sigma, false);
                 } else {
                     self.quads.extend_from_slice(&blur.quads);
                 }
             }
-            self.quads.extend_from_slice(&self.line_quads);
+            self.quads.extend_from_slice(quads);
+            shift(&mut self.quads[start..], dy);
         }
 
         // Credits.
@@ -2722,9 +2734,6 @@ fn effect_strength(effects: (f32, f32, f64), now_ms: f64) -> f32 {
     effects.0 + (effects.1 - effects.0) * crate::easing::Easing::EASE.at(t)
 }
 
-/// `submit`'s lists, kept between frames (see `View::submit_scratch`).
-type SubmitScratch = (Vec<Quad>, Vec<BlurInput>, Vec<(usize, [f32; 4], f32, Rect)>);
-
 impl View {
     fn effect_strength(&self, now_ms: f64) -> f32 {
         effect_strength(self.effects, now_ms)
@@ -2737,17 +2746,16 @@ impl View {
         // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
         const ROW_WIDTH: f32 = 1024.0;
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
-        // Kept from frame to frame, so a frame allocates nothing.
-        let (mut job_quads, mut regions, mut placed) = std::mem::take(&mut self.submit_scratch);
-        job_quads.clear();
-        regions.clear();
-        placed.clear();
-        let mut unplaced: Vec<usize> = Vec::new();
-        for (job_index, job) in self.blur_jobs.iter().enumerate() {
+        self.blur_regions.clear();
+        let mut unplaced = Vec::new();
+        let jobs = self.blur_jobs.iter().enumerate();
+        let lines = jobs.clone().filter(|(_, job)| job.whole_line);
+        let glows = jobs.filter(|(_, job)| !job.whole_line);
+        for (job_index, job) in lines.chain(glows) {
+            let source = &mut self.blur_quads[job.quads.clone()];
             let sigma_px = job.sigma * dpr;
             // What the job covers, and three sigma around it where the blur still shows.
-            let mut region = job
-                .quads
+            let mut region = source
                 .iter()
                 .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
                 .reduce(|a, b| a.union(&b))
@@ -2769,52 +2777,46 @@ impl View {
                 unplaced.push(job_index);
                 continue;
             }
+            let mip = ds.log2();
             if ds > 1.0 {
-                self.gpu.require_mip(job.upload, ds.log2() as u32);
+                self.gpu.require_mip(job.upload, mip as u32);
             }
-            let first = job_quads.len();
-            for quad in &job.quads {
-                let mut q = *quad;
+            for q in source {
                 q.rect = [
                     (q.rect[0] - region.x) * scale + x + 1.0,
                     (q.rect[1] - region.y) * scale + y + 1.0,
                     q.rect[2] * scale,
                     q.rect[3] * scale,
                 ];
-                q.wave[3] = ds.log2();
-                job_quads.push(q);
+                q.wave[3] = mip;
             }
-            regions.push(BlurInput {
+            self.blur_regions.push(BlurInput {
                 upload: job.upload,
-                quads: first..job_quads.len(),
+                quads: job.quads.clone(),
                 region: BlurRegion { rect: [x, y, w, h], params: [blur_sigma(sigma_px, ds) / ds, 0.0, 0.0, 0.0] },
             });
-            placed.push((job_index, [x, y, w, h], scale, region));
+            self.quads[job.composite] = Quad {
+                rect: [region.x, region.y + job.dy, region.w, region.h],
+                uv: [x + 1.0, y + 1.0, x + 1.0 + region.w * scale, y + 1.0 + region.h * scale],
+                wave: [0.0, 0.0, Quad::BLURRED, 0.0],
+                ..Default::default()
+            };
             x += w;
             row_h = row_h.max(h);
         }
         let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
-        // Each composite reads its job's region of the atlas. An unplaced job keeps an empty quad.
-        for (index, [x, y, _, _], scale, region) in &placed {
-            let job = &self.blur_jobs[*index];
-            self.quads[job.composite] = Quad {
-                rect: [region.x, region.y, region.w, region.h],
-                uv: [x + 1.0, y + 1.0, x + 1.0 + region.w * scale, y + 1.0 + region.h * scale],
-                unlit: [1.0; 4],
-                lit: [1.0; 4],
-                ramp: [0.0, 0.0, 1.0, 0.0],
-                wave: [0.0, 0.0, Quad::BLURRED, 0.0],
-            };
-        }
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
         if !unplaced.is_empty() {
+            unplaced.sort_unstable();
             let mut quads = Vec::with_capacity(self.quads.len());
             let mut next = unplaced.iter().map(|&i| &self.blur_jobs[i]).peekable();
             for (index, quad) in self.quads.iter().enumerate() {
                 match next.peek() {
                     Some(job) if job.composite == index => {
-                        quads.extend_from_slice(&job.quads);
+                        let start = quads.len();
+                        quads.extend_from_slice(&self.blur_quads[job.quads.clone()]);
+                        shift(&mut quads[start..], job.dy);
                         next.next();
                     }
                     _ => quads.push(*quad),
@@ -2823,8 +2825,7 @@ impl View {
             self.quads = quads;
         }
 
-        self.gpu.draw(&self.quads, &job_quads, &regions, used);
-        self.submit_scratch = (job_quads, regions, placed);
+        self.gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used);
     }
 
     /// Down the lyrics at a fixed pace per line, a pause at the bottom, a quick return to the top, a

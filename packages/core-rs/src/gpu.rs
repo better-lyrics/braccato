@@ -45,7 +45,7 @@ impl Quad {
 pub struct BlurRegion {
     /// x, y, width, height in atlas texels, rows counted from the top.
     pub rect: [f32; 4],
-    /// Standard deviation in texels, then padding. The direction comes from the pass's `Globals`.
+    /// Standard deviation in texels, the pass direction (x, y), then padding.
     pub params: [f32; 4],
 }
 
