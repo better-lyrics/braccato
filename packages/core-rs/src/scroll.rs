@@ -4,6 +4,64 @@
 
 use crate::easing::Easing;
 
+/// When line `index` stops being sung: when its words end or the next line starts, whichever is later.
+pub(crate) fn sung_until(song: &crate::song::Song, index: usize) -> f32 {
+    let next_start = song.lines.get(index + 1).map(|n| n.start_s).unwrap_or(f32::INFINITY);
+    next_start.max(song.lines[index].end_s() + 0.05)
+}
+
+pub(crate) fn metrics(
+    song: &crate::song::Song,
+    measured: &crate::layout::Measured,
+    theme: &crate::theme::Theme,
+    offset: f32,
+) -> (Vec<ScrollLine>, Option<ScrollLine>, ScrollParams) {
+    let lines: Vec<ScrollLine> = song
+        .lines
+        .iter()
+        .zip(&measured.lines)
+        .map(|(line, layout)| ScrollLine {
+            start_s: line.start_s,
+            duration_s: line.duration_s,
+            top: layout.top + offset,
+            height: layout.scroll_height.unwrap_or(layout.height),
+            instrumental: line.instrumental,
+        })
+        .collect();
+    let credits = measured.credits.as_ref().map(|c| ScrollLine {
+        start_s: f32::INFINITY,
+        duration_s: 0.0,
+        top: c.geometry.top + offset,
+        height: c.geometry.height,
+        instrumental: false,
+    });
+    let params = ScrollParams {
+        ratio: theme.target_scroll_ratio,
+        early_consider_s: theme.settings.early_scroll_consider_s,
+        ending_threshold_s: theme.settings.lyric_ending_threshold_s,
+    };
+    (lines, credits, params)
+}
+
+pub(crate) fn passive(settings: &crate::theme::CommentSettings, seconds: f64, down: f64, max: f64) -> f64 {
+    if down <= 0. || max <= 0. {
+        return 0.;
+    }
+    let (bottom, reset, top) =
+        (settings.passive_bottom_pause_s as f64, settings.passive_reset_s as f64, settings.passive_top_pause_s as f64);
+    let cycle = seconds.rem_euclid(down + bottom + reset + top);
+    if cycle < down {
+        cycle / down * max
+    } else if cycle < down + bottom {
+        max
+    } else if cycle < down + bottom + reset {
+        let u = (cycle - down - bottom) / reset;
+        max * (1.0 - u).powi(2)
+    } else {
+        0.0
+    }
+}
+
 /// What autoscroll needs to know about one line.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollLine {

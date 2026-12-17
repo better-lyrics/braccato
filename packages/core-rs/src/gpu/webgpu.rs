@@ -1545,7 +1545,11 @@ impl Gpu {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: if context.config.hdr {
+                        wgpu::TextureFormat::Rgba16Float
+                    } else {
+                        wgpu::TextureFormat::Rgba8Unorm
+                    },
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -1616,7 +1620,7 @@ impl Gpu {
         #[cfg(target_arch = "wasm32")]
         let view = texture.texture.create_view(&Default::default());
         #[cfg(not(target_arch = "wasm32"))]
-        let (view, hdr) = (context.output.as_ref().unwrap().create_view(&Default::default()), false);
+        let (view, hdr) = (context.output.as_ref().unwrap().create_view(&Default::default()), context.config.hdr);
         {
             let Context {
                 atlas,
@@ -1714,6 +1718,7 @@ mod tests {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct OutputSize {
+    hdr: bool,
     width: u32,
     height: u32,
 }
@@ -1736,6 +1741,19 @@ impl Gpu {
         gpu.context = Some(Context::new(Connected { instance, adapter, device, queue })?);
         Ok(gpu)
     }
+    pub fn set_hdr(&mut self, requested: bool) -> Result<(), String> {
+        let c = self.context.as_mut().ok_or("No GPU device")?;
+        if requested && c.atlas_format != wgpu::TextureFormat::Rgba16Float {
+            return Err("Adapter lacks filterable, blendable RGBA16Float".into());
+        }
+        if c.config.hdr != requested {
+            c.config.hdr = requested;
+            c.output = None;
+            c.configured = false;
+            self.changed = true;
+        }
+        Ok(())
+    }
     pub fn device_queue(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
         let context = self.context.as_ref()?;
         Some((&context.device, &context.queue))
@@ -1747,7 +1765,7 @@ impl Gpu {
         let c = self.context.as_ref().ok_or("no device")?;
         let texture = self.output().ok_or("no frame")?;
         let size = texture.size();
-        let row = size.width * 4;
+        let row = size.width * if c.config.hdr { 8 } else { 4 };
         let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = c.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame export"),

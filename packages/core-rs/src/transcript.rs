@@ -1,5 +1,5 @@
 //! Accessible web transcript. The typesetter supplies the boxes, never the reverse.
-use crate::dom::{self, append, element, set_attr, text_node};
+use crate::dom::{append, element, set_attr, text_node};
 use crate::song::{Line, Song};
 use crate::theme::Theme;
 use web_sys::{Document, Element, HtmlElement};
@@ -39,7 +39,7 @@ pub fn build_dom(doc: &Document, container: &HtmlElement, song: &Song, theme: &T
             dom
         })
         .collect();
-    let credits = build_credits(doc, container, song);
+    let credits = build_credits(doc, &theme.typography.credits_label, song);
     if let Some(credits) = &credits {
         place(credits);
     }
@@ -66,13 +66,10 @@ pub fn mark_container(container: &HtmlElement, song: &Song) {
 }
 
 /// The "Written by" paragraph after the last line, not yet placed in the container.
-pub fn build_credits(doc: &Document, container: &HtmlElement, song: &Song) -> Option<HtmlElement> {
+pub fn build_credits(doc: &Document, label: &str, song: &Song) -> Option<HtmlElement> {
     song.credits.as_ref().map(|names| {
         let p = element(doc, "p", "blyrics-credits");
         let span = element(doc, "span", "blyrics-credits__text");
-        let label = dom::computed_value(container, "--blyrics-credits-label");
-        let label = label.trim().trim_matches('"').trim_matches('\'');
-        let label = if label.is_empty() { "Written by" } else { label };
         let label_span = element(doc, "span", "brs-plain");
         text_node(doc, &label_span, &format!("{label} "));
         append(&span, &label_span);

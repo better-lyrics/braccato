@@ -16,15 +16,38 @@ cargo run --release --example render -- /tmp/lines.json /tmp/look.json 0.75 640 
 The arguments are a Braccato lyric array, a theme, playback seconds, pixel width and height,
 output path and optional font paths in fallback order. Supply TTF, OTF or WOFF2 files for the
 scripts and variable axes you need. With no files the renderer uses the included Noto Sans Latin.
-The example uses a 10px root unit. It reads a serialized `ThemeProgram` (properties in `values`,
-tracks in `keyframes`, typed `settings`) or the renderer rules in compiled RICS CSS.
-The importer recognizes compiler state selectors for sync, playback and fullscreen. The example
-uses the song's sync type, playing and windowed. Page CSS and network font requests belong to the host.
+The CLI accepts a compiled theme program in JSON. Use the Better Lyrics theme compiler's
+`--program` output to include every scope, or supply a single `ThemeProgram` with `values`,
+`keyframes` and `settings`. The renderer can also import a stylesheet string. No HTML, browser
+or display server is required. The host supplies font bytes and any palette overrides.
 
-For playback, reuse `offscreen::Renderer` across calls to `render(seconds)`. Its `texture()`
-stays on the GPU. Use `device_queue()` to composite it into another pass. Call `readback()` only for premultiplied SDR RGBA bytes. The example
-unpremultiplies before encoding the PNG. This adapter uses a time-based scrolling view.
-The web adapter handles user scrolling, stage transitions, accessibility and HDR presentation.
+- `--mode scroll|stage|pip|pip-stage` selects scrolling lyrics, overlapping subtitles, compact
+  scrolling lyrics or compact subtitles. The default is `scroll`.
+- `--paused` and `--fullscreen` select theme conditions. The song supplies the sync state.
+  `--reduced-motion` disables expressive motion. `--root` sets pixels per rem and defaults to 10.
+- `--stage-scale` sets the PiP subtitle multiplier. Without an explicit value the CLI estimates
+  it for a 1920 × 1080 screen with 16∶9 video. Web hosts supply the actual scale.
+- `--hdr` requires an `.rgba16f` output file and a GPU supporting a blendable, filterable float
+  target. Each row contains width × 8 bytes with no padding. Each pixel contains four little-endian
+  half floats in RGBA order, premultiplied, in extended sRGB. Values above 1 are preserved.
+  SDR output is a straight-alpha PNG.
+
+```sh
+cargo run --release --example render -- /tmp/lines.json /tmp/look.json 0.75 640 360 /tmp/stage.rgba16f --mode stage --hdr
+```
+
+Use `offscreen::Renderer::from_program` to retain the program across resizes. Reuse the renderer
+and call `render(seconds)` in any order. Stage transitions follow the song timeline. Access
+`texture()` and `device_queue()` to composite on the GPU, or call `readback()` for tightly
+packed premultiplied pixels. After changing `set_hdr`, render once before reading the new target.
+Interactive browsing, pointer hover and accessibility belong to the host.
+
+In a web view, pass `setTheme(pageCss, {rules, sync, playing, host})`. Each rule contains
+conditions, values, settings and keyframe tracks. The host provides the mode, root size,
+fullscreen state and optional stage scale. The renderer reads these inputs directly. Page
+stylesheets can style the host, and font declarations can provide assets to the loader.
+Calling `setTheme(css)` explicitly imports rules from that string. It does not consult the
+document cascade.
 
 ## Use
 
@@ -297,11 +320,8 @@ The sung looks stand in for rules on `.blyrics--active`, which the renderer neve
 goes from its own colours to the sung ones and then to the hovered ones, and the translation and
 romanization ease to theirs on the line scale's timing.
 
-The shadows, the box, the past opacity and the rest pose are read from each element, so selectors
-scope them as they do colours: `[data-layout="stage"] > .blyrics--line` gives only the stage view's
-lines a box, for instance. The box's corner is the line's `border-radius` as a length (a percentage
-or an elliptical corner reads as square), and a line with nothing to draw, such as an empty blank
-line, has no box. The browsing opacity and the distance lists are read from the container.
+The program supplies the shadows, box, past opacity, resting pose, browsing opacity and
+distance lists. Use a separate program for a stage view that needs a different look.
 Each shadow is drawn once with the line and cross-fades with its state, so a sung or hovered shadow
 eases in and out rather than moving from one offset to another.
 
@@ -319,8 +339,7 @@ on every frame the lyrics move, where the renderer draws the fade as it draws th
 }
 ```
 
-Both are 0 by default, for no fade. They are read from the container, so a page can set them on any
-element around the lyrics.
+Both default to zero. Stage layouts disable the edge fade to keep the lowest line legible.
 
 For configurable weight sampling and direct rendering, see [Font weight quality](EXPRESSIVE.md#font-weight-quality). For distance-based line weight and horizontal scale, see [Word pulses and line focus](EXPRESSIVE.md#word-pulses-and-line-focus).
 

@@ -143,7 +143,28 @@ export interface LyricsRenderer {
 	setLyrics(lyrics: Lyric[], options?: SetLyricsOptions): void;
 	setLanguage(language?: string | null): void;
 	/** Always false: the Rust renderer keeps the lyrics and rebuilds them itself. */
-	setTheme(css: string): boolean;
+	setTheme(
+		css: string,
+		program?: {
+			rules: readonly {
+				conditions: readonly string[];
+				values: Record<string, string>;
+				settings: Record<string, string>;
+				keyframes: Record<string, readonly { offset: string; values: Record<string, string> }[]>;
+			}[];
+			values?: Record<string, string>;
+			sync: LyricSyncType;
+			playing: boolean;
+			host: {
+				mode: "scroll" | "stage" | "pip" | "pip-stage";
+				root: number;
+				fullscreen: boolean;
+				stage_scale?: number;
+				reduced_motion?: boolean;
+				stylized?: boolean;
+			};
+		},
+	): boolean;
 	tick(currentTimeS: number, options: TickOptions): AnimationTickStatus;
 	relayout(measureLines?: boolean): void;
 	clear(): void;

@@ -259,6 +259,12 @@ export function createLyricsRenderer(rendererOptions) {
 	let recordsGeneration = -1;
 	let pendingPosition = null;
 	let lastCss = null;
+	let program;
+	function applyTheme() {
+		if (!rust || lastCss === null) return;
+		if (program) rust.setProgram(lastCss, program);
+		else rust.setTheme(lastCss);
+	}
 
 	let walkedMount;
 	let walkedScrollElement = null;
@@ -336,7 +342,7 @@ export function createLyricsRenderer(rendererOptions) {
 			rust.setDecorations(false, false);
 			// Core leaves telling a reader's scroll apart to the host, through noteUserScroll.
 			rust.setScrollDetection(false);
-			if (lastCss !== null) rust.setTheme(lastCss);
+			applyTheme();
 			automatic?.theme(lastCss ?? "");
 			scrollElement = undefined;
 		} else if (nextMount !== mount || !attached) {
@@ -494,10 +500,11 @@ export function createLyricsRenderer(rendererOptions) {
 		setLanguage(language) {
 			if (!destroyed) rust?.setLanguage(normalizeLanguage(language));
 		},
-		setTheme(css) {
+		setTheme(css, input) {
 			if (destroyed) return false;
 			lastCss = css;
-			rust?.setTheme(css);
+			program = input;
+			applyTheme();
 			automatic?.theme(css);
 			// The Rust renderer keeps the lyrics and rebuilds them itself.
 			return false;

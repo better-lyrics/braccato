@@ -58,7 +58,10 @@ runCheck(async check => {
     const direct = face("slow", "font-weight: 100 900; unicode-range: U+0-FF;") +
       face("arabic", "font-weight: 100 900; unicode-range: U+600-6FF;") +
       face("bold", "font-weight: 700;") + family;
-    view.setTheme(direct);
+    view.setTheme(direct.replace('"Wave"', '"Ignored"'),{
+      rules:[{conditions:["paused"],values:{"--blyrics-font-family":"Wave","--blyrics-font-weight":"500"}}],
+      host:{mode:"scroll",root:10,fullscreen:false},playing:false,sync:"synced"
+    });
     checks.lazy = !requests.length;
     view.setLyrics(song);
     view.tick(1, { isPlaying: false });

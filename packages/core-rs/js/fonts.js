@@ -130,7 +130,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 		},
 		theme(css) {
 			try {
-				theme = inspect(renderer.container, css, faces);
+				theme = inspect(renderer, css, faces);
 			} catch (error) {
 				theme = { blocked: true };
 				options.onError?.(error);

@@ -395,6 +395,41 @@ impl Renderer {
         self.shared.request_frame();
     }
 
+    #[wasm_bindgen(js_name=setProgram)]
+    pub fn set_program(&self, css: &str, input: JsValue) -> Result<(), JsValue> {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            rules: Vec<crate::program::Rule>,
+            host: crate::program::Host,
+            sync: String,
+            playing: bool,
+            #[serde(default)]
+            values: crate::program::Properties,
+        }
+        let input: Input = serde_wasm_bindgen::from_value(input)?;
+        let sync = match input.sync.as_str() {
+            "richsync" => crate::model::SyncType::Richsync,
+            "synced" => crate::model::SyncType::Synced,
+            _ => crate::model::SyncType::None,
+        };
+        let source = crate::program::ThemeSource { rules: input.rules, ..Default::default() };
+        let mut program = source.select(sync, input.playing, input.host.fullscreen);
+        program.values.extend(input.values);
+        self.shared.view.borrow_mut().set_program(css, program, input.host);
+        self.shared.request_frame();
+        Ok(())
+    }
+
+    #[wasm_bindgen(getter,js_name=fontFamily)]
+    pub fn font_family(&self) -> String {
+        self.shared.view.borrow().font_property("--blyrics-font-family")
+    }
+
+    #[wasm_bindgen(getter,js_name=fontWeight)]
+    pub fn font_weight(&self) -> String {
+        self.shared.view.borrow().font_property("--blyrics-font-weight")
+    }
+
     /// Drives the clock by hand, when no media element is bound.
     #[wasm_bindgen(js_name = setTime)]
     pub fn set_time(&self, seconds: f64, playing: bool) {

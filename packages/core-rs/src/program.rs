@@ -6,6 +6,146 @@ use crate::theme::{fraction, split_top_level, CommentSettings, Motion, Theme};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutMode {
+    #[default]
+    Scroll,
+    Stage,
+    Pip,
+    PipStage,
+}
+impl LayoutMode {
+    pub fn stage(self) -> bool {
+        matches!(self, Self::Stage | Self::PipStage)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Host {
+    pub mode: LayoutMode,
+    pub root: f32,
+    pub fullscreen: bool,
+    pub reduced_motion: bool,
+    pub stage_scale: f32,
+    pub stylized: bool,
+    pub playing: bool,
+}
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            mode: LayoutMode::Scroll,
+            root: 10.,
+            fullscreen: false,
+            reduced_motion: false,
+            stylized: true,
+            playing: true,
+            stage_scale: 1.,
+        }
+    }
+}
+impl Host {
+    pub(crate) fn insets(&self, height: f32) -> (f32, f32) {
+        if self.mode == LayoutMode::Pip {
+            (height * 0.12, height * 0.16)
+        } else {
+            (0., 0.)
+        }
+    }
+    pub fn bottom(&self, measured: &crate::layout::Measured, theme: &Theme, vh: f32, top: f32) -> f32 {
+        if self.mode.stage() {
+            return 0.;
+        }
+        let last = measured.credits.as_ref().map(|c| &c.geometry).filter(|c| c.height > 0.).or(measured.lines.last());
+        let below = vh * (1. - theme.target_scroll_ratio);
+        last.map_or(0., |line| (below - line.height * 0.5).max(vh - measured.content_height - top).max(0.).ceil())
+    }
+    pub fn top(&self, measured: &crate::layout::Measured, theme: &Theme, height: f32) -> f32 {
+        if self.mode.stage() {
+            return 0.;
+        }
+        let target =
+            (height * theme.target_scroll_ratio - measured.lines.first().map_or(0., |g| g.height * 0.5)).max(0.);
+        if self.mode == LayoutMode::Pip {
+            target.max(self.root * 0.5)
+        } else if self.fullscreen {
+            target
+        } else {
+            2. * self.root
+        }
+    }
+    pub fn resolve(&self, program: &ThemeProgram, viewport: (f32, f32)) -> Theme {
+        let root = self.root.clamp(1., 256.);
+        let size =
+            |key: &str, default: f32| distance(&resolve(&program.values, key), root, root, viewport).unwrap_or(default);
+        let mut theme =
+            Theme::resolve(program.settings.clone(), root, viewport, self.reduced_motion, &program.keyframes, |key| {
+                let value = match (self.mode, key) {
+                    (LayoutMode::Pip, "--blyrics-font-size") => (viewport.0 * 0.05).clamp(root, root * 2.4),
+                    (LayoutMode::Pip, "--blyrics-translated-font-size") => {
+                        (viewport.0 * 0.025).clamp(root * 0.675, root * 1.5)
+                    }
+                    (LayoutMode::Pip, "--blyrics-padding") => (viewport.0 * 0.02).clamp(root * 0.25, root * 0.5),
+                    (LayoutMode::PipStage, "--blyrics-font-size") => {
+                        size(key, 3. * root) * self.stage_scale.clamp(0.1, 4.)
+                    }
+                    (LayoutMode::PipStage, "--blyrics-translated-font-size") => {
+                        size(key, 2. * root) * self.stage_scale.clamp(0.1, 4.)
+                    }
+                    (_, "--blyrics-letter-animation") if !self.stylized => return "initial".into(),
+                    (_, "--blyrics-animate-highlight-glow" | "--blyrics-animate-word-wobble") if !self.stylized => {
+                        return "0".into()
+                    }
+                    (_, "--blyrics-scale" | "--blyrics-active-scale") if self.mode.stage() => return "1".into(),
+                    _ => return resolve(&program.values, key),
+                };
+                format!("{value}px")
+            });
+        if self.mode.stage() {
+            theme.fade_top = (0., 0.);
+            theme.fade_bottom = (0., 0.);
+        }
+        theme
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rule {
+    pub conditions: Vec<String>,
+    pub values: Properties,
+    pub settings: Properties,
+    pub keyframes: Keyframes,
+}
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeSource {
+    #[serde(flatten)]
+    pub base: ThemeProgram,
+    pub rules: Vec<Rule>,
+}
+impl ThemeSource {
+    pub fn select(&self, sync: crate::model::SyncType, playing: bool, fullscreen: bool) -> ThemeProgram {
+        let mut program = self.base.clone();
+        let state = [
+            sync.as_str(),
+            if playing { "playing" } else { "paused" },
+            if fullscreen { "fullscreen" } else { "windowed" },
+        ];
+        for rule in &self.rules {
+            if rule.conditions.iter().all(|term| state.contains(&term.as_str())) {
+                program.values.extend(rule.values.clone());
+                program.keyframes.extend(rule.keyframes.clone());
+                for (k, v) in &rule.settings {
+                    program.settings.apply(k, v)
+                }
+            }
+        }
+        program
+    }
+}
+
 pub type Properties = BTreeMap<String, String>;
 pub type Keyframes = BTreeMap<String, Vec<Keyframe>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,6 +285,7 @@ impl ThemeProgram {
                 .collect::<Properties>()
         };
         for (selector, body) in blocks(&rules) {
+            let selector = selector.rsplit_once(';').map_or(selector, |(_, tail)| tail.trim());
             if let Some(name) = selector.strip_prefix("@keyframes ") {
                 program.keyframes.insert(
                     name.trim().into(),

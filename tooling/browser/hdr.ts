@@ -23,9 +23,13 @@ runCheck(async check => {
     };
     const view = new module.Renderer(document.getElementById("mount"));
     const wait = () => new Promise(requestAnimationFrame);
-    const theme = gain => view.setTheme(".blyrics-container { --blyrics-font-size: 48px; " +
-      "--blyrics-lyric-active-color: white; --blyrics-animate-highlight-glow: 0; " +
-      "--blyrics-active-hdr-gain: " + gain + "; }");
+    const theme = gain => view.setProgram(".blyrics-container { --blyrics-active-hdr-gain: 1 !important; }", {
+      sync:"richsync",playing:false,host:{root:10,mode:"scroll",fullscreen:true},
+      rules:[{conditions:["paused","fullscreen","richsync"],values:{
+        "--blyrics-font-size":"48px","--blyrics-lyric-active-color":"white",
+        "--blyrics-animate-highlight-glow":"0","--blyrics-active-hdr-gain":String(gain)
+      }}]
+    });
     const display = async enabled => {
       high.matches = enabled;
       high.dispatchEvent(new Event("change"));

@@ -13,7 +13,7 @@ use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
 use crate::paint::{self, Moment, Phase, Placement};
 use crate::profile::{self, Profile};
 use crate::raster::Rasterizer;
-use crate::scroll::{self, AutoScroll, Curve, ScrollLine, ScrollParams, Viewport};
+use crate::scroll::{self, AutoScroll, Curve, Viewport};
 use crate::song::{self, Decorations, Hung, Line, Song};
 use crate::stage::{self, Role};
 use crate::style;
@@ -290,6 +290,7 @@ pub struct View {
     raster: Rasterizer,
     pub typesetter: layout::native::Typesetter,
     program: crate::program::ThemeProgram,
+    environment: crate::program::Host,
 
     lyrics: Vec<Lyric>,
     /// Decorations hung on each line by the host, by line.
@@ -439,12 +440,13 @@ impl View {
         host.append_child(&container).map_err(|_| "append container")?;
         let gpu = Gpu::new(&canvas)?;
         let settings = CommentSettings::default();
-        let theme = crate::program::ThemeProgram::default().theme(root_font_px(&doc));
+        let theme = crate::program::ThemeProgram::default().theme(16.);
         Ok(View {
             host,
             raster: Rasterizer::default(),
             typesetter: layout::native::Typesetter::bundled(),
             program: Default::default(),
+            environment: crate::program::Host { root: 16., ..Default::default() },
             doc,
             now: dom::Now::of(&win),
             win,
@@ -691,7 +693,7 @@ impl View {
             if let Some(texture) = self.credits_texture.take() {
                 self.gpu.release(texture);
             }
-            layout::build_credits(&self.doc, &container, &song)
+            layout::build_credits(&self.doc, &self.theme.typography.credits_label, &song)
         };
         if let Some(credits) = &credits {
             let _ = container.insert_before(credits, first_foreign.as_ref());
@@ -887,24 +889,34 @@ impl View {
     }
 
     pub fn set_theme(&mut self, css: &str) {
-        if self.theme_css.as_deref() == Some(css) {
-            return;
+        self.set_program(
+            css,
+            crate::program::ThemeProgram::from_stylesheet(css),
+            crate::program::Host { root: 16., ..Default::default() },
+        );
+    }
+    pub fn set_program(&mut self, css: &str, program: crate::program::ThemeProgram, environment: crate::program::Host) {
+        self.track_velocity = program.values.values().any(|v| v.contains("scroll.velocity"));
+        if self.theme_css.as_deref() != Some(css) {
+            self.theme_css = Some(css.to_string());
+            let doc = self.doc.clone();
+            let style_el = doc.get_element_by_id("blyrics-custom-style").unwrap_or_else(|| {
+                let el = element(&doc, "style", "");
+                el.set_id("blyrics-custom-style");
+                if let Some(head) = doc.head() {
+                    let _ = head.append_child(&el);
+                }
+                el.into()
+            });
+            style_el.set_text_content(Some(css));
         }
-        self.track_velocity = css.contains("scroll.velocity");
-        self.theme_css = Some(css.to_string());
-        let doc = self.doc.clone();
-        let style_el = doc.get_element_by_id("blyrics-custom-style").unwrap_or_else(|| {
-            let el = element(&doc, "style", "");
-            el.set_id("blyrics-custom-style");
-            if let Some(head) = doc.head() {
-                let _ = head.append_child(&el);
-            }
-            el.into()
-        });
-        style_el.set_text_content(Some(css));
-        self.settings = CommentSettings::parse(css);
-        self.program = crate::program::ThemeProgram::from_stylesheet(css);
+        self.settings = program.settings.clone();
+        self.environment = environment;
+        self.program = program;
         self.needs_build = true;
+    }
+    pub fn font_property(&self, key: &str) -> String {
+        crate::program::resolve(&self.program.values, key)
     }
 
     pub fn set_time(&mut self, seconds: f64, playing: bool) {
@@ -1005,26 +1017,19 @@ impl View {
 
     fn read_theme(&mut self) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
-        let css = dom::computed(&self.container);
-        let preference = |query: &str| self.win.match_media(query).ok().flatten().is_some_and(|m| m.matches());
-        self.theme = Theme::resolve(
-            self.settings.clone(),
-            root_font_px(&self.doc),
-            (
-                self.win.inner_width().ok().and_then(|x| x.as_f64()).unwrap_or_default() as f32,
-                self.win.inner_height().ok().and_then(|x| x.as_f64()).unwrap_or_default() as f32,
-            ),
-            preference("(prefers-reduced-motion: reduce)"),
-            &self.program.keyframes,
-            |name| {
-                let value = css.get_property_value(name).unwrap_or_default();
-                if value.trim().is_empty() {
-                    crate::program::resolve(&self.program.values, name)
-                } else {
-                    value.trim().into()
-                }
-            },
-        );
+        use crate::program::LayoutMode;
+        let mut env = self.environment.clone();
+        env.mode = match (matches!(env.mode, LayoutMode::Pip | LayoutMode::PipStage), self.stage) {
+            (true, true) => LayoutMode::PipStage,
+            (true, false) => LayoutMode::Pip,
+            (false, true) => LayoutMode::Stage,
+            _ => LayoutMode::Scroll,
+        };
+        self.environment.mode = env.mode;
+        env.reduced_motion |=
+            self.win.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches());
+        self.theme =
+            env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
         self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1.)
             && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
@@ -1421,20 +1426,12 @@ impl View {
             scroll_top: self.scroll_top(),
             settle: false,
         });
-        self.read_theme();
         self.measure_viewport();
+        self.read_theme();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
-        let root = root_font_px(&self.doc);
-        let padding = |name: &str| dom::px(&dom::computed_value(&self.container, name));
-        let old_top = padding("padding-top");
+        let root = self.environment.root;
         let width = self.container.client_width();
-        let left = padding("padding-left");
-        let viewport = layout::native::Viewport {
-            width: (width as f32 - left - padding("padding-right")).max(1.),
-            left,
-            top: old_top,
-            stage: self.stage,
-        };
+        let viewport = layout::native::Viewport { width: width.max(1) as f32, left: 0., top: 0., stage: self.stage };
         let Some(mut measured) = self.typesetter.measure(viewport, song, &self.theme, root) else {
             return;
         };
@@ -1445,65 +1442,18 @@ impl View {
             set_style(shell, "height", &format!("{}px", credits.geometry.height));
         }
 
-        // Room above the first line and below the last so both can reach the target position, handed
-        // over as the DOM renderer did: the top only as `--blyrics-padding-top`, for the page's CSS
-        // to use or not (core's stylesheet keeps a fixed 2rem, so the first lines start above the
-        // target; Better Lyrics uses the variable in fullscreen), and the bottom as
-        // `--blyrics-padding-bottom` and inline, where no theme can take it away. The DOM renderer
-        // set them on the root; here they go on the host, which the container inherits them from,
-        // so two views in one document do not overwrite each other's.
-
-        let _ = self.container.style().remove_property("padding-top");
-        if !self.stage {
-            let host = self.host.clone();
-            let publish = |name: &str, value: f32| set_style(&host, name, &format!("{value}px"));
-            let (top, bottom) = if song.no_lyrics || measured.lines.is_empty() {
-                (0.0, 0.0)
-            } else {
-                let vh = self.viewport.height;
-                let ratio = self.theme.target_scroll_ratio;
-                let top = (vh * ratio - measured.lines[0].height / 2.0).max(0.0);
-
-                let last = measured
-                    .credits
-                    .as_ref()
-                    .map(|c| &c.geometry)
-                    .filter(|c| c.height > 0.0)
-                    .or(measured.lines.last())
-                    .unwrap();
-
-                // The top spacer cancels out of the distance from the last line to the
-                // bottom. Only short songs need a layout read between the two writes.
-                let content = measured.content_height - old_top;
-                let fill = if content < vh {
-                    publish("--blyrics-padding-top", top);
-                    vh - content - padding("padding-top")
-                } else {
-                    0.0
-                };
-                let last_centre = last.top - old_top + last.height / 2.0;
-                let below = vh * (1.0 - ratio);
-                // A host's footer after the lyrics (`.blyrics-footer`) counts toward the room below.
-                let footer = self
-                    .container
-                    .query_selector(":scope > .blyrics-footer")
-                    .ok()
-                    .flatten()
-                    .map(|f| f.get_bounding_client_rect().height() as f32)
-                    .unwrap_or(0.0);
-                let bottom =
-                    (last_centre + below - content).max(fill).max(below - (footer + last.height / 2.0)).max(0.0).ceil();
-                (top, bottom)
-            };
-            publish("--blyrics-padding-top", top);
-            publish("--blyrics-padding-bottom", bottom);
-            set_style(&self.container, "padding-bottom", &format!("{bottom}px"));
+        let vh = self.viewport.height;
+        let top = self.environment.top(&measured, &self.theme, vh);
+        let bottom = if song.no_lyrics { 0. } else { self.environment.bottom(&measured, &self.theme, vh, top) };
+        for (edge, value) in [("top", top), ("bottom", bottom), ("left", 0.), ("right", 0.)] {
+            let px = format!("{value}px");
+            let _ = self.container.style().set_property_with_priority(&format!("padding-{edge}"), &px, "important");
+            set_style(&self.host, &format!("--blyrics-padding-{edge}"), &px);
         }
-        let shift = padding("padding-top") - old_top;
-        for line in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
-            line.top += shift;
+        for g in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
+            g.top += top
         }
-        measured.content_height += shift + padding("padding-bottom");
+        measured.content_height += top + bottom;
         self.measure_viewport();
 
         // Publishing native line heights and scroll padding can introduce a
@@ -1663,8 +1613,9 @@ impl View {
         // An element that is its own scroller does not move with its scroll position.
         let moves = if self.scrolls_itself() { 0.0 } else { scroll_top };
         self.host_top_in_scroll = host_rect.top() as f32 - self.host_translation() - view_top + moves;
-        let (inset_top, inset_bottom) = self.scroll_insets(view_height);
-        let content = self.container.get_bounding_client_rect().height() as f32;
+        let (inset_top, inset_bottom) = self.environment.insets(view_height);
+        let bounds = self.container.get_bounding_client_rect();
+        let content = bounds.height() as f32;
         self.viewport = Viewport {
             height: view_height,
             inset_top,
@@ -1705,9 +1656,8 @@ impl View {
             }
         }
         // The canvas sits in the host's content box, so it bleeds out from that, not the border box.
-        let inset = |name: &str| dom::px(&dom::computed_value(&self.host, name));
-        let content_left = host_rect.left() as f32 + self.host.client_left() as f32 + inset("padding-left");
-        let content_width = (self.host.client_width() as f32 - inset("padding-left") - inset("padding-right")).max(0.0);
+        let content_left = bounds.left() as f32;
+        let content_width = bounds.width() as f32;
         self.bleed_left = (content_left - view_left).max(0.0);
         let bleed_right = (view_right - content_left - content_width).max(0.0);
         let width = content_width + self.bleed_left + bleed_right;
@@ -1762,24 +1712,6 @@ impl View {
                 host - (rect.top() as f32 + el.client_top() as f32) + moves
             }
             None => host + self.win.scroll_y().unwrap_or(0.0) as f32,
-        }
-    }
-
-    fn scroll_insets(&self, view_height: f32) -> (f32, f32) {
-        let Some(el) = &self.scroller else { return (0.0, 0.0) };
-        let read = |name: &str| {
-            let value = dom::computed_value(el, name);
-            if let Some(percent) = value.strip_suffix('%') {
-                percent.parse::<f32>().map(|p| p / 100.0 * view_height).unwrap_or(0.0)
-            } else {
-                dom::px(&value)
-            }
-        };
-        let (top, bottom) = (read("scroll-padding-top"), read("scroll-padding-bottom"));
-        if top + bottom >= view_height {
-            (0.0, 0.0)
-        } else {
-            (top, bottom)
         }
     }
 
@@ -1985,7 +1917,7 @@ impl View {
         let mut moving = false;
         let mut reached_new = false;
         for (index, line) in song.lines.iter().enumerate() {
-            let end = sung_until(song, index);
+            let end = scroll::sung_until(song, index);
             // This window includes every started line eligible for scrolling. Its
             // extra 50 ms only makes us recheck a just-ended line in tick.
             if scroll_time >= line.start_s && scroll_time < end && !self.autoscroll.follows(index) {
@@ -2088,31 +2020,7 @@ impl View {
             && self.autoscroll.needs_tick(jumped || first, reached_new, credits_due)
         {
             if let Some(measured) = &self.measured {
-                let offset = self.host_top_in_scroll;
-                let lines: Vec<ScrollLine> = song
-                    .lines
-                    .iter()
-                    .zip(&measured.lines)
-                    .map(|(line, layout)| ScrollLine {
-                        start_s: line.start_s,
-                        duration_s: line.duration_s,
-                        top: layout.top + offset,
-                        height: layout.scroll_height.unwrap_or(layout.height),
-                        instrumental: line.instrumental,
-                    })
-                    .collect();
-                let credits = measured.credits.as_ref().map(|c| ScrollLine {
-                    start_s: f32::INFINITY,
-                    duration_s: 0.0,
-                    top: c.geometry.top + offset,
-                    height: c.geometry.height,
-                    instrumental: false,
-                });
-                let params = ScrollParams {
-                    ratio: self.theme.target_scroll_ratio,
-                    early_consider_s: self.settings.early_scroll_consider_s,
-                    ending_threshold_s: self.settings.lyric_ending_threshold_s,
-                };
+                let (lines, credits, params) = scroll::metrics(song, measured, &self.theme, self.host_top_in_scroll);
                 if let Some(plan) = self.autoscroll.tick(
                     &lines,
                     credits,
@@ -2133,7 +2041,7 @@ impl View {
                         let dpr = self.dpr;
                         let shifts: Vec<f32> = lines
                             .iter()
-                            .map(|l| l.top - offset)
+                            .map(|l| l.top - self.host_top_in_scroll)
                             .map(|top| scroll::pixel_shift(top - before, dpr) - scroll::pixel_shift(top - after, dpr))
                             .collect();
                         let tops: Vec<(f32, f32)> = lines
@@ -2305,7 +2213,8 @@ impl View {
             if effects_on && y + layout.height + layout.font_px > 0. && y - layout.font_px < view_h {
                 let effects = &self.theme.line_effects;
                 // The last line has no next one to hand over to, so by time it is over when its words end.
-                let until = if index + 1 < song.lines.len() { sung_until(song, index) } else { line.end_s() + 0.05 };
+                let until =
+                    if index + 1 < song.lines.len() { scroll::sung_until(song, index) } else { line.end_s() + 0.05 };
                 let mut distance = LineDistance::new(focus_lines, line.start_s, until, lyric);
                 distance.inputs = crate::formula::Inputs::for_line(line, lyric, focus_lines, line_cues, moment.frame);
                 look = effects.at(distance).scaled(strength);
@@ -2535,12 +2444,6 @@ enum LineTime {
     Over,
 }
 
-/// When line `index` stops being sung: when its words end or the next line starts, whichever is later.
-fn sung_until(song: &song::Song, index: usize) -> f32 {
-    let next_start = song.lines.get(index + 1).map(|n| n.start_s).unwrap_or(f32::INFINITY);
-    next_start.max(song.lines[index].end_s() + 0.05)
-}
-
 /// The lines the distance effects hold at distance 0: the ones autoscroll follows, minus those already
 /// over, and before them any still being sung, since the scroll runs `--blyrics-scroll-timing-offset`
 /// ahead of the audio.
@@ -2571,11 +2474,6 @@ impl View {
         let settings = &self.settings;
         let max = self.viewport.max_scroll as f64;
         let down = song.lines.len() as f64 * settings.passive_seconds_per_line as f64;
-        let (bottom, reset, top) = (
-            settings.passive_bottom_pause_s as f64,
-            settings.passive_reset_s as f64,
-            settings.passive_top_pause_s as f64,
-        );
         let last = self.passive.1.replace(now_ms);
         if !playing || max <= 0.0 || down <= 0.0 {
             self.passive.1 = None;
@@ -2587,17 +2485,7 @@ impl View {
             return true;
         }
         self.passive.0 += last.map(|l| ((now_ms - l) / 1000.0).min(0.5)).unwrap_or(0.0);
-        let cycle = self.passive.0.rem_euclid(down + bottom + reset + top);
-        let target = if cycle < down {
-            cycle / down * max
-        } else if cycle < down + bottom {
-            max
-        } else if cycle < down + bottom + reset {
-            let u = (cycle - down - bottom) / reset;
-            max * (1.0 - u).powi(2)
-        } else {
-            0.0
-        };
+        let target = scroll::passive(settings, self.passive.0, down, max);
         if (target as f32 - self.scroll_top()).abs() >= 0.5 {
             self.write_scroll_top(target as f32);
         }
@@ -2608,27 +2496,7 @@ impl View {
     /// Returns whether anything is still moving.
     fn place_stage(&mut self, song: &Song, lyric: f32, now_ms: f64, jumped: bool, animating: bool) -> bool {
         let Some(measured) = &self.measured else { return false };
-        let mut items: Vec<stage::Item> = song
-            .lines
-            .iter()
-            .map(|line| stage::Item {
-                kind: if line.instrumental {
-                    stage::Kind::Instrumental
-                } else if line.blank {
-                    stage::Kind::Blank
-                } else {
-                    stage::Kind::Line
-                },
-                start: line.start_s,
-                end: line.end_s(),
-            })
-            .collect();
-        let mut heights: Vec<f32> = measured.lines.iter().map(|l| l.height).collect();
-        if let Some(credits) = &measured.credits {
-            let last_end = song.lines.iter().map(|l| l.end_s()).fold(0.0, f32::max);
-            items.push(stage::Item { kind: stage::Kind::Credits, start: last_end, end: f32::INFINITY });
-            heights.push(credits.geometry.height);
-        }
+        let (items, heights, gap) = stage::metrics(song, measured);
         // Unsynced lyrics have nothing to follow, so the stage stays empty.
         let roles = if animating { stage::roles(&items, lyric) } else { vec![Role::Queued; items.len()] };
         if roles != self.stage_roles {
@@ -2649,7 +2517,6 @@ impl View {
             }
             self.stage_roles = roles.clone();
         }
-        let gap = stage::GAP_EM * measured.lines.first().map(|l| l.font_px).unwrap_or(16.0);
         let last_y: Vec<f32> = self.stage_motion.iter().map(|m| m.to_y).collect();
         let rests = stage::targets(&roles, &heights, self.canvas_size.1, gap, &last_y);
         let instant = jumped || self.theme.reduced_motion || self.stage_motion.len() != items.len();
@@ -2710,13 +2577,6 @@ fn distance(rect: layout::Rect, x: f32, y: f32) -> f32 {
     let dx = (rect.x - x).max(x - rect.right()).max(0.);
     let dy = rect.y + rect.h * 0.5 - y;
     dx * dx + dy * dy
-}
-
-fn root_font_px(doc: &Document) -> f32 {
-    doc.document_element()
-        .map(|root| dom::px(&dom::computed_value(&root, "font-size")))
-        .filter(|v| *v > 0.0)
-        .unwrap_or(16.0)
 }
 
 fn install_stylesheet(doc: &web_sys::Document) {

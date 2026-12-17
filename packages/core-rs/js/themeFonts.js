@@ -125,18 +125,23 @@ export function themeFonts(policy, createFace) {
 		);
 	}
 
-	return (container, css, catalog) => {
-		if (!/font(?:-family)?\s*:/i.test(css)) return {};
-		const sheet = container.ownerDocument.getElementById("blyrics-custom-style")?.sheet;
-		if (!sheet) return { blocked: true };
-		const rules = Array.from(sheet.cssRules);
-		const style = getComputedStyle(container);
-		const family = familyName(style.getPropertyValue("--blyrics-font-family").split(",")[0]);
+	return (renderer, css, catalog) => {
+		const family = familyName(renderer.fontFamily.split(",")[0]);
 		if (!family) return {};
 		if (catalog.some((face) => face.family === family)) return { family };
 		if (!policy) return { blocked: true };
-
-		const weight = Number(style.getPropertyValue("--blyrics-font-weight") || style.fontWeight) || 400;
+		const weight = Number(renderer.fontWeight) || 700;
+		const imports = [];
+		const sheet = new CSSStyleSheet();
+		const prefix = /(?:\s|\/\*[\s\S]*?\*\/)*@import\s+(?:url\(\s*)?["']?([^"'\s);]+)["']?\s*\)?\s*;/iy;
+		let start = 0;
+		for (let match = prefix.exec(css); match; match = prefix.exec(css)) {
+			const url = allowed(match[1], policy.stylesheetOrigins);
+			if (url) imports.push(url);
+			start = prefix.lastIndex;
+		}
+		sheet.replaceSync(css.slice(start));
+		const rules = Array.from(sheet.cssRules);
 		function matchingFaces(list) {
 			const candidates = list.filter((face) => face.family === family);
 			// A static face can still be used if the theme asks for a weight it
@@ -146,10 +151,6 @@ export function themeFonts(policy, createFace) {
 			return candidates.filter((face) => distance(face) === closest);
 		}
 		let definitions = matchingFaces(fontRules(rules));
-		const imports = rules
-			.filter((rule) => rule.type === CSSRule.IMPORT_RULE && !rule.media.mediaText)
-			.map((rule) => allowed(rule.href, policy.stylesheetOrigins))
-			.filter(Boolean);
 		if (!definitions.length && (!imports.length || imports.length > 2)) return { blocked: true };
 
 		function select(text) {

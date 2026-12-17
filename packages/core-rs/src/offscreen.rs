@@ -11,10 +11,40 @@ use crate::{
     model::SyncType,
     paint::{self, Frame, Moment, Phase, Placement},
     raster::Rasterizer,
-    scroll::Side,
+    scroll::{self, Side},
     song::Song,
     theme::{LineDistance, Theme},
 };
+
+struct Scroll {
+    lines: Vec<scroll::ScrollLine>,
+    credits: Option<scroll::ScrollLine>,
+    params: scroll::ScrollParams,
+    view: scroll::Viewport,
+}
+impl Scroll {
+    fn new(song: &Song, measured: &Measured, theme: &Theme, host: &crate::program::Host, height: f32) -> Self {
+        let (lines, credits, params) = scroll::metrics(song, measured, theme, 0.);
+        let (inset_top, inset_bottom) = host.insets(height);
+        Self {
+            lines,
+            credits,
+            params,
+            view: scroll::Viewport {
+                height,
+                inset_top,
+                inset_bottom,
+                max_scroll: (measured.content_height - height).max(0.),
+            },
+        }
+    }
+
+    fn target(&self, seconds: f32) -> f32 {
+        scroll::AutoScroll::default()
+            .tick(&self.lines, self.credits, seconds, &self.params, self.view, 0., true)
+            .map_or(0., |plan| plan.to)
+    }
+}
 
 pub struct Renderer {
     gpu: Gpu,
@@ -23,6 +53,11 @@ pub struct Renderer {
     typesetter: Typesetter,
     song: Song,
     theme: Theme,
+    scroll: Scroll,
+    timeline: Option<crate::stage::Timeline>,
+    source: Option<(crate::program::ThemeProgram, crate::program::Host)>,
+    hdr: bool,
+    playing: bool,
     measured: Measured,
     layouts: Vec<Option<LineLayout>>,
     textures: Vec<Option<LineTexture>>,
@@ -31,21 +66,53 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub async fn from_program(
+        song: Song,
+        program: crate::program::ThemeProgram,
+        host: crate::program::Host,
+        fonts: Typesetter,
+        size: (u32, u32),
+        hdr: bool,
+    ) -> Result<Self, String> {
+        let theme = host.resolve(&program, (size.0 as f32, size.1 as f32));
+        let mut renderer = Self::new_with_host(song, theme, fonts, size, &host, hdr).await?;
+        renderer.source = Some((program, host));
+        Ok(renderer)
+    }
     pub async fn new(
+        song: Song,
+        theme: Theme,
+        typesetter: Typesetter,
+        size: (u32, u32),
+        root: f32,
+    ) -> Result<Self, String> {
+        Self::new_with_host(song, theme, typesetter, size, &crate::program::Host { root, ..Default::default() }, false)
+            .await
+    }
+    async fn new_with_host(
         song: Song,
         theme: Theme,
         mut typesetter: Typesetter,
         size: (u32, u32),
-        root: f32,
+        host: &crate::program::Host,
+        hdr: bool,
     ) -> Result<Self, String> {
+        let root = host.root;
         let mut gpu = Gpu::offscreen().await?;
-        let measured = Self::layout(&mut gpu, &mut typesetter, &song, &theme, size, root)?;
+        gpu.set_hdr(hdr)?;
+        let measured = Self::layout(&mut gpu, &mut typesetter, &song, &theme, size, host)?;
+        let timeline = host.mode.stage().then(|| crate::stage::Timeline::new(&song, &measured, size.1 as f32, &theme));
         let n = song.lines.len() + usize::from(measured.credits.is_some());
         Ok(Self {
+            scroll: Scroll::new(&song, &measured, &theme, host, size.1 as f32),
             gpu,
             typesetter,
             song,
             theme,
+            timeline,
+            source: None,
+            hdr,
+            playing: host.playing,
             measured,
             size,
             root,
@@ -61,23 +128,43 @@ impl Renderer {
         song: &Song,
         theme: &Theme,
         size: (u32, u32),
-        root: f32,
+        host: &crate::program::Host,
     ) -> Result<Measured, String> {
+        let root = host.root;
         let (w, h) = size;
         if w == 0 || h == 0 || w > 8192 || h > 8192 || !root.is_finite() || root <= 0. {
             return Err("Invalid dimensions".into());
         }
         gpu.resize(w as f32, h as f32, 1.);
         gpu.set_fade(theme.fade_top, theme.fade_bottom);
-        typesetter
-            .measure(Viewport { width: w as f32, left: 0., top: 2. * root, stage: false }, song, theme, root)
-            .ok_or_else(|| "Cannot shape lyrics".into())
+        let stage = host.mode.stage();
+        let mut measured = typesetter
+            .measure(Viewport { width: w as f32, left: 0., top: 0., stage }, song, theme, root)
+            .ok_or("Cannot shape lyrics")?;
+        let top = host.top(&measured, theme, h as f32);
+        for g in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
+            g.top += top
+        }
+        measured.content_height += top + host.bottom(&measured, theme, h as f32, top);
+        Ok(measured)
     }
     pub fn resize(&mut self, size: (u32, u32)) -> Result<(), String> {
         if size == self.size {
             return Ok(());
         }
-        self.measured = Self::layout(&mut self.gpu, &mut self.typesetter, &self.song, &self.theme, size, self.root)?;
+        let default_host = crate::program::Host { root: self.root, ..Default::default() };
+        let host = if let Some((program, host)) = &self.source {
+            self.theme = host.resolve(program, (size.0 as f32, size.1 as f32));
+            host
+        } else {
+            &default_host
+        };
+        self.measured = Self::layout(&mut self.gpu, &mut self.typesetter, &self.song, &self.theme, size, host)?;
+        self.scroll = Scroll::new(&self.song, &self.measured, &self.theme, host, size.1 as f32);
+        self.timeline = host
+            .mode
+            .stage()
+            .then(|| crate::stage::Timeline::new(&self.song, &self.measured, size.1 as f32, &self.theme));
         self.size = size;
         self.layouts.fill_with(|| None);
         for texture in self.textures.iter_mut().filter_map(Option::take) {
@@ -95,7 +182,15 @@ impl Renderer {
     pub fn texture(&self) -> Option<&wgpu::Texture> {
         self.gpu.output()
     }
-    /// Tightly packed, premultiplied sRGB RGBA8. Blocks only when CPU pixels are requested.
+    pub fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+    }
+    pub fn set_hdr(&mut self, hdr: bool) -> Result<(), String> {
+        self.gpu.set_hdr(hdr)?;
+        self.hdr = hdr;
+        Ok(())
+    }
+    /// Tightly packed, premultiplied RGBA8 or extended-sRGB RGBA16F in HDR mode.
     pub fn readback(&self) -> Result<Vec<u8>, String> {
         self.gpu.readback()
     }
@@ -135,17 +230,31 @@ impl Renderer {
         } else {
             song.lines.partition_point(|line| line.start_s <= clock).saturating_sub(1)
         };
-        let target = |i: usize| {
-            self.measured
-                .lines
-                .get(i)
-                .map_or(0., |g| (g.top + g.height * 0.5 - height * theme.target_scroll_ratio).max(0.))
-        };
         let start = song.lines.get(focus).map_or(0., |l| l.start_s);
         let elapsed = ((clock - start) * 1000.).max(0.);
-        let offset = target(focus);
-        let delta = offset - target(focus.saturating_sub(1));
-        let frame = FrameInputs { time, rate: 1., viewport: (width, height), velocity: 0. };
+        let (offset, delta) = if self.timeline.is_some() {
+            (0., 0.)
+        } else if sync == SyncType::None {
+            let down = song.lines.len() as f64 * theme.settings.passive_seconds_per_line as f64;
+            let y = if theme.settings.passive_scroll_enabled {
+                scroll::passive(&theme.settings, time.max(0.) as f64, down, self.scroll.view.max_scroll as f64)
+            } else {
+                0.
+            };
+            (y as f32, 0.)
+        } else {
+            let y = self.scroll.target(clock);
+            let previous = if focus == 0 { y } else { self.scroll.target(song.lines[focus - 1].start_s) };
+            (y, y - previous)
+        };
+        let velocity = if delta == 0. || theme.reduced_motion {
+            0.
+        } else {
+            let (ms, ease) = theme.line_scroll.at(Side::of(focus, focus, delta), 0);
+            let progress = |t: f32| ease.at((t / ms.max(1.) as f32).clamp(0., 1.));
+            (progress(elapsed + 0.5) - progress(elapsed - 0.5)) * delta * 1000.
+        };
+        let frame = FrameInputs { time, rate: 1., viewport: (width, height), velocity };
         let (mut under, mut quads, mut blurs) = (vec![], vec![], vec![]);
         for i in 0..self.layouts.len() {
             let credits = i == song.lines.len();
@@ -156,8 +265,11 @@ impl Renderer {
             } else {
                 ease.at((elapsed / duration.max(1.) as f32).clamp(0., 1.))
             };
-            let y = g.top - offset + delta * (1. - progress);
-            if y + g.height + g.font_px < 0. || y - g.font_px > height {
+            let (y, visibility) = self
+                .timeline
+                .as_ref()
+                .map_or_else(|| (g.top - offset + delta * (1. - progress), 1.), |timeline| timeline.sample(i, lyric));
+            if visibility <= 0.001 || y + g.height + g.font_px < 0. || y - g.font_px > height {
                 if let Some(texture) = self.textures[i].take() {
                     self.gpu.release(texture);
                 }
@@ -175,19 +287,44 @@ impl Renderer {
                 continue;
             }
             let end = song.lines.get(i + 1).map_or(line.end_s() + 0.05, |next| next.start_s.max(line.end_s() + 0.05));
-            let live = !credits && sync != SyncType::None && lyric >= line.start_s && lyric < end;
-            let phase = if live { Phase::Live } else { Phase::Idle };
-            let distance = if live || sync == SyncType::None { 0. } else { i as f32 - focus as f32 };
-            let moment = Moment { frame, distance, lyric, now_ms: time as f64 * 1000., sync, ring_motion: 1. };
+            let until = if credits { 0. } else { scroll::sung_until(song, i) };
+            let timed = !credits && sync != SyncType::None;
+            let live = timed && lyric >= line.start_s && lyric < until;
+            let phase = if timed && lyric + if self.playing { 2. } else { 0. } >= line.start_s && lyric < until {
+                Phase::Live
+            } else if timed && lyric >= until && ((lyric - until) as f64) * 1000. < paint::exit_ms(theme) {
+                Phase::Exiting { since_ms: until as f64 * 1000., lyric_s: until }
+            } else {
+                Phase::Idle
+            };
+            let plain = self.timeline.is_some() || sync == SyncType::None;
+            let distance = if live || plain { 0. } else { i as f32 - focus as f32 };
+            let moment = Moment {
+                frame,
+                distance,
+                lyric,
+                now_ms: time as f64 * 1000.,
+                sync,
+                ring_motion: if self.playing { 1. } else { 0. },
+            };
             let mut d = LineDistance::new(distance, line.start_s, end, lyric);
             let effects = &theme.line_effects;
             d.inputs = Inputs::for_line(line, lyric, distance, effects.uses_cues(), frame);
-            let look = effects.at(d);
+            let look = if plain { crate::theme::LineLook::PLAIN } else { effects.at(d) };
             let placement = Placement {
                 x: g.left,
                 y: 0.,
                 dpr: 1.,
-                opacity: if credits { theme.credits_opacity } else { look.opacity },
+                opacity: visibility
+                    * if credits {
+                        if self.timeline.is_some() {
+                            theme.credits_focused_opacity
+                        } else {
+                            theme.credits_opacity
+                        }
+                    } else {
+                        look.opacity
+                    },
                 translation_dy: 0.,
                 translation_entry: 1.,
                 romanization_entry: 1.,
@@ -196,10 +333,18 @@ impl Renderer {
                 hovered: 0.,
                 saturate: look.saturate,
                 brightness: look.brightness,
-                hdr: false,
-                rest_scale: effects.scale_at(d).unwrap_or(theme.rest_scale),
-                scale_x: effects.scale_x.at(d).unwrap_or(1.).clamp(0.25, 2.),
-                weight: effects.weight.at(d).map(|w| (w.clamp(100., 900.), 1.)),
+                hdr: self.hdr,
+                rest_scale: if plain { theme.rest_scale } else { effects.scale_at(d).unwrap_or(theme.rest_scale) },
+                scale_x: if plain || line.instrumental {
+                    1.
+                } else {
+                    effects.scale_x.at(d).unwrap_or(1.).clamp(0.25, 2.)
+                },
+                weight: if plain || line.instrumental {
+                    None
+                } else {
+                    effects.weight.at(d).map(|w| (w.clamp(100., 900.), 1.))
+                },
                 snap: false,
             };
             let pose = (!credits).then(|| Frame::new(line, layout, phase, moment, theme));
@@ -273,5 +418,51 @@ mod tests {
         renderer.resize((517, 335)).unwrap();
         renderer.render(0.5).unwrap();
         assert_eq!(renderer.readback().unwrap().len(), 517 * 335 * 4);
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter supporting RGBA16F"]
+    fn seeks_in_each_layout_and_switches_output_format() {
+        use crate::program::{Host, LayoutMode::*, ThemeSource};
+        let lyrics:Vec<Lyric>=serde_json::from_str(r#"[{"words":"First light","startTimeMs":0,"durationMs":2300},{"words":"Second line","startTimeMs":1700,"durationMs":2000},{"words":"Finish","startTimeMs":4000,"durationMs":1000}]"#).unwrap();
+        let source:ThemeSource=serde_json::from_str(r#"{"rules":[{"conditions":["playing","synced"],"values":{"--blyrics-active-hdr-gain":"4","--blyrics-text-color":"white"}}]}"#).unwrap();
+        for mode in [Scroll, Stage, Pip, PipStage] {
+            let program = source.select(SyncType::Synced, true, false);
+            let song = build_song(
+                &lyrics,
+                &[],
+                &Default::default(),
+                &program.settings,
+                Decorations { translations: true, romanizations: true },
+            );
+            let host = Host { mode, ..Default::default() };
+            let mut r = pollster::block_on(Renderer::from_program(
+                song,
+                program,
+                host,
+                Typesetter::bundled(),
+                (375, 251),
+                false,
+            ))
+            .unwrap();
+            let mut frame = |time, hdr| {
+                r.set_hdr(hdr).unwrap();
+                r.render(time).unwrap();
+                let data = r.readback().unwrap();
+                assert_eq!(data.len(), 375 * 251 * if hdr { 8 } else { 4 });
+                assert!(data.iter().any(|&b| b != 0));
+                data
+            };
+            let first = frame(0.7, false);
+            let high = frame(0.7, true);
+            assert!(
+                high.as_chunks::<8>().0.iter().any(|px| u16::from_le_bytes([px[0], px[1]]) > 0x3c00),
+                "{mode:?} clipped HDR"
+            );
+            assert!(frame(1.85, true) != high);
+            assert!(frame(0.7, true) == high);
+            assert!(frame(0.7, false) == first);
+            assert!(frame(4.1, false) != first);
+        }
     }
 }
