@@ -15,9 +15,22 @@ use swash::{
 struct Key {
     font: [u64; 2],
     size: u32,
-    coords: Vec<i16>,
+    // Most variable fonts in playback have only a weight axis. Preserve all
+    // coordinates for larger designs without allocating for every weight.
+    coords: smallvec::SmallVec<[i16; 4]>,
     glyph: u16,
     phase: u8,
+}
+
+/// The same letter often occurs several times during a line-wide weight
+/// transition. Its advance correction and outline are independent of the
+/// quarter-pixel phase at which each occurrence lands.
+#[derive(Clone)]
+struct Repeat {
+    glyph: u16,
+    coord: i16,
+    delta: f32,
+    path: Rc<edges::Path>,
 }
 
 #[derive(Default)]
@@ -82,8 +95,8 @@ impl Masks {
         let mut face = None;
         let mut outlines = None;
         let mut rest = None;
-        // Share the coordinate vector between lookups. Only cache misses
-        // need an owned key. The GPU applies the subpixel phase at draw time.
+        let mut normalized = None;
+        let mut recent: [Option<Repeat>; 64] = std::array::from_fn(|_| None);
         let mut key = Key::default();
         for (index, slot) in layout.slots.iter_mut().enumerate() {
             let Ink::Native(shape, x, baseline) = &slot.ink else { continue };
@@ -107,6 +120,7 @@ impl Masks {
                 _ => {
                     outlines = None;
                     rest = None;
+                    normalized = None;
                     let font = FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize)?;
                     let mut variations = font.variations();
                     let axes = variations.len();
@@ -127,15 +141,28 @@ impl Masks {
             } else {
                 shape.weight
             };
-            let coord = if sampled { None } else { axis.map(|a| a.normalize(requested)) };
+            let coord = if sampled {
+                None
+            } else {
+                axis.map(|axis| match normalized {
+                    Some((w, c)) if w == requested => c,
+                    _ => {
+                        let c = axis.normalize(requested);
+                        normalized = Some((requested, c));
+                        c
+                    }
+                })
+            };
             {
                 let old = std::mem::replace(&mut slot.placement.mask_weight, requested);
+                let old_coord = std::mem::replace(&mut slot.placement.mask_coord, coord);
                 // Swash uses normalized coordinates for both metrics and outlines.
                 // Never quantize an exact weight beyond the font's own precision.
                 if changed.is_some()
                     && old != shape.weight
                     && requested != shape.weight
-                    && axis.is_some_and(|a| Some(a.normalize(old)) == coord)
+                    && coord.is_some()
+                    && coord == old_coord
                 {
                     continue;
                 }
@@ -146,7 +173,8 @@ impl Masks {
                 for (channel, &weight) in weights.iter().take(if sampled { 3 } else { 1 }).enumerate() {
                     key.font = id;
                     key.size = (shape.size * dpr).clamp(1., 512.).to_bits();
-                    key.coords.clone_from(&shape.coords);
+                    key.coords.clear();
+                    key.coords.extend_from_slice(&shape.coords);
                     if let Some(axis) = &axis {
                         key.coords.resize(axes, 0);
                         key.coords[axis.index()] = coord.unwrap_or_else(|| axis.normalize(weight));
@@ -157,6 +185,9 @@ impl Masks {
                         let base = match rest {
                             Some((size, coords, base)) if size == shape.size && coords == &shape.coords => base,
                             _ => {
+                                // A change of face, size or base coordinates changes
+                                // the nominal advance of every repeated glyph.
+                                recent.fill(None);
                                 let base = metrics.materialize_glyph_metrics(&font, &shape.coords).scale(shape.size);
                                 rest = Some((shape.size, &shape.coords, base));
                                 base
@@ -164,18 +195,31 @@ impl Masks {
                         };
                         (base, metrics.materialize_glyph_metrics(&font, &key.coords).scale(shape.size))
                     });
+                    let repeat = coord.filter(|_| gpu && changed.is_some() && axes == 1 && advances.is_some());
                     for &(glyph, gx, gy) in &shape.glyphs {
-                        let delta = advances.map_or(0., |(rest, sample)| {
-                            (rest.advance_width(glyph) - sample.advance_width(glyph)) * 0.5
-                        });
+                        let entry = &mut recent[glyph as usize % 64];
+                        let hit = entry.as_ref().filter(|r| Some(r.coord) == repeat && r.glyph == glyph);
+                        let delta = match (hit, advances) {
+                            (Some(r), _) => r.delta,
+                            (_, Some((rest, sample))) => {
+                                (rest.advance_width(glyph) - sample.advance_width(glyph)) * 0.5
+                            }
+                            _ => 0.,
+                        };
                         let gx = gx + delta;
                         // Chromium places advances at subpixel positions. Keep four
                         // horizontal coverage variants per glyph, sharing every line.
                         let quarter = ((x + gx) * dpr * 4.).round() as i32;
                         key.glyph = glyph;
                         let phase = (quarter & 3) as u8;
-                        let glyph = if gpu {
-                            Glyph::Edges(self.path(font, &key, &mut outlines, changed.is_some())?, phase)
+                        let glyph = if let Some(r) = hit {
+                            Glyph::Edges(r.path.clone(), phase)
+                        } else if gpu {
+                            let path = self.path(font, &key, &mut outlines, changed.is_some())?;
+                            if let Some(coord) = repeat {
+                                *entry = Some(Repeat { glyph, coord, delta, path: path.clone() });
+                            }
+                            Glyph::Edges(path, phase)
                         } else {
                             key.phase = phase;
                             Glyph::Mask(self.image(font, key.clone()).clone())
@@ -289,8 +333,8 @@ fn outline_masks_match_swash_coverage_and_baseline() {
         let glyph = font.charmap().map(c);
         assert_ne!(glyph, 0);
         let reference = Render::new(&[Source::Outline]).render(&mut scaler, glyph).unwrap();
-        let actual =
-            masks.image(font, Key { phase: 0, font: [0, 0], size: 32.5_f32.to_bits(), coords: Vec::new(), glyph });
+        let actual = masks
+            .image(font, Key { phase: 0, font: [0, 0], size: 32.5_f32.to_bits(), coords: Default::default(), glyph });
         let a = actual.placement;
         let b = reference.placement;
         assert_eq!((a.left, a.top, a.width, a.height), (b.left, b.top, b.width, b.height));

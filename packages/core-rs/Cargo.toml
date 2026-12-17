@@ -10,6 +10,7 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+smallvec = "1.15"
 serde = { version = "1", features = ["derive"] }
 color = "0.3"
 unicode-segmentation = "1"

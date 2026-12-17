@@ -173,6 +173,8 @@ pub struct Placement {
     /// Reserved mask cell and the exact weight currently rasterized in it.
     pub cell: (u32, u32),
     pub mask_weight: f32,
+    /// Normalized weight actually used for this mask, after the font's axis mapping.
+    pub mask_coord: Option<i16>,
 }
 
 #[derive(Clone, Debug)]

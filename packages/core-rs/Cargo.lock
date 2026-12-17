@@ -132,6 +132,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "skrifa",
+ "smallvec",
  "swash",
  "unicode-segmentation",
  "wasm-bindgen",

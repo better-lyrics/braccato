@@ -85,6 +85,7 @@ impl Pen {
         self.max.y = if y > self.max.y { y } else { self.max.y };
         Point::new(x, y)
     }
+    #[inline(always)]
     fn line(&mut self, to: Point) {
         // The extra entry signals an oversized path for CPU fallback.
         if to.y != self.from.y && self.edges.len() <= MAX_EDGES {
@@ -259,9 +260,14 @@ impl Masks {
         outlines: &mut Option<OutlineGlyphCollection<'a>>,
         animating: bool,
     ) -> Option<Rc<Path>> {
-        if let Some(path) = self.paths.get(key) {
-            return Some(path.clone());
+        if self.path_bytes > 8 * 1024 * 1024 || self.paths.len() >= 8192 {
+            self.paths.clear();
+            self.path_bytes = 0;
         }
+        let entry = match self.paths.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(hit) => return Some(hit.get().clone()),
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
         self.pen.reset();
         if !animating || !self.templates.draw(font.data, key, &mut self.pen) {
             // Resolve font tables once per run, on its first miss. Cached
@@ -281,12 +287,8 @@ impl Masks {
         }
         self.pen.close();
         let path = Rc::new(Path::new(&self.pen)?);
-        if self.path_bytes > 8 * 1024 * 1024 || self.paths.len() >= 8192 {
-            self.paths.clear();
-            self.path_bytes = 0;
-        }
         self.path_bytes += path.edges.capacity() * size_of::<Edge>();
-        self.paths.insert(key.clone(), path.clone());
+        entry.insert(path.clone());
         Some(path)
     }
 }
@@ -535,6 +537,51 @@ mod tests {
     }
 
     #[test]
+    fn repeated_exact_weights_keep_each_phase_and_base_advance() {
+        use crate::layout::{
+            native::{Typesetter, Viewport},
+            Ink, Owner,
+        };
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        theme.weight_stages = crate::weights::Stages::Exact;
+        theme.pulse.weight = 100.;
+        let lyric = crate::model::Lyric { words: "W".into(), duration_ms: 1000., ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let mut fonts = Typesetter::bundled();
+        fonts.measure(Viewport { width: 640., top: 0., left: 0., stage: false }, &song, &theme, 10.).unwrap();
+        let mut layout = fonts.take_line(0, &song.lines[0], &theme).unwrap();
+        let weights = [777.5, 777.5, 777.5, 777.5, 323., 777.5, 777.5, 777.5];
+        layout.slots = vec![layout.slots[0].clone(); weights.len()];
+        for (i, slot) in layout.slots.iter_mut().enumerate() {
+            slot.owner = Owner::Part(0);
+            let Ink::Native(shape, x, _) = &mut slot.ink else { unreachable!() };
+            *x = i as f32 * 48.25;
+            shape.size = if i < 5 { 32. } else { 42. };
+            shape.coords = vec![if i < 6 { 0 } else { 10000 }];
+            slot.placement.cell = (96, 96);
+            slot.placement.has_weight_axis = true;
+        }
+        layout.exact_weights = weights.to_vec();
+        let mut masks = Masks::default();
+        let patched = masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap();
+        assert_eq!(patched.len(), weights.len());
+        let full = Masks::default().prepare(&mut layout, 1., true, None).unwrap();
+        assert_eq!(full.len(), patched.len());
+        let mut phases = [false; 4];
+        for (a, b) in patched.iter().zip(&full) {
+            let (Glyph::Edges(path, phase), Glyph::Edges(fresh, expected)) = (&a.glyph, &b.glyph) else {
+                unreachable!()
+            };
+            assert_eq!((a.left, a.top, phase), (b.left, b.top, expected));
+            assert_eq!(path.edges, fresh.edges);
+            phases[*phase as usize] = true;
+        }
+        assert!(phases.into_iter().all(|p| p));
+        layout.exact_weights[0] += 0.0001;
+        assert!(masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap().is_empty());
+    }
+
+    #[test]
     #[ignore = "set BRACCATO_TEST_FONTS to a path list starting with a Latin font"]
     fn outline_bounds_match_cpu_masks_at_all_subpixel_phases() {
         let paths = std::env::var_os("BRACCATO_TEST_FONTS").unwrap();
@@ -548,7 +595,7 @@ mod tests {
         for c in ['A', 'g', 'í', 'o', 'W'] {
             let glyph = font.charmap().map(c);
             assert_ne!(glyph, 0);
-            let key = |phase| Key { phase, font: [0, 0], size: 32.5_f32.to_bits(), coords: Vec::new(), glyph };
+            let key = |phase| Key { phase, font: [0, 0], size: 32.5_f32.to_bits(), coords: Default::default(), glyph };
             let path = masks.path(font, &key(0), &mut outlines, false).unwrap();
             for phase in 0..4 {
                 assert!(Rc::ptr_eq(&path, &masks.path(font, &key(0), &mut outlines, false).unwrap()));
@@ -587,7 +634,13 @@ mod tests {
                 for size in [27.25f32, 51.382, 111.425] {
                     for weight in [100f32, 245.45, 312.50, 411.234, 512.73, 571.921, 638.7856, 763.66, 826.888, 900.] {
                         let coord = axis.normalize(weight);
-                        let key = Key { phase: 0, font: [0, 0], size: size.to_bits(), coords: vec![coord], glyph };
+                        let key = Key {
+                            phase: 0,
+                            font: [0, 0],
+                            size: size.to_bits(),
+                            coords: smallvec::smallvec![coord],
+                            glyph,
+                        };
                         pen.reset();
                         if templates.draw(&data, &key, &mut pen) {
                             pen.close();
