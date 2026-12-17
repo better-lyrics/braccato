@@ -3,7 +3,7 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn main() {
-    for name in ["quad", "blur", "pages", "glyphs"] {
+    for name in ["quad", "blur", "glow", "pages", "glyphs"] {
         let path = format!("src/shaders/{name}.wgsl");
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).expect("read WGSL");

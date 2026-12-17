@@ -17,10 +17,11 @@ struct BlurJob {
     composite: usize,
 }
 
-/// The atlas scale for a blur of `sigma_px` device pixels: as coarse as keeps at least 1.5 texels
-/// per sigma, by powers of two so it lands on mip levels.
-fn coarseness(sigma_px: f32) -> f32 {
-    2f32.powi((sigma_px.max(0.5) / 1.5).log2().floor().max(0.0) as i32)
+/// Keep at least one texel per sigma for compact glows and 1.5 for
+/// general blurs, rounding down to a whole mip level.
+fn coarseness(sigma_px: f32, compact: bool) -> f32 {
+    let minimum = if compact { 1.0 } else { 1.5 };
+    2f32.powi((sigma_px.max(0.5) / minimum).log2().floor().max(0.0) as i32)
 }
 
 /// The Gaussian to apply at scale `ds`: averaging down and filtering back up already widen the blur
@@ -90,7 +91,10 @@ impl Compositor {
     /// Draws the frame: the blur jobs into the atlas and blurred there, then the canvas, where each
     /// job is one quad of the atlas in the place its quads would have been.
     pub fn submit(&mut self, gpu: &mut Gpu, dpr: f32) {
-        // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
+        // A compact glow pass keeps one to two texels per sigma. Preserve
+        // the finer grid for whole lines, oversized radii and complex effects.
+        let compact = self.blur_jobs.iter().all(|j| !j.whole_line && j.sigma * dpr < 32.)
+            && gpu.compact_glows(self.blur_jobs.iter().map(|j| &self.blur_quads[j.quads.clone()]));
         const ROW_WIDTH: f32 = 1024.0;
         let mut used_width = 0f32;
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
@@ -111,7 +115,7 @@ impl Compositor {
             region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
             // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
             // until it fits; its blur hides the difference.
-            let mut ds = coarseness(sigma_px);
+            let mut ds = coarseness(sigma_px, compact);
             let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
             while (size(ds).0 > ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
                 ds *= 2.0;
@@ -176,6 +180,6 @@ impl Compositor {
             self.quads = quads;
         }
 
-        gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used);
+        gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used, compact);
     }
 }

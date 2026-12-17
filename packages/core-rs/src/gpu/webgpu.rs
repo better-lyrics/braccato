@@ -23,8 +23,8 @@
 //!    instanced draw per direction for all of them.
 //! 3. Each region is drawn onto the canvas as one quad, scaled back up with bilinear filtering.
 //!
-//! Sampled that finely the blur has nothing to ripple, and at that scale it costs a few texel reads
-//! per covered pixel.
+//! Small single-colour text glows combine steps 1 and 2 in a single compute pass.
+//! They composite and blur scalar coverage in workgroup memory at one to two texels per sigma.
 //!
 //! Coordinates follow WebGPU everywhere: row 0 of a texture, drawn into or read, is its top row.
 //!
@@ -34,6 +34,7 @@
 //! through `poll`, once.
 
 use super::*;
+mod glow;
 #[cfg(target_arch = "wasm32")]
 mod presentation;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -205,7 +206,7 @@ impl Stream {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -230,6 +231,7 @@ struct Bindings {
     jobs: Option<wgpu::BindGroup>,
     /// Reading the atlas's first texture, and its second.
     blur: Option<[wgpu::BindGroup; 2]>,
+    glow: Option<(u64, wgpu::BindGroup)>,
 }
 
 use bytemuck::cast_slice as as_bytes;
@@ -504,6 +506,9 @@ struct Context {
     quad_to_atlas: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
+    glow: Option<wgpu::ComputePipeline>,
+    glow_view: Option<wgpu::TextureView>,
+    tiled: bool,
     blur_cache: BlurCache,
     page_pipelines: [PagePipelines; 2],
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
@@ -660,6 +665,8 @@ impl Context {
                     .flags
                     .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE | wgpu::TextureFormatFeatureFlags::BLENDABLE);
         let atlas_format = if half_float { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+        let glow = (half_float && half.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING))
+            .then(|| glow::pipeline(&device));
 
         let texture_entry =
             |binding: u32, dimension: wgpu::TextureViewDimension, filterable: bool| wgpu::BindGroupLayoutEntry {
@@ -938,6 +945,9 @@ impl Context {
             quad_to_atlas,
             blur,
             clear_blur,
+            glow,
+            glow_view: None,
+            tiled: false,
             blur_cache: BlurCache::default(),
             page_pipelines,
             glyph_data: None,
@@ -1247,13 +1257,17 @@ impl Context {
             })
         };
         let atlas_views = self.atlas.as_ref().map(|a| &a.views);
+        let result = if self.tiled {
+            self.glow_view.as_ref().unwrap()
+        } else {
+            atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)
+        };
         if self.bindings.canvas.is_none() {
-            self.bindings.canvas =
-                Some(quad(&self.canvas_globals.buffer, atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)));
+            self.bindings.canvas = Some(quad(&self.canvas_globals.buffer, result));
         }
         #[cfg(target_arch = "wasm32")]
         if let (Some(band), None) = (&self.band, &self.bindings.band) {
-            self.bindings.band = Some(quad(&band.globals.buffer, atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)));
+            self.bindings.band = Some(quad(&band.globals.buffer, result));
         }
         if self.bindings.jobs.is_none() {
             // Not the atlas, which the jobs are drawn into.
@@ -1704,15 +1718,31 @@ impl Gpu {
     /// Draws a frame: `jobs` into the atlas, sized at least `atlas_used`, `regions` of it blurred,
     /// and `canvas` onto the canvas. A frame that would draw exactly what the canvas already shows is
     /// skipped, so a still view costs neither the GPU nor the browser's WebGPU calls anything.
-    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurInput], atlas_used: (u32, u32)) {
+    pub fn draw(
+        &mut self,
+        canvas: &[Quad],
+        jobs: &[Quad],
+        regions: &[BlurInput],
+        atlas_used: (u32, u32),
+        compact: bool,
+    ) {
         #[cfg(target_arch = "wasm32")]
         self.fit_stage(canvas);
         let size = (self.canvas_px.0, self.canvas_px.1 - self.skip);
         let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
-        let atlas_size = (!jobs.is_empty() && !regions.is_empty() && context.pages.is_some())
-            .then(|| context.atlas_size_for(atlas_used.0, atlas_used.1));
-        let resized = atlas_size != context.shown_atlas;
+        let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
+        // The glow texture has a fixed size independent of any large blur
+        // rendered earlier. Seeking back always selects the same mip level.
+        let tiled = has_jobs && compact && glow::fits(regions, atlas_used);
+        let atlas_size = has_jobs.then(|| {
+            if tiled {
+                (glow::SIZE.width, glow::SIZE.height)
+            } else {
+                context.atlas_size_for(atlas_used.0, atlas_used.1)
+            }
+        });
+        let resized = atlas_size != context.shown_atlas || tiled != context.tiled;
         context.blur_cache.compare(regions, jobs, resized);
         let blurring = atlas_size.is_some() && !context.blur_cache.dirty.is_empty();
         let configured = context.configured && (context.config.width, context.config.height) == size;
@@ -1768,7 +1798,17 @@ impl Gpu {
             self.changed = true;
             return;
         };
-        if let Some((width, height)) = atlas_size {
+        if tiled != context.tiled {
+            context.tiled = tiled;
+            context.bindings.canvas = None;
+            #[cfg(target_arch = "wasm32")]
+            {
+                context.bindings.band = None;
+            }
+        }
+        if tiled {
+            context.glow_view.get_or_insert_with(|| glow::target(&context.device));
+        } else if let Some((width, height)) = atlas_size {
             if context.atlas.as_ref().is_none_or(|a| a.width != width || a.height != height) {
                 context.atlas = Some(context.create_atlas(width, height));
                 context.atlas_globals.write(
@@ -1796,30 +1836,36 @@ impl Gpu {
         let dirty_count = dirty.len() as u32;
         let mut upload = std::mem::take(&mut context.upload);
         upload.clear();
-        let jobs_at = std::mem::size_of_val(canvas) as u64;
+        let tiles = (tiled && blurring).then(|| glow::pack(&mut upload, jobs, regions, dirty));
+        let canvas_at = upload.len() as u64;
+        let jobs_at = canvas_at + std::mem::size_of_val(canvas) as u64;
         if blurring {
             upload.extend_from_slice(as_bytes(canvas));
         }
-        for &i in dirty {
-            upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
+        if tiles.is_none() {
+            for &i in dirty {
+                upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
+            }
         }
         let regions_at = upload.len() as u64;
         let job_count = if blurring { ((regions_at - jobs_at) / QUAD_BYTES) as u32 } else { 0 };
         let regions_bytes = dirty_count as u64 * REGION_BYTES;
-        for direction in [[1.0, 0.0], [0.0, 1.0]] {
-            for &i in dirty {
-                let mut region = regions[i].region;
-                // The first pass samples only along rows. Its target is
-                // cleared, so the blank padding above and below the ink
-                // is already the correct input for the vertical pass.
-                if direction[0] == 1. {
-                    let pad = (3. * region.params[0]).floor();
-                    region.rect[1] += pad;
-                    region.rect[3] -= 2. * pad;
+        if tiles.is_none() {
+            for direction in [[1.0, 0.0], [0.0, 1.0]] {
+                for &i in dirty {
+                    let mut region = regions[i].region;
+                    // The first pass samples only along rows. Its target is
+                    // cleared, so the blank padding above and below the ink
+                    // is already the correct input for the vertical pass.
+                    if direction[0] == 1. {
+                        let pad = (3. * region.params[0]).floor();
+                        region.rect[1] += pad;
+                        region.rect[3] -= 2. * pad;
+                    }
+                    region.params[1] = direction[0];
+                    region.params[2] = direction[1];
+                    upload.extend_from_slice(as_bytes(&[region]));
                 }
-                region.params[1] = direction[0];
-                region.params[2] = direction[1];
-                upload.extend_from_slice(as_bytes(&[region]));
             }
         }
         if blurring {
@@ -1829,6 +1875,9 @@ impl Gpu {
             context.instances.write(&context.device, &context.queue, as_bytes(canvas));
         }
         context.bind();
+        if tiles.is_some() {
+            context.bind_glow();
+        }
         if let Some(timer) = context.timer.as_mut() {
             timer.begin();
         }
@@ -1861,7 +1910,18 @@ impl Gpu {
             } = &*context;
             let writes = |pass| timer.as_ref().and_then(|t| t.writes(pass));
             let transparent = Some(wgpu::Color::TRANSPARENT);
-            if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
+            if let Some((x, y)) = tiles {
+                let timestamp_writes = writes(false).map(|w| wgpu::ComputePassTimestampWrites {
+                    query_set: w.query_set,
+                    beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                    end_of_pass_write_index: w.end_of_pass_write_index,
+                });
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
+                pass.set_pipeline(context.glow.as_ref().unwrap());
+                pass.set_bind_group(0, &bindings.glow.as_ref().unwrap().1, &[]);
+                pass.dispatch_workgroups(x, y, dirty_count);
+            } else if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
                 (blurring, atlas.as_ref(), bindings.jobs.as_ref(), bindings.blur.as_ref())
             {
                 let clear = if partial { None } else { transparent };
@@ -1902,7 +1962,7 @@ impl Gpu {
                 if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
                     pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
                     pass.set_bind_group(0, bind, &[]);
-                    pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
+                    pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     #[cfg(target_arch = "wasm32")]
                     if let Some(rows) = area {
                         // On entry paint the static rows once. Keep the rest
@@ -1926,7 +1986,7 @@ impl Gpu {
                 if !canvas.is_empty() {
                     pass.set_pipeline(quad_to_canvas);
                     pass.set_bind_group(0, bindings.band.as_ref().unwrap(), &[]);
-                    pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
+                    pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     pass.draw(0..4, 0..canvas.len() as u32);
                 }
             }

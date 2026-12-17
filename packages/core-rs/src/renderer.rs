@@ -952,7 +952,7 @@ impl View {
         self.stage_roles.clear();
         self.options.song_key = None;
         self.generation = self.generation.wrapping_add(1);
-        self.gpu.draw(&[], &[], &[], (0, 0));
+        self.gpu.draw(&[], &[], &[], (0, 0), false);
     }
 
     /// Moves the view into `host`: the canvas and the container go with it.
