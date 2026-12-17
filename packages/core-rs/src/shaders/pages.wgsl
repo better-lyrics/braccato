@@ -1,9 +1,6 @@
-// Upkeep of the line pages (see gpu.rs), which WebGPU has no single call for: clearing the space a
-// line is placed in, margin included, and making the mip levels of that space.
-//
-// Both draw one triangle over the whole target, a level of one layer of the pages, and leave it to
-// the scissor to keep to the line's space. The layer comes in as the instance index, so one bind
-// group of the pages serves every layer.
+// Generates page mip levels. One triangle covers a level of a layer. The
+// scissor limits it to the line's space, including its transparent margin.
+// The layer comes in as the instance index so one bind group serves every layer.
 //
 // build.rs validates this source before wgpu passes it to WebGPU.
 
@@ -23,12 +20,6 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) layer: u
     out.position = vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
     out.layer = layer;
     return out;
-}
-
-// Transparent: drawn without blending, it empties what is under it.
-@fragment
-fn fs_clear() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0);
 }
 
 // The average of the 2 x 2 texels of the finer level this texel covers, as generating mipmaps does.

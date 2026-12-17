@@ -59,25 +59,31 @@ fn enter(items: &[Item], i: usize) -> f32 {
     }
 }
 
-/// Every item's role at lyric time `t`.
-pub fn roles(items: &[Item], t: f32) -> Vec<Role> {
-    let current = (0..items.len()).rev().find(|&i| enter(items, i) <= t);
-    (0..items.len())
-        .map(|i| match current {
-            None => Role::Queued,
-            Some(c) if i < c => {
-                let prev_still_sung =
-                    i + 1 == c && items[i].kind == Kind::Line && overlaps_previous(items, c) && t < items[i].end;
-                if prev_still_sung {
-                    Role::Previous
-                } else {
-                    Role::Gone
-                }
+/// Every item's role at lyric time `t` and the interval over which the
+/// cast stays the same. A later item can enter before an earlier one.
+pub fn roles(items: &[Item], t: f32) -> (Vec<Role>, std::ops::Range<f32>) {
+    let mut roles = vec![Role::Queued; items.len()];
+    let mut until = f32::INFINITY;
+    for current in (0..items.len()).rev() {
+        let mut since = enter(items, current);
+        if t < since {
+            until = until.min(since);
+            continue;
+        }
+        roles[..current].fill(Role::Gone);
+        roles[current] = Role::Current;
+        if overlaps_previous(items, current) {
+            let end = items[current - 1].end;
+            if t < end {
+                roles[current - 1] = Role::Previous;
+                until = until.min(end);
+            } else {
+                since = since.max(end);
             }
-            Some(c) if i > c => Role::Queued,
-            _ => Role::Current,
-        })
-        .collect()
+        }
+        return (roles, since..until);
+    }
+    (roles, f32::NEG_INFINITY..until)
 }
 
 /// Where each item rests for its role: (y, visible).
@@ -148,9 +154,9 @@ impl Motion {
         }
     }
 
-    pub fn moving(&self, now_ms: f64) -> bool {
+    pub fn moving_until(&self) -> f64 {
         let fade_ms = if self.visible { SHOW_DELAY_MS + self.entrance().0 } else { HIDE_MS };
-        now_ms - self.moved_ms < MOVE_MS || now_ms - self.faded_ms < fade_ms
+        (self.moved_ms + MOVE_MS).max(self.faded_ms + fade_ms)
     }
 
     /// Heads for a new rest. A line coming into view rises from where it was queued; `instant`
@@ -190,25 +196,52 @@ mod tests {
         credits.retarget(0.0, true, 0.0, false, Some(1.2));
         assert_eq!(line.opacity(500.0), 1.0);
         assert!(credits.opacity(500.0) > 0.0 && credits.opacity(500.0) < 0.5);
-        assert!(credits.moving(900.0));
+        assert!(credits.moving_until() > 900.0);
         assert!(credits.opacity(900.0) > 0.5 && credits.opacity(900.0) < 1.0);
         assert_eq!(credits.opacity(1500.0), 1.0);
-        assert!(!credits.moving(1500.0));
+        assert!(credits.moving_until() <= 1500.0);
     }
 
     #[test]
     fn the_next_line_takes_over_half_a_second_early() {
         let items = [line(0.0, 2.0), line(2.0, 4.0)];
-        assert_eq!(roles(&items, 1.0), [Role::Current, Role::Queued]);
-        assert_eq!(roles(&items, 1.9), [Role::Gone, Role::Current]);
+        assert_eq!(roles(&items, 1.0).0, [Role::Current, Role::Queued]);
+        assert_eq!(roles(&items, 1.9).0, [Role::Gone, Role::Current]);
+    }
+
+    #[test]
+    fn a_stage_interval_ends_at_every_handoff_even_when_times_are_edited() {
+        let items = [
+            line(1., 5.),
+            line(3., 6.),
+            line(9., 10.),
+            line(7., 11.),
+            Item { kind: Kind::Instrumental, start: 11., end: 19. },
+            Item { kind: Kind::Credits, start: 19., end: f32::INFINITY },
+        ];
+        let mut interval = f32::NEG_INFINITY..f32::NEG_INFINITY;
+        let mut cast = Vec::new();
+        for t in (-5..=210).chain((-5..=210).rev()).map(|i| i as f32 / 10.) {
+            let (actual, valid) = roles(&items, t);
+            assert!(valid.contains(&t));
+            if interval.contains(&t) {
+                assert_eq!(cast, actual, "at {t}");
+            } else {
+                (cast, interval) = (actual, valid);
+            }
+        }
+        assert_eq!(roles(&items, 2.5).1.end, 5.);
+        assert_eq!(roles(&items, 5.).1.start, 5.);
+        assert_eq!(roles(&items, 13.).1.end, 15.);
+        assert_eq!(roles(&items, 15.).0.last(), Some(&Role::Current));
     }
 
     #[test]
     fn an_overlapped_line_stays_above_until_it_ends() {
         let items = [line(0.0, 3.0), line(2.0, 4.0)];
-        assert_eq!(roles(&items, 2.5), [Role::Previous, Role::Current]);
-        assert_eq!(roles(&items, 3.1), [Role::Gone, Role::Current]);
-        let rests = targets(&roles(&items, 2.5), &[50.0, 40.0], 200.0, 10.0, &[]);
+        assert_eq!(roles(&items, 2.5).0, [Role::Previous, Role::Current]);
+        assert_eq!(roles(&items, 3.1).0, [Role::Gone, Role::Current]);
+        let rests = targets(&roles(&items, 2.5).0, &[50.0, 40.0], 200.0, 10.0, &[]);
         assert_eq!(rests, [(100.0, true), (160.0, true)]);
     }
 }

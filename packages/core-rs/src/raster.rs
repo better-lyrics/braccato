@@ -6,9 +6,11 @@
 //! blurred on the GPU from the same texture (see `gpu.rs`), at whatever radius they have that frame.
 
 use crate::dom;
-use crate::layout::{Ink, LineLayout, Placement, Rect, TextRun};
+use crate::gpu::{Gpu, LineTexture};
+use crate::layout::{Ink, LineLayout, Placement, Rect, Slot, TextRun};
 use crate::theme::TextShadow;
 use crate::weights::Stages;
+use std::ops::Range;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, Path2d};
 
@@ -51,25 +53,93 @@ impl Rasterizer {
     }
 
     /// Pack each slot on the canvas for upload to the line pages.
-    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, page_width: u32) -> Option<&HtmlCanvasElement> {
+    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, gpu: &mut Gpu) -> Option<LineTexture> {
         if layout.slots.is_empty() {
             return None;
         }
-        let (width, height) = pack(layout, dpr, page_width);
+        let (width, height) = pack(layout, dpr, gpu.packing_width());
         let (w, h) = (width as u32, height as u32);
-        self.canvas.set_width(w);
-        self.canvas.set_height(h);
+        self.draw_slots(layout, dpr, (w, h), 0..layout.slots.len());
+        gpu.upload_line(w, h, |width, height| {
+            // getImageData supplies transparent black beyond the edge,
+            // including the margin needed to isolate coarse mip levels.
+            self.read(layout, 0..layout.slots.len(), dpr, (0, 0), (width, height))
+        })
+    }
+
+    /// Exact weights can change a single syllable every frame. Repaint
+    /// just the affected slots on their shelf. A change spanning shelves
+    /// falls back to the whole line so it never erases a neighbouring slot.
+    pub(crate) fn update_line(
+        &self,
+        layout: &mut LineLayout,
+        dpr: f32,
+        mut slots: Range<usize>,
+        texture: &mut LineTexture,
+        gpu: &mut Gpu,
+    ) -> bool {
+        let size = (texture.width, texture.height);
+        let changed = &layout.slots[slots.clone()];
+        let (x, y) = changed[0].placement.tex;
+        let (at, (w, h)) = if changed.iter().all(|s| s.weighted() && s.placement.tex.1 == y) {
+            let (mut width, mut height) = (0.0f32, 0.0f32);
+            for slot in changed {
+                let (_, _, w, h) = mask_bounds(slot.rect, slot.margin, dpr);
+                width = width.max(slot.placement.tex.0 + w - x);
+                height = height.max(h);
+            }
+            ((x as u32, y as u32), (width as u32, height as u32))
+        } else {
+            slots = 0..layout.slots.len();
+            ((0, 0), size)
+        };
+        self.draw_slots(layout, dpr, size, slots.clone());
+        self.read(layout, slots, dpr, at, (w, h)).is_some_and(|pixels| gpu.update_line(texture, at, (w, h), &pixels))
+    }
+
+    /// Reading the CPU canvas also avoids copyExternalImageToTexture
+    /// throwing after a WebGPU canvas has presented on SwiftShader.
+    fn read(
+        &self,
+        layout: &mut LineLayout,
+        slots: Range<usize>,
+        dpr: f32,
+        at: (u32, u32),
+        (w, h): (u32, u32),
+    ) -> Option<Vec<u8>> {
+        let image = self.context.get_image_data(at.0 as f64, at.1 as f64, w as f64, h as f64).ok()?;
+        let mut pixels = image.data().0;
+        premultiply(&mut pixels);
+        trim_masks(&mut layout.slots[slots], layout.stages, dpr, &pixels, w as usize, at);
+        Some(pixels)
+    }
+
+    fn draw_slots(&self, layout: &LineLayout, dpr: f32, (w, h): (u32, u32), slots: Range<usize>) {
         let ctx = &self.context;
+        if self.canvas.width() == w && self.canvas.height() == h {
+            // Direct weight animation often redraws the same line many times.
+            ctx.clear_rect(0., 0., w as f64, h as f64);
+        } else {
+            self.canvas.set_width(w);
+            self.canvas.set_height(h);
+        }
         ctx.set_global_composite_operation("lighter").ok();
         ctx.set_text_align("left");
         ctx.set_text_baseline("alphabetic");
 
-        let mut direct = layout.exact_weights.iter();
-        for slot in &layout.slots {
+        let skip = layout.slots[..slots.start]
+            .iter()
+            .map(|s| match &s.ink {
+                Ink::WeightedText(runs) => runs.len(),
+                _ => 0,
+            })
+            .sum();
+        let mut direct = layout.exact_weights.iter().skip(skip);
+        for slot in &layout.slots[slots] {
             if matches!(slot.ink, Ink::Ring | Ink::Pill { .. }) {
                 continue;
             }
-            let Placement { tex, origin, weight_stride } = slot.placement;
+            let Placement { tex, origin, weight_stride, .. } = slot.placement;
             let strips = if slot.weighted() { layout.stages.strips() } else { 1 };
             for strip in 0..strips {
                 let tex = (tex.0, tex.1 + strip as f32 * weight_stride);
@@ -133,7 +203,6 @@ impl Rasterizer {
                 ctx.restore();
             }
         }
-        Some(&self.canvas)
     }
 
     /// Draws `runs` as coverage in `channel`.
@@ -340,4 +409,85 @@ fn mask_bounds(rect: Rect, margin: f32, dpr: f32) -> (f32, f32, f32, f32) {
     let w = ((rect.right() + margin) * dpr).ceil() - ox;
     let h = ((rect.bottom() + margin) * dpr).ceil() - oy;
     (ox, oy, w, h)
+}
+
+/// The overhang reserved for an arbitrary font is often taller than the ink.
+/// Inspect the existing upload once, including all RGB weights and strips,
+/// so an animated letter never clips an accent or changes its pivot.
+fn trim_masks(slots: &mut [Slot], stages: Stages, dpr: f32, pixels: &[u8], stride: usize, at: (u32, u32)) {
+    let rows = pixels.as_chunks::<4>().0;
+    for slot in slots {
+        if slot.color || !matches!(slot.ink, Ink::Text(_) | Ink::WeightedText(_)) {
+            continue;
+        }
+        let strips = if slot.weighted() { stages.strips() } else { 1 };
+        let (_, origin, w, h) = mask_bounds(slot.rect, slot.margin, dpr);
+        let p = &mut slot.placement;
+        let (x, y) = ((p.tex.0 as u32 - at.0) as usize, (p.tex.1 as u32 - at.1) as usize);
+        let mut top = h as usize;
+        let mut bottom = 0;
+        for strip in 0..strips {
+            let start = (y + strip * p.weight_stride as usize) * stride + x;
+            let ink = |row: usize| {
+                let i = start + row * stride;
+                rows[i..i + w as usize].iter().any(|px| u32::from_le_bytes(*px) & 0xffffff != 0)
+            };
+            if let Some(first) = (0..top).find(|&row| ink(row)) {
+                top = first;
+            }
+            if let Some(last) = (bottom..h as usize).rev().find(|&row| ink(row)) {
+                bottom = last + 1;
+            }
+        }
+        p.ink_rows = (top < bottom).then(|| ((origin + top as f32 - 1.) / dpr, (origin + bottom as f32 + 1.) / dpr));
+    }
+}
+
+/// Multiplies each RGBA pixel's colour by its alpha, as `getImageData` hands them back undone.
+fn premultiply(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u32;
+        if alpha == 0 {
+            *pixel = [0; 4];
+        } else if alpha < 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((*channel as u32 * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimming_a_partial_upload_keeps_all_sampled_weights_and_their_filter_margin() {
+        let mut slot = Slot {
+            ink: Ink::WeightedText(vec![]),
+            owner: crate::layout::Owner::Part(0),
+            rect: Rect { x: 1., y: 10., w: 2., h: 8. },
+            margin: 0.,
+            halo: false,
+            color: false,
+            glyphs: vec![],
+            placement: Placement { tex: (40., 12.), weight_stride: 10., ..Placement::default() },
+        };
+        // Opaque black is not ink. A heavy face adds a blue accent and a
+        // light face in the other strip has the lowest green descender.
+        let mut pixels = [0, 0, 0, 255].repeat(36);
+        pixels[2 * 4 + 2] = 1;
+        pixels[33 * 4 + 1] = 1;
+        trim_masks(std::slice::from_mut(&mut slot), Stages::Sampled(5), 1., &pixels, 2, (40, 12));
+        assert_eq!(slot.placement.ink_rows, Some((10., 18.)));
+    }
+
+    #[test]
+    fn premultiplying_scales_colour_by_alpha_and_leaves_opaque_pixels() {
+        // Coverage drawn in white comes back from `getImageData` as white with alpha: premultiplied,
+        // the red channel is the coverage again.
+        let mut pixels = [255, 255, 255, 128, 200, 100, 50, 255, 90, 60, 30, 0];
+        premultiply(&mut pixels);
+        assert_eq!(pixels, [128, 128, 128, 128, 200, 100, 50, 255, 0, 0, 0, 0]);
+    }
 }

@@ -8,6 +8,7 @@ runCheck(async check => {
     const view = new Renderer(mount);
     const writeTexture = GPUQueue.prototype.writeTexture;
     const pipeline = GPURenderPassEncoder.prototype.setPipeline;
+    const areas = [];
     let uploads = 0, blurs = 0;
     GPURenderPassEncoder.prototype.setPipeline = function(next) {
       if (next.label === "blur") blurs++;
@@ -15,6 +16,8 @@ runCheck(async check => {
     };
     GPUQueue.prototype.writeTexture = function(...args) {
       uploads++;
+      const size = args[3];
+      areas.push(size.width * size.height);
       return writeTexture.apply(this, args);
     };
     const pixels = () => {
@@ -56,6 +59,7 @@ runCheck(async check => {
         }
         if (timed) results[stages+" GPU timer"] = view.takeProfile().gpu.some(ms => ms>0);
       }
+      areas.length = 0;
       view.setTheme(".blyrics-container { --blyrics-font-size: 42px; --blyrics-font-weight: 450; " +
         "--blyrics-word-pulse-weight: 400; --blyrics-word-pulse-scope: letter; " +
         "--blyrics-font-weight-stages: exact; --blyrics-line-blur: 0 5px; }");
@@ -74,6 +78,8 @@ runCheck(async check => {
       await wait(10);
       const delta = uploads - before;
       results["only the singing line is uploaded"] = delta > 0 && delta === 1;
+      results["an exact weight change uploads a smaller area than the full line"] =
+        areas.at(-1) > 0 && areas.at(-1) < Math.max(...areas);
       const frame = pixels();
       const passes = blurs;
       const drawn = view.stats().drawnFrames;

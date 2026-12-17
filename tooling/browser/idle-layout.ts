@@ -34,7 +34,9 @@ runCheck(async check => {
       }
     };
     view.setLyrics(song);
-    await frame();
+    // Device startup can take several frames. Test which rows the renderer
+    // defers after it has a viewport and a first frame to update.
+    for (let i = 0; i < 120 && !view.renderer.stats().drawnFrames; i++) await frame();
     add("first");
     await frame();
     await frame();

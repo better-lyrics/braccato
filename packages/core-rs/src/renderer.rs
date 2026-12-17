@@ -19,6 +19,7 @@ use crate::stage::{self, Role};
 use crate::style;
 use crate::theme::{CommentSettings, Theme};
 use crate::theme::{LineDistance, LineLook};
+use std::ops::Range;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Document, Element, HtmlCanvasElement, HtmlElement, HtmlMediaElement, Window};
 
@@ -33,6 +34,7 @@ struct BlurJob {
     /// Apply the line glide to the composite so the cached source geometry stays stable.
     dy: f32,
     whole_line: bool,
+    bounds: paint::InkRows,
     sigma: f32,
     composite: usize,
 }
@@ -78,6 +80,68 @@ const DECORATION_ENTRY_MS: f64 = 350.0;
 /// How long lines take to slide to where a swap or a new decoration moved them.
 const SETTLE_MS: f64 = 350.0;
 
+/// Recomputed after timing or layout edits and as the two clocks cross
+/// boundaries. A scroll can also invalidate just the paint range.
+#[derive(Default)]
+struct Windows {
+    phases: Option<PhaseWindow>,
+    paint: Option<PaintWindow>,
+    stage_time: Range<f32>,
+    stage_near: Range<usize>,
+    stage_moving_until: f64,
+}
+
+/// Between timing boundaries only a few lines can be live or exiting. Keep
+/// both clocks in the window, including their lookahead. Timing edits and
+/// overlapping singers mean neither starts nor ends need be in order.
+struct PhaseWindow {
+    past_end: f32,
+    next_start: f32,
+    lines: Range<usize>,
+}
+
+impl Windows {
+    fn phase_lines(&mut self, song: &Song, states: &[LineState], earliest: f32, latest: f32) -> Range<usize> {
+        if self.phases.as_ref().is_some_and(|w| earliest < w.past_end || latest >= w.next_start) {
+            self.phases = None;
+        }
+        let window = self.phases.get_or_insert_with(|| {
+            let mut past_end = f32::NEG_INFINITY;
+            let mut next_start = f32::INFINITY;
+            let (mut first, mut last) = (states.len(), 0);
+            for (i, (line, state)) in song.lines.iter().zip(states).enumerate() {
+                if state.phase == Phase::Idle {
+                    if line.start_s > latest {
+                        next_start = next_start.min(line.start_s);
+                        continue;
+                    }
+                    let end = sung_until(song, i);
+                    if end <= earliest {
+                        past_end = past_end.max(end);
+                        continue;
+                    }
+                }
+                first = first.min(i);
+                last = i + 1;
+            }
+            PhaseWindow { past_end, next_start, lines: first.min(last)..last }
+        });
+        window.lines.clone()
+    }
+}
+
+/// With the scroll position unchanged, only the previous resident band and
+/// lines still in motion can come into view. A new glide or layout starts
+/// with a full pass. Stage placement and browsing can retarget any line.
+struct PaintWindow {
+    top: f32,
+    height: f32,
+    keep_above: f32,
+    pointed: Option<usize>,
+    browsing: bool,
+    lines: Range<usize>,
+}
+
 /// What a line carries from frame to frame.
 #[derive(Default)]
 struct LineState {
@@ -119,6 +183,7 @@ struct PaintCache {
     quads: Vec<Quad>,
     under: Vec<Quad>,
     blurs: Vec<paint::Blur>,
+    bounds: paint::InkRows,
 }
 
 /// Moves quads down by `dy`.
@@ -345,6 +410,7 @@ pub struct View {
     dom: Option<LayoutDom>,
     measured: Option<Measured>,
     lines: Vec<LineState>,
+    windows: Windows,
     /// Replaced each frame. Refresh visible textures before preparing nearby lines.
     ink_queue: Vec<(usize, bool)>,
     /// Timed romanizations can add thousands of words. Build distant rows in idle batches.
@@ -508,6 +574,7 @@ impl View {
             dom: None,
             measured: None,
             lines: Vec::new(),
+            windows: Windows::default(),
             ink_queue: Vec::new(),
             deferred_rows: Vec::new(),
             credits_texture: None,
@@ -636,6 +703,7 @@ impl View {
     /// arrives before the last one has painted, keep the data of the line still on screen.
     fn replace_row(&mut self, index: usize, line: song::Line) {
         let (Some(song), Some(dom)) = (&mut self.song, &mut self.dom) else { return };
+        self.windows = Windows::default();
         let old = std::mem::replace(&mut song.lines[index], line);
         let line = &song.lines[index];
         layout::refresh_line(&self.doc, &mut dom.lines[index], &old, line, &self.theme);
@@ -860,6 +928,7 @@ impl View {
                 pending.start_s = start_s;
             }
         }
+        self.windows = Windows::default();
         self.time_overrides.retain(|o| (o.line, o.part) != (index, part));
         self.time_overrides.push(TimeOverride { line: index, part, start_s });
     }
@@ -1513,6 +1582,7 @@ impl View {
                 state.pending_ink = None;
             }
         }
+        self.windows = Windows::default();
         measured.lines = lines;
         if let Some(credits) = &mut measured.credits {
             credits.geometry.top += shift;
@@ -1527,6 +1597,7 @@ impl View {
     }
 
     fn layout(&mut self, resize_only: bool) {
+        self.windows = Windows::default();
         self.ink_queue.clear();
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.scroll_changed();
@@ -1838,6 +1909,7 @@ impl View {
     /// Lines rasterized at another ratio would draw blurred or oversized: they are drawn again.
     fn set_pixel_ratio(&mut self, dpr: f32) {
         if (dpr - self.dpr).abs() > 1e-3 {
+            self.windows = Windows::default();
             self.dpr = dpr;
             self.paint_epoch = self.paint_epoch.wrapping_add(1);
             self.release_textures();
@@ -1998,11 +2070,7 @@ impl View {
             state.needs_ink = false;
         }
         if state.texture.is_none() {
-            if let Some(canvas) =
-                state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, self.gpu.packing_width()))
-            {
-                state.texture = self.gpu.upload_line(canvas);
-            }
+            state.texture = state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, &mut self.gpu));
         }
     }
 
@@ -2113,7 +2181,11 @@ impl View {
         let exit_ms = paint::exit_ms(&self.theme);
         let mut moving = false;
         let mut reached_new = false;
-        for (index, line) in song.lines.iter().enumerate() {
+        let phases =
+            self.windows.phase_lines(song, &self.lines, lyric.min(scroll_time), (lyric + prepare).max(scroll_time));
+        let first_possible = phases.start;
+        for index in phases {
+            let line = &song.lines[index];
             let end = sung_until(song, index);
             // This window includes every started line eligible for scrolling. Its
             // extra 50 ms only makes us recheck a just-ended line in tick.
@@ -2123,7 +2195,8 @@ impl View {
             let in_window = animating && lyric + prepare >= line.start_s && lyric < end;
             let stale = lyric > end + self.theme.fade_out_s + 0.05 && lyric >= line.start_s;
             let state = &mut self.lines[index];
-            state.phase = match state.phase {
+            let previous = state.phase;
+            state.phase = match previous {
                 _ if in_window => Phase::Live,
                 Phase::Live if stale && jumped => Phase::Idle,
                 Phase::Live => Phase::Exiting { since_ms: now_ms, lyric_s: lyric },
@@ -2132,12 +2205,19 @@ impl View {
             };
             if matches!(state.phase, Phase::Exiting { .. }) {
                 moving = true;
+            } else if previous != Phase::Idle && state.phase == Phase::Idle {
+                // Drop finished exits, including those left far behind by a seek.
+                self.windows.phases = None;
             }
             let sung = state.phase == Phase::Live && lyric >= line.start_s;
             if sung && line.instrumental && self.theme.instrumental_icon == crate::theme::InstrumentalIcon::Ring {
                 moving |= self.ring_motion.moving(now_ms, 0.4);
             }
             if sung != state.sung {
+                // Browsing dims even offscreen lines unless they are being sung.
+                if self.windows.paint.as_ref().is_some_and(|w| w.browsing) {
+                    self.windows.paint = None;
+                }
                 state.sung = sung;
                 if let Some(line_dom) = self.dom.as_ref().and_then(|d| d.lines.get(index)) {
                     let _ = line_dom.element.class_list().toggle_with_force("brs-sung", sung);
@@ -2307,16 +2387,17 @@ impl View {
 
         // The distance effects follow the lines being sung, and give way while a reader scrolls.
         if let Some(followed) = self.autoscroll.followed_range() {
-            let times = self.lines.iter().zip(&song.lines).map(|(state, line)| {
-                if state.sung {
+            // Earlier lines cannot be sung and are outside the followed range.
+            let time = |index: usize| {
+                if self.lines[index].sung {
                     LineTime::Sung
-                } else if lyric < line.start_s {
+                } else if lyric < song.lines[index].start_s {
                     LineTime::Before
                 } else {
                     LineTime::Over
                 }
-            });
-            let (first, last) = if animating { effects_range(followed, times) } else { followed };
+            };
+            let (first, last) = if animating { effects_range(followed, first_possible, time) } else { followed };
             let to = (first as f32, last as f32);
             if to != self.focus.to {
                 let from = if self.focus.duration_ms > 0.0 { self.focus.at(now_ms) } else { to };
@@ -2373,7 +2454,22 @@ impl View {
         let pointed = self.pointed_line(song, now_ms);
         let tracks_hover = self.tracks_hover();
         let strength = if effects_on { self.effect_strength(now_ms) } else { 0. };
-        for (index, line) in song.lines.iter().enumerate() {
+        let visit = self
+            .windows
+            .paint
+            .take()
+            .filter(|w| {
+                !committed
+                    && w.browsing == browsing
+                    && w.top == canvas_top
+                    && w.height == view_h
+                    && w.keep_above == keep_above
+                    && w.pointed == pointed
+            })
+            .map_or(0..self.lines.len(), |w| w.lines);
+        let (mut start_line, mut end_line) = (self.lines.len(), 0);
+        for index in visit {
+            let line = &song.lines[index];
             let Some(measured) = &self.measured else { return false };
             let layout = &measured.lines[index];
             let state = &mut self.lines[index];
@@ -2421,8 +2517,22 @@ impl View {
                     moving = true;
                 }
             }
-            // Advance transitions even for distant lines, but skip all their paint work.
-            if y + layout.height < -view_h * keep_above || y > view_h * (1.0 + EVICT_VIEWPORTS) {
+            // Stage lines share the same floor, so screen distance alone
+            // would prefetch the whole song. Keep outgoing fades to their end.
+            let distant = if self.stage {
+                !self.windows.stage_near.contains(&index) && opacity <= 0.
+            } else {
+                y + layout.height < -view_h * keep_above || y > view_h * (1.0 + EVICT_VIEWPORTS)
+            };
+            if !distant
+                || !state.curves.is_empty()
+                || state.hover.moving(now_ms, hover.duration_s)
+                || state.browse.moving(now_ms, hover.duration_s)
+            {
+                start_line = start_line.min(index);
+                end_line = index + 1;
+            }
+            if distant {
                 state.previous = None;
                 state.pending_ink = None;
                 if let Some(texture) = state.texture.take() {
@@ -2534,6 +2644,7 @@ impl View {
                 scale_x,
                 weight,
                 snap: self.stage,
+                blurred: line_blur * self.dpr >= MIN_BLUR_PX,
             };
             let texture = state.texture.as_ref().unwrap();
             // Keep scrolling out of the atlas coordinates. Adding and then subtracting
@@ -2543,8 +2654,8 @@ impl View {
             let cached = state.painted.as_ref().filter(|cache| {
                 idle && cache.epoch == self.paint_epoch && cache.spot == texture.spot() && cache.placement == at
             });
-            let (under, quads, blurs) = if let Some(cache) = cached {
-                (&cache.under, &cache.quads, &cache.blurs)
+            let (under, quads, blurs, bounds) = if let Some(cache) = cached {
+                (&cache.under, &cache.quads, &cache.blurs, cache.bounds)
             } else {
                 self.line_quads.clear();
                 self.line_under.clear();
@@ -2556,17 +2667,24 @@ impl View {
                     Moment { distance: focus_lines, ..moment },
                     &self.theme,
                 );
-                if frame.update_exact(layout, &at) {
+                let texture = state.texture.as_mut().unwrap();
+                if let Some(slots) = frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
-                    self.gpu.release(state.texture.take().unwrap());
-                    state.texture = self
-                        .raster
-                        .draw_line(layout, self.dpr, self.gpu.packing_width())
-                        .and_then(|pixels| self.gpu.upload_line(pixels));
+                    let updated = self.raster.update_line(layout, self.dpr, slots, texture, &mut self.gpu);
                     self.profile.lap(profile::Phase::Raster);
+                    if !updated {
+                        self.gpu.release(state.texture.take().unwrap());
+                        continue;
+                    }
                 }
-                let Some(texture) = &state.texture else { continue };
-                paint::paint_line(&mut self.line_quads, &mut self.line_under, &mut self.line_blurs, layout, at, frame);
+                let bounds = paint::paint_line(
+                    &mut self.line_quads,
+                    &mut self.line_under,
+                    &mut self.line_blurs,
+                    layout,
+                    at,
+                    frame,
+                );
                 texture.place(&mut self.line_quads);
                 texture.place(&mut self.line_under);
                 for blur in &mut self.line_blurs {
@@ -2579,16 +2697,18 @@ impl View {
                     quads: self.line_quads.clone(),
                     under: self.line_under.clone(),
                     blurs: self.line_blurs.clone(),
+                    bounds,
                 });
-                (&self.line_under, &self.line_quads, &self.line_blurs)
+                (&self.line_under, &self.line_quads, &self.line_blurs, bounds)
             };
             let upload = state.texture.as_ref().unwrap().upload;
-            let mut queue_blur = |canvas: &mut Vec<Quad>, first, end, sigma, whole_line| {
+            let mut queue_blur = |canvas: &mut Vec<Quad>, first, end, sigma, whole_line, bounds| {
                 self.blur_jobs.push(BlurJob {
                     upload,
                     quads: first..end,
                     dy,
                     whole_line,
+                    bounds,
                     sigma,
                     composite: canvas.len(),
                 });
@@ -2596,14 +2716,14 @@ impl View {
             };
             // All jobs share one allocation. Pack whole lines before the glows that
             // change width on every beat, while preserving canvas stacking order.
-            if line_blur * self.dpr >= MIN_BLUR_PX {
+            if placement.blurred {
                 let first = self.blur_quads.len();
                 self.blur_quads.extend_from_slice(under);
                 for blur in blurs {
                     self.blur_quads.extend_from_slice(&blur.quads);
                 }
                 self.blur_quads.extend_from_slice(quads);
-                queue_blur(&mut self.quads, first, self.blur_quads.len(), line_blur, true);
+                queue_blur(&mut self.quads, first, self.blur_quads.len(), line_blur, true, bounds);
                 continue;
             }
             let start = self.quads.len();
@@ -2612,7 +2732,7 @@ impl View {
                 if blur.sigma * self.dpr >= MIN_BLUR_PX {
                     let first = self.blur_quads.len();
                     self.blur_quads.extend_from_slice(&blur.quads);
-                    queue_blur(&mut self.quads, first, self.blur_quads.len(), blur.sigma, false);
+                    queue_blur(&mut self.quads, first, self.blur_quads.len(), blur.sigma, false, blur.ink);
                 } else {
                     self.quads.extend_from_slice(&blur.quads);
                 }
@@ -2641,9 +2761,7 @@ impl View {
             if stage_opacity > 0.001 && y + credits.geometry.height > 0.0 && y < view_h {
                 if self.credits_texture.is_none() {
                     self.profile.lap(profile::Phase::Paint);
-                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, self.gpu.packing_width()) {
-                        self.credits_texture = self.gpu.upload_line(canvas);
-                    }
+                    self.credits_texture = self.raster.draw_line(credits, self.dpr, &mut self.gpu);
                     self.profile.lap(profile::Phase::Raster);
                 }
                 let eased = self.credits_focus.at(now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
@@ -2674,6 +2792,7 @@ impl View {
                         weight: None,
                         scale_x: 1.,
                         snap: false,
+                        blurred: false,
                     };
                     paint_static(&mut self.quads, credits, color, placement, self.theme.rest_scale);
                     texture.place(&mut self.quads[first..]);
@@ -2694,7 +2813,10 @@ impl View {
         self.drawn_ms = now_ms;
         self.profile.lap(profile::Phase::Submit);
         self.stats.quads = self.quads.len();
-        self.stats.resident = self.lines.iter().filter(|l| l.texture.is_some()).count();
+        let lines = start_line.min(end_line)..end_line;
+        self.stats.resident = self.lines[lines.clone()].iter().filter(|l| l.texture.is_some()).count();
+        self.windows.paint =
+            Some(PaintWindow { top: canvas_top, height: view_h, keep_above, pointed, browsing, lines });
         self.stats.texture_bytes = self.gpu.page_bytes();
 
         (playing && animating) || moving || self.gpu.needs_page_reset()
@@ -2718,11 +2840,13 @@ fn sung_until(song: &song::Song, index: usize) -> f32 {
 /// The lines the distance effects hold at distance 0: the ones autoscroll follows, minus those already
 /// over, and before them any still being sung, since the scroll runs `--blyrics-scroll-timing-offset`
 /// ahead of the audio.
-fn effects_range(followed: (usize, usize), times: impl Iterator<Item = LineTime>) -> (usize, usize) {
-    let first = times
-        .take(followed.1)
-        .enumerate()
-        .position(|(index, time)| time == LineTime::Sung || (index >= followed.0 && time == LineTime::Before))
+fn effects_range(followed: (usize, usize), first_possible: usize, time: impl Fn(usize) -> LineTime) -> (usize, usize) {
+    let first = (first_possible.min(followed.0)..followed.1)
+        .find(|&i| match time(i) {
+            LineTime::Sung => true,
+            LineTime::Before => i >= followed.0,
+            LineTime::Over => false,
+        })
         .unwrap_or(followed.1);
     (first, followed.1)
 }
@@ -2746,6 +2870,7 @@ impl View {
         // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
         const ROW_WIDTH: f32 = 1024.0;
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
+        let mut width = 0.0f32;
         self.blur_regions.clear();
         let mut unplaced = Vec::new();
         let jobs = self.blur_jobs.iter().enumerate();
@@ -2760,16 +2885,19 @@ impl View {
                 .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
                 .reduce(|a, b| a.union(&b))
                 .unwrap_or_default();
-            region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
             // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
-            // until it fits; its blur hides the difference.
+            // until it fits. Crop after choosing the grid, so the samples stay put.
+            let padding = 3.0 * job.sigma;
+            let size = |r: Rect, ds: f32| ((r.w * dpr / ds).ceil() + 2.0, (r.h * dpr / ds).ceil() + 2.0);
+            let full = region.expand(padding, padding);
             let mut ds = coarseness(sigma_px);
-            let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
-            while (size(ds).0 > ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
-                ds *= 2.0;
+            while (size(full, ds).0 > ROW_WIDTH || size(full, ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256. {
+                ds *= 2.;
             }
             let scale = dpr / ds;
-            let (w, h) = size(ds);
+            job.bounds.crop(&mut region, source, scale, ds);
+            region = region.expand(padding, padding);
+            let (w, h) = size(region, ds);
             if x + w > ROW_WIDTH {
                 (x, y, row_h) = (0.0, y + row_h, 0.0);
             }
@@ -2802,9 +2930,10 @@ impl View {
                 ..Default::default()
             };
             x += w;
+            width = width.max(x);
             row_h = row_h.max(h);
         }
-        let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
+        let used = (width as u32, (y + row_h).ceil() as u32);
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
         if !unplaced.is_empty() {
@@ -2871,6 +3000,9 @@ impl View {
     /// Returns whether anything is still moving.
     fn place_stage(&mut self, song: &Song, lyric: f32, now_ms: f64, jumped: bool, animating: bool) -> bool {
         let Some(measured) = &self.measured else { return false };
+        if animating && !jumped && self.windows.stage_time.contains(&lyric) {
+            return now_ms < self.windows.stage_moving_until;
+        }
         let mut items: Vec<stage::Item> = song
             .lines
             .iter()
@@ -2893,7 +3025,13 @@ impl View {
             heights.push(credits.geometry.height);
         }
         // Unsynced lyrics have nothing to follow, so the stage stays empty.
-        let roles = if animating { stage::roles(&items, lyric) } else { vec![Role::Queued; items.len()] };
+        let (roles, interval) =
+            if animating { stage::roles(&items, lyric) } else { (vec![Role::Queued; items.len()], 0.0..0.0) };
+        self.windows.stage_time = interval;
+        // Keep the next two entrances ready and the last two for a short rewind.
+        let current = roles.iter().position(|r| *r == Role::Current).unwrap_or(0);
+        self.windows.stage_near = current.saturating_sub(2)..current + 3;
+        self.windows.paint = None;
         if roles != self.stage_roles {
             // As the DOM renderer marked them, for a host that styles or sizes around the sung line.
             if let Some(dom_) = &self.dom {
@@ -2919,7 +3057,7 @@ impl View {
         if self.stage_motion.len() != items.len() {
             self.stage_motion = rests.iter().map(|&(y, _)| stage::Motion::at_rest(y, false)).collect();
         }
-        let mut moving = false;
+        let mut moving_until = f64::NEG_INFINITY;
         for ((motion, item), &(y, visible)) in self.stage_motion.iter_mut().zip(&items).zip(&rests) {
             // A line coming into view rises from just below the floor.
             if visible && !motion.visible && !instant {
@@ -2928,8 +3066,9 @@ impl View {
             }
             let credits_fade = (item.kind == stage::Kind::Credits).then_some(self.theme.credits_fade_s);
             motion.retarget(y, visible, now_ms, instant, credits_fade);
-            moving |= motion.moving(now_ms);
+            moving_until = moving_until.max(motion.moving_until());
         }
+        self.windows.stage_moving_until = moving_until;
 
         // The box around the sung lines, as the host draws a plate behind them.
         let scale = self.theme.active_scale;
@@ -2954,7 +3093,7 @@ impl View {
             self.stage_area = area;
             self.events.push(Event::StageLayout { area });
         }
-        moving
+        now_ms < moving_until
     }
 }
 
@@ -3084,23 +3223,49 @@ mod tests {
     use crate::easing::Easing;
 
     #[test]
+    fn phase_windows_cover_both_clocks_out_of_order_and_after_seeks() {
+        use super::{song, LineState, Lyric, Phase, Windows};
+        let lyrics = [(0., 12.), (5., 2.), (4., 2.), (9., 3.), (16., 3.)].map(|(start, duration)| Lyric {
+            words: "words".into(),
+            start_time_ms: start * 1000.,
+            duration_ms: duration * 1000.,
+            ..Lyric::default()
+        });
+        let song = song::build_song(&lyrics, &[], &Default::default(), &Default::default(), Default::default());
+        let mut states: Vec<_> = lyrics.iter().map(|_| LineState::default()).collect();
+        let mut windows = Windows::default();
+        assert_eq!(windows.phase_lines(&song, &states, -4., -2.), 0..0);
+        assert_eq!(windows.phase_lines(&song, &states, 0., 2.), 0..1);
+        // A later line starts before its neighbour, exactly at the lookahead boundary.
+        assert_eq!(windows.phase_lines(&song, &states, 2., 4.), 0..3);
+        assert_eq!(windows.phase_lines(&song, &states, 9., 11.), 0..4);
+        states[0].phase = Phase::Exiting { since_ms: 0., lyric_s: 13. };
+        assert_eq!(windows.phase_lines(&song, &states, 18., 20.), 0..5);
+        states[0].phase = Phase::Idle;
+        windows.phases = None;
+        assert_eq!(windows.phase_lines(&song, &states, 18., 20.), 4..5);
+        let rewound = windows.phase_lines(&song, &states, 11., 13.);
+        assert!(rewound.contains(&0) && rewound.contains(&3));
+    }
+
+    #[test]
     fn regression_a_line_still_sung_after_the_scroll_moves_on_stays_at_distance_0() {
         use super::LineTime::{Before, Over, Sung};
         // The scroll runs ahead of the audio, so it follows line 4 while line 3 is still sung.
-        assert_eq!(effects_range((4, 4), [Over, Over, Over, Sung, Before, Before].into_iter()), (3, 4));
-        assert_eq!(effects_range((4, 4), [Over, Over, Over, Over, Sung, Before].into_iter()), (4, 4));
+        assert_eq!(effects_range((4, 4), 0, |i| [Over, Over, Over, Sung, Before, Before][i]), (3, 4));
+        assert_eq!(effects_range((4, 4), 0, |i| [Over, Over, Over, Over, Sung, Before][i]), (4, 4));
     }
 
     #[test]
     fn regression_a_followed_line_lets_go_once_it_ends() {
         use super::LineTime::{Before, Over, Sung};
         // Line 3's background vocals end after line 4 starts, so the scroll followed both.
-        assert_eq!(effects_range((3, 4), [Over, Over, Over, Sung, Sung, Before].into_iter()), (3, 4));
-        assert_eq!(effects_range((3, 4), [Over, Over, Over, Over, Sung, Before].into_iter()), (4, 4));
-        assert_eq!(effects_range((3, 4), [Over, Over, Over, Over, Over, Before].into_iter()), (4, 4));
+        assert_eq!(effects_range((3, 4), 0, |i| [Over, Over, Over, Sung, Sung, Before][i]), (3, 4));
+        assert_eq!(effects_range((3, 4), 0, |i| [Over, Over, Over, Over, Sung, Before][i]), (4, 4));
+        assert_eq!(effects_range((3, 4), 0, |i| [Over, Over, Over, Over, Over, Before][i]), (4, 4));
         // A followed line that has not started yet stays, even with nothing sung.
-        assert_eq!(effects_range((3, 4), [Over, Over, Over, Over, Before, Before].into_iter()), (4, 4));
-        assert_eq!(effects_range((3, 5), [Over, Over, Over, Over, Before, Before].into_iter()), (4, 5));
+        assert_eq!(effects_range((3, 4), 0, |i| [Over, Over, Over, Over, Before, Before][i]), (4, 4));
+        assert_eq!(effects_range((3, 5), 0, |i| [Over, Over, Over, Over, Before, Before][i]), (4, 5));
     }
 
     #[test]

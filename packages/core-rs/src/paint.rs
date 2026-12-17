@@ -80,6 +80,8 @@ pub struct Placement {
     /// not: the view keeps their rest positions on whole pixels and moves them from one to another,
     /// so they never jump to the grid as a glide starts or ends.
     pub snap: bool,
+    /// For a line blur the final sampling grid determines the crop.
+    pub blurred: bool,
 }
 
 const DECORATION_EASE: Easing = Easing::Bezier(0.25, 1.0, 0.5, 1.0);
@@ -525,10 +527,66 @@ fn sweep_ramp(slot: &Slot, glyph: &Glyph, edge: f32, fade: f32, dpr: f32) -> [f3
     [k, 0.0, value(x0) - k * u0, 0.0]
 }
 
+/// Transformed text bounds before blur. A job with a shadow, decoration
+/// or procedural shape keeps its full bounds.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InkRows {
+    count: usize,
+    top: f32,
+    bottom: f32,
+    scale: f32,
+}
+
+impl InkRows {
+    fn add(&mut self, rect: Rect, sy: f32) {
+        if sy <= 0. || rect.h <= 0. {
+            return;
+        }
+        if self.count == 0 {
+            self.top = rect.y;
+            self.bottom = rect.bottom();
+        }
+        self.top = self.top.min(rect.y);
+        self.bottom = self.bottom.max(rect.bottom());
+        self.scale = self.scale.max(sy);
+        self.count += 1;
+    }
+
+    /// Only remove whole rows of the final atlas grid. At coarser mip
+    /// levels, keep an additional block and a half for linear filtering.
+    pub fn crop(self, region: &mut Rect, source: &mut [Quad], scale: f32, ds: f32) {
+        if self.count == 0 || self.count != source.len() {
+            return;
+        }
+        let extra = if ds > 1. { 1.5 * self.scale } else { 0. };
+        let top = ((self.top - region.y) * scale - extra).floor().max(0.) / scale;
+        let bottom = ((region.bottom() - self.bottom) * scale - extra).floor().max(0.) / scale;
+        if top + bottom <= 0. {
+            return;
+        }
+        region.y += top;
+        region.h -= top + bottom;
+        for q in source {
+            let y = q.rect[1];
+            let h = q.rect[3];
+            let start = region.y.max(y);
+            let end = region.bottom().min(y + h);
+            if start > y || end < y + h {
+                let rate = (q.uv[3] - q.uv[1]) / h;
+                q.uv[1] += (start - y) * rate;
+                q.uv[3] -= (y + h - end) * rate;
+                q.rect[1] = start;
+                q.rect[3] = (end - start).max(0.);
+            }
+        }
+    }
+}
+
 /// Something drawn blurred: quads from the line's texture, and the blur's standard deviation in CSS
 /// pixels. The renderer blurs them on the GPU and draws the result under the line.
 #[derive(Clone)]
 pub struct Blur {
+    pub(crate) ink: InkRows,
     pub quads: Vec<Quad>,
     pub sigma: f32,
 }
@@ -622,15 +680,15 @@ impl<'a> Frame<'a> {
 
     /// Keep the previous upload across pauses, seeks to the same pose and
     /// colour-only animation. Slots and graphemes stay in logical draw order.
-    pub fn update_exact(&self, layout: &mut LineLayout, placement: &Placement) -> bool {
+    pub fn update_exact(&self, layout: &mut LineLayout, placement: &Placement) -> Option<std::ops::Range<usize>> {
         if layout.stages != crate::weights::Stages::Exact {
-            return false;
+            return None;
         }
         let letter_weight = self.live && self.theme.animations.letter.animates_weight();
         let mut changes = self.changes.iter();
-        let mut dirty = false;
+        let mut dirty: Option<std::ops::Range<usize>> = None;
         let mut i = 0;
-        for slot in &layout.slots {
+        for (slot_index, slot) in layout.slots.iter().enumerate() {
             let Owner::Part(index) = slot.owner else { continue };
             if matches!(slot.ink, Ink::Shadow(..)) {
                 continue;
@@ -652,8 +710,10 @@ impl<'a> Frame<'a> {
                 if i == layout.exact_weights.len() {
                     layout.exact_weights.push(style.weight);
                 }
-                dirty |= layout.exact_weights[i] != target;
-                layout.exact_weights[i] = target;
+                if layout.exact_weights[i] != target {
+                    layout.exact_weights[i] = target;
+                    dirty.get_or_insert(slot_index..slot_index).end = slot_index + 1;
+                }
                 i += 1;
             }
         }
@@ -662,7 +722,7 @@ impl<'a> Frame<'a> {
 }
 
 /// Draws one line into `out`, its text-shadows into `under` (drawn before its glows), and what of
-/// it glows into `blurs`.
+/// it glows into `blurs`. Keep the ink bounds for whole-line blurs.
 pub(crate) fn paint_line(
     out: &mut Vec<Quad>,
     under: &mut Vec<Quad>,
@@ -670,7 +730,8 @@ pub(crate) fn paint_line(
     layout: &LineLayout,
     placement: Placement,
     frame: Frame<'_>,
-) {
+) -> InkRows {
+    let mut ink = InkRows::default();
     let Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
@@ -790,6 +851,7 @@ pub(crate) fn paint_line(
                 if glowing && glow_part != Some(index) {
                     glow_part = Some(index);
                     blurs.push(Blur {
+                        ink: InkRows::default(),
                         quads: Vec::new(),
                         sigma: pose.glow_radius.or(word.glow_radius).unwrap_or(theme.glow_radius_px)
                             * look.glow
@@ -819,7 +881,7 @@ pub(crate) fn paint_line(
                     let offset = strip as f32 * slot.placement.weight_stride;
                     uv[1] += offset;
                     uv[3] += offset;
-                    let quad = Quad {
+                    let mut quad = Quad {
                         rect: to_canvas(affine.rect(rect), &placement),
                         uv,
                         unlit: fade_letter(unlit),
@@ -830,6 +892,25 @@ pub(crate) fn paint_line(
                     if glowing {
                         let lit = fade_letter(glow_color.map(|c| c * custom.glow));
                         blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
+                    }
+                    if let Some((top, bottom)) = slot.placement.ink_rows {
+                        let mut trimmed = rect;
+                        trimmed.y = rect.y.max(top);
+                        trimmed.h = (rect.bottom().min(bottom) - trimmed.y).max(0.);
+                        let mut bounds = affine.rect(trimmed);
+                        bounds.y += placement.y;
+                        if placement.blurred {
+                            ink.add(bounds, affine.sy);
+                        } else {
+                            if glowing {
+                                blurs.last_mut().unwrap().ink.add(bounds, affine.sy);
+                            }
+                            quad.rect[1] = bounds.y;
+                            quad.rect[3] = bounds.h;
+                            let uv = uv_of(slot, trimmed, dpr);
+                            quad.uv[1] = uv[1] + offset;
+                            quad.uv[3] = uv[3] + offset;
+                        }
                     }
                     out.push(quad);
                 }
@@ -908,6 +989,7 @@ pub(crate) fn paint_line(
             }
         }
     }
+    ink
 }
 
 /// A single procedural quad follows the actual instrumental interval, even
@@ -1046,7 +1128,11 @@ fn push_note(
     let lowest_surface = level - amplitude.abs();
     if lowest_surface < NOTE_BOTTOM_UNITS {
         let glow = premultiply(highlight(layout.active, placement, theme.glow_gain), 0.6 * opacity * placement.opacity);
-        blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit });
+        blurs.push(Blur {
+            ink: InkRows::default(),
+            quads: vec![Quad { lit: glow, ..fill }],
+            sigma: NOTE_GLOW_UNITS * unit,
+        });
     }
     out.push(fill);
 }
@@ -1141,6 +1227,23 @@ const NOTE_GLOW_UNITS: f32 = 5.0;
 mod tests {
     use super::*;
 
+    #[test]
+    fn cropping_a_wide_blur_keeps_the_mip_sampling_grid_and_any_extra_layers() {
+        let mut ink = InkRows::default();
+        ink.add(Rect { x: 0., y: 12., w: 1200., h: 22. }, 1.);
+        let original = Rect { x: 0., y: 1., w: 1200., h: 40. };
+        let quad = Quad { rect: [0., 1., 1200., 40.], uv: [5., 2., 2405., 82.], ..Quad::default() };
+        let mut region = original;
+        // A second quad without ink bounds (for example a shadow) needs the full region.
+        ink.crop(&mut region, &mut [quad, quad], 0.5, 4.);
+        assert_eq!(region, original);
+        let mut source = [quad];
+        ink.crop(&mut region, &mut source, 0.5, 4.);
+        assert_eq!(region, Rect { y: 9., h: 28., ..original });
+        assert_eq!(source[0].rect, [0., 9., 1200., 28.]);
+        assert_eq!(source[0].uv, [5., 18., 2405., 74.]);
+    }
+
     fn placement(saturate: f32, brightness: f32) -> Placement {
         Placement {
             x: 0.0,
@@ -1160,6 +1263,7 @@ mod tests {
             scale_x: 1.,
             weight: None,
             snap: true,
+            blurred: false,
         }
     }
 

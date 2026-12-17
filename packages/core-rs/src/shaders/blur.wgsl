@@ -79,9 +79,15 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let here = in.position.xy;
     let scale = 1. / vec2<f32>(textureDimensions(source));
     var sum = textureLoad(source, vec2<i32>(here), 0) * in.centre_and_tail.x;
-    for (var i = 0; i < 4; i++) {
-        if in.weights[i] == 0. { break; }
-        sum += in.weights[i] * pair(here, in.direction * in.offsets[i], in.bounds, scale);
+    // Fixed components let the compiler issue the first samples together,
+    // without a loop and dynamically indexed varyings on every fragment.
+    sum += in.weights.x * pair(here, in.direction * in.offsets.x, in.bounds, scale);
+    sum += in.weights.y * pair(here, in.direction * in.offsets.y, in.bounds, scale);
+    if in.weights.z > 0. {
+        sum += in.weights.z * pair(here, in.direction * in.offsets.z, in.bounds, scale);
+    }
+    if in.weights.w > 0. {
+        sum += in.weights.w * pair(here, in.direction * in.offsets.w, in.bounds, scale);
     }
     if in.centre_and_tail.y > 0. {
         sum += in.centre_and_tail.y * pair(here, in.direction * 9., in.bounds, scale);

@@ -66,6 +66,33 @@ struct LineMips {
     held: (u32, u32),
     ready: u32,
     wanted: u32,
+    /// On levels already built for the last upload, only the changed
+    /// rectangle needs to be averaged again.
+    patch_through: u32,
+    patch: [u32; 4],
+}
+
+impl LineMips {
+    fn update(&mut self, upload: u64, at: (u32, u32), size: (u32, u32)) {
+        self.upload = upload;
+        self.patch = [at.0, at.1, size.0, size.1];
+        // If an intervening upload skipped a level, rebuild that level in
+        // full the next time it is requested.
+        self.patch_through = self.ready;
+        self.ready = 0;
+        self.wanted = 0;
+    }
+
+    fn scissor(&self, level: u32) -> [u32; 4] {
+        let [x, y, w, h] = if level <= self.patch_through { self.patch } else { [0, 0, self.held.0, self.held.1] };
+        let step = 1 << level;
+        [
+            (self.at.0 + x) / step,
+            (self.at.1 + y) / step,
+            (x + w).div_ceil(step) - x / step,
+            (y + h).div_ceil(step) - y / step,
+        ]
+    }
 }
 
 /// The line pages: one array texture, and where the lines are in it.
@@ -74,13 +101,28 @@ struct Pages {
     texture: wgpu::Texture,
     /// Every layer and level, as the quads read them.
     view: wgpu::TextureView,
-    /// Each layer's levels as render targets, `[layer][level]`: to clear a line's space and make its
-    /// mip levels.
+    /// The smaller mip levels drawn by the downsampler, `[layer][level - 1]`.
     targets: Vec<Vec<wgpu::TextureView>>,
     /// Each level but the coarsest, every layer, as what the next level is made from.
     finer: Vec<wgpu::BindGroup>,
     shelves: Shelves,
     generation: u32,
+}
+
+impl Pages {
+    fn write(&self, queue: &wgpu::Queue, layer: u32, (x, y): (u32, u32), (width, height): (u32, u32), pixels: &[u8]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: layer },
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+    }
 }
 
 /// Two textures the size of the atlas, blurred from one into the other and back.
@@ -364,7 +406,6 @@ struct Context {
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
     blur_cache: BlurCache,
-    clear_page: wgpu::RenderPipeline,
     downsample: wgpu::RenderPipeline,
 
     /// A frame's instances: see `Gpu::draw`.
@@ -569,7 +610,6 @@ impl Context {
         let quad_pipeline_layout = layout("quad", &[&quad_layout]);
         let blur_pipeline_layout = layout("blur", &[&blur_layout]);
         let downsample_pipeline_layout = layout("downsample", &[&downsample_layout]);
-        let clear_pipeline_layout = layout("clear", &[]);
 
         const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
             1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
@@ -663,16 +703,6 @@ impl Context {
         };
         let blur = blur_pipeline("blur", "fs_main");
         let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
-        let clear_page = pipeline(Spec {
-            label: "clear a line's space",
-            layout: &clear_pipeline_layout,
-            module: &pages_module,
-            fragment: "fs_clear",
-            buffers: &[],
-            strip: false,
-            format: PAGES_FORMAT,
-            blend: None,
-        });
         let downsample = pipeline(Spec {
             label: "a line's mip levels",
             layout: &downsample_pipeline_layout,
@@ -739,7 +769,6 @@ impl Context {
             blur,
             clear_blur,
             blur_cache: BlurCache::default(),
-            clear_page,
             downsample,
             line_sampler,
             blur_sampler,
@@ -778,7 +807,7 @@ impl Context {
         });
         let targets = (0..layers)
             .map(|layer| {
-                (0..PAGE_LEVELS)
+                (1..PAGE_LEVELS)
                     .map(|level| {
                         texture.create_view(&wgpu::TextureViewDescriptor {
                             label: Some("line page level"),
@@ -854,34 +883,6 @@ impl Context {
         Some(())
     }
 
-    /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
-    /// it may hold a line released earlier. The first blur that needs a smaller level builds it.
-    fn place_line(&mut self, source: &HtmlCanvasElement, layer: u32, at: (u32, u32), held: (u32, u32)) {
-        let Some(pages) = self.pages.as_ref() else { return };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = render_pass(&mut encoder, &pages.targets[layer as usize][0], None, None);
-            pass.set_scissor_rect(at.0, at.1, held.0, held.1);
-            pass.set_pipeline(&self.clear_page);
-            pass.draw(0..3, 0..1);
-        }
-        self.queue.submit([encoder.finish()]);
-        let (width, height) = (source.width(), source.height());
-        if let Some(pixels) = premultiplied_pixels(source) {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &pages.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: at.0, y: at.1, z: layer },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &pixels,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-        }
-    }
-
     fn prepare_mips(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pages) = self.pages.as_mut() else { return };
         // Complete each level before sampling it. Consecutive lines that
@@ -893,15 +894,15 @@ impl Context {
                 let layer = first.layer;
                 let mut pass = render_pass(
                     encoder,
-                    &pages.targets[layer as usize][level as usize],
+                    &pages.targets[layer as usize][level as usize - 1],
                     None,
                     self.timer.as_ref().and_then(|t| t.writes(false)),
                 );
                 pass.set_pipeline(&self.downsample);
                 pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
                 while let Some(line) = lines.next_if(|line| line.layer == layer) {
-                    let LineMips { at, held, .. } = *line;
-                    pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
+                    let [x, y, w, h] = line.scissor(level);
+                    pass.set_scissor_rect(x, y, w, h);
                     pass.draw(0..3, layer..layer + 1);
                     line.ready = level;
                 }
@@ -911,7 +912,7 @@ impl Context {
 
     /// The atlas size that holds `width` x `height` texels, never smaller than it already is.
     fn atlas_size_for(&self, width: u32, height: u32) -> (u32, u32) {
-        let (w0, h0) = self.atlas.as_ref().map(|a| (a.width, a.height)).unwrap_or((256, 256));
+        let (w0, h0) = self.atlas.as_ref().map(|a| (a.width, a.height)).unwrap_or((128, 64));
         (w0.max(width.next_power_of_two()).min(MAX_ATLAS), h0.max(height.next_power_of_two()).min(MAX_ATLAS))
     }
 
@@ -975,33 +976,6 @@ impl Context {
                 })
             };
             self.bindings.blur = Some([blur(&views[0]), blur(&views[1])]);
-        }
-    }
-}
-
-/// A rasterized line's pixels, premultiplied as the quads expect.
-///
-/// Read back rather than copied with `copyExternalImageToTexture`: Chrome's copy from a 2D canvas
-/// starts throwing once a WebGPU canvas on the page has presented a frame (seen on SwiftShader), and
-/// wgpu turns that exception into a panic. The rasterizer's canvas is kept in memory
-/// (`willReadFrequently`), so reading it is a copy, not a trip back from the GPU.
-fn premultiplied_pixels(source: &HtmlCanvasElement) -> Option<Vec<u8>> {
-    use wasm_bindgen::JsCast;
-    let context: web_sys::CanvasRenderingContext2d = source.get_context("2d").ok()??.unchecked_into();
-    let image = context.get_image_data(0.0, 0.0, source.width() as f64, source.height() as f64).ok()?;
-    let mut pixels = image.data().0;
-    premultiply(&mut pixels);
-    Some(pixels)
-}
-
-/// Multiplies each RGBA pixel's colour by its alpha, as `getImageData` hands them back undone.
-fn premultiply(pixels: &mut [u8]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = pixel[3] as u32;
-        if alpha < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((*channel as u32 * alpha + 127) / 255) as u8;
-            }
         }
     }
 }
@@ -1187,9 +1161,13 @@ impl Gpu {
 
     /// Copies a rasterized line into the pages. None when it does not fit: too large for the pages,
     /// which `needs_page_reset` then reports, or no room left in them; or when there is no device.
-    pub fn upload_line(&mut self, source: &HtmlCanvasElement) -> Option<LineTexture> {
+    pub fn upload_line(
+        &mut self,
+        width: u32,
+        height: u32,
+        read: impl FnOnce(u32, u32) -> Option<Vec<u8>>,
+    ) -> Option<LineTexture> {
         let context = self.context.as_mut()?;
-        let (width, height) = (source.width(), source.height());
         if width == 0 || height == 0 {
             return None;
         }
@@ -1220,13 +1198,48 @@ impl Gpu {
             }
         };
         let (layer, x, y) = place;
-        context.place_line(source, layer, (x, y), held);
+        // The read includes transparent padding so the upload replaces any
+        // previous line and its margin without a separate clear pass.
+        let pages = context.pages.as_mut().unwrap();
+        let Some(pixels) = read(held.0, held.1) else {
+            pages.shelves.free(layer, x, y, held.0);
+            return None;
+        };
+        pages.write(&context.queue, layer, (x, y), held, &pixels);
         self.changed = true;
         self.uploads += 1;
         let upload = self.uploads;
-        let pages = context.pages.as_mut().unwrap();
-        pages.mips.push(LineMips { upload, layer, at: (x, y), held, ready: 0, wanted: 0 });
+        pages.mips.push(LineMips {
+            upload,
+            layer,
+            at: (x, y),
+            held,
+            ready: 0,
+            wanted: 0,
+            patch_through: 0,
+            patch: [0; 4],
+        });
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload })
+    }
+
+    /// Replace pixels in place without moving the rest of the line. A new
+    /// upload id invalidates cached blurs even though all UVs stay the same.
+    pub fn update_line(
+        &mut self,
+        texture: &mut LineTexture,
+        (x, y): (u32, u32),
+        size: (u32, u32),
+        pixels: &[u8],
+    ) -> bool {
+        let Some(context) = &mut self.context else { return false };
+        let Some(pages) = &mut context.pages else { return false };
+        let Some(mips) = pages.mips.iter_mut().find(|m| m.upload == texture.upload) else { return false };
+        self.changed = true;
+        self.uploads += 1;
+        texture.upload = self.uploads;
+        mips.update(texture.upload, (x, y), size);
+        pages.write(&context.queue, texture.layer, (texture.x + x, texture.y + y), size, pixels);
+        true
     }
 
     /// A fresh variable weight often replaces a line before any blur samples it.
@@ -1463,6 +1476,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mip_updates_cover_partial_blocks_and_levels_skipped_since_the_last_change() {
+        let mut line = LineMips {
+            upload: 0,
+            layer: 1,
+            at: (32, 48),
+            held: (144, 80),
+            ready: 3,
+            wanted: 3,
+            patch_through: 0,
+            patch: [0; 4],
+        };
+        line.update(1, (7, 9), (10, 11));
+        assert_eq!(line.scissor(1), [19, 28, 6, 6]);
+        assert_eq!(line.scissor(3), [4, 7, 3, 2]);
+        // Only level 1 was generated before another, unrelated word changed.
+        line.ready = 1;
+        line.update(2, (64, 8), (8, 8));
+        assert_eq!(line.scissor(1), [48, 28, 4, 4]);
+        assert_eq!(line.scissor(2), [8, 12, 36, 20]);
+    }
+
+    #[test]
     fn blur_cache_needs_matching_upload_geometry_kernel_and_atlas() {
         let mut cache = BlurCache::default();
         let mut inputs: Vec<_> = (0..4)
@@ -1483,14 +1518,5 @@ mod tests {
         assert_eq!(cache.dirty, [0, 1, 2]);
         cache.compare(&inputs, &quads, true);
         assert_eq!(cache.dirty, [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn premultiplying_scales_colour_by_alpha_and_leaves_opaque_pixels() {
-        // Coverage drawn in white comes back from `getImageData` as white with alpha: premultiplied,
-        // the red channel is the coverage again.
-        let mut pixels = [255, 255, 255, 128, 200, 100, 50, 255, 90, 60, 30, 0];
-        premultiply(&mut pixels);
-        assert_eq!(pixels, [128, 128, 128, 128, 200, 100, 50, 255, 0, 0, 0, 0]);
     }
 }

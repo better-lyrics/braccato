@@ -194,6 +194,8 @@ pub struct Placement {
     pub tex: (f32, f32),
     /// Vertical distance in atlas pixels between sampled weight triples.
     pub weight_stride: f32,
+    /// The rows bearing ink across all weights, with a texel for filtering, in line coordinates.
+    pub ink_rows: Option<(f32, f32)>,
     /// The slot's origin in line device pixels, a whole number so texels land on device pixels.
     pub origin: (f32, f32),
 }
