@@ -863,8 +863,8 @@ impl Context {
                 }],
             });
             // Coverage is additive, including across overlapping glyphs. Use
-            // source alpha as the destination factor so an all-zero instance
-            // clears all four channels in place, without a pipeline change.
+            // source alpha as the destination factor so a draw can also
+            // clear a cell or replace a single glyph in place.
             let add = wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
                 dst_factor: wgpu::BlendFactor::SrcAlpha,
@@ -1170,16 +1170,16 @@ impl Context {
         layer: u32,
         at: (u32, u32),
         held: (u32, u32),
-        clears: Vec<[u32; 4]>,
+        edits: Vec<crate::raster::MaskEdit>,
     ) {
-        let full = [[0, 0, held.0, held.1]];
-        let clears = if clears.is_empty() { &full[..] } else { &clears };
-        if !self.geometry.fits(&data, clears.len()) {
+        let full = [crate::raster::MaskEdit { rect: [0, 0, held.0, held.1], clear: true }];
+        let edits = if edits.is_empty() { &full[..] } else { &edits };
+        if !self.geometry.fits(&data, edits.len()) {
             self.flush_records();
             self.geometry.reset();
         }
         let pages = self.pages.as_ref().unwrap();
-        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height), clears);
+        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height), edits);
         self.lines.push(MaskLine { layer, instances });
     }
 
@@ -1627,7 +1627,7 @@ impl Gpu {
         &mut self,
         texture: &mut LineTexture,
         batch: crate::raster::Batch,
-        clears: Vec<[u32; 4]>,
+        edits: Vec<crate::raster::MaskEdit>,
     ) -> bool {
         let Some(context) = self.context.as_mut() else {
             return false;
@@ -1642,21 +1642,21 @@ impl Gpu {
         texture.upload = self.uploads;
         // Use the actual cells, including any old ink cleared around the new glyph.
         // The union also covers non-adjacent edits on different shelves.
-        for &[x, y, w, h] in &clears {
+        for edit in &edits {
+            let [x, y, w, h] = edit.rect;
             mip.update(texture.upload, (x, y), (w, h));
         }
         #[cfg(target_arch = "wasm32")]
-        context.patches.extend(
-            clears
-                .iter()
-                .map(|&[x, y, w, h]| Patch { layer: texture.layer, rect: [texture.x + x, texture.y + y, w, h] }),
-        );
+        context.patches.extend(edits.iter().map(|edit| {
+            let [x, y, w, h] = edit.rect;
+            Patch { layer: texture.layer, rect: [texture.x + x, texture.y + y, w, h] }
+        }));
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.changed = true;
         }
         self.glyph_instances += batch.len() as u64;
-        context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, clears);
+        context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, edits);
         true
     }
 

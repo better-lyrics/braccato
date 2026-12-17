@@ -54,7 +54,8 @@ fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
         area += edge.z * mid + edge.w * overhang;
     }
     let coverage = abs(area);
-    if channel == 3u { return vec4(vec3(coverage), 1.); }
+    // The destination factor is src-alpha. An alpha of zero replaces old coverage.
+    if channel >= 3u { return vec4(vec3(coverage), select(1., 0., channel == 4u)); }
     var color = vec4(0., 0., 0., 1.);
     color[channel] = coverage;
     return color;

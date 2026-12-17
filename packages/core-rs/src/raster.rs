@@ -5,6 +5,12 @@ use crate::weights::Stages;
 pub(crate) use native::edges::{Batch, Geometry};
 const MAX_TEXTURE_WIDTH: f32 = 4096.;
 const GAP: f32 = 2.;
+/// The whole cell is dirty even if a glyph draw replaces all its previous ink.
+pub(crate) struct MaskEdit {
+    pub rect: [u32; 4],
+    pub clear: bool,
+}
+
 pub enum Pixels {
     Rgba(Vec<u8>, u32, u32),
     Edges(Batch, u32, u32),
@@ -33,17 +39,17 @@ impl Rasterizer {
         if !layout.slots.iter().any(|s| s.placement.cell.0 != 0) {
             return false;
         }
-        let mut clears = Vec::new();
-        let Some(stamps) = self.masks.prepare(layout, dpr, true, Some(&mut clears)) else {
+        let mut edits = Vec::new();
+        let Some(stamps) = self.masks.prepare(layout, dpr, true, Some(&mut edits)) else {
             return false;
         };
-        if clears.is_empty() {
+        if edits.is_empty() {
             return true;
         }
         let Some(batch) = native::edges::batch(layout, stamps) else {
             return false;
         };
-        gpu.patch_line(texture, batch, clears)
+        gpu.patch_line(texture, batch, edits)
     }
 
     /// A failed patch must still produce the new line in this frame. A

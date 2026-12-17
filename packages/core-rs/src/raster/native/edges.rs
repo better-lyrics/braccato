@@ -1,6 +1,6 @@
 //! Prepare the line segments consumed by the GPU coverage shader.
 //! Keep scaled outlines in font coordinates so all four x phases share an entry.
-use super::{Glyph, Key, Masks, Stamp};
+use super::{Coverage, Glyph, Key, Masks, Stamp};
 use crate::layout::LineLayout;
 use std::{
     borrow::Cow,
@@ -543,7 +543,11 @@ pub(crate) fn batch(layout: &LineLayout, stamps: Vec<Stamp>) -> Option<Batch> {
         let x = placement.tex.0 + stamp.left - placement.origin.0;
         let y = placement.tex.1 + stamp.top - placement.origin.1 + stamp.strip as f32 * placement.weight_stride;
         let p = path.placement(phase);
-        let channel = if stamp.variable { stamp.channel } else { 3 };
+        let channel = match stamp.coverage {
+            Coverage::Weight(index) => index,
+            Coverage::All => 3,
+            Coverage::Replace => 4,
+        };
         glyphs.push(Instance {
             path,
             rect: [x, y, p.width as f32, p.height as f32],
@@ -582,8 +586,8 @@ impl Geometry {
     pub(crate) fn offset(&self) -> u64 {
         (self.uploaded * size_of::<Edge>()) as u64
     }
-    pub(crate) fn fits(&self, batch: &Batch, clears: usize) -> bool {
-        (self.uploaded + self.pending.len() + batch.max_records + 2 * clears) * size_of::<Edge>() <= Self::CAPACITY
+    pub(crate) fn fits(&self, batch: &Batch, edits: usize) -> bool {
+        (self.uploaded + self.pending.len() + batch.max_records + 2 * edits) * size_of::<Edge>() <= Self::CAPACITY
     }
     pub(crate) fn reset(&mut self) {
         self.pending.clear();
@@ -603,7 +607,7 @@ impl Geometry {
         batch: Batch,
         at: (u32, u32),
         page: (u32, u32),
-        clears: &[[u32; 4]],
+        edits: &[crate::raster::MaskEdit],
     ) -> std::ops::Range<u32> {
         if self.uploaded == 0 && self.pending.is_empty() {
             static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -616,13 +620,18 @@ impl Geometry {
         }
         let base = self.pending.len();
         let start = ((self.uploaded + base) / 2) as u32;
-        let count = batch.len() + clears.len() as u32;
-        self.pending.resize(base + 2 * count as usize, [0.; 4]);
-        // A zero path offset is reserved for clearing stale glyph coverage.
-        for (i, &[x, y, w, h]) in clears.iter().enumerate() {
-            self.pending[base + 2 * i] = [(at.0 + x) as f32, (at.1 + y) as f32, w as f32, h as f32];
+        self.pending.reserve(2 * (batch.glyphs.len() + edits.len()));
+        // Only separate clears need an instance with a zero path offset.
+        for edit in edits {
+            if edit.clear {
+                let [x, y, w, h] = edit.rect;
+                self.pending.push([(at.0 + x) as f32, (at.1 + y) as f32, w as f32, h as f32]);
+                self.pending.push([0.; 4]);
+            }
         }
-        let base = base + 2 * clears.len();
+        let count = batch.len() + ((self.pending.len() - base) / 2) as u32;
+        let base = self.pending.len();
+        self.pending.resize(base + 2 * batch.glyphs.len(), [0.; 4]);
         for (i, Instance { path, mut rect, mut info }) in batch.glyphs.into_iter().enumerate() {
             let (generation, mut offset) = path.resident.get();
             if generation != self.generation {
@@ -809,7 +818,15 @@ mod tests {
         assert_eq!(geometry.pending[0][0], 256.);
         assert_eq!(&geometry.pending[3..], &path.edges);
         geometry.reset();
-        assert_eq!(geometry.append(batch(), (9, 8), (256, 64), &[[1, 3, 7, 11]]), 0..2);
+        assert_eq!(
+            geometry.append(
+                batch(),
+                (9, 8),
+                (256, 64),
+                &[crate::raster::MaskEdit { rect: [1, 3, 7, 11], clear: true }]
+            ),
+            0..2
+        );
         assert_eq!(geometry.pending[1], [10., 11., 7., 11.]);
         assert_eq!(geometry.pending[2], [0.; 4]);
         assert_eq!(geometry.pending[4][0], 5.);
@@ -909,6 +926,55 @@ mod tests {
         assert!(bands(&[[1., 1024., 2., 0.]; 33], 1024., 1024).is_none());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn a_replacement_can_erase_and_restore_coverage_without_clearing_the_cell() {
+        use crate::gpu::{Gpu, Quad};
+        use crate::raster::{MaskEdit, Pixels};
+        // Vary the ink inside one fixed quad. In particular the right half must
+        // return to transparent when replacing the wide stem with a narrow one.
+        let stem = |width, channel| {
+            let edges = bands(&[[0., 0., 0., 8.], [width, 8., width, 0.]], 8., 8).unwrap();
+            let max_records = edges.len() + 3;
+            let path = Rc::new(Path {
+                stamp: 4,
+                edges,
+                reused: Cell::default(),
+                resident: Cell::default(),
+                min: Point::default(),
+                max: Point::new(8., 8.),
+            });
+            let glyph = Instance { path, rect: [0., 0., 8., 8.], info: [0., channel, 0., 8.] };
+            Batch { glyphs: vec![glyph], max_records }
+        };
+        let mut gpu = pollster::block_on(Gpu::offscreen()).unwrap();
+        gpu.resize(8., 8., 1.);
+        for sampled in [false, true] {
+            gpu.set_sampled_masks(sampled);
+            let mut mask = gpu.upload_line(Pixels::Edges(stem(8., 3.), 8, 8)).unwrap();
+            let mut canvas = [Quad {
+                rect: [0., 0., 8., 8.],
+                uv: [0., 0., 8., 8.],
+                unlit: [1.; 4],
+                lit: [1.; 4],
+                wave: [0., 0., Quad::TEXT, 0.],
+                ..Default::default()
+            }];
+            mask.place(&mut canvas);
+            for width in [8, 4, 7, 2, 8] {
+                let edits = vec![MaskEdit { rect: [0, 0, 8, 8], clear: false }];
+                assert!(gpu.patch_line(&mut mask, stem(width as f32, 4.), edits));
+                gpu.draw(&canvas, &[], &[], (0, 0), false);
+                let pixels = gpu.readback().unwrap();
+                assert_eq!(pixels.len(), 8 * 8 * 4);
+                for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    assert_eq!(*pixel, [if i % 8 < width { 255 } else { 0 }; 4]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn font_tables_follow_the_blob_and_collection_index() {
         use crate::layout::{
@@ -983,9 +1049,9 @@ mod tests {
             *left = x;
             slot.placement.mask_weight = f32::NAN;
             slot.placement.mask_coord = None;
-            let mut clears = Vec::new();
-            let changed = masks.prepare(&mut layout, 1., true, Some(&mut clears)).unwrap();
-            assert_eq!((changed.len(), clears.len()), (expected, expected));
+            let mut edits = Vec::new();
+            let changed = masks.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+            assert_eq!((changed.len(), edits.len()), (expected, expected));
         }
         let full = Masks::default().prepare(&mut layout, 1., true, None).unwrap();
         assert_eq!(full.len(), patched.len());
@@ -1001,14 +1067,35 @@ mod tests {
         assert!(phases.into_iter().all(|p| p));
         layout.exact_weights[0] += 0.0001;
         assert!(masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap().is_empty());
+        // Use a cold path cache to force a new outline at the same bounds.
+        layout.slots[0].placement.mask_weight = f32::NAN;
+        layout.slots[0].placement.mask_coord = None;
+        let mut edits = Vec::new();
+        let mut fresh = Masks::default();
+        let changed = fresh.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].coverage, Coverage::Replace);
+        assert_eq!(edits.len(), 1);
+        assert!(!edits[0].clear);
+        // A smaller new quad cannot erase the border of a larger old one.
+        let old = &mut layout.slots[0].placement;
+        old.crop.as_mut().unwrap().w += 1.;
+        old.mask_weight = f32::NAN;
+        old.mask_coord = None;
+        edits.clear();
+        let changed = fresh.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].coverage, Coverage::All);
+        assert!(edits[0].clear);
         let Ink::Native(shape, _, _) = &mut layout.slots[0].ink else { unreachable!() };
         shape.glyphs.push(shape.glyphs[0]);
         for _ in 0..2 {
             layout.slots[0].placement.mask_weight = f32::NAN;
             layout.slots[0].placement.mask_coord = None;
-            let mut clears = Vec::new();
-            assert_eq!(masks.prepare(&mut layout, 1., true, Some(&mut clears)).unwrap().len(), 2);
-            assert_eq!(clears.len(), 1);
+            let mut edits = Vec::new();
+            assert_eq!(masks.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap().len(), 2);
+            assert_eq!(edits.len(), 1);
+            assert!(edits[0].clear);
             assert_eq!(layout.slots[0].placement.mask_stamp, 0);
         }
     }

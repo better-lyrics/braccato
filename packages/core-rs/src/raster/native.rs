@@ -147,7 +147,7 @@ impl Masks {
         layout: &mut LineLayout,
         dpr: f32,
         gpu: bool,
-        mut patch: Option<&mut Vec<[u32; 4]>>,
+        mut patch: Option<&mut Vec<super::MaskEdit>>,
     ) -> Option<Vec<Stamp>> {
         let mut stamps = Vec::with_capacity(layout.slots.len());
         let mut direct = layout.exact_weights.iter();
@@ -326,40 +326,56 @@ impl Masks {
                             h: (p.height + 2) as f32 / dpr,
                         };
                         bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
-                        stamps.push(Stamp { index, glyph, left, top, channel, strip, variable: sampled });
+                        let coverage = if sampled { Coverage::Weight(channel as u8) } else { Coverage::All };
+                        stamps.push(Stamp { index, glyph, left, top, strip, coverage });
                     }
                 }
             }
             let bounds = bounds.unwrap_or_default();
             let stamp = match &stamps[start..] {
-                [Stamp { glyph: Glyph::Edges(path, phase), variable: false, .. }] => path.stamp | u64::from(*phase),
+                [Stamp { glyph: Glyph::Edges(path, phase), coverage: Coverage::All, .. }] => {
+                    path.stamp | u64::from(*phase)
+                }
                 _ => 0,
             };
             let old = std::mem::replace(&mut slot.placement.mask_stamp, stamp);
-            if patch.is_some() && stamp != 0 && stamp == old && slot.placement.crop == Some(bounds) {
-                stamps.truncate(start);
-                continue;
+            let overwrite = patch.is_some() && stamp != 0 && old != 0 && slot.placement.crop == Some(bounds);
+            if overwrite {
+                if stamp == old {
+                    stamps.truncate(start);
+                    continue;
+                }
+                // The single new glyph covers exactly the old quad, including
+                // fully transparent pixels. Replace the old mask in that draw.
+                stamps[start].coverage = Coverage::Replace;
             }
             slot.placement.crop = Some(bounds);
-            if let Some(clears) = patch.as_deref_mut() {
+            if let Some(edits) = patch.as_deref_mut() {
                 let p = &mut slot.placement;
                 let (w, h) = p.cell;
-                let (ox, oy, width, height) = super::mask_bounds(bounds, slot.margin, dpr);
-                if w == 0 || h == 0 || width > w as f32 || height > h as f32 {
+                if w == 0 || h == 0 {
                     return None;
                 }
-                p.origin = (ox, oy);
+                if !overwrite {
+                    let (ox, oy, width, height) = super::mask_bounds(bounds, slot.margin, dpr);
+                    if width > w as f32 || height > h as f32 {
+                        return None;
+                    }
+                    p.origin = (ox, oy);
+                }
                 let (x, y) = (p.tex.0 as u32, p.tex.1 as u32);
-                // Adjacent dirty clusters share a clear. Never cross a shelf or
-                // include the cell of an unchanged cluster.
-                if let Some(last) = clears.last_mut() {
-                    if last[1] == y && last[0] + last[2] + super::GAP as u32 == x {
+                // Adjacent cells on a shelf can share an edit when they
+                // agree about clearing. A replacement must stay separate.
+                let clear = !overwrite;
+                if let Some(edit) = edits.last_mut() {
+                    let last = &mut edit.rect;
+                    if edit.clear == clear && last[1] == y && last[0] + last[2] + super::GAP as u32 == x {
                         last[2] = x + w - last[0];
                         last[3] = last[3].max(h);
                         continue;
                     }
                 }
-                clears.push([x, y, w, h]);
+                edits.push(super::MaskEdit { rect: [x, y, w, h], clear });
             }
         }
         Some(stamps)
@@ -371,14 +387,20 @@ enum Glyph {
     Edges(Rc<edges::Path>, u8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Coverage {
+    Weight(u8),
+    All,
+    Replace,
+}
+
 pub struct Stamp {
     index: usize,
     glyph: Glyph,
     left: f32,
     top: f32,
-    channel: usize,
     strip: usize,
-    variable: bool,
+    coverage: Coverage,
 }
 
 pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec<u8>> {
@@ -393,13 +415,16 @@ pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec
             return None;
         };
         let width = image.placement.width as usize;
-        let channel = stamp.channel;
+        let channel = match stamp.coverage {
+            Coverage::Weight(index) => index as usize,
+            _ => 0,
+        };
         for (row, source) in image.data.chunks_exact(width).enumerate() {
             let start = ((y + row) * w as usize + x) * 4;
             let dest = rgba.get_mut(start..start + width * 4)?;
             for (pixel, a) in dest.as_chunks_mut::<4>().0.iter_mut().zip(source) {
                 pixel[channel] = pixel[channel].saturating_add(*a);
-                if !stamp.variable {
+                if stamp.coverage == Coverage::All {
                     pixel[1] = pixel[0];
                     pixel[2] = pixel[0];
                 }
