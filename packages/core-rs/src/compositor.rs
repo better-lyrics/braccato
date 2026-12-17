@@ -92,6 +92,7 @@ impl Compositor {
     pub fn submit(&mut self, gpu: &mut Gpu, dpr: f32) {
         // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
         const ROW_WIDTH: f32 = 1024.0;
+        let mut used_width = 0f32;
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
         self.blur_regions.clear();
         let mut unplaced = Vec::new();
@@ -151,9 +152,10 @@ impl Compositor {
                 ..Default::default()
             };
             x += w;
+            used_width = used_width.max(x);
             row_h = row_h.max(h);
         }
-        let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
+        let used = (used_width as u32, (y + row_h).ceil() as u32);
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
         if !unplaced.is_empty() {

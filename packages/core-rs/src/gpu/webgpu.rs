@@ -34,7 +34,15 @@
 //! through `poll`, once.
 
 use super::*;
+#[cfg(target_arch = "wasm32")]
+mod presentation;
+#[cfg(any(target_arch = "wasm32", test))]
+mod rows;
 use crate::raster::Pixels;
+#[cfg(target_arch = "wasm32")]
+use presentation::Band;
+#[cfg(target_arch = "wasm32")]
+use rows::{Candidate, Patch, Rows};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -53,8 +61,8 @@ const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
 const BLUR_SHADER: &str = include_str!("../shaders/blur.wgsl");
 const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 
-/// `Globals` in the shaders: the target's size, padded to 16 bytes.
-const GLOBALS_BYTES: u64 = 96;
+/// `Globals` in the shaders: viewport, fades, visible rows, two padding floats, then five vec4s.
+const GLOBALS_BYTES: u64 = 112;
 
 /// The line pages hold coverage, and emoji in their colours, in 8 bits a channel.
 const PAGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -67,6 +75,39 @@ struct LineMips {
     held: (u32, u32),
     ready: u32,
     wanted: u32,
+    /// On levels already built for the last upload, only the changed
+    /// rectangle needs to be averaged again.
+    patch_through: u32,
+    patch: [u32; 4],
+}
+
+impl LineMips {
+    fn update(&mut self, upload: u64, at: (u32, u32), size: (u32, u32)) {
+        self.upload = upload;
+        if self.ready == 0 && self.patch_through != 0 {
+            // Multiple dirty shelves can be updated before any mip is read.
+            let [x, y, w, h] = self.patch;
+            let (left, top) = (x.min(at.0), y.min(at.1));
+            self.patch = [left, top, (x + w).max(at.0 + size.0) - left, (y + h).max(at.1 + size.1) - top];
+        } else {
+            self.patch = [at.0, at.1, size.0, size.1];
+            // Rebuild levels skipped since an intervening downsample in full.
+            self.patch_through = self.ready;
+        }
+        self.ready = 0;
+        self.wanted = 0;
+    }
+
+    fn scissor(&self, level: u32) -> [u32; 4] {
+        let [x, y, w, h] = if level <= self.patch_through { self.patch } else { [0, 0, self.held.0, self.held.1] };
+        let step = 1 << level;
+        [
+            (self.at.0 + x) / step,
+            (self.at.1 + y) / step,
+            (x + w).div_ceil(step) - x / step,
+            (y + h).div_ceil(step) - y / step,
+        ]
+    }
 }
 
 /// The line pages: one array texture, and where the lines are in it.
@@ -93,6 +134,12 @@ struct Atlas {
     height: u32,
 }
 
+#[derive(Default)]
+struct Fade {
+    edges: [(f32, f32); 2],
+    mask: Option<[f32; 20]>,
+}
+
 /// One target's viewport and fade uniforms.
 struct Globals {
     buffer: wgpu::Buffer,
@@ -110,15 +157,18 @@ impl Globals {
     }
 
     /// Writes the target size and edge fade.
-    fn write(&mut self, queue: &wgpu::Queue, size: (f32, f32), fade: [(f32, f32); 2], mask: Option<[f32; 20]>) {
-        let [top, bottom] = fade.map(|(px, fraction)| (px + fraction * size.1).max(0.));
-        let mut data = [0.; 24];
-        data[..4].copy_from_slice(&[size.0, size.1, top, bottom]);
-        if let Some(stops) = mask {
+    fn write(&self, queue: &wgpu::Queue, size: (f32, f32), fade: &Fade, top_skip: f32, height: f32) {
+        let [top, bottom] = fade.edges.map(|(px, fraction)| (px + fraction * size.1).max(0.));
+        let viewport = [size.0, size.1, top, bottom, top_skip, height];
+        if let Some(stops) = &fade.mask {
+            let mut data = [0.; 28];
+            data[..6].copy_from_slice(&viewport);
             data[2] = -1.;
-            data[4..].copy_from_slice(&stops);
+            data[8..].copy_from_slice(stops);
+            queue.write_buffer(&self.buffer, 0, as_bytes(&data));
+        } else {
+            queue.write_buffer(&self.buffer, 0, as_bytes(&viewport));
         }
-        queue.write_buffer(&self.buffer, 0, as_bytes(&data));
     }
 }
 
@@ -158,6 +208,8 @@ impl Stream {
 #[derive(Default)]
 struct Bindings {
     canvas: Option<wgpu::BindGroup>,
+    #[cfg(target_arch = "wasm32")]
+    band: Option<wgpu::BindGroup>,
     jobs: Option<wgpu::BindGroup>,
     /// Reading the atlas's first texture, and its second.
     blur: Option<[wgpu::BindGroup; 2]>,
@@ -174,8 +226,7 @@ pub struct Gpu {
     pub drawn: u64,
     pub(crate) uploads: u64,
     pub glyph_instances: u64,
-    fade: [(f32, f32); 2],
-    mask: Option<[f32; 20]>,
+    fade: Fade,
     #[cfg(target_arch = "wasm32")]
     canvas: HtmlCanvasElement,
     context: Option<Context>,
@@ -187,6 +238,11 @@ pub struct Gpu {
     /// The canvas's size in device pixels, and in CSS pixels, which quads are given in.
     canvas_px: (u32, u32),
     canvas_css: (f32, f32),
+    skip: u32,
+    #[cfg(target_arch = "wasm32")]
+    stage: bool,
+    #[cfg(target_arch = "wasm32")]
+    single_canvas: bool,
     /// The size a line needed that the pages could not hold: the renderer resets them before the
     /// next frame, at least this large.
     pages_wanted: Option<(u32, u32)>,
@@ -317,18 +373,15 @@ impl Timer {
     }
 }
 
-/// One line's reserved scissor rectangle and instance range in the frame's edge buffer.
+/// Instances include the clearing rectangles, before the glyphs they clear for.
 struct MaskLine {
     layer: u32,
-    at: (u32, u32),
-    held: (u32, u32),
     instances: std::ops::Range<u32>,
-    clears: Vec<[u32; 4]>,
 }
 
 /// Entries describe the last completed atlas, in packing order. A hit must
-/// occupy exactly the same rectangle and use the same source pixels, colours,
-/// transforms and kernel. Current regions never overlap, so a dirty entry can
+/// occupy exactly the same rectangle and use the same source pixels.
+/// Current regions never overlap, so a dirty entry can
 /// be cleared and replaced without disturbing any hits.
 #[derive(Default)]
 struct BlurCache {
@@ -353,6 +406,45 @@ impl BlurCache {
             }
             self.dirty.push(i);
         }
+        // As a focus transition settles, the radius, padding and opacity
+        // can change by far less than a visible step. Retain the atlas only
+        // when *all* changes are that small. A partial redraw still replaces
+        // every differing region, so remember() always describes real pixels
+        // and we never accumulate the tolerance from one frame to the next.
+        if !resized && !self.dirty.is_empty() && self.dirty.iter().all(|&i| self.near(i, &inputs[i], quads)) {
+            self.dirty.clear();
+        }
+    }
+
+    fn near(&self, i: usize, input: &BlurInput, quads: &[Quad]) -> bool {
+        let Some(old) = self.inputs.get(i) else { return false };
+        if old.upload != input.upload
+            || old.region.rect != input.region.rect
+            || old.quads.len() != input.quads.len()
+            || (old.region.params[0] - input.region.params[0]).abs() > 1. / 128.
+            // The number of taps is discrete even when sigma changes smoothly.
+            || (3. * old.region.params[0]).ceil() != (3. * input.region.params[0]).ceil()
+        {
+            return false;
+        }
+        let prior = &self.quads[old.quads.clone()];
+        let current = &quads[input.quads.clone()];
+        prior.iter().zip(current).all(|(a, b)| {
+            // Allow only flat, tinted glyph masks. A shape, emoji,
+            // highlight sweep or high-gain colour keeps exact matching.
+            // Brighter edges get a proportionally smaller movement budget.
+            let shift = (a.rect[0] - b.rect[0]).abs().max((a.rect[1] - b.rect[1]).abs());
+            (a.wave[2] as u32) % 4 == 1
+                && a.ramp[3] == 0.
+                && a.unlit == a.lit
+                && b.unlit == b.lit
+                && a.uv == b.uv
+                && a.wave == b.wave
+                && a.ramp == b.ramp
+                && a.rect[2..] == b.rect[2..]
+                && shift * a.lit[3].max(b.lit[3]).max(0.25) <= 1. / 128.
+                && a.lit.iter().zip(b.lit).all(|(&x, y)| x <= a.lit[3] && y <= b.lit[3] && (x - y).abs() <= 1. / 2048.)
+        })
     }
 
     fn remember(&mut self, inputs: &[BlurInput], quads: &[Quad]) {
@@ -395,7 +487,6 @@ struct Context {
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
     blur_cache: BlurCache,
-    clear_page: wgpu::RenderPipeline,
     glyphs: wgpu::RenderPipeline,
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     geometry: crate::raster::Geometry,
@@ -407,7 +498,13 @@ struct Context {
     /// The instances being gathered for this frame, and those of the frame the canvas shows, with
     /// the atlas size it was drawn with.
     upload: Vec<u8>,
-    shown: Vec<u8>,
+    shown: Vec<Quad>,
+    #[cfg(target_arch = "wasm32")]
+    patches: Vec<Patch>,
+    #[cfg(target_arch = "wasm32")]
+    candidate: Candidate,
+    #[cfg(target_arch = "wasm32")]
+    band: Option<Band>,
     shown_atlas: Option<(u32, u32)>,
     canvas_globals: Globals,
     atlas_globals: Globals,
@@ -613,7 +710,6 @@ impl Context {
         let quad_pipeline_layout = layout("quad", &[&quad_layout]);
         let blur_pipeline_layout = layout("blur", &[&blur_layout]);
         let downsample_pipeline_layout = layout("downsample", &[&downsample_layout]);
-        let clear_pipeline_layout = layout("clear", &[]);
 
         const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
             1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
@@ -721,9 +817,12 @@ impl Context {
                     count: None,
                 }],
             });
+            // Coverage is additive, including across overlapping glyphs. Use
+            // source alpha as the destination factor so an all-zero instance
+            // clears all four channels in place, without a pipeline change.
             let add = wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             };
             pipeline(Spec {
@@ -737,16 +836,6 @@ impl Context {
                 blend: Some(wgpu::BlendState { color: add, alpha: add }),
             })
         };
-        let clear_page = pipeline(Spec {
-            label: "clear a line's space",
-            layout: &clear_pipeline_layout,
-            module: &pages_module,
-            fragment: "fs_clear",
-            buffers: &[],
-            strip: false,
-            format: PAGES_FORMAT,
-            blend: None,
-        });
         let downsample = pipeline(Spec {
             label: "a line's mip levels",
             layout: &downsample_pipeline_layout,
@@ -788,6 +877,12 @@ impl Context {
             instances: Stream::new(&device, "instances", 512 * QUAD_BYTES),
             upload: Vec::new(),
             shown: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            patches: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            candidate: Candidate::default(),
+            #[cfg(target_arch = "wasm32")]
+            band: None,
             shown_atlas: None,
             canvas_globals: Globals::new(&device, "canvas globals"),
             atlas_globals: Globals::new(&device, "atlas globals"),
@@ -822,7 +917,6 @@ impl Context {
             blur,
             clear_blur,
             blur_cache: BlurCache::default(),
-            clear_page,
             glyphs,
             glyph_data: None,
             geometry: Default::default(),
@@ -986,22 +1080,10 @@ impl Context {
                 None,
                 self.timer.as_ref().and_then(|t| t.writes(false)),
             );
+            pass.set_pipeline(&self.glyphs);
+            pass.set_bind_group(0, group, &[]);
             while i < self.lines.len() && self.lines[i].layer == layer {
-                let MaskLine { at, held, instances, clears, .. } = &self.lines[i];
-                pass.set_pipeline(&self.clear_page);
-                for &[x, y, w, h] in clears {
-                    pass.set_scissor_rect(at.0 + x, at.1 + y, w, h);
-                    pass.draw(0..3, 0..1);
-                }
-                if clears.len() != 1 {
-                    pass.set_scissor_rect(at.0, at.1, held.0, held.1);
-                }
-                if clears.is_empty() {
-                    pass.draw(0..3, 0..1);
-                }
-                pass.set_pipeline(&self.glyphs);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..4, instances.clone());
+                pass.draw(0..4, self.lines[i].instances.clone());
                 i += 1;
             }
         }
@@ -1017,13 +1099,15 @@ impl Context {
         held: (u32, u32),
         clears: Vec<[u32; 4]>,
     ) {
-        if !self.geometry.fits(&data) {
+        let full = [[0, 0, held.0, held.1]];
+        let clears = if clears.is_empty() { &full[..] } else { &clears };
+        if !self.geometry.fits(&data, clears.len()) {
             self.flush_records();
             self.geometry.reset();
         }
         let pages = self.pages.as_ref().unwrap();
-        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height));
-        self.lines.push(MaskLine { layer, at, held, instances, clears });
+        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height), clears);
+        self.lines.push(MaskLine { layer, instances });
     }
 
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
@@ -1035,32 +1119,21 @@ impl Context {
         }
         self.flush_records();
         let Some(pages) = self.pages.as_ref() else { return };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = render_pass(&mut encoder, &pages.targets[layer as usize][0], None, None);
-            pass.set_scissor_rect(at.0, at.1, held.0, held.1);
-            pass.set_pipeline(&self.clear_page);
-            pass.draw(0..3, 0..1);
-        }
-        self.queue.submit([encoder.finish()]);
         let (width, height) = source.size();
-        let texels = match source {
-            Pixels::Rgba(bytes, ..) => Some(bytes),
-            Pixels::Edges(..) => None,
-        };
-        if let Some(pixels) = texels {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &pages.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: at.0, y: at.1, z: layer },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &pixels,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-        }
+        let Pixels::Rgba(mut pixels, ..) = source else { unreachable!() };
+        pad_rows(&mut pixels, (width, height), held);
+        let (width, height) = held;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pages.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: at.0, y: at.1, z: layer },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
     }
 
     fn prepare_mips(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -1081,8 +1154,8 @@ impl Context {
                 pass.set_pipeline(&self.downsample);
                 pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
                 while let Some(line) = lines.next_if(|line| line.layer == layer) {
-                    let LineMips { at, held, .. } = *line;
-                    pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
+                    let [x, y, width, height] = line.scissor(level);
+                    pass.set_scissor_rect(x, y, width, height);
                     pass.draw(0..3, layer..layer + 1);
                     line.ready = level;
                 }
@@ -1136,6 +1209,10 @@ impl Context {
             self.bindings.canvas =
                 Some(quad(&self.canvas_globals.buffer, atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)));
         }
+        #[cfg(target_arch = "wasm32")]
+        if let (Some(band), None) = (&self.band, &self.bindings.band) {
+            self.bindings.band = Some(quad(&band.globals.buffer, atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)));
+        }
         if self.bindings.jobs.is_none() {
             // Not the atlas, which the jobs are drawn into.
             self.bindings.jobs = Some(quad(&self.atlas_globals.buffer, &self.empty));
@@ -1157,6 +1234,18 @@ impl Context {
             };
             self.bindings.blur = Some([blur(&views[0]), blur(&views[1])]);
         }
+    }
+}
+
+/// Replace old pixels in the allocation's margins in the same upload. Copy
+/// bottom up so widening a row never overwrites unread source data.
+fn pad_rows(pixels: &mut Vec<u8>, size: (u32, u32), held: (u32, u32)) {
+    let src = size.0 as usize * 4;
+    let dst = held.0 as usize * 4;
+    pixels.resize(dst * held.1 as usize, 0);
+    for row in (0..size.1 as usize).rev() {
+        pixels.copy_within(row * src..(row + 1) * src, row * dst);
+        pixels[row * dst + src..(row + 1) * dst].fill(0);
     }
 }
 
@@ -1211,8 +1300,7 @@ impl Gpu {
             drawn: 0,
             uploads: 0,
             glyph_instances: 0,
-            fade: [(0., 0.); 2],
-            mask: None,
+            fade: Fade::default(),
             #[cfg(target_arch = "wasm32")]
             canvas: canvas.clone(),
             context: None,
@@ -1222,6 +1310,11 @@ impl Gpu {
             wake: None,
             canvas_px: (1, 1),
             canvas_css: (1.0, 1.0),
+            skip: 0,
+            #[cfg(target_arch = "wasm32")]
+            stage: false,
+            #[cfg(target_arch = "wasm32")]
+            single_canvas: false,
             pages_wanted: None,
             pages_generation: 0,
             reset_wanted: false,
@@ -1264,7 +1357,8 @@ impl Gpu {
         self.connecting = None;
         match arrived {
             Ok(mut context) => {
-                context.canvas_globals.write(&context.queue, self.canvas_css, self.fade, self.mask);
+                let top = self.skipped_css();
+                context.canvas_globals.write(&context.queue, self.canvas_css, &self.fade, top, self.canvas_css.1 - top);
                 if self.profiling && context.timestamps {
                     context.timer = Some(Timer::new(&context.device));
                 }
@@ -1308,7 +1402,7 @@ impl Gpu {
         if hdr {
             c.config.format = wgpu::TextureFormat::Rgba16Float;
             c.config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgb;
-            (c.config.width, c.config.height) = self.canvas_px;
+            (c.config.width, c.config.height) = (self.canvas_px.0, self.canvas_px.1 - self.skip);
             c.surface.configure(&c.device, &c.config);
             if extended_canvas(&self.canvas) {
                 c.configured = true;
@@ -1333,37 +1427,35 @@ impl Gpu {
         for pair in stops.as_chunks_mut::<2>().0 {
             pair[0] = (pair[0] * height - offset) / self.canvas_css.1.max(1.);
         }
-        if self.mask != Some(stops) {
-            self.set_fade(self.fade[0], self.fade[1], Some(stops));
+        if self.fade.mask != Some(stops) {
+            self.fade.mask = Some(stops);
+            self.update_canvas_globals();
         }
     }
+
     pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32), mask: Option<[f32; 20]>) {
-        self.mask = mask;
-        self.fade = [top, bottom];
-        if let Some(c) = &mut self.context {
-            c.canvas_globals.write(&c.queue, self.canvas_css, self.fade, self.mask);
-        }
-        self.changed = true;
+        self.fade = Fade { edges: [top, bottom], mask };
+        self.update_canvas_globals();
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn resize(&mut self, css_width: f32, css_height: f32, dpr: f32) {
-        let width = (css_width * dpr).round().max(1.0) as u32;
-        let height = (css_height * dpr).round().max(1.0) as u32;
-        #[cfg(target_arch = "wasm32")]
-        if self.canvas.width() != width {
-            self.canvas.set_width(width);
+        let size = ((css_width * dpr).round().max(1.) as u32, (css_height * dpr).round().max(1.) as u32);
+        let css = (css_width.max(1.), css_height.max(1.));
+        if size != self.canvas_px || css != self.canvas_css {
+            self.canvas_px = size;
+            self.canvas_css = css;
+            self.update_canvas_globals();
         }
-        #[cfg(target_arch = "wasm32")]
-        if self.canvas.height() != height {
-            self.canvas.set_height(height);
-        }
-        let css = (css_width.max(1.0), css_height.max(1.0));
-        if (width, height) == self.canvas_px && css == self.canvas_css {
-            return;
-        }
-        self.canvas_px = (width, height);
-        self.canvas_css = css;
-        if let Some(context) = self.context.as_mut() {
-            context.canvas_globals.write(&context.queue, css, self.fade, self.mask);
+    }
+
+    fn skipped_css(&self) -> f32 {
+        self.skip as f32 * self.canvas_css.1 / self.canvas_px.1 as f32
+    }
+
+    fn update_canvas_globals(&mut self) {
+        let top = self.skipped_css();
+        if let Some(c) = self.context.as_mut() {
+            c.canvas_globals.write(&c.queue, self.canvas_css, &self.fade, top, self.canvas_css.1 - top);
         }
         self.changed = true;
     }
@@ -1411,7 +1503,16 @@ impl Gpu {
         self.uploads += 1;
         let upload = self.uploads;
         let pages = context.pages.as_mut().unwrap();
-        pages.mips.push(LineMips { upload, layer, at: (x, y), held, ready: 0, wanted: 0 });
+        pages.mips.push(LineMips {
+            upload,
+            layer,
+            at: (x, y),
+            held,
+            ready: 0,
+            wanted: 0,
+            patch: [0; 4],
+            patch_through: 0,
+        });
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload })
     }
 
@@ -1434,10 +1535,21 @@ impl Gpu {
         };
         self.uploads += 1;
         texture.upload = self.uploads;
-        mip.upload = texture.upload;
-        mip.ready = 0;
-        mip.wanted = 0;
-        self.changed = true;
+        // Use the actual cells, including any old ink cleared around the new glyph.
+        // The union also covers non-adjacent edits on different shelves.
+        for &[x, y, w, h] in &clears {
+            mip.update(texture.upload, (x, y), (w, h));
+        }
+        #[cfg(target_arch = "wasm32")]
+        context.patches.extend(
+            clears
+                .iter()
+                .map(|&[x, y, w, h]| Patch { layer: texture.layer, rect: [texture.x + x, texture.y + y, w, h] }),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.changed = true;
+        }
         self.glyph_instances += batch.len() as u64;
         context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, clears);
         true
@@ -1474,6 +1586,8 @@ impl Gpu {
         self.changed = true;
         if let Some(context) = self.context.as_mut() {
             context.pages = None;
+            #[cfg(target_arch = "wasm32")]
+            context.patches.clear();
             {
                 context.lines.clear();
                 context.geometry.reset();
@@ -1522,35 +1636,31 @@ impl Gpu {
     /// and `canvas` onto the canvas. A frame that would draw exactly what the canvas already shows is
     /// skipped, so a still view costs neither the GPU nor the browser's WebGPU calls anything.
     pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurInput], atlas_used: (u32, u32)) {
-        let size = self.canvas_px;
+        #[cfg(target_arch = "wasm32")]
+        self.fit_stage(canvas);
+        let size = (self.canvas_px.0, self.canvas_px.1 - self.skip);
         let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
         let atlas_size = (!jobs.is_empty() && !regions.is_empty() && context.pages.is_some())
             .then(|| context.atlas_size_for(atlas_used.0, atlas_used.1));
         let resized = atlas_size != context.shown_atlas;
         context.blur_cache.compare(regions, jobs, resized);
-        let dirty = &context.blur_cache.dirty;
-        let blurring = atlas_size.is_some() && !dirty.is_empty();
-        let partial = dirty.len() < regions.len();
-
-        // An unchanged atlas only needs the canvas draw, even when scrolling.
-        let mut upload = std::mem::take(&mut context.upload);
-        upload.clear();
-        upload.extend_from_slice(as_bytes(canvas));
-        let jobs_at = upload.len() as u64;
-        let same = !changed
-            && !resized
+        let blurring = atlas_size.is_some() && !context.blur_cache.dirty.is_empty();
+        let configured = context.configured && (context.config.width, context.config.height) == size;
+        let comparable = configured && !changed && !resized;
+        #[cfg(target_arch = "wasm32")]
+        let comparable_pixels = context.patches.is_empty();
+        #[cfg(not(target_arch = "wasm32"))]
+        let comparable_pixels = true;
+        if comparable
+            && comparable_pixels
             && !blurring
-            && context.configured
-            && (context.config.width, context.config.height) == size
-            && upload == context.shown;
-        let same = same && context.lines.is_empty();
-        if same {
-            context.upload = upload;
+            && context.lines.is_empty()
+            && as_bytes::<_, u8>(canvas) == as_bytes::<_, u8>(&context.shown)
+        {
             return;
         }
-
-        if !context.configured || (context.config.width, context.config.height) != size {
+        if !configured {
             context.config.width = size.0;
             context.config.height = size.1;
             #[cfg(target_arch = "wasm32")]
@@ -1578,38 +1688,66 @@ impl Gpu {
             context.configured = true;
         }
         #[cfg(target_arch = "wasm32")]
-        let texture = match context.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                // Configured again next frame; this one keeps what the canvas shows.
-                context.configured = false;
-                context.upload = upload;
-                return;
-            }
-            _ => {
-                context.upload = upload;
-                return;
-            }
+        let Some((texture, overlay, area)) = context.acquire_surfaces(
+            &self.canvas,
+            self.canvas_css,
+            &self.fade,
+            canvas,
+            regions,
+            comparable && !self.single_canvas && !self.stage,
+        ) else {
+            self.changed = true;
+            return;
         };
         if let Some((width, height)) = atlas_size {
             if context.atlas.as_ref().is_none_or(|a| a.width != width || a.height != height) {
                 context.atlas = Some(context.create_atlas(width, height));
-                context.atlas_globals.write(&context.queue, (width as f32, height as f32), [(0., 0.); 2], None);
+                context.atlas_globals.write(
+                    &context.queue,
+                    (width as f32, height as f32),
+                    &Fade::default(),
+                    0.,
+                    height as f32,
+                );
                 context.bindings = Bindings::default();
             }
         }
+        // Store the complete scene for the next comparison. When the base
+        // image stays put, the GPU only needs instances crossing the band.
+        let scene = canvas;
+        #[cfg(target_arch = "wasm32")]
+        let canvas = match (area, texture.is_none()) {
+            (Some(rows), true) => rows.visible(canvas, size.1, self.canvas_css.1),
+            _ => canvas,
+        };
         // Only dirty regions need source quads and two blur instances.
         // Keep the comparison data until the swapchain image is acquired.
+        let dirty = &context.blur_cache.dirty;
+        let partial = dirty.len() < regions.len();
         let dirty_count = dirty.len() as u32;
+        let mut upload = std::mem::take(&mut context.upload);
+        upload.clear();
+        let jobs_at = std::mem::size_of_val(canvas) as u64;
+        if blurring {
+            upload.extend_from_slice(as_bytes(canvas));
+        }
         for &i in dirty {
             upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
         }
         let regions_at = upload.len() as u64;
-        let job_count = ((regions_at - jobs_at) / QUAD_BYTES) as u32;
+        let job_count = if blurring { ((regions_at - jobs_at) / QUAD_BYTES) as u32 } else { 0 };
         let regions_bytes = dirty_count as u64 * REGION_BYTES;
         for direction in [[1.0, 0.0], [0.0, 1.0]] {
             for &i in dirty {
                 let mut region = regions[i].region;
+                // The first pass samples only along rows. Its target is
+                // cleared, so the blank padding above and below the ink
+                // is already the correct input for the vertical pass.
+                if direction[0] == 1. {
+                    let pad = (3. * region.params[0]).floor();
+                    region.rect[1] += pad;
+                    region.rect[3] -= 2. * pad;
+                }
                 region.params[1] = direction[0];
                 region.params[2] = direction[1];
                 upload.extend_from_slice(as_bytes(&[region]));
@@ -1617,9 +1755,9 @@ impl Gpu {
         }
         if blurring {
             context.blur_cache.remember(regions, jobs);
-        }
-        if !upload.is_empty() {
             context.instances.write(&context.device, &context.queue, &upload);
+        } else if !canvas.is_empty() {
+            context.instances.write(&context.device, &context.queue, as_bytes(canvas));
         }
         context.bind();
         if let Some(timer) = context.timer.as_mut() {
@@ -1636,9 +1774,9 @@ impl Gpu {
         #[cfg(target_arch = "wasm32")]
         let hdr = context.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
         #[cfg(target_arch = "wasm32")]
-        let view = texture.texture.create_view(&Default::default());
+        let view = texture.as_ref().map(|tex| tex.texture.create_view(&Default::default()));
         #[cfg(not(target_arch = "wasm32"))]
-        let (view, hdr) = (context.output.as_ref().unwrap().create_view(&Default::default()), context.config.hdr);
+        let (view, hdr) = (Some(context.output.as_ref().unwrap().create_view(&Default::default())), context.config.hdr);
         {
             let Context {
                 atlas,
@@ -1662,7 +1800,11 @@ impl Gpu {
                 if partial {
                     pass.set_pipeline(clear_blur);
                     pass.set_bind_group(0, &blur_binds[1], &[]);
-                    pass.set_vertex_buffer(0, instances.buffer.slice(regions_at..regions_at + regions_bytes));
+                    // Clear the whole region. Only the horizontal pass skips its blank rows.
+                    pass.set_vertex_buffer(
+                        0,
+                        instances.buffer.slice(regions_at + regions_bytes..regions_at + 2 * regions_bytes),
+                    );
                     pass.draw(0..4, 0..dirty_count);
                 }
                 pass.set_pipeline(quad_to_atlas);
@@ -1682,25 +1824,56 @@ impl Gpu {
                     pass.draw(0..4, 0..dirty_count);
                 }
             }
-            let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
-            if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
-                pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
-                pass.set_bind_group(0, bind, &[]);
-                pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
-                pass.draw(0..4, 0..canvas.len() as u32);
+            #[cfg(target_arch = "wasm32")]
+            let last = overlay.is_none();
+            #[cfg(not(target_arch = "wasm32"))]
+            let last = true;
+            if let Some(view) = &view {
+                let mut pass = render_pass(&mut encoder, view, transparent, writes(last));
+                if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
+                    pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
+                    pass.set_bind_group(0, bind, &[]);
+                    pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(rows) = area {
+                        // On entry paint the static rows once. Keep the rest
+                        // transparent so the smaller canvas never double-blends.
+                        for (y, h) in [(0, rows.top), (rows.bottom, size.1 - rows.bottom)] {
+                            if h != 0 {
+                                pass.set_scissor_rect(0, y, size.0, h);
+                                pass.draw(0..4, 0..canvas.len() as u32);
+                            }
+                        }
+                    }
+                    if last {
+                        pass.draw(0..4, 0..canvas.len() as u32);
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(texture) = &overlay {
+                let view = texture.texture.create_view(&Default::default());
+                let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
+                if !canvas.is_empty() {
+                    pass.set_pipeline(quad_to_canvas);
+                    pass.set_bind_group(0, bindings.band.as_ref().unwrap(), &[]);
+                    pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
+                    pass.draw(0..4, 0..canvas.len() as u32);
+                }
             }
         }
         let timed = context.timer.as_mut().and_then(|t| t.end(&mut encoder));
         context.queue.submit([encoder.finish()]);
         #[cfg(target_arch = "wasm32")]
-        context.queue.present(texture);
+        context.present_surfaces(texture, overlay);
         self.changed = false;
         self.drawn += 1;
         if let (Some(timer), Some(timed)) = (context.timer.as_ref(), timed) {
             timer.read(timed);
         }
-        upload.truncate(jobs_at as usize);
-        context.upload = std::mem::replace(&mut context.shown, upload);
+        context.upload = upload;
+        context.shown.clear();
+        context.shown.extend_from_slice(scene);
         context.shown_atlas = atlas_size;
     }
 }
@@ -1708,6 +1881,90 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_upload_clears_both_margins_even_with_overlapping_row_copies() {
+        let mut pixels = (1..=36).collect::<Vec<u8>>();
+        pad_rows(&mut pixels, (3, 3), (4, 4));
+        for (i, row) in pixels.chunks(16).enumerate() {
+            if i == 3 {
+                assert_eq!(row, [0; 16]);
+            } else {
+                assert_eq!(&row[..12], &(1..=36).skip(i * 12).take(12).collect::<Vec<_>>());
+                assert_eq!(&row[12..], &[0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn mip_updates_cover_partial_blocks_and_levels_skipped_since_the_last_change() {
+        let mut line = LineMips {
+            upload: 0,
+            layer: 1,
+            at: (32, 48),
+            held: (144, 80),
+            ready: 3,
+            wanted: 3,
+            patch_through: 0,
+            patch: [0; 4],
+        };
+        line.update(1, (7, 9), (10, 11));
+        assert_eq!(line.scissor(1), [19, 28, 6, 6]);
+        assert_eq!(line.scissor(3), [4, 7, 3, 2]);
+        // A second patch before drawing includes both dirty rectangles.
+        line.update(2, (65, 3), (7, 14));
+        assert_eq!(line.scissor(1), [19, 25, 33, 9]);
+        assert_eq!(line.scissor(3), [4, 6, 9, 3]);
+        // Only level 1 was generated before another, unrelated word changed.
+        line.ready = 1;
+        line.update(3, (64, 8), (8, 8));
+        assert_eq!(line.scissor(1), [48, 28, 4, 4]);
+        assert_eq!(line.scissor(2), [8, 12, 36, 20]);
+    }
+
+    #[test]
+    fn blur_cache_tolerates_only_small_changes_from_the_last_rendered_atlas() {
+        let mut cache = BlurCache::default();
+        let region = BlurRegion { rect: [0., 0., 20., 30.], params: [1.5, 0., 0., 0.] };
+        let mut inputs = [
+            BlurInput { upload: 1, quads: 0..1, region },
+            BlurInput { upload: 2, quads: 1..2, region: BlurRegion { rect: [20., 0., 20., 30.], ..region } },
+        ];
+        let mut quads = [Quad {
+            rect: [6., 6., 8., 18.],
+            wave: [0., 0., 5., 0.],
+            lit: [0.2; 4],
+            unlit: [0.2; 4],
+            ..Default::default()
+        }; 2];
+        cache.remember(&inputs, &quads);
+
+        // The same small change twice must still be measured against the
+        // original image. A second dirty job also forces both to be updated.
+        inputs[0].region.params[0] += 0.005;
+        quads[0].rect[1] += 0.02;
+        quads[0].lit = [0.2003; 4];
+        quads[0].unlit = quads[0].lit;
+        cache.compare(&inputs, &quads, false);
+        assert!(cache.dirty.is_empty());
+        quads[0].rect[1] += 0.02;
+        cache.compare(&inputs, &quads, false);
+        assert_eq!(cache.dirty, [0]);
+        quads[0].rect[1] -= 0.02;
+        inputs[1].upload += 1;
+        cache.compare(&inputs, &quads, false);
+        assert_eq!(cache.dirty, [0, 1]);
+
+        // HDR colours and kernel tap count changes require an exact match.
+        inputs[0].region.params[0] = 2.;
+        quads[1].lit[0] = 1.2;
+        quads[1].unlit = quads[1].lit;
+        cache.remember(&inputs, &quads);
+        inputs[0].region.params[0] += 0.001;
+        quads[1].rect[1] += 0.001;
+        assert!(!cache.near(0, &inputs[0], &quads));
+        assert!(!cache.near(1, &inputs[1], &quads));
+    }
 
     #[test]
     fn blur_cache_needs_matching_upload_geometry_kernel_and_atlas() {

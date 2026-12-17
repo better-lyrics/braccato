@@ -33,6 +33,9 @@ fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Ve
 
 @fragment
 fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
+    // Record zero holds the page dimensions, never an outline. A zero
+    // reference clears this rectangle using the same blend as coverage.
+    if in.edges.x == 0u { return vec4(0.); }
     let row = u32(-in.local.y);
     let header = record(in.edges.x + row / 2u);
     let band = vec2<u32>(select(header.xy, header.zw, (row & 1u) != 0u));

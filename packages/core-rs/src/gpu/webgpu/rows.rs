@@ -1,0 +1,241 @@
+//! Find consecutive frames that change just a few rows of an otherwise still view.
+//! Coordinates here are physical pixels, and the bottom edge is exclusive.
+
+use super::{BlurInput, Quad};
+
+/// Overshooting animations can put a quad's far edge above its origin.
+pub(super) fn span(quad: &Quad) -> (f32, f32) {
+    let y = quad.rect[1];
+    let h = quad.rect[3];
+    if h < 0. {
+        (y + h, y)
+    } else {
+        (y, y + h)
+    }
+}
+
+/// A WebGPU canvas clears every pixel, including the large transparent area above a stage.
+/// Round the bitmap up in blocks of device pixels, leaving two rows clear above the highest
+/// quad. Grow immediately for a taller line, but wait for more than a block of headroom to
+/// shrink, so a line crossing a block boundary during its entrance cannot thrash the surface.
+pub(super) fn stage_skip(height: u32, css_height: f32, first_y: f32, skip: u32) -> u32 {
+    const BLOCK: u32 = 96;
+    let top = (first_y * height as f32 / css_height).floor() as u32;
+    let need = height.saturating_sub(top).saturating_add(2);
+    let held = height - skip;
+    if need > held || need.saturating_add(BLOCK + 32) < held {
+        height.saturating_sub(need.next_multiple_of(BLOCK))
+    } else {
+        skip
+    }
+}
+
+/// An in-place change to a line texture. A glyph can have identical geometry
+/// on consecutive frames but different ink at the same page coordinates.
+pub(super) struct Patch {
+    pub layer: u32,
+    pub rect: [u32; 4],
+}
+
+impl Patch {
+    fn sampled_by(&self, quad: &Quad) -> bool {
+        let [x, y, w, h] = self.rect;
+        let [u0, v0, u1, v1] = quad.uv;
+        // Leave a texel for filtering. Only the atlas reads coarser mips,
+        // and its own comparison checks the upload id of each input.
+        self.layer == (quad.wave[2] as u32) / 4
+            && u0 < (x + w + 1) as f32
+            && v0 < (y + h + 1) as f32
+            && u1 + 1. > x as f32
+            && v1 + 1. > y as f32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Rows {
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl Rows {
+    /// Paint order groups the text by lyric. Keep a contiguous slice so
+    /// the common case needs neither an allocation nor a second upload.
+    pub fn visible(self, canvas: &[Quad], height: u32, css_height: f32) -> &[Quad] {
+        let scale = css_height / height as f32;
+        let top = (self.top as f32 - 1.) * scale;
+        let bottom = (self.bottom as f32 + 1.) * scale;
+        let visible = |q: &Quad| {
+            let (start, end) = span(q);
+            start < bottom && end > top
+        };
+        let Some(first) = canvas.iter().position(visible) else {
+            return &[];
+        };
+        let end = canvas.iter().rposition(visible).unwrap() + 1;
+        &canvas[first..end]
+    }
+
+    /// Preserve drawing order. Only matching runs at the two ends of the
+    /// lists can be ignored, including when a quad was inserted or removed.
+    pub fn changed(
+        before: &[Quad],
+        after: &[Quad],
+        height: u32,
+        css_height: f32,
+        patches: &[Patch],
+        regions: &[BlurInput],
+        dirty: &[usize],
+    ) -> Option<Self> {
+        let unchanged = |(a, b): &(&Quad, &Quad)| {
+            if bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b) {
+                return false;
+            }
+            if a.wave[2] == Quad::BLURRED {
+                // Each blurred quad reads the matching region one texel in.
+                !dirty.iter().any(|&i| {
+                    let [x, y, ..] = regions[i].region.rect;
+                    a.uv[0] == x + 1. && a.uv[1] == y + 1.
+                })
+            } else {
+                a.wave[2] <= 0. || !patches.iter().any(|patch| patch.sampled_by(a))
+            }
+        };
+        let start = before.iter().zip(after).take_while(unchanged).count();
+        let (old, new) = (&before[start..], &after[start..]);
+        let end = old.iter().rev().zip(new.iter().rev()).take_while(unchanged).count();
+        let mut first = css_height;
+        let mut last = 0f32;
+        for q in old[..old.len() - end].iter().chain(&new[..new.len() - end]) {
+            let (top, bottom) = span(q);
+            first = first.min(top);
+            last = last.max(bottom);
+        }
+        let scale = height as f32 / css_height;
+        let top = (first * scale - 1.).floor() as u32;
+        let bottom = ((last * scale + 1.).ceil() as u32).min(height);
+        (top < bottom).then_some(Self { top, bottom })
+    }
+}
+
+/// Wait for several small updates in the same part of the view. A glide,
+/// seek or a large animation goes straight back to one full-size draw.
+#[derive(Default)]
+pub(super) struct Candidate {
+    pending: Option<Rows>,
+    frames: u32,
+}
+
+impl Candidate {
+    pub fn next(&mut self, active: Option<Rows>, changed: Option<Rows>, height: u32) -> Option<Rows> {
+        const MARGIN: u32 = 12;
+        if let (None, Some(mut rows)) = (active, changed) {
+            if let Some(last) = self.pending {
+                rows.top = rows.top.min(last.top);
+                rows.bottom = rows.bottom.max(last.bottom);
+            }
+            if rows.bottom - rows.top + 2 * MARGIN <= height / 2 {
+                self.pending = Some(rows);
+                self.frames += 1;
+                if self.frames < 3 {
+                    return None;
+                }
+                *self = Self::default();
+                return Some(Rows { top: rows.top.saturating_sub(MARGIN), bottom: (rows.bottom + MARGIN).min(height) });
+            }
+        }
+        *self = Self::default();
+        active.filter(|area| changed.is_some_and(|rows| area.top <= rows.top && area.bottom >= rows.bottom))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::BlurRegion;
+
+    #[test]
+    fn stage_surface_grows_before_ink_would_clip_and_holds_near_a_boundary() {
+        let skip = stage_skip(900, 600., 540., 0);
+        assert_eq!(skip, 804);
+        assert_eq!(stage_skip(900, 600., 537., skip), 708);
+        assert_eq!(stage_skip(900, 600., 540., 708), 708);
+        assert_eq!(stage_skip(900, 600., 570., 708), skip);
+        assert_eq!(stage_skip(900, 600., -10., skip), 0);
+        assert_eq!(stage_skip(1, 1., 0., 0), 0);
+    }
+
+    fn line(y: f32) -> Quad {
+        Quad { rect: [0., y, 50., 10.], ..Default::default() }
+    }
+
+    #[test]
+    fn empty_rows_clear_and_crossing_quads_stay_in_draw_order() {
+        let quads = [line(20.), line(95.), line(0.), line(108.), line(115.)];
+        let band = Rows { top: 200, bottom: 220 };
+        let visible = band.visible(&quads, 800, 400.);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].rect, quads[1].rect);
+        assert_eq!(visible[2].rect, quads[3].rect);
+        assert!(band.visible(&quads[..1], 800, 400.).is_empty());
+    }
+
+    #[test]
+    fn damage_includes_old_and_new_pixels_and_preserves_the_matching_suffix() {
+        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 800, 400., &[], &[], &[]);
+        let still = [line(10.), line(320.)];
+        let longer = [still[0], line(100.2), still[1]];
+        let moved = [still[0], line(140.), still[1]];
+        assert_eq!(damage(&still, &still), None);
+        assert_eq!(damage(&still, &longer), Some(Rows { top: 199, bottom: 222 }));
+        assert_eq!(damage(&longer, &still), damage(&still, &longer));
+        assert_eq!(damage(&longer, &moved), Some(Rows { top: 199, bottom: 301 }));
+        assert_eq!(damage(&still, &[still[1], still[0]]), Some(Rows { top: 19, bottom: 661 }));
+        assert_eq!(damage(&[line(-3.)], &[line(395.)]), Some(Rows { top: 0, bottom: 800 }));
+    }
+
+    #[test]
+    fn changing_ink_or_a_blur_counts_even_when_the_instances_match() {
+        let glyph = Quad { wave: [0., 0., 5., 0.], uv: [20., 30., 40., 50.], ..line(50.) };
+        let blur = Quad { wave: [0., 0., Quad::BLURRED, 0.], uv: [101., 1., 120., 30.], ..line(300.) };
+        let quads = [glyph, blur];
+        let regions = [BlurInput {
+            upload: 1,
+            region: BlurRegion { rect: [100., 0., 80., 30.], ..Default::default() },
+            quads: 0..1,
+        }];
+        let damage =
+            |patches: &[Patch], dirty: &[usize]| Rows::changed(&quads, &quads, 400, 400., patches, &regions, dirty);
+        let patch = |layer, x| Patch { layer, rect: [x, 30, 20, 10] };
+        assert_eq!(damage(&[patch(0, 25), patch(1, 60)], &[]), None);
+        assert_eq!(damage(&[patch(1, 25)], &[]), Some(Rows { top: 49, bottom: 61 }));
+        assert_eq!(damage(&[], &[0]), Some(Rows { top: 299, bottom: 311 }));
+        assert_eq!(damage(&[patch(1, 25)], &[0]), Some(Rows { top: 49, bottom: 311 }));
+    }
+
+    #[test]
+    fn transformed_quads_contribute_both_ends_to_the_damage() {
+        let inverted = Quad { rect: [0., 80., 40., -20.], ..line(80.) };
+        let quads = [line(20.), inverted, line(120.)];
+        let band = Rows { top: 61, bottom: 66 };
+        assert_eq!(span(&inverted), (60., 80.));
+        assert_eq!(band.visible(&quads, 200, 200.).len(), 1);
+        assert_eq!(Rows::changed(&[], &[inverted], 200, 200., &[], &[], &[]), Some(Rows { top: 59, bottom: 81 }));
+    }
+
+    #[test]
+    fn wait_for_local_changes_and_abandon_the_strip_before_drawing_outside_it() {
+        let mut c = Candidate::default();
+        let one = Some(Rows { top: 120, bottom: 150 });
+        let two = Some(Rows { top: 140, bottom: 180 });
+        let far = Some(Rows { top: 560, bottom: 580 });
+        for rows in [one, far, two, one] {
+            assert_eq!(c.next(None, rows, 800), None);
+        }
+        let area = c.next(None, one, 800);
+        assert_eq!(area, Some(Rows { top: 108, bottom: 192 }));
+        assert_eq!(c.next(area, two, 800), area);
+        assert_eq!(c.next(area, far, 800), None);
+        assert_eq!(c.next(None, far, 800), None);
+        assert_eq!(c.next(None, None, 800), None);
+    }
+}

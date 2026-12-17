@@ -766,7 +766,17 @@ impl Renderer {
     /// The canvas the view draws on.
     #[wasm_bindgen(getter)]
     pub fn canvas(&self) -> HtmlCanvasElement {
-        self.shared.view.borrow().canvas.clone()
+        let mut view = self.shared.view.borrow_mut();
+        if view.gpu.single_canvas() {
+            view.frame(self.shared.now.ms());
+        }
+        view.canvas.clone()
+    }
+
+    /// Match a snapshot request without handing out other views' live canvases.
+    #[wasm_bindgen(js_name = ownsCanvas)]
+    pub fn owns_canvas(&self, canvas: &HtmlCanvasElement) -> bool {
+        self.shared.view.borrow().canvas.is_same_node(Some(canvas))
     }
 
     /// A copy of what the view shows now, on a 2D canvas the same size, styled like the view's: for
@@ -780,11 +790,15 @@ impl Renderer {
         let source = &view.canvas;
         let copy: HtmlCanvasElement = view.doc.create_element("canvas").ok()?.unchecked_into();
         copy.set_width(source.width());
-        copy.set_height(source.height());
+        let skip = view.gpu.skipped_rows();
+        copy.set_height(source.height() + skip);
         let _ = copy.set_attribute("style", &source.get_attribute("style").unwrap_or_default());
         copy.set_class_name(&source.class_name());
+        if skip != 0 {
+            let _ = copy.style().remove_property("padding-top");
+        }
         let context: web_sys::CanvasRenderingContext2d = copy.get_context("2d").ok()??.unchecked_into();
-        context.draw_image_with_html_canvas_element(source, 0.0, 0.0).ok()?;
+        context.draw_image_with_html_canvas_element(source, 0.0, skip as f64).ok()?;
         Some(copy)
     }
 

@@ -70,6 +70,13 @@ window.start = ({ hostFirst = false, playing = true, synced = true, words = fals
     setResumeAffordanceVisible: visible => { button = visible },
     seek: timeS => seeks.push(timeS),
   } });
+  if (window.identifyRows) {
+    view.setTheme("", {
+      rules: [{ conditions: [], values: window.identifyRows }],
+      sync: !synced ? "none" : words ? "richsync" : "synced",
+      playing, host: { mode: "scroll", root: 16 },
+    });
+  }
   const report = () => view.noteUserScroll();
   if (hostFirst) scroller.addEventListener("scroll", report);
   const step = synced ? ${STEP_S * 1000} : 0;
@@ -177,7 +184,7 @@ window.elementAt = async seconds => {
 // \`<braccato-lyrics>\` that is its own scroller, as 1.x's element could be, paused at a time. With
 // early, its properties are written before the element is defined, as a page that imports it lazily
 // does. Answers where it scrolled to and where line \`line\`'s box is on the screen.
-window.selfScrolling = async ({ seconds, line, early = false }) => {
+window.selfScrolling = async ({ seconds, line, early = false, theme }) => {
   clearInterval(ticker);
   view?.destroy();
   view = null;
@@ -188,6 +195,7 @@ window.selfScrolling = async ({ seconds, line, early = false }) => {
   if (!early) defineLyricsElement(tag);
   const element = document.createElement(tag);
   element.style.cssText = "display:block;overflow-y:auto;height:700px";
+  element.theme = theme;
   element.lyrics = Array.from({ length: 40 }, (_, i) => ({ startTimeMs: i * ${STEP_S * 1000}, durationMs: ${STEP_S * 1000},
     words: "line number " + i + " of the song" }));
   element.currentTime = seconds;

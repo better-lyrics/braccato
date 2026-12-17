@@ -424,6 +424,13 @@ the same placement, source masks, local quads and kernel. An instanced clear let
 share the atlas with those cached results. A frame with unchanged instances, textures and viewport
 skips the draw.
 
+During a run of small changes in an SDR web view, a second, shorter canvas can cover
+the rows that move. A glide that leaves those rows returns to the full surface.
+Stage views can omit transparent space above the lyrics. Both keep the original CSS
+box and the full viewport coordinates for fades and hit testing. Use `snapshot()` for
+a copy of the full image. Accessing the live `canvas` restores a single full-size
+bitmap for the rest of that renderer's lifetime. Native output keeps its full size.
+
 The shaders are written in WGSL and validated at build time by naga. The renderer
 generates the smaller texture levels on demand for blur jobs.
 

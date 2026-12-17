@@ -16,6 +16,8 @@ struct Globals {
     // How far in from the top and bottom edges the canvas fades in, in CSS pixels; 0 for no fade,
     // and in the atlas.
     fade: vec2<f32>,
+    top: f32,
+    height: f32,
     // With a negative top fade, two (position, opacity) pairs per vector.
     stops: array<vec4<f32>,5>,
 }
@@ -77,7 +79,7 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
         out.fade.y = 1.0;
     }
     // y down to clip space, y up.
-    let clip = pos / globals.viewport * 2.0 - 1.0;
+    let clip = vec2<f32>(pos.x / globals.viewport.x, (pos.y - globals.top) / globals.height) * 2.0 - 1.0;
     out.position = vec4<f32>(clip.x, -clip.y, 0.0, 1.0);
     return out;
 }
@@ -139,6 +141,23 @@ fn ring(in: Varyings) -> vec4<f32> {
 }
 
 fn shade(in: Varyings) -> vec4<f32> {
+    // Keep the two common cases out of the branches for procedural shapes
+    // and the note's moving wave. The kind is constant across the quad.
+    if in.wave.z == 3.0 {
+        let size = vec2<f32>(textureDimensions(blur_atlas));
+        return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
+    }
+    let layer = floor(in.wave.z / 4.0);
+    let kind = in.wave.z - layer * 4.0;
+    let size = vec2<f32>(textureDimensions(line_pages).xy);
+    if in.wave.z > 0.0 && kind == 1.0 && in.ramp.w == 0.0 {
+        // The red mask is the resting weight. A signed blend selects either neighbour.
+        let mask = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
+        let coverage = mix(mask.r, select(mask.b, mask.g, in.wave.x > 0.0), abs(in.wave.x));
+        let lit = clamp(dot(in.texel, in.ramp.xy) + in.ramp.z, 0.0, 1.0);
+        return mix(in.unlit, in.lit, lit) * coverage;
+    }
+
     if in.wave.z == -4.0 { return mix(in.unlit, in.lit, dot(in.texel, in.ramp.xy)); }
     if in.wave.z == -5.0 {
         let r = length(in.texel);
@@ -159,14 +178,6 @@ fn shade(in: Varyings) -> vec4<f32> {
         // `lit` is the border already over the fill.
         return mix(in.lit, in.unlit, within_border) * inside;
     }
-    let layer = floor(in.wave.z / 4.0);
-    let kind = in.wave.z - layer * 4.0;
-    if kind > 2.5 {
-        // The source quads already applied the line opacity and highlight.
-        let size = vec2<f32>(textureDimensions(blur_atlas));
-        return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
-    }
-    let size = vec2<f32>(textureDimensions(line_pages).xy);
     let texel = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
 
     var ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
@@ -179,10 +190,5 @@ fn shade(in: Varyings) -> vec4<f32> {
     if kind > 1.5 {
         return texel * mix(in.unlit.a, in.lit.a, lit);
     }
-    // Variable text uses the otherwise idle wave frequency as a signed weight mix.
-    var coverage = texel.r;
-    if in.ramp.w == 0.0 && in.wave.x != 0.0 {
-        coverage = mix(texel.r, select(texel.b, texel.g, in.wave.x > 0.0), abs(in.wave.x));
-    }
-    return mix(in.unlit, in.lit, lit) * coverage;
+    return mix(in.unlit, in.lit, lit) * texel.r;
 }

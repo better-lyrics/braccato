@@ -363,8 +363,8 @@ impl Geometry {
     pub(crate) fn offset(&self) -> u64 {
         (self.uploaded * size_of::<Edge>()) as u64
     }
-    pub(crate) fn fits(&self, batch: &Batch) -> bool {
-        (self.uploaded + self.pending.len() + batch.max_records) * size_of::<Edge>() <= Self::CAPACITY
+    pub(crate) fn fits(&self, batch: &Batch, clears: usize) -> bool {
+        (self.uploaded + self.pending.len() + batch.max_records + 2 * clears) * size_of::<Edge>() <= Self::CAPACITY
     }
     pub(crate) fn reset(&mut self) {
         self.pending.clear();
@@ -379,7 +379,13 @@ impl Geometry {
             self.reset();
         }
     }
-    pub(crate) fn append(&mut self, batch: Batch, at: (u32, u32), page: (u32, u32)) -> std::ops::Range<u32> {
+    pub(crate) fn append(
+        &mut self,
+        batch: Batch,
+        at: (u32, u32),
+        page: (u32, u32),
+        clears: &[[u32; 4]],
+    ) -> std::ops::Range<u32> {
         if self.uploaded == 0 && self.pending.is_empty() {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -391,8 +397,13 @@ impl Geometry {
         }
         let base = self.pending.len();
         let start = ((self.uploaded + base) / 2) as u32;
-        let count = batch.len();
+        let count = batch.len() + clears.len() as u32;
         self.pending.resize(base + 2 * count as usize, [0.; 4]);
+        // A zero path offset is reserved for clearing stale glyph coverage.
+        for (i, &[x, y, w, h]) in clears.iter().enumerate() {
+            self.pending[base + 2 * i] = [(at.0 + x) as f32, (at.1 + y) as f32, w as f32, h as f32];
+        }
+        let base = base + 2 * clears.len();
         for (i, Instance { path, mut rect, mut info }) in batch.glyphs.into_iter().enumerate() {
             let (generation, mut offset) = path.resident.get();
             if generation != self.generation {
@@ -427,21 +438,26 @@ mod tests {
             max_records: 6,
         };
         let mut geometry = Geometry::default();
-        assert_eq!(geometry.append(batch(), (0, 0), (128, 64)), 0..1);
+        assert_eq!(geometry.append(batch(), (0, 0), (128, 64), &[]), 0..1);
         assert_eq!(geometry.pending[2][0], 3.);
         assert_eq!(geometry.pending.len(), 6);
         geometry.submitted();
-        assert_eq!(geometry.append(batch(), (9, 8), (128, 64)), 3..4);
+        assert_eq!(geometry.append(batch(), (9, 8), (128, 64), &[]), 3..4);
         assert_eq!(geometry.pending, [[0.; 4], [10., 10., 3., 4.], [3., 3., 0., 0.]]);
         geometry.reset();
-        assert_eq!(geometry.append(batch(), (0, 0), (256, 64)), 0..1);
+        assert_eq!(geometry.append(batch(), (0, 0), (256, 64), &[]), 0..1);
         assert_eq!(geometry.pending[0][0], 256.);
         assert_eq!(&geometry.pending[3..], &path.edges);
+        geometry.reset();
+        assert_eq!(geometry.append(batch(), (9, 8), (256, 64), &[[1, 3, 7, 11]]), 0..2);
+        assert_eq!(geometry.pending[1], [10., 11., 7., 11.]);
+        assert_eq!(geometry.pending[2], [0.; 4]);
+        assert_eq!(geometry.pending[4][0], 5.);
         geometry.uploaded = Geometry::CAPACITY / 16;
-        assert!(!geometry.fits(&batch()));
+        assert!(!geometry.fits(&batch(), 0));
         geometry.submitted();
         assert_eq!(geometry.offset(), 0);
-        assert_eq!(geometry.append(batch(), (0, 0), (256, 64)), 0..1);
+        assert_eq!(geometry.append(batch(), (0, 0), (256, 64), &[]), 0..1);
         assert_eq!(&geometry.pending[3..], &path.edges);
     }
 

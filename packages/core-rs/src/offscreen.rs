@@ -370,16 +370,13 @@ impl Renderer {
                 snap: false,
             };
             let pose = (!credits).then(|| Frame::new(line, layout, phase, moment, theme));
-            if pose.as_ref().is_some_and(|p| p.update_exact(layout, &placement)) {
-                if let Some(texture) = &mut self.textures[i] {
-                    if !self.raster.patch_line(layout, 1., &mut self.gpu, texture) {
-                        self.gpu.release(self.textures[i].take().unwrap());
-                    }
-                }
-            }
+            let changed = pose.as_ref().is_some_and(|p| p.update_exact(layout, &placement));
             if self.textures[i].is_none() {
                 let pixels = self.raster.draw_line(layout, 1., &self.gpu).ok_or("Could not rasterize line")?;
                 self.textures[i] = self.gpu.upload_line(pixels);
+            } else if changed {
+                let texture = self.textures[i].take().unwrap();
+                self.textures[i] = self.raster.refresh_line(layout, 1., &mut self.gpu, texture);
             }
             if self.gpu.needs_page_reset() {
                 return Ok(());

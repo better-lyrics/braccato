@@ -963,6 +963,7 @@ impl View {
             self.host = host;
         }
         if !self.host.is_same_node(self.canvas.parent_node().as_ref()) {
+            self.gpu.move_host();
             let _ = self.host.append_child(&self.canvas);
         }
         if !self.host.is_same_node(self.container.parent_node().as_ref()) {
@@ -1768,6 +1769,7 @@ impl View {
             self.canvas_size = (width, height);
             for (property, value) in [
                 ("position", "absolute".to_string()),
+                ("box-sizing", "border-box".into()),
                 ("top", "0".into()),
                 ("left", "0".into()),
                 ("margin", "0".into()),
@@ -1777,13 +1779,13 @@ impl View {
                 set_style(&self.canvas, property, &value);
             }
             self.set_pixel_ratio(window.device_pixel_ratio() as f32);
-            self.gpu.resize(width, height, self.dpr);
+            self.gpu.resize(self.stage, width, height, self.dpr);
             return;
         }
         // Only clear stage styles when leaving the stage. Removing the margin on every
         // measurement invalidates layout just before the following geometry reads.
         if !self.canvas.style().get_property_value("position").unwrap_or_default().is_empty() {
-            for property in ["position", "top", "left", "margin"] {
+            for property in ["position", "box-sizing", "top", "left", "margin"] {
                 let _ = self.canvas.style().remove_property(property);
             }
         }
@@ -1800,7 +1802,7 @@ impl View {
         set_style(&self.canvas, "margin-left", &format!("{}px", -self.bleed_left));
         set_style(&self.canvas, "margin-bottom", &format!("{}px", -height));
         self.set_pixel_ratio(window.device_pixel_ratio() as f32);
-        self.gpu.resize(width, height, self.dpr);
+        self.gpu.resize(self.stage, width, height, self.dpr);
     }
 
     /// Lines rasterized at another ratio would draw blurred or oversized: they are drawn again.
@@ -2600,16 +2602,8 @@ impl View {
                 );
                 if frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
-                    let patched =
-                        self.raster.patch_line(layout, self.dpr, &mut self.gpu, state.texture.as_mut().unwrap());
-
-                    if !patched {
-                        self.gpu.release(state.texture.take().unwrap());
-                        state.texture = self
-                            .raster
-                            .draw_line(layout, self.dpr, &self.gpu)
-                            .and_then(|pixels| self.gpu.upload_line(pixels));
-                    }
+                    let texture = state.texture.take().unwrap();
+                    state.texture = self.raster.refresh_line(layout, self.dpr, &mut self.gpu, texture);
                     self.profile.lap(profile::Phase::Raster);
                 }
                 let Some(texture) = &state.texture else { continue };

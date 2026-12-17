@@ -79,7 +79,7 @@ function owner(lyricElement) {
  */
 export function snapshotCanvas(canvas) {
 	for (const view of live) {
-		if (view.canvas() === canvas) return view.snapshot();
+		if (view.ownsCanvas(canvas)) return view.snapshot();
 	}
 	return null;
 }
@@ -407,6 +407,9 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		canvas() {
 			return rust?.canvas ?? null;
+		},
+		ownsCanvas(canvas) {
+			return rust?.ownsCanvas(canvas) ?? false;
 		},
 		container() {
 			return rust && attached ? rust.container : null;
