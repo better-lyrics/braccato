@@ -19,9 +19,16 @@ struct BlurJob {
 
 /// Keep at least one texel per sigma for compact glows and 1.5 for
 /// general blurs, rounding down to a whole mip level.
-fn coarseness(sigma_px: f32, compact: bool) -> f32 {
+fn coarseness(sigma_px: f32, compact: bool, extent_px: f32) -> f32 {
     let minimum = if compact { 1.0 } else { 1.5 };
-    2f32.powi((sigma_px.max(0.5) / minimum).log2().floor().max(0.0) as i32)
+    let step = 2f32.powi((sigma_px.max(0.5) / minimum).log2().floor().max(0.0) as i32);
+    // A dot or accent can cover just two samples at the compact scale.
+    // Keep the normal mip in that case to preserve its glow as it moves.
+    if compact && step > 1. && extent_px < 3. * step && sigma_px < 1.5 * step {
+        step * 0.5
+    } else {
+        step
+    }
 }
 
 /// The Gaussian to apply at scale `ds`: averaging down and filtering back up already widen the blur
@@ -120,10 +127,10 @@ impl Compositor {
                 .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
                 .reduce(|a, b| a.union(&b))
                 .unwrap_or_default();
+            let mut ds = coarseness(sigma_px, compact, region.w.max(region.h) * dpr);
             region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
             // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
             // until it fits; its blur hides the difference.
-            let mut ds = coarseness(sigma_px, compact);
             let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
             while (size(ds).0 > ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
                 ds *= 2.0;
@@ -200,6 +207,16 @@ impl Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_highlights_keep_the_regular_filter_grid() {
+        for sigma in [1., 2.5, 3., 8.875, 12., 17.] {
+            let regular = coarseness(sigma, false, 1.);
+            assert_eq!(coarseness(sigma, true, 1.), regular);
+        }
+        assert_eq!(coarseness(8.875, true, 18.), 4.);
+        assert_eq!(coarseness(8.875, true, 24.), 8.);
+    }
 
     #[test]
     fn only_small_sdr_atlas_filters_can_read_plain_masks_directly() {
