@@ -1529,6 +1529,7 @@ impl View {
         let Some(mut measured) = self.typesetter.measure(viewport, song, &self.theme, root) else {
             return;
         };
+        let sampled_masks = layout::native::sampled_masks(song, &self.theme);
         for (shell, line) in dom_.lines.iter().zip(&measured.lines) {
             set_style(&shell.element, "height", &format!("{}px", line.height));
         }
@@ -1559,6 +1560,9 @@ impl View {
             return;
         }
 
+        if self.gpu.set_sampled_masks(sampled_masks) {
+            self.release_textures();
+        }
         for state in &mut self.lines {
             state.needs_ink = true;
             state.pending_ink = None;

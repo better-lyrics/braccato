@@ -7,6 +7,18 @@ use parley::{
 };
 use std::{borrow::Cow, cell::Cell, collections::HashMap, sync::Arc};
 
+fn varies_weight(line: &Line) -> bool {
+    line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")))
+}
+
+/// Native glyphs, notes and decorations are tinted by the compositor. Only
+/// sampled weight interpolation reads more than one coverage channel. Decide
+/// for the whole song, including lines we have not materialized yet.
+pub(crate) fn sampled_masks(song: &Song, theme: &Theme) -> bool {
+    theme.weight_stages != crate::weights::Stages::Exact
+        && (theme.dynamic_weight() || song.lines.iter().any(varies_weight))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub font: FontData,
@@ -930,8 +942,7 @@ impl Typesetter {
                 }
             }
         }
-        let dynamic_weight = theme.dynamic_weight()
-            || line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")));
+        let dynamic_weight = theme.dynamic_weight() || varies_weight(line);
         for PendingRow { ink, row, owner, x: inset, y, em } in rows {
             let resolved = self.resolve(ink);
             let RowClusters { atoms: clusters, runs } = &*resolved;
@@ -1113,6 +1124,34 @@ mod tests {
     fn rejects_empty_and_invalid_fonts() {
         assert!(Typesetter::new(vec![]).is_none());
         assert!(Typesetter::new(vec![b"not a font".to_vec()]).is_none());
+    }
+
+    #[test]
+    fn choose_coverage_channels_before_taking_visible_lines() {
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        let lyric = |start_time_ms| crate::model::Lyric {
+            words: "weight".into(),
+            start_time_ms,
+            duration_ms: 1000.,
+            ..Default::default()
+        };
+        let mut song = crate::song::build_song(
+            &[lyric(0.), lyric(5000.)],
+            &[],
+            &Default::default(),
+            &theme.settings,
+            Default::default(),
+        );
+        theme.weight_stages = crate::weights::Stages::Sampled(3);
+        assert!(!sampled_masks(&song, &theme));
+        theme.pulse.weight = 120.;
+        assert!(sampled_masks(&song, &theme));
+        theme.pulse.weight = 0.;
+        song.lines.last_mut().unwrap().parts[0].expression =
+            Some(crate::animation::Expression([("intensity".into(), vec![[0., 0.], [1., 1.]])].into()));
+        assert!(sampled_masks(&song, &theme));
+        theme.weight_stages = crate::weights::Stages::Exact;
+        assert!(!sampled_masks(&song, &theme));
     }
 
     #[test]

@@ -141,6 +141,7 @@ impl Renderer {
         let mut measured = typesetter
             .measure(Viewport { width: w as f32, left: 0., top: 0., stage }, song, theme, root)
             .ok_or("Cannot shape lyrics")?;
+        gpu.set_sampled_masks(crate::layout::native::sampled_masks(song, theme));
         let top = host.top(&measured, theme, h as f32);
         for g in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
             g.top += top
@@ -564,6 +565,33 @@ mod tests {
         renderer.resize((517, 335)).unwrap();
         renderer.render(0.5).unwrap();
         assert_eq!(renderer.readback().unwrap().len(), 517 * 335 * 4);
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn switching_mask_formats_rebuilds_resident_lines() {
+        let lyrics: Vec<Lyric> =
+            serde_json::from_str(r#"[{"words":"a little light","startTimeMs":0,"durationMs":2300}]"#).unwrap();
+        let mut theme = ThemeProgram::default().theme(10.);
+        theme.pulse.weight = 120.;
+        theme.weight_stages = crate::weights::Stages::Sampled(3);
+        let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Default::default());
+        let mut r = pollster::block_on(Renderer::new(song, theme, Typesetter::bundled(), (341, 219), 10.)).unwrap();
+        r.render(0.5).unwrap();
+        let first = r.readback().unwrap();
+        assert!(first.iter().any(|&b| b != 0));
+        let sampled = r.gpu.page_bytes();
+        assert!(sampled > 0);
+        r.theme.weight_stages = crate::weights::Stages::Exact;
+        r.resize((341, 220)).unwrap();
+        r.render(0.5).unwrap();
+        assert_eq!(r.gpu.page_bytes(), sampled / 4);
+        assert!(r.readback().unwrap().iter().any(|&b| b != 0));
+        r.theme.weight_stages = crate::weights::Stages::Sampled(3);
+        r.resize((341, 219)).unwrap();
+        r.render(0.5).unwrap();
+        assert_eq!(r.gpu.page_bytes(), sampled);
+        assert_eq!(r.readback().unwrap(), first);
     }
 
     #[test]

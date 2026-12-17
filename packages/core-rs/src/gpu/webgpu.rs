@@ -64,8 +64,24 @@ const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 /// `Globals` in the shaders: viewport, fades, visible rows, two padding floats, then five vec4s.
 const GLOBALS_BYTES: u64 = 112;
 
-/// The line pages hold coverage, and emoji in their colours, in 8 bits a channel.
-const PAGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Exact and static weights need only the red channel. Interpolated
+/// weights pack their three samples into the same texel.
+#[derive(Clone)]
+struct PagePipelines {
+    format: wgpu::TextureFormat,
+    glyphs: wgpu::RenderPipeline,
+    downsample: wgpu::RenderPipeline,
+}
+
+impl PagePipelines {
+    fn stride(&self) -> u32 {
+        if self.format == wgpu::TextureFormat::R8Unorm {
+            1
+        } else {
+            4
+        }
+    }
+}
 
 /// Levels of a resident line built so far and requested by blur jobs.
 struct LineMips {
@@ -112,6 +128,7 @@ impl LineMips {
 
 /// The line pages: one array texture, and where the lines are in it.
 struct Pages {
+    pipelines: PagePipelines,
     mips: Vec<LineMips>,
     texture: wgpu::Texture,
     /// Every layer and level, as the quads read them.
@@ -246,6 +263,7 @@ pub struct Gpu {
     /// The size a line needed that the pages could not hold: the renderer resets them before the
     /// next frame, at least this large.
     pages_wanted: Option<(u32, u32)>,
+    sampled_masks: bool,
     pages_generation: u32,
     /// The lines' places are gone with a lost device's pages: the renderer releases every line.
     reset_wanted: bool,
@@ -487,11 +505,10 @@ struct Context {
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
     blur_cache: BlurCache,
-    glyphs: wgpu::RenderPipeline,
+    page_pipelines: [PagePipelines; 2],
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     geometry: crate::raster::Geometry,
     lines: Vec<MaskLine>,
-    downsample: wgpu::RenderPipeline,
 
     /// A frame's instances: see `Gpu::draw`.
     instances: Stream,
@@ -803,7 +820,7 @@ impl Context {
         };
         let blur = blur_pipeline("blur", "fs_main");
         let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
-        let glyphs = {
+        let page_pipelines = {
             let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("glyph edges"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -825,27 +842,32 @@ impl Context {
                 dst_factor: wgpu::BlendFactor::SrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             };
-            pipeline(Spec {
-                label: "glyph masks",
-                layout: &layout("glyphs", &[&inputs]),
-                module: &module("glyphs", include_str!("../shaders/glyphs.wgsl")),
-                fragment: "fs_main",
-                buffers: &[],
-                strip: true,
-                format: PAGES_FORMAT,
-                blend: Some(wgpu::BlendState { color: add, alpha: add }),
+            let glyph_layout = layout("glyphs", &[&inputs]);
+            let glyph_module = module("glyphs", include_str!("../shaders/glyphs.wgsl"));
+            [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rgba8Unorm].map(|format| PagePipelines {
+                format,
+                glyphs: pipeline(Spec {
+                    label: "glyph masks",
+                    layout: &glyph_layout,
+                    module: &glyph_module,
+                    fragment: "fs_main",
+                    buffers: &[],
+                    strip: true,
+                    format,
+                    blend: Some(wgpu::BlendState { color: add, alpha: add }),
+                }),
+                downsample: pipeline(Spec {
+                    label: "a line's mip levels",
+                    layout: &downsample_pipeline_layout,
+                    module: &pages_module,
+                    fragment: "fs_downsample",
+                    buffers: &[],
+                    strip: false,
+                    format,
+                    blend: None,
+                }),
             })
         };
-        let downsample = pipeline(Spec {
-            label: "a line's mip levels",
-            layout: &downsample_pipeline_layout,
-            module: &pages_module,
-            fragment: "fs_downsample",
-            buffers: &[],
-            strip: false,
-            format: PAGES_FORMAT,
-            blend: None,
-        });
 
         let sampler = |label: &'static str, mipmaps: wgpu::MipmapFilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -917,11 +939,10 @@ impl Context {
             blur,
             clear_blur,
             blur_cache: BlurCache::default(),
-            glyphs,
+            page_pipelines,
             glyph_data: None,
             geometry: Default::default(),
             lines: Vec::new(),
-            downsample,
             line_sampler,
             blur_sampler,
             empty,
@@ -936,14 +957,20 @@ impl Context {
 
     /// An array texture for the pages, `layers` deep, with its mip levels and the views and bind
     /// groups that keep them.
-    fn page_texture(&self, width: u32, height: u32, layers: u32) -> (wgpu::Texture, PageViews) {
+    fn page_texture(
+        &self,
+        width: u32,
+        height: u32,
+        layers: u32,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, PageViews) {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("line pages"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
             mip_level_count: PAGE_LEVELS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: PAGES_FORMAT,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
@@ -996,10 +1023,20 @@ impl Context {
         (texture, PageViews { view, targets, finer })
     }
 
-    fn create_pages(&self, width: u32, height: u32, generation: u32) -> Pages {
-        let (texture, views) = self.page_texture(width, height, 1);
+    fn create_pages(&self, width: u32, height: u32, generation: u32, sampled: bool) -> Pages {
+        let pipelines = self.page_pipelines[usize::from(sampled)].clone();
+        let (texture, views) = self.page_texture(width, height, 1, pipelines.format);
         let PageViews { view, targets, finer } = views;
-        Pages { mips: Vec::new(), texture, view, targets, finer, shelves: Shelves::new(width, height, 1), generation }
+        Pages {
+            pipelines,
+            mips: Vec::new(),
+            texture,
+            view,
+            targets,
+            finer,
+            shelves: Shelves::new(width, height, 1),
+            generation,
+        }
     }
 
     /// Doubles the pages' layers, keeping every line where it is, mip levels and all.
@@ -1011,7 +1048,7 @@ impl Context {
             return None;
         }
         let layers = (count * 2).min(MAX_LAYERS);
-        let (texture, views) = self.page_texture(width, height, layers);
+        let (texture, views) = self.page_texture(width, height, layers, old.pipelines.format);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         for level in 0..PAGE_LEVELS {
             let at = |texture| wgpu::TexelCopyTextureInfo {
@@ -1031,7 +1068,7 @@ impl Context {
         let mut shelves = old.shelves;
         shelves.add_layers(layers - count);
         let PageViews { view, targets, finer } = views;
-        self.pages = Some(Pages { mips: old.mips, texture, view, targets, finer, shelves, generation: old.generation });
+        self.pages = Some(Pages { texture, view, targets, finer, shelves, ..old });
         self.bindings = Bindings::default();
         Some(())
     }
@@ -1063,7 +1100,7 @@ impl Context {
             });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("glyph edges"),
-                layout: &self.glyphs.get_bind_group_layout(0),
+                layout: &pages.pipelines.glyphs.get_bind_group_layout(0),
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
             });
             self.glyph_data = Some((buffer, group));
@@ -1080,7 +1117,7 @@ impl Context {
                 None,
                 self.timer.as_ref().and_then(|t| t.writes(false)),
             );
-            pass.set_pipeline(&self.glyphs);
+            pass.set_pipeline(&pages.pipelines.glyphs);
             pass.set_bind_group(0, group, &[]);
             while i < self.lines.len() && self.lines[i].layer == layer {
                 pass.draw(0..4, self.lines[i].instances.clone());
@@ -1121,7 +1158,8 @@ impl Context {
         let Some(pages) = self.pages.as_ref() else { return };
         let (width, height) = source.size();
         let Pixels::Rgba(mut pixels, ..) = source else { unreachable!() };
-        pad_rows(&mut pixels, (width, height), held);
+        let stride = pages.pipelines.stride();
+        pad_rows(&mut pixels, (width, height), held, stride);
         let (width, height) = held;
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1131,7 +1169,11 @@ impl Context {
                 aspect: wgpu::TextureAspect::All,
             },
             &pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * stride),
+                rows_per_image: Some(height),
+            },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
     }
@@ -1151,7 +1193,7 @@ impl Context {
                     None,
                     self.timer.as_ref().and_then(|t| t.writes(false)),
                 );
-                pass.set_pipeline(&self.downsample);
+                pass.set_pipeline(&pages.pipelines.downsample);
                 pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
                 while let Some(line) = lines.next_if(|line| line.layer == layer) {
                     let [x, y, width, height] = line.scissor(level);
@@ -1239,9 +1281,17 @@ impl Context {
 
 /// Replace old pixels in the allocation's margins in the same upload. Copy
 /// bottom up so widening a row never overwrites unread source data.
-fn pad_rows(pixels: &mut Vec<u8>, size: (u32, u32), held: (u32, u32)) {
-    let src = size.0 as usize * 4;
-    let dst = held.0 as usize * 4;
+fn pad_rows(pixels: &mut Vec<u8>, size: (u32, u32), held: (u32, u32), stride: u32) {
+    if stride == 1 {
+        // CPU fallbacks (e.g. instrumental notes) supply RGBA. Compact
+        // first so no leftover channels appear in the padding below.
+        for i in 0..pixels.len() / 4 {
+            pixels[i] = pixels[i * 4];
+        }
+        pixels.truncate(pixels.len() / 4);
+    }
+    let src = (size.0 * stride) as usize;
+    let dst = (held.0 * stride) as usize;
     pixels.resize(dst * held.1 as usize, 0);
     for row in (0..size.1 as usize).rev() {
         pixels.copy_within(row * src..(row + 1) * src, row * dst);
@@ -1316,6 +1366,7 @@ impl Gpu {
             #[cfg(target_arch = "wasm32")]
             single_canvas: false,
             pages_wanted: None,
+            sampled_masks: false,
             pages_generation: 0,
             reset_wanted: false,
             profiling: false,
@@ -1477,7 +1528,8 @@ impl Gpu {
             let page_width = side(held.0.max(wanted.0).max(self.canvas_px.0 * 5 / 4));
             let page_height = side(held.1.max(wanted.1));
             self.pages_generation += 1;
-            context.pages = Some(context.create_pages(page_width, page_height, self.pages_generation));
+            context.pages =
+                Some(context.create_pages(page_width, page_height, self.pages_generation, self.sampled_masks));
             context.bindings = Bindings::default();
         }
         let shelves = &context.pages.as_ref().unwrap().shelves;
@@ -1581,6 +1633,17 @@ impl Gpu {
         self.pages_wanted.is_some() || self.reset_wanted
     }
 
+    /// Return true if the caller must release resident lines. Rebuild them
+    /// in the new format before drawing, including on a theme-only change.
+    pub fn set_sampled_masks(&mut self, sampled: bool) -> bool {
+        if self.sampled_masks == sampled {
+            return false;
+        }
+        self.sampled_masks = sampled;
+        self.reset_pages();
+        true
+    }
+
     pub fn reset_pages(&mut self) {
         self.reset_wanted = false;
         self.changed = true;
@@ -1601,7 +1664,13 @@ impl Gpu {
         self.context
             .as_ref()
             .and_then(|c| c.pages.as_ref())
-            .map(|p| (p.shelves.width * p.shelves.height) as usize * 4 * p.shelves.layers.len() * 4 / 3)
+            .map(|p| {
+                (p.shelves.width * p.shelves.height) as usize
+                    * p.pipelines.stride() as usize
+                    * p.shelves.layers.len()
+                    * 4
+                    / 3
+            })
             .unwrap_or(0)
     }
 
@@ -1885,7 +1954,7 @@ mod tests {
     #[test]
     fn padded_upload_clears_both_margins_even_with_overlapping_row_copies() {
         let mut pixels = (1..=36).collect::<Vec<u8>>();
-        pad_rows(&mut pixels, (3, 3), (4, 4));
+        pad_rows(&mut pixels, (3, 3), (4, 4), 4);
         for (i, row) in pixels.chunks(16).enumerate() {
             if i == 3 {
                 assert_eq!(row, [0; 16]);
@@ -1894,6 +1963,13 @@ mod tests {
                 assert_eq!(&row[12..], &[0; 4]);
             }
         }
+    }
+
+    #[test]
+    fn coverage_upload_keeps_red_and_clears_padding() {
+        let mut pixels = (1..=24).collect::<Vec<u8>>();
+        pad_rows(&mut pixels, (3, 2), (4, 3), 1);
+        assert_eq!(pixels, [1, 5, 9, 0, 13, 17, 21, 0, 0, 0, 0, 0]);
     }
 
     #[test]
