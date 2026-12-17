@@ -3,9 +3,10 @@
 import { runCheck } from "./harness";
 
 runCheck(async check => {
-  for (const exact of [false, true]) {
+  for (const mode of ["compact glow", "blur atlas", "exact weights"]) {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const exact = ${exact};
+    const exact = ${mode === "exact weights"};
+    const atlas = ${mode !== "compact glow"};
     const core = await import("/pkg/braccato_core_rs.js");
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;
@@ -30,15 +31,17 @@ runCheck(async check => {
       return copy.getContext("2d").getImageData(0, 0, copy.width, copy.height).data;
     };
     try {
-      const settings = exact
-        ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px; " +
-          "--blyrics-font-weight-stages: exact; --blyrics-word-pulse-weight: 330; --blyrics-font-weight: 450; " +
+      const settings = atlas
+        ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px;"
+        : "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 16px;";
+      const weight = exact
+        ? "--blyrics-font-weight-stages: exact; --blyrics-word-pulse-weight: 330; --blyrics-font-weight: 450; " +
           "--blyrics-word-pulse-scope: letter; --blyrics-word-pulse-settle: 1s; " +
           "--blyrics-word-pulse-width: 0.125; --blyrics-word-pulse-attack: .3s;"
-        : "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 16px;";
-      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + " }");
-      view.setLyrics(Array.from({ length: exact ? 4 : 1 }, (_, i) => {
-        const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: exact ? 1700 : 5000 };
+        : "";
+      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + " }");
+      view.setLyrics(Array.from({ length: atlas ? 4 : 1 }, (_, i) => {
+        const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: atlas ? 1700 : 5000 };
         return { ...part, durationMs: 5000, parts: [part] };
       }), {});
       view.setTime(.1, false);
@@ -50,7 +53,7 @@ runCheck(async check => {
       const expected = pixels(.35);
       const other = pixels(.65);
       const fast = batched;
-      const prepared = exact ? masks === 2 && clears === 2 : masks === 0;
+      const prepared = masks === (exact ? 2 : 0) && clears === (atlas ? 2 : 0);
       general = 0;
       failNext = true;
       const retry = pixels(.35);
@@ -69,7 +72,6 @@ runCheck(async check => {
       view.free();
     }
   })()`);
-    for (const [name, ok] of Object.entries(report))
-      check.expect(name, ok, exact ? "(exact weights)" : "(compact glow)");
+    for (const [name, ok] of Object.entries(report)) check.expect(name, ok, `(${mode})`);
   }
 });

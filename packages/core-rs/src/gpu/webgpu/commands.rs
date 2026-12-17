@@ -48,7 +48,7 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        layer: &JsValue,
+        layer: Option<&JsValue>,
         data: &[u8],
         records: &[u8],
         offset: u32,
@@ -123,8 +123,7 @@ impl Context {
             }
             None
         } else {
-            let (Some(line), Some((edges, _)), Some(atlas)) = (self.lines.first(), &self.glyph_data, &self.atlas)
-            else {
+            let (Some((edges, _)), Some(atlas)) = (&self.glyph_data, &self.atlas) else {
                 return false;
             };
             let records = as_bytes(&self.geometry.pending);
@@ -135,14 +134,15 @@ impl Context {
             {
                 return false;
             }
+            let layer = self.lines.first().map(|line| line.layer);
             let ranges = &mut ranges[..self.lines.len()];
             for (item, pair) in self.lines.iter().zip(ranges.iter_mut()) {
-                if item.layer != line.layer {
+                if Some(item.layer) != layer {
                     return false;
                 }
                 *pair = [item.instances.start, item.instances.end - item.instances.start];
             }
-            Some((&pages.targets[line.layer as usize][0], edges, atlas, records, ranges.as_flattened()))
+            Some((layer, edges, atlas, records, ranges.as_flattened()))
         };
 
         let mut encode = || {
@@ -186,7 +186,10 @@ impl Context {
                     &groups.masks.as_ref()?.1,
                     texture.as_ref(),
                     globals.as_ref(),
-                    layer.as_webgpu()?.as_ref(),
+                    match layer {
+                        Some(index) => Some(pages.targets[index as usize][0].as_webgpu()?.as_ref()),
+                        None => None,
+                    },
                     draw.upload,
                     records,
                     self.geometry.offset() as u32,

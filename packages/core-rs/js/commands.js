@@ -155,13 +155,15 @@ export function submitMasks(
 	const { device, stride, effects } = programs;
 	const { masks, compose, clear, filter, region } = effects;
 	device.queue.writeBuffer(buffer, 0, data);
-	device.queue.writeBuffer(edges, offset, records);
+	if (layer) device.queue.writeBuffer(edges, offset, records);
 	const encoder = device.createCommandEncoder();
-	const page = begin(encoder, layer, true);
-	page.setPipeline(masks);
-	page.setBindGroup(0, coverage);
-	for (let i = 0; i < ranges.length; i += 2) page.draw(4, ranges[i + 1], 0, ranges[i]);
-	page.end();
+	if (layer) {
+		const page = begin(encoder, layer, true);
+		page.setPipeline(masks);
+		page.setBindGroup(0, coverage);
+		for (let i = 0; i < ranges.length; i += 2) page.draw(4, ranges[i + 1], 0, ranges[i]);
+		page.end();
+	}
 
 	// The upload packs text, blur sources, horizontal and vertical regions
 	// in order. Partial redraws retain the other regions on both writes.
