@@ -98,6 +98,23 @@ impl Pen {
 fn steps(curvature: f32) -> usize {
     (curvature / (8. * 0.05)).sqrt().ceil().clamp(1., 64.) as usize
 }
+
+// For a quadratic with second difference D, |P''| = 2|D|. Compare
+// D·D to (0.2 n²)² to avoid two square roots on small curves. The ends
+// include the rounding of both roots and the division in steps(). Each
+// is the last f32 that still gives n segments, checked below.
+const QUADRATIC_LIMITS: [f32; 7] =
+    [0.040_000_014, 0.640_000_2, 3.240_000_2, 10.240_004, 25.000_006, 51.840_004, 96.040_01];
+
+fn quadratic_steps(squared: f32) -> usize {
+    for (i, &limit) in QUADRATIC_LIMITS.iter().enumerate() {
+        if squared <= limit {
+            return i + 1;
+        }
+    }
+    steps(2. * squared.sqrt())
+}
+
 // All quadratics with the same subdivision count share these coefficients.
 // Store only interior points for the common counts (1.4 KiB).
 const TABLE_STEPS: usize = 16;
@@ -138,7 +155,7 @@ impl OutlinePen for Pen {
         let origin = self.from;
         let c = self.point(cx, cy);
         let p = self.point(x, y);
-        let n = steps(2. * (origin - c * 2. + p).length());
+        let n = quadratic_steps((origin - c * 2. + p).length_squared());
         if (1..=TABLE_STEPS).contains(&n) {
             let end = terms(n);
             for &[a, b, d] in &QUADRATICS[end + 1 - n..end] {
@@ -628,6 +645,21 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn quadratic_subdivisions_match_the_curvature_bound_at_every_cutoff() {
+        let reference = |squared: f32| steps(2. * squared.sqrt());
+        for (i, limit) in QUADRATIC_LIMITS.into_iter().enumerate() {
+            assert_eq!(reference(limit), i + 1);
+            assert_eq!(reference(limit.next_up()), i + 2);
+            for value in [limit.next_down(), limit, limit.next_up()] {
+                assert_eq!(quadratic_steps(value), reference(value));
+            }
+        }
+        for value in [0., 130., 1000., f32::MAX, f32::INFINITY, f32::NAN] {
+            assert_eq!(quadratic_steps(value), reference(value));
         }
     }
 
