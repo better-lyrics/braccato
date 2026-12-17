@@ -102,6 +102,7 @@ impl Windows {
 /// lines still in motion can come into view. A new glide or layout starts
 /// with a full pass. Stage placement and browsing can retarget any line.
 struct PaintWindow {
+    still: bool,
     top: f32,
     height: f32,
     keep_above: f32,
@@ -1857,7 +1858,12 @@ impl View {
     // -- A frame --------------------------------------------
 
     /// Draws the frame at `now_ms`. Returns whether another frame is wanted.
-    pub fn frame(&mut self, now_ms: f64) -> bool {
+    pub fn frame(&mut self, now_ms: f64, clock_only: bool) -> bool {
+        if !clock_only {
+            if let Some(paint) = &mut self.windows.paint {
+                paint.still = false;
+            }
+        }
         if let Some(message) = self.gpu.poll() {
             self.events.push(Event::GpuError(message));
         }
@@ -2062,7 +2068,8 @@ impl View {
         let phases =
             self.windows.phase_lines(song, &self.lines, lyric.min(scroll_time), (lyric + prepare).max(scroll_time));
         let first_possible = phases.start;
-        for index in phases {
+        let mut unchanged = !jumped;
+        for index in phases.clone() {
             let line = &song.lines[index];
             let end = scroll::sung_until(song, index);
             // This window includes every started line eligible for scrolling. Its
@@ -2096,6 +2103,7 @@ impl View {
             if sung && line.instrumental && self.theme.instrumental_icon == crate::theme::InstrumentalIcon::Ring {
                 moving |= self.ring_motion.moving(now_ms, 0.4);
             }
+            unchanged &= previous == state.phase && sung == state.sung;
             if sung != state.sung {
                 // Browsing dims even offscreen lines unless they are being sung.
                 if self.windows.paint.as_ref().is_some_and(|w| w.browsing) {
@@ -2112,6 +2120,7 @@ impl View {
         let last_end = song.lines.iter().rev().find(|l| !l.instrumental).map(|l| l.end_s()).unwrap_or(f32::INFINITY);
         let focused = song.sync == SyncType::None || (self.started && scroll_time >= last_end);
         let target = if focused { 1.0 } else { 0.0 };
+        unchanged &= target == self.credits_focus.to;
         if target != self.credits_focus.to {
             if focused {
                 let _ = self.container.set_attribute("data-credits-focused", "true");
@@ -2291,6 +2300,51 @@ impl View {
         // Draw.
         let canvas_top = if self.stage { 0.0 } else { self.canvas_top_at(self.scroll_top()) };
         self.profile.lap(profile::Phase::Update);
+        let view_h = self.canvas_size.1;
+        // When playback is taking us forward, keep less behind us. Leaving three
+        // screens of already sung lines resident can double (and copy) the whole
+        // texture array in the middle of a glide just to prefetch the next line.
+        let keep_above = if following && !self.stage && playing { PREFETCH_VIEWPORTS + 0.25 } else { EVICT_VIEWPORTS };
+        let mut last_line_offset = 0.0;
+        let pointed = self.pointed_line(song, now_ms);
+        let tracks_hover = self.tracks_hover();
+        let strength = if effects_on { self.effect_strength(now_ms) } else { 0. };
+        let previous = self.windows.paint.take().filter(|w| {
+            !committed
+                && w.browsing == browsing
+                && w.top == canvas_top
+                && w.height == view_h
+                && w.keep_above == keep_above
+                && w.pointed == pointed
+        });
+        // The clock, phase transitions and scroll planner still run at display
+        // refresh. Skip only the drawing work between two stationary poses.
+        let held = song.sync == SyncType::Synced
+            && animating
+            && playing
+            && !moving
+            && !effects_on
+            && following
+            && self.riders.is_empty()
+            && self.pointer.is_none()
+            && self.settling_frames == 0
+            && self.ink_queue.is_empty()
+            && phases.into_iter().all(|i| {
+                let state = &self.lines[i];
+                state.phase == Phase::Idle
+                    || (state.phase == Phase::Live
+                        && !state.needs_ink
+                        && state.previous.is_none()
+                        && state
+                            .ink
+                            .as_ref()
+                            .is_some_and(|layout| paint::held(&song.lines[i], layout, &self.theme, lyric)))
+            });
+        if held && unchanged && previous.as_ref().is_some_and(|w| w.still) && self.gpu.can_hold() {
+            self.windows.paint = previous;
+            self.drawn_ms = now_ms;
+            return true;
+        }
         self.compositor.clear();
         if let Some(measured) = &self.measured {
             if let Some(mask) = self.theme.mask {
@@ -2308,30 +2362,12 @@ impl View {
                 1.,
             );
         }
-        let view_h = self.canvas_size.1;
         self.ink_queue.clear();
-        // When playback is taking us forward, keep less behind us. Leaving three
-        // screens of already sung lines resident can double (and copy) the whole
-        // texture array in the middle of a glide just to prefetch the next line.
-        let keep_above = if following && !self.stage && playing { PREFETCH_VIEWPORTS + 0.25 } else { EVICT_VIEWPORTS };
-        let mut last_line_offset = 0.0;
-        let pointed = self.pointed_line(song, now_ms);
-        let tracks_hover = self.tracks_hover();
-        let strength = if effects_on { self.effect_strength(now_ms) } else { 0. };
-        let visit = self
-            .windows
-            .paint
-            .take()
-            .filter(|w| {
-                !committed
-                    && w.browsing == browsing
-                    && w.top == canvas_top
-                    && w.height == view_h
-                    && w.keep_above == keep_above
-                    && w.pointed == pointed
-            })
-            .map_or(0..self.lines.len(), |w| w.lines);
+        let visit = previous.map_or(0..self.lines.len(), |w| w.lines);
         let (mut start_line, mut end_line) = (self.lines.len(), 0);
+        // A later eviction can free space for a visible row that failed
+        // to fit in the atlas. Keep retrying even in a stationary pose.
+        let mut complete = true;
         for index in visit {
             let line = &song.lines[index];
             let Some(measured) = &self.measured else { return false };
@@ -2531,6 +2567,7 @@ impl View {
             }
             let state = &mut self.lines[index];
             if !visible || state.texture.is_none() {
+                complete &= !visible || (!state.needs_ink && state.ink.as_ref().is_some_and(|l| l.slots.is_empty()));
                 continue;
             }
             let line = state.previous.as_deref().unwrap_or(line);
@@ -2610,7 +2647,10 @@ impl View {
                     state.texture = self.raster.refresh_line(layout, self.dpr, &mut self.gpu, texture);
                     self.profile.lap(profile::Phase::Raster);
                 }
-                let Some(texture) = &state.texture else { continue };
+                let Some(texture) = &state.texture else {
+                    complete = false;
+                    continue;
+                };
                 paint::paint_line(&mut self.line_quads, &mut self.line_under, &mut self.line_blurs, layout, at, frame);
                 texture.place(&mut self.line_quads);
                 texture.place(&mut self.line_under);
@@ -2654,6 +2694,7 @@ impl View {
                     if let Some(canvas) = self.raster.draw_line(credits, self.dpr, &self.gpu) {
                         self.credits_texture = self.gpu.upload_line(canvas);
                     }
+                    complete &= self.credits_texture.is_some() || credits.slots.is_empty();
                     self.profile.lap(profile::Phase::Raster);
                 }
                 let eased = self.credits_focus.at(now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
@@ -2718,8 +2759,15 @@ impl View {
         self.stats.quads = self.compositor.quads.len();
         let lines = start_line.min(end_line)..end_line;
         self.stats.resident = self.lines[lines.clone()].iter().filter(|l| l.texture.is_some()).count();
-        self.windows.paint =
-            Some(PaintWindow { top: canvas_top, height: view_h, keep_above, pointed, browsing, lines });
+        self.windows.paint = Some(PaintWindow {
+            still: held && !committed && complete && !moving && self.ink_queue.is_empty(),
+            top: canvas_top,
+            height: view_h,
+            keep_above,
+            pointed,
+            browsing,
+            lines,
+        });
         self.stats.texture_bytes = self.gpu.page_bytes();
 
         (playing && animating) || moving || self.gpu.needs_page_reset()

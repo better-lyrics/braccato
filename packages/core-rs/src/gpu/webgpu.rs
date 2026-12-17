@@ -1460,6 +1460,14 @@ impl Gpu {
         }
     }
 
+    /// A failed acquisition, fresh surface or pending upload needs a real draw.
+    #[cfg(target_arch = "wasm32")]
+    pub fn can_hold(&self) -> bool {
+        !self.changed
+            && !self.needs_page_reset()
+            && self.context.as_ref().is_some_and(|c| c.configured && c.lines.is_empty() && c.patches.is_empty())
+    }
+
     /// Whether there is a device to draw with.
     pub fn is_ready(&self) -> bool {
         self.context.is_some()

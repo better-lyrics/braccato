@@ -638,6 +638,73 @@ impl Blur {
     }
 }
 
+/// A line-synced lyric can hold its first or last pose for several seconds.
+/// Check the same part and letter clocks as paint_line. An early letter
+/// timeline can start moving while the line itself is still in lookahead.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32) -> bool {
+    let tracks = &theme.animations;
+    if line.instrumental
+        || !layout.flow.is_empty()
+        || !tracks.line.is_empty()
+        || !tracks.word.is_empty()
+        || !tracks.syllable.is_empty()
+        || (!tracks.letter.is_empty() && layout.timings.is_empty())
+        || theme.pulse.width != 0.
+        || theme.pulse.weight != 0.
+        || line.parts.len() != layout.parts.len()
+    {
+        return false;
+    }
+    let sung = lyric >= line.start_s;
+    let text = &theme.typography;
+    let fading_shadow = !theme.reduced_motion
+        && (!text.active_shadows.is_empty() || !text.hot_shadows.is_empty())
+        && lyric - line.start_s < theme.shadow_duration;
+    if sung && (lyric - line.start_s < theme.scale_duration_s.max(0.001) || fading_shadow) {
+        return false;
+    }
+    for (part, style) in line.parts.iter().zip(&layout.parts) {
+        let t = lyric - part.start_s;
+        if part.expression.is_some()
+            || !part.line_synced
+            || part.duration_s != 0.
+            || !t.is_finite()
+            || (t >= 0.) != sung
+        {
+            return false;
+        }
+        if sung
+            && ((theme.animate_fade && t < theme.fade_in_s)
+                || (theme.animate_glow && t < theme.glow_min_s)
+                || (theme.animate_wobble && t < theme.wobble_s))
+        {
+            return false;
+        }
+        if !tracks.letter.is_empty() {
+            let Some(times) = layout.timings.get(style.timing_base..style.timing_base + style.letters as usize) else {
+                return false;
+            };
+            if !times.iter().all(|clock| clock.held(t * 1000., sung)) {
+                return false;
+            }
+        }
+    }
+    // A joined word can wobble for longer than any of its parts.
+    if sung && theme.animate_wobble && theme.wobble_duration_ratio != 0. {
+        for group in &line.groups {
+            if let (Some(&first), Some(&last)) = (group.parts.first(), group.parts.last()) {
+                let start = line.parts[first].start_s;
+                let duration = (line.parts[last].end_s() - start).max(0.);
+                if lyric - start < theme.wobble_s + theme.wobble_duration_ratio * duration {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Evaluate the motions once. Direct rendering resolves weights before
 /// rasterization, since changing the outline can change its atlas bounds.
 pub(crate) struct Frame<'a> {

@@ -25,6 +25,8 @@ struct Shared {
     view: RefCell<View>,
     frame: RefCell<Option<FrameCallback>>,
     scheduled: Cell<Option<i32>>,
+    /// A host or input change must paint even if a clock tick is already queued.
+    dirty: Cell<bool>,
     idle: RefCell<Option<IdleCallback>>,
     idle_id: Cell<Option<u32>>,
     listeners: RefCell<Vec<Listener>>,
@@ -77,6 +79,11 @@ fn listen(
 
 impl Shared {
     fn request_frame(self: &Rc<Self>) {
+        self.dirty.set(true);
+        self.schedule();
+    }
+
+    fn schedule(self: &Rc<Self>) {
         if self.scheduled.get().is_some() {
             return;
         }
@@ -92,7 +99,7 @@ impl Shared {
         self.scheduled.set(None);
         self.view.borrow_mut().profile.begin();
         let started = self.now.ms();
-        let again = self.view.borrow_mut().frame(now_ms);
+        let again = self.view.borrow_mut().frame(now_ms, !self.dirty.take());
         {
             let mut view = self.view.borrow_mut();
             let spent = self.now.ms() - started;
@@ -125,7 +132,7 @@ impl Shared {
             }
         }
         if again {
-            self.request_frame();
+            self.schedule();
         }
     }
 
@@ -192,6 +199,7 @@ impl Renderer {
             view: RefCell::new(view),
             frame: RefCell::new(None),
             scheduled: Cell::new(None),
+            dirty: Cell::new(true),
             idle: RefCell::new(None),
             idle_id: Cell::new(None),
             listeners: RefCell::new(Vec::new()),
@@ -616,7 +624,7 @@ impl Renderer {
     #[wasm_bindgen(js_name = setSnapshot)]
     pub fn set_snapshot(&self, seconds: f64, playing: bool, event_ms: f64) {
         if self.shared.view.borrow_mut().set_snapshot(seconds, playing, event_ms) {
-            self.shared.request_frame();
+            self.shared.schedule();
         }
     }
 
@@ -768,7 +776,7 @@ impl Renderer {
     pub fn canvas(&self) -> HtmlCanvasElement {
         let mut view = self.shared.view.borrow_mut();
         if view.gpu.single_canvas() {
-            view.frame(self.shared.now.ms());
+            view.frame(self.shared.now.ms(), false);
         }
         view.canvas.clone()
     }
@@ -785,7 +793,7 @@ impl Renderer {
     pub fn snapshot(&self) -> Option<HtmlCanvasElement> {
         let now = self.shared.now.ms();
         self.shared.view.borrow_mut().gpu.redraw();
-        self.shared.view.borrow_mut().frame(now);
+        self.shared.view.borrow_mut().frame(now, false);
         let view = self.shared.view.borrow();
         let source = &view.canvas;
         let copy: HtmlCanvasElement = view.doc.create_element("canvas").ok()?.unchecked_into();
