@@ -362,6 +362,8 @@ struct Context {
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    sdr_format: wgpu::TextureFormat,
+    can_hdr: bool,
     /// Whether the surface holds `config`.
     configured: bool,
     /// Set by the device-lost callback.
@@ -785,6 +787,11 @@ impl Context {
             queue,
             surface,
             config,
+            sdr_format: format,
+            can_hdr: half_float
+                && caps
+                    .color_spaces(wgpu::TextureFormat::Rgba16Float)
+                    .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB),
             configured: false,
             lost,
             quad_layout,
@@ -1202,6 +1209,15 @@ fn render_pass<'e>(
     })
 }
 
+fn extended_canvas(canvas: &HtmlCanvasElement) -> bool {
+    use crate::dom::get;
+    use wasm_bindgen::JsCast;
+    let Ok(Some(context)) = canvas.get_context("webgpu") else { return false };
+    let Ok(read) = get(&context, "getConfiguration").dyn_into::<js_sys::Function>() else { return false };
+    let Ok(config) = read.call0(&context) else { return false };
+    get(&config, "format") == "rgba16float" && get(&get(&config, "toneMapping"), "mode") == "extended"
+}
+
 impl Gpu {
     /// A GPU side for `canvas`, with no device yet: `start` asks for one.
     pub fn new(canvas: &HtmlCanvasElement) -> Result<Gpu, String> {
@@ -1280,6 +1296,36 @@ impl Gpu {
     #[cfg(feature = "gpu-raster")]
     pub fn supports_glyphs(&self) -> bool {
         self.context.is_some()
+    }
+
+    pub fn hdr(&self) -> bool {
+        self.context.as_ref().is_some_and(|c| c.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb)
+    }
+
+    /// Use the preferred 8-bit canvas unless both the theme and the display
+    /// request HDR. Some browsers silently ignore the toneMapping dictionary.
+    /// Verify it before painting any extended colours, once per switch.
+    pub fn set_hdr(&mut self, requested: bool) {
+        let Some(c) = self.context.as_mut() else { return };
+        let hdr = requested && c.can_hdr;
+        if hdr == (c.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb) {
+            return;
+        }
+        self.changed = true;
+        if hdr {
+            c.config.format = wgpu::TextureFormat::Rgba16Float;
+            c.config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgb;
+            (c.config.width, c.config.height) = self.canvas_px;
+            c.surface.configure(&c.device, &c.config);
+            if extended_canvas(&self.canvas) {
+                c.configured = true;
+                return;
+            }
+            c.can_hdr = false;
+        }
+        c.config.format = c.sdr_format;
+        c.config.color_space = wgpu::SurfaceColorSpace::Srgb;
+        c.configured = false;
     }
 
     pub fn packing_width(&self) -> u32 {
@@ -1563,6 +1609,9 @@ impl Gpu {
         if blurring {
             context.prepare_mips(&mut encoder);
         }
+        // The atlas pipeline already targets RGBA16F with the same shader,
+        // blend state and layout. Bind the canvas globals for the final pass.
+        let hdr = context.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
         let view = texture.texture.create_view(&Default::default());
         {
             let Context {
@@ -1613,7 +1662,7 @@ impl Gpu {
             }
             let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
             if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
-                pass.set_pipeline(quad_to_canvas);
+                pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
                 pass.set_bind_group(0, bind, &[]);
                 pass.set_vertex_buffer(0, corners.slice(..));
                 pass.set_vertex_buffer(1, instances.buffer.slice(..jobs_at));

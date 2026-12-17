@@ -331,6 +331,9 @@ pub struct Theme {
     pub fade_out_s: f32,
     pub fade_out_easing: Easing,
 
+    pub hdr_requested: bool,
+    pub active_gain: f32,
+    pub glow_gain: f32,
     pub swipe_start_from: f32,
     pub swipe_start_to: f32,
     pub swipe_end_from: f32,
@@ -1144,6 +1147,9 @@ impl Theme {
             fade_out_s: secs("--blyrics-lyric-highlight-fade-out-duration", 0.5),
             fade_out_easing: ease("--blyrics-lyric-highlight-fade-out-easing", Easing::EASE),
 
+            hdr_requested: false,
+            active_gain: num("--blyrics-active-hdr-gain", 1.).clamp(1., 4.),
+            glow_gain: num("--blyrics-glow-hdr-gain", 1.).clamp(1., 4.),
             swipe_start_from: num("--blyrics-highlight-swipe-start-from", -0.2),
             swipe_start_to: num("--blyrics-highlight-swipe-start-to", 1.4),
             swipe_end_from: num("--blyrics-highlight-swipe-end-from", -0.1),

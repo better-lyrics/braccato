@@ -69,6 +69,7 @@ pub struct Placement {
     /// The line's `saturate()` and `brightness()`, 1 for none.
     pub saturate: f32,
     pub brightness: f32,
+    pub hdr: bool,
     /// The scale the line rests at when it is not being sung: the theme's `--blyrics-scale`, or what
     /// its `--blyrics-line-scale` lists give the line this frame.
     pub rest_scale: f32,
@@ -468,6 +469,20 @@ fn filtered(color: Rgba, placement: &Placement) -> Rgba {
     ]
 }
 
+/// Apply a linear-light multiplier to the straight colour before premultiplication.
+/// WebGPU's extended sRGB canvas expects the encoded result, including above 1.
+fn highlight(color: Rgba, placement: &Placement, gain: f32) -> Rgba {
+    let mut color = filtered(color, placement);
+    if placement.hdr && gain > 1. {
+        for c in &mut color[..3] {
+            let linear = if *c <= 0.04045 { *c / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) };
+            let value = linear * gain;
+            *c = if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1. / 2.4) - 0.055 };
+        }
+    }
+    color
+}
+
 /// The shadows of a text slot, in their own colours, under where its text is drawn.
 fn push_shadow(under: &mut Vec<Quad>, slot: &Slot, affine: Affine, alpha: f32, placement: &Placement) {
     if alpha <= 0.0 {
@@ -757,12 +772,14 @@ pub(crate) fn paint_line(
                             Some((color, share)) if share > 0.0 => mix(resting, color, share),
                             _ => resting,
                         };
-                        let (inactive, active) =
-                            (filtered(inactive, &placement), filtered(backing.unwrap_or(style.active), &placement));
+                        let (inactive, active) = (
+                            filtered(inactive, &placement),
+                            highlight(backing.unwrap_or(style.active), &placement, theme.active_gain),
+                        );
                         let unlit = premultiply(inactive, opacity);
                         let lit = premultiply(mix(inactive, active, look.lit), opacity);
                         let glow_color = premultiply(
-                            filtered(style.glow, &placement),
+                            highlight(style.glow, &placement, theme.glow_gain),
                             look.glow_alpha / style.glow[3].max(1e-6) * opacity,
                         );
                         let result = (word_affine, opacity, look, unlit, lit, glow_color, pulse);
@@ -929,7 +946,7 @@ fn push_ring(
             rect,
             uv: [-12., -12., 12., 12.],
             unlit: premultiply(filtered(layout.inactive, placement), placement.opacity),
-            lit: premultiply(filtered(layout.active, placement), placement.opacity),
+            lit: premultiply(highlight(layout.active, placement, theme.active_gain), placement.opacity),
             ramp: [progress, angle, amplitude, theme.ring_lobes],
             wave: [24. / (rect[2] * placement.dpr), 0., Quad::RING, 0.],
         });
@@ -1030,13 +1047,13 @@ fn push_note(
         });
         return;
     }
-    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
+    let lit = premultiply(highlight(layout.active, placement, theme.active_gain), opacity * placement.opacity);
     let fill = Quad { rect: canvas_rect, uv, unlit: [0.0; 4], lit, ramp, wave: [wave[0], wave[1], Quad::TEXT, 0.0] };
     // Its glow is the filled part blurred by 5 units, as the DOM renderer's SVG blur was. Until the
     // surface has reached the note there is nothing filled, and nothing glows.
     let lowest_surface = level - amplitude.abs();
     if lowest_surface < NOTE_BOTTOM_UNITS {
-        let glow = premultiply(filtered(layout.active, placement), 0.6 * opacity * placement.opacity);
+        let glow = premultiply(highlight(layout.active, placement, theme.glow_gain), 0.6 * opacity * placement.opacity);
         blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit });
     }
     out.push(fill);
@@ -1119,7 +1136,7 @@ fn push_dots(
         let edge = rect.x + progress * (rect.w + soft);
         [-1.0 / (dpr * soft), 0.0, (edge + to_x) / soft, 0.0]
     };
-    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
+    let lit = premultiply(highlight(layout.active, placement, theme.active_gain), opacity * placement.opacity);
     out.push(Quad { unlit: [0.0; 4], lit, ramp, ..quad });
 }
 
@@ -1146,10 +1163,24 @@ mod tests {
             hovered: 0.0,
             saturate,
             brightness,
+            hdr: false,
             rest_scale: 1.0,
             scale_x: 1.,
             weight: None,
             snap: true,
+        }
+    }
+
+    #[test]
+    fn gain_is_linear_light_and_only_affects_hdr_rgb() {
+        let mut at = placement(1., 1.);
+        let color = [1., 0.5, 0.01, 0.25];
+        assert_eq!(highlight(color, &at, 2.), color);
+        at.hdr = true;
+        assert_eq!(highlight(color, &at, 1.), color);
+        let boosted = highlight(color, &at, 2.);
+        for (actual, expected) in boosted.into_iter().zip([1.353256, 0.685836, 0.02, 0.25]) {
+            assert!((actual - expected).abs() < 0.00001);
         }
     }
 

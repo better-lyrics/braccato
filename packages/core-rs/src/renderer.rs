@@ -1118,6 +1118,8 @@ impl View {
         {
             self.theme.native_text = self.native.is_some() && !self.missing_font;
         }
+        self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1.)
+            && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
         if let Some(url) = &self.theme.highlight_image {
             self.theme.highlight_image_ready = self.raster.images.contains_key(url);
@@ -2040,6 +2042,7 @@ impl View {
         }
         self.profile.lap(profile::Phase::Prepare);
         let Some(song) = self.song.take() else { return false };
+        self.gpu.set_hdr(self.theme.hdr_requested);
         let keep_going = self.frame_with(&song, now_ms);
         self.song = Some(song);
         if let Some(settle) = self.pending_refresh.take() {
@@ -2614,6 +2617,7 @@ impl View {
                 hovered: hovered.clamp(0.0, 1.0),
                 saturate: look.saturate,
                 brightness: look.brightness,
+                hdr: self.gpu.hdr(),
                 rest_scale,
                 scale_x,
                 weight,
@@ -2762,6 +2766,7 @@ impl View {
                         hovered: 0.0,
                         saturate: 1.0,
                         brightness: 1.0,
+                        hdr: false,
                         rest_scale: self.theme.rest_scale,
                         weight: None,
                         scale_x: 1.,

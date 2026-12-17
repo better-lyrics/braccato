@@ -605,6 +605,7 @@ impl Renderer {
         dom::set(&out, "backend", &view.gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL));
         #[cfg(feature = "gpu-raster")]
         dom::set(&out, "gpuGlyphs", &JsValue::from(view.gpu.glyph_instances as f64));
+        dom::set(&out, "hdr", &JsValue::from(view.gpu.hdr()));
         dom::set(&out, "drawnFrames", &JsValue::from(view.gpu.drawn as f64));
         dom::set(&out, "maxCpuMs", &JsValue::from(max_cpu_ms));
         dom::set(&out, "maxIdleMs", &JsValue::from(std::mem::take(&mut view.stats.max_idle_ms)));

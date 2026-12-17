@@ -185,6 +185,23 @@ cd packages/core-rs
 BRACCATO_TEST_FONTS=/path/Latin.ttf:/path/Arabic.ttf cargo test --lib --all-features -- --include-ignored
 ```
 
+### HDR highlights
+
+Both text layouts support brighter sung text and glows. Set the gains independently on the container.
+
+```css
+.blyrics-container {
+  --blyrics-active-hdr-gain: 1.5;
+  --blyrics-glow-hdr-gain: 2;
+}
+```
+
+Gains are linear-light multipliers from 1 to 4, defaulting to 1. The active gain covers the sung color and instrumental fills. The glow gain affects the light entering the blur. Neither changes alpha. Image colors and background colors stay unchanged.
+
+A gain above 1 requests an extended sRGB `rgba16float` canvas when the display matches `(dynamic-range: high)`. The renderer checks the browser's tone mapping configuration and falls back to its preferred SDR format if extended output is unavailable. Changing screens or themes updates the output. `renderer.stats().hdr` reports the selected canvas mode. The actual brightness depends on the OS and display. The 2D `snapshot()` API stays SDR.
+
+Run `pnpm exec tsx tooling/browser/hdr.ts` after a build to check switching, fallback and the float values written to the canvas.
+
 ### GPU glyph rasterization
 
 The native module enables `gpu-raster`. Rust handles bidi, wrapping, shaping, variable font coordinates and outline flattening. The shader reads a storage buffer and integrates coverage from edges in four-row bands. It supports exact weights and RGB weight samples. Repeated glyphs share edges across subpixel positions, lines and frames. The renderer lazily allocates a 4 MiB storage buffer and reuses it from the beginning when it fills. A single large batch can use up to 8 MiB.
