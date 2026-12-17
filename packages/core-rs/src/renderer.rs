@@ -67,10 +67,13 @@ struct LineState {
     romanized_ms: f64,
     translation_curves: Vec<Curve>,
     /// How far the line has eased toward the theme's hover look, 0 to 1.
+    shadow_hover: Tween,
+    hover_plate: Tween,
     hover: Tween,
     /// How far the line has eased to the theme's browsing opacity, 0 to 1: toward 1 while the
     /// pointer is over the lyrics or a reader scrolls, unless the line is being sung.
     browse: Tween,
+    browse_scale: Tween,
     browse_blur: Tween,
     held_pulse: Option<f32>,
     /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
@@ -112,11 +115,16 @@ impl LineState {
 
     /// When a romanization arrives above an existing translation, slide that translation
     /// down with the following lines. Its opacity continues from the original entry.
-    fn slide_translation(&mut self, next: &LineLayout, now_ms: f64) {
+    fn slide_translation(&mut self, next: &LineLayout, now_ms: f64, theme: &Theme) {
         let top = |ink: &LineLayout| ink.slots.iter().find(|s| s.owner == Owner::Translation).map(|s| s.rect.y);
         let (Some(old), Some(new)) = (self.ink.as_ref().and_then(top), top(next)) else { return };
         if (old - new).abs() > 0.5 {
+            if theme.decoration_flow {
+                self.translation_curves.push(Curve::decoration(old - new, now_ms, (old - new).abs(), 0., theme));
+                return;
+            }
             self.translation_curves.push(Curve {
+                reveal_ratio: 0.,
                 from: old - new,
                 start_ms: now_ms,
                 duration_ms: SETTLE_MS,
@@ -1529,20 +1537,58 @@ impl View {
         let slide = |old_top: f32, new_top: f32| -> Option<Curve> {
             let from = (old_top - prior.scroll_top) - (new_top - scroll_top);
             (from.abs() >= 0.5).then_some(Curve {
+                reveal_ratio: 0.,
                 from,
                 start_ms: now,
                 duration_ms: SETTLE_MS,
                 easing: DECORATION_EASE,
             })
         };
+        // Prefix sums keep simultaneous arrivals linear in the song length. Anchor both
+        // independent rows to the same line as autoscroll, even for delayed translations.
+        let mut delta = vec![];
+        if self.theme.decoration_flow {
+            let mut rows = [(0_f32, 0_u32); 2];
+            for (index, layout) in measured.lines.iter().enumerate() {
+                delta.push(rows);
+                if let Some(old) = had(index) {
+                    for (k, row) in rows.iter_mut().enumerate() {
+                        let added = layout.decoration_heights[k] - old.decoration_heights[k];
+                        if added > 0.5 {
+                            row.0 += added;
+                            row.1 += 1;
+                        }
+                    }
+                }
+            }
+            delta.push(rows);
+        }
+        let apply = |curves: &mut Vec<Curve>, index: usize, mut curve: Curve| {
+            if let Some(rows) = delta.get(index) {
+                let fixed = anchor.map(|i| delta[i]).unwrap_or_default();
+                for (k, &(total, count)) in rows.iter().enumerate() {
+                    let from = fixed[k].0 - total;
+                    let n = fixed[k].1.abs_diff(count);
+                    if n == 0 {
+                        continue;
+                    }
+                    let delay = if k == 1 { self.theme.translation_delay_s } else { 0. };
+                    curves.push(Curve::decoration(from, now, from.abs() / n as f32, delay, &self.theme));
+                    curve.from -= from;
+                }
+            }
+            if curve.from.abs() >= 0.5 {
+                curves.push(curve);
+            }
+        };
         for (index, layout) in measured.lines.iter().enumerate() {
             if let Some(curve) = had(index).and_then(|old| slide(old.top, layout.top)) {
-                self.lines[index].curves.push(curve);
+                apply(&mut self.lines[index].curves, index, curve);
             }
         }
         if let (Some(new), Some(old)) = (&measured.credits, &prior.credits) {
             if let Some(curve) = slide(old.geometry.top, new.geometry.top) {
-                self.credits_curves.push(curve);
+                apply(&mut self.credits_curves, measured.lines.len(), curve);
             }
         }
     }
@@ -1825,7 +1871,7 @@ impl View {
                 state.update_entry(&old, &song.lines[index], now_ms);
             }
             if visible && state.texture.is_some() && self.theme.animate_decoration_entry && !self.theme.reduced_motion {
-                state.slide_translation(&ink, now_ms);
+                state.slide_translation(&ink, now_ms, &self.theme);
             }
             if let Some(old) = state.ink.as_ref().filter(|old| ink.same_ink(old)) {
                 ink.adopt_placements(old);
@@ -1933,7 +1979,7 @@ impl View {
 
         // Phases.
         let prepare = if playing { PREPARE_S } else { 0.0 };
-        let exit_ms = paint::exit_ms(&self.theme);
+
         let mut moving = empty_elapsed.is_some_and(|t| t < empty.empty_duration());
         let mut reached_new = false;
         for (index, line) in song.lines.iter().enumerate() {
@@ -1950,7 +1996,9 @@ impl View {
                 _ if in_window => Phase::Live,
                 Phase::Live if stale && jumped => Phase::Idle,
                 Phase::Live => Phase::Exiting { since_ms: now_ms, lyric_s: lyric },
-                Phase::Exiting { since_ms, .. } if now_ms - since_ms >= exit_ms => Phase::Idle,
+                Phase::Exiting { since_ms, .. } if now_ms - since_ms >= paint::line_exit_ms(&self.theme, line) => {
+                    Phase::Idle
+                }
                 other => other,
             };
             if matches!(state.phase, Phase::Exiting { .. }) {
@@ -2127,6 +2175,7 @@ impl View {
         }
         // Lines other than the sung and hovered ones ease to the browsing opacity while the pointer
         // is over the lyrics or a reader scrolls.
+        let scale_timing = self.theme.browsing_scale_timing;
         let browse_timing = self.theme.browsing_timing;
         let blur_timing = self.theme.browsing_blur_timing;
         let browsing_opacity = self.theme.line_opacity_browsing.filter(|_| !self.stage && !song.no_lyrics);
@@ -2217,11 +2266,33 @@ impl View {
                 }
                 state.hover.at(now_ms, hover.duration_s, hover.easing)
             };
+            let shadow_hover =
+                if !self.theme.typography.hot_shadows.is_empty() && !self.stage && !self.theme.reduced_motion {
+                    let (duration, easing) = (self.theme.shadow_duration, self.theme.shadow_ease);
+                    state.shadow_hover.aim(target, now_ms, duration, easing);
+                    moving |= state.shadow_hover.moving(now_ms, duration);
+                    state.shadow_hover.at(now_ms, duration, easing).clamp(0., 1.)
+                } else {
+                    hovered.clamp(0., 1.)
+                };
+            let plate_scale = if tracks_hover && self.theme.hover_plate_scale != 1. && !self.stage && !song.no_lyrics {
+                let (duration, easing) = (self.theme.hover_plate_duration, self.theme.hover_plate_easing);
+                state.hover_plate.aim(target, now_ms, duration, easing);
+                moving |= state.hover_plate.moving(now_ms, duration);
+                let t = state.hover_plate.at(now_ms, duration, easing);
+                self.theme.hover_plate_scale + (1. - self.theme.hover_plate_scale) * t
+            } else {
+                1.
+            };
             if has_browsing {
                 // The lines being sung now, not the ones autoscroll last followed, which stand
                 // still while a reader has paused it. A line is live a little before it starts,
                 // to prepare its animation; it is sung from its start.
                 let target = if browsing && !state.sung { 1.0 } else { 0.0 };
+                if self.theme.browsing_scale.is_some() && scale_timing.0 > 0.001 && !self.theme.reduced_motion {
+                    state.browse_scale.aim(f32::from(browsing), now_ms, scale_timing.0, scale_timing.1);
+                    moving |= state.browse_scale.moving(now_ms, scale_timing.0);
+                }
                 state.browse.aim(target, now_ms, browse_timing.0, browse_timing.1);
                 if browsing_blur.is_some() {
                     state.browse_blur.aim(target, now_ms, blur_timing.0, blur_timing.1);
@@ -2299,9 +2370,22 @@ impl View {
                     line_blur += (to - line_blur) * hovered;
                 }
             }
-            let hover_scale = match (browsing, self.theme.browsing_scale) {
-                (true, Some(scale)) => (scale + (hover.scale.unwrap_or(scale) - scale) * hovered, 1.),
-                _ => hover.scale.map(|to| (to, hovered)).unwrap_or((1.0, 0.0)),
+            let hover_scale = if let Some(scale) = self.theme.browsing_scale.filter(|_| has_browsing) {
+                let share = if scale_timing.0 > 0.001 && !self.theme.reduced_motion {
+                    state.browse_scale.at(now_ms, scale_timing.0, scale_timing.1).clamp(0., 1.)
+                } else {
+                    f32::from(browsing)
+                };
+                let pointer = if hover.scale.is_some() { hovered.clamp(0., 1.) } else { 0. };
+                let base = share * (1. - pointer);
+                let amount = base + pointer;
+                if amount > 0. {
+                    ((base * scale + pointer * hover.scale.unwrap_or(scale)) / amount, amount)
+                } else {
+                    (1., 0.)
+                }
+            } else {
+                hover.scale.map(|to| (to, hovered)).unwrap_or((1., 0.))
             };
             let margin = layout.font_px;
             let visible = opacity > 0.001 && y + layout.height + margin > 0.0 && y - margin < view_h;
@@ -2363,7 +2447,10 @@ impl View {
                     state.held_pulse = None;
                     None
                 },
+                shadow_hover,
+                hide_shadow: browsing && self.theme.hide_shadow_browsing,
                 browsing_sung: browsing && state.sung,
+                plate_scale,
                 hovered: hovered.clamp(0.0, 1.0),
                 saturate: look.saturate,
                 brightness: look.brightness,
@@ -2475,7 +2562,10 @@ impl View {
                         hover_scale: (1.0, 0.0),
                         hover_color: None,
                         held_pulse: None,
+                        shadow_hover: 0.,
+                        hide_shadow: false,
                         browsing_sung: false,
+                        plate_scale: 1.,
                         hovered: 0.0,
                         saturate: 1.0,
                         brightness: 1.0,
@@ -2485,7 +2575,14 @@ impl View {
                         scale_x: 1.,
                         snap: false,
                     };
-                    paint::paint_static(&mut self.compositor.quads, credits, color, placement, self.theme.rest_scale);
+                    paint::paint_static(
+                        &mut self.compositor.quads,
+                        credits,
+                        color,
+                        placement,
+                        self.theme.rest_scale,
+                        &self.theme.typography,
+                    );
                     texture.place(&mut self.compositor.quads[first..]);
                 }
             }

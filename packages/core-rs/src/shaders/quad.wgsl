@@ -171,7 +171,7 @@ fn shade(in: Varyings) -> vec4<f32> {
 
     var ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
     if in.ramp.w != 0.0 {
-        ramp += in.ramp.w * sin(in.texel.x * in.wave.x + in.wave.y);
+        ramp += in.ramp.w * sin(select(in.texel.x, in.texel.y, in.ramp.x != 0.0) * in.wave.x + in.wave.y);
     }
     let lit = clamp(ramp, 0.0, 1.0);
 

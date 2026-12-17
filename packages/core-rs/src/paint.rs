@@ -66,7 +66,10 @@ pub struct Placement {
     /// The inactive colour the pointer draws the line's words toward, and how far, 0 to 1.
     pub hover_color: Option<(Rgba, f32)>,
     /// How far the line has eased to its hover look, 0 to 1.
+    pub plate_scale: f32,
     pub hovered: f32,
+    pub shadow_hover: f32,
+    pub hide_shadow: bool,
     pub browsing_sung: bool,
     pub held_pulse: Option<f32>,
     /// The line's `saturate()` and `brightness()`, 1 for none.
@@ -89,6 +92,39 @@ pub struct Placement {
 pub fn exit_ms(theme: &Theme) -> f64 {
     let fade = if theme.animate_fade { theme.fade_out_s } else { 0.001 };
     (fade.max(theme.scale_duration_s) * 1000.0) as f64
+}
+
+fn icon_share(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
+    if theme.reduced_motion {
+        return f32::from(phase == Phase::Live && moment.lyric >= line.start_s);
+    }
+    let Some(duration) = theme.icon_fade else { return active_share(line, phase, moment, theme) };
+    let enter = |t: f32| {
+        theme.icon_ease.at(((t - line.start_s - theme.icon_enter_delay) / duration).clamp(0., 1.)).clamp(0., 1.)
+    };
+    match phase {
+        Phase::Idle => 0.,
+        Phase::Live => enter(moment.lyric),
+        Phase::Exiting { since_ms, lyric_s } => {
+            let t = ((moment.now_ms - since_ms) * 0.001) as f32 - theme.icon_exit_delay;
+            enter(lyric_s) * (1. - theme.icon_ease.at((t / duration).clamp(0., 1.)).clamp(0., 1.))
+        }
+    }
+}
+
+pub fn line_exit_ms(theme: &Theme, line: &Line) -> f64 {
+    let mut normal = exit_ms(theme);
+    if !theme.reduced_motion
+        && (!theme.typography.active_shadows.is_empty() || !theme.typography.hot_shadows.is_empty())
+    {
+        normal = normal.max(f64::from(theme.shadow_duration) * 1000.);
+    }
+    if (line.instrumental || line.blank) && !theme.reduced_motion {
+        if let Some(duration) = theme.icon_fade {
+            return normal.max(f64::from(duration + theme.icon_exit_delay) * 1000.);
+        }
+    }
+    normal
 }
 
 fn premultiply(color: Rgba, alpha: f32) -> [f32; 4] {
@@ -204,6 +240,7 @@ fn push_line_box(
     placement: &Placement,
     theme: &Theme,
     active: f32,
+    instrumental: bool,
 ) {
     let mut line_box = layout.line_box;
     if let (true, Some(border)) = (placement.browsing_sung, theme.browsing_active_border) {
@@ -230,7 +267,8 @@ fn push_line_box(
         let own = premultiply(filtered(own, placement), 1.0);
         toward(toward(own, sung, active), hover, placement.hovered)
     };
-    let fill = color(line_box.fill, line_box.active_fill, hover.bg);
+    let show_hover = !(theme.hover_plate_lyrics_only && instrumental);
+    let fill = color(line_box.fill, line_box.active_fill, hover.bg.filter(|_| show_hover));
     let border = color(line_box.border, line_box.active_border, hover.border);
     if fill[3] <= 0.0 && border[3] <= 0.0 {
         return;
@@ -241,6 +279,16 @@ fn push_line_box(
     let fill = fill.map(|c| c * placement.opacity);
     let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
     let border_px = if border[3] > 0.0 { line_box.border_px } else { 0.0 };
+    let affine = if show_hover
+        && placement.plate_scale != 1.
+        && line_box.fill[3] == 0.
+        && line_box.active_fill.is_none()
+        && line_box.border[3] == 0.
+    {
+        affine.then(Affine::scale_about((rect.w / 2., rect.h / 2.), placement.plate_scale.max(0.001)))
+    } else {
+        affine
+    };
     let mut quad = rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px);
     quad.wave[0] = if line_box.squircle { 1. } else { 0. };
     under.push(quad);
@@ -248,6 +296,17 @@ fn push_line_box(
 
 /// Draw backgrounds directly, keeping decorated native lines on the same
 /// mask upload path as plain text. Colours are already premultiplied.
+fn panel_quad(out: &mut Vec<Quad>, rect: Rect, affine: Affine, placement: &Placement, panel: crate::layout::LineBox) {
+    if panel.fill[3] <= 0. && panel.border[3] <= 0. {
+        return;
+    }
+    let base = premultiply(filtered(panel.fill, placement), 1.);
+    let border = premultiply(filtered(panel.border, placement), 1.);
+    let edge = [0, 1, 2, 3].map(|i| (border[i] + base[i] * (1. - border[3])) * placement.opacity);
+    let fill = base.map(|v| v * placement.opacity);
+    out.push(rounded_box(rect, affine, placement, fill, edge, panel.radius, panel.border_px));
+}
+
 fn rounded_box(
     rect: Rect,
     affine: Affine,
@@ -716,7 +775,7 @@ pub(crate) fn paint_line(
         || layout.static_active.is_some()
         || layout.romanization_active.is_some();
     let active = if sung_looks { active_share(line, phase, moment, theme) } else { 0.0 };
-    push_line_box(under, layout, line_affine, &placement, theme, active);
+    push_line_box(under, layout, line_affine, &placement, theme, active, line.instrumental);
     if active > 0. && !theme.typography.active_backdrop.is_empty() {
         let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
         crate::backdrop::paint(
@@ -755,6 +814,35 @@ pub(crate) fn paint_line(
     // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
+    let typ = &theme.typography;
+    let shadow_mix = if placement.hide_shadow || (typ.active_shadows.is_empty() && typ.hot_shadows.is_empty()) {
+        0.
+    } else if theme.reduced_motion {
+        f32::from(phase == Phase::Live)
+    } else {
+        let progress = match phase {
+            Phase::Idle => 0.,
+            Phase::Live => theme.shadow_ease.at(((moment.lyric - line.start_s) / theme.shadow_duration).clamp(0., 1.)),
+            Phase::Exiting { since_ms, .. } => {
+                1. - theme
+                    .shadow_ease
+                    .at((((moment.now_ms - since_ms) as f32 * 0.001) / theme.shadow_duration).clamp(0., 1.))
+            }
+        };
+        progress.clamp(0., 1.)
+    };
+    let hover = if typ.hot_shadows.is_empty() { 0. } else { placement.shadow_hover };
+    let accent_layers = [(&typ.active_shadows, shadow_mix * (1. - hover)), (&typ.hot_shadows, shadow_mix * hover)];
+    let accent_start = blurs.len();
+    if shadow_mix > 0. {
+        for (layers, alpha) in accent_layers {
+            if alpha > 0. {
+                for &(_, _, _, sigma) in layers.iter().rev() {
+                    blurs.push(Blur { quads: Vec::new(), sigma });
+                }
+            }
+        }
+    }
     let shadow_start = blurs.len();
     let shadows = &theme.typography.shadows;
     for &(_, _, _, sigma) in shadows.iter().rev() {
@@ -811,7 +899,11 @@ pub(crate) fn paint_line(
                             .then(Affine::about(centre(bounds), pose.motion, style.em))
                             .then(Affine::about(wobble_centre, wobble, style.em))
                             .then(Affine::about(centre(&group_rect), rest, style.em));
-                        let opacity = alpha * word.alpha * pose.alpha * word_opacity(part, style, phase, moment, theme);
+                        let opacity = alpha
+                            * word.alpha
+                            * pose.alpha
+                            * word_opacity(part, style, phase, moment, theme)
+                            * if part.background { theme.typography.backing_opacity } else { 1. };
                         let look = word_look(part, phase, moment, theme, style.glow);
 
                         let pulse = frame.pulse(index);
@@ -820,14 +912,20 @@ pub(crate) fn paint_line(
                             color[3] *= style.inactive[3];
                             color
                         });
+                        let (resting, sung) = if part.background {
+                            (
+                                theme.backing_inactive.unwrap_or(resting),
+                                theme.backing_active.or(backing).unwrap_or(style.active),
+                            )
+                        } else {
+                            (resting, style.active)
+                        };
                         let inactive = match placement.hover_color {
                             Some((color, share)) if share > 0.0 => mix(resting, color, share),
                             _ => resting,
                         };
-                        let (inactive, active) = (
-                            filtered(inactive, &placement),
-                            highlight(backing.unwrap_or(style.active), &placement, theme.active_gain),
-                        );
+                        let (inactive, active) =
+                            (filtered(inactive, &placement), highlight(sung, &placement, theme.active_gain));
                         let unlit = premultiply(inactive, opacity);
                         let lit = premultiply(mix(inactive, active, look.lit), opacity);
                         let glow_color = premultiply(
@@ -887,6 +985,22 @@ pub(crate) fn paint_line(
                         ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
                         wave: [weight, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
                     };
+                    if shadow_mix > 0. && !slot.color && group.kind == RowKind::Main {
+                        let mut i = accent_start;
+                        for (layers, alpha) in accent_layers {
+                            if alpha <= 0. {
+                                continue;
+                            }
+                            for &(color, x, y, _) in layers.iter().rev() {
+                                let mut rect = quad.rect;
+                                rect[0] += x;
+                                rect[1] += y;
+                                let shadow = fade_letter(premultiply(color, opacity * alpha));
+                                blurs[i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                                i += 1;
+                            }
+                        }
+                    }
                     if !shadows.is_empty() && !slot.color {
                         for (i, &(color, x, y, _)) in shadows.iter().rev().enumerate() {
                             let mut rect = quad.rect;
@@ -907,15 +1021,42 @@ pub(crate) fn paint_line(
                 let swell =
                     swell(line, phase, Moment { lyric: placement.held_pulse.unwrap_or(moment.lyric), ..moment }, theme);
                 let mut pivot = centre(&slot.rect);
+                if line.instrumental {
+                    let x = theme
+                        .typography
+                        .singer(line.agent.as_deref())
+                        .and_then(|s| s.icon_origin)
+                        .unwrap_or(theme.icon_origin);
+                    pivot.0 = slot.rect.x + x * slot.rect.w;
+                }
                 if theme.instrumental_pulse_bottom {
                     pivot.1 = slot.rect.y + slot.rect.h;
                 }
-                let pulse = Affine::scale_about(pivot, 1.0 + (theme.instrumental_pulse_scale - 1.0) * swell);
+                let start_scale = if phase == Phase::Live
+                    && !theme.reduced_motion
+                    && theme.animate_instrumental
+                    && moment.lyric >= line.start_s + theme.pulse_delay
+                {
+                    theme.pulse_from_scale
+                } else {
+                    1.
+                };
+                let pulse =
+                    Affine::scale_about(pivot, start_scale + (theme.instrumental_pulse_scale - start_scale) * swell);
                 let affine = line_affine.then(pulse);
                 let idle = theme.instrumental_idle_opacity;
-                let shown =
-                    if idle < 1.0 { idle + (1.0 - idle) * active_share(line, phase, moment, theme) } else { 1.0 };
-                let from = if phase == Phase::Live && !theme.reduced_motion && theme.animate_instrumental {
+                let shown = if placement.held_pulse.is_some() && theme.icon_browsing_opacity.is_some() {
+                    theme.icon_browsing_opacity.unwrap_or(idle)
+                } else if idle < 1. {
+                    idle + (1. - idle) * icon_share(line, phase, moment, theme)
+                } else {
+                    1.
+                };
+                let from = if phase == Phase::Live
+                    && !theme.reduced_motion
+                    && theme.animate_instrumental
+                    && moment.lyric >= line.start_s + theme.pulse_delay
+                {
                     theme.instrumental_pulse_from
                 } else {
                     1.
@@ -924,6 +1065,10 @@ pub(crate) fn paint_line(
                     opacity: placement.opacity * shown * (from + (theme.instrumental_pulse_opacity - from) * swell),
                     ..placement
                 };
+                if line.instrumental {
+                    let pad = typ.icon_padding + typ.icon_box.border_px;
+                    panel_quad(under, slot.rect.expand(pad, pad), affine, &placement, typ.icon_box);
+                }
                 if matches!(slot.ink, Ink::Native(..)) && theme.instrumental_pulse_glow.is_some() {
                     let share = active_share(line, phase, moment, theme);
                     let c = mix(layout.inactive, layout.active, share);
@@ -948,7 +1093,7 @@ pub(crate) fn paint_line(
                     out.push(q);
                 } else if slot.ink == Ink::Ring {
                     push_ring(out, affine.rect(slot.rect), layout, line, phase, moment, &placement, theme);
-                } else if slot.ink == Ink::Dots {
+                } else if matches!(slot.ink, Ink::Dots { .. }) {
                     push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme);
                 } else {
                     push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme);
@@ -1158,6 +1303,7 @@ fn push_note(
 /// `--blyrics-instrumental-pulse-opacity` with it.
 fn swell(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
     let still = theme.instrumental_pulse_glow.is_none()
+        && theme.pulse_from_scale == 1.
         && theme.instrumental_pulse_from == 1.
         && theme.instrumental_pulse_scale == 1.0
         && theme.instrumental_pulse_opacity == 1.0;
@@ -1165,7 +1311,7 @@ fn swell(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
         return 0.0;
     }
     let at = |lyric: f32| {
-        let t = lyric - line.start_s;
+        let t = lyric - line.start_s - theme.pulse_delay;
         if t < 0.0 {
             return 0.0;
         }
@@ -1223,17 +1369,32 @@ fn push_dots(
         return;
     }
     // How lit a texel is, as a ramp in the line's texels: 1 behind the edge, 0 a dot past it.
-    let soft = rect.h.max(1e-3);
-    let to_x = (slot.placement.tex.0 - slot.placement.origin.0) / dpr;
-    let ramp = if line.rtl {
-        let edge = rect.right() - progress * (rect.w + soft);
-        [1.0 / (dpr * soft), 0.0, (-edge - to_x) / soft, 0.0]
+    let unit = rect.w * dpr / 24.;
+    let soft = (rect.w * dpr * theme.dot_feather).max(1.);
+    let edge = (theme.dot_start + (theme.dot_end - theme.dot_start) * progress) * unit + soft * progress;
+    let range = if theme.dot_up {
+        [uv[3], uv[1]]
+    } else if line.rtl {
+        [uv[2], uv[0]]
     } else {
-        let edge = rect.x + progress * (rect.w + soft);
-        [-1.0 / (dpr * soft), 0.0, (edge + to_x) / soft, 0.0]
+        [uv[0], uv[2]]
     };
+    let sign = (range[1] - range[0]).signum();
+    let slope = -sign / soft;
+    let mut ramp = [0., 0., (edge + sign * range[0]) / soft, 0.];
+    ramp[usize::from(theme.dot_up)] = slope;
+    let mut wave = [0., 0., Quad::TEXT, 0.];
+    if theme.dot_wave > 0. && !theme.reduced_motion {
+        let cycle = ((moment.lyric - line.start_s) / theme.instrumental_oscillation_s).rem_euclid(1.);
+        let swing = 2. * (2. * Easing::EASE_IN_OUT.at(cycle) - 1.).abs() - 1.;
+        ramp[3] = theme.dot_wave * unit * swing / soft;
+        if ramp[3] != 0. {
+            wave[0] = std::f32::consts::TAU / (theme.dot_wavelength * unit);
+            wave[1] = (if theme.dot_up { 4. * unit - uv[0] } else { 10. * unit - uv[1] }) * wave[0];
+        }
+    }
     let lit = premultiply(highlight(layout.active, placement, theme.active_gain), opacity * placement.opacity);
-    out.push(Quad { unlit: [0.0; 4], lit, ramp, ..quad });
+    out.push(Quad { unlit: [0.0; 4], lit, ramp, wave, ..quad });
 }
 
 /// The note's lowest point in its 24-unit view box, which the fill rises from.
@@ -1441,9 +1602,29 @@ pub(crate) fn paint_static(
     color: crate::layout::Rgba,
     placement: Placement,
     scale: f32,
+    typography: &crate::program::Typography,
 ) {
     let alpha = color[3] * placement.opacity;
     let flat = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
+    let panel = typography.credit_box;
+    if panel.fill[3] > 0. || panel.border[3] > 0. {
+        let mut rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
+        let pad = typography.credit_padding[2].max(0.).min(rect.w * 4.5);
+        if typography.credit_fit {
+            let mut left = rect.w;
+            let mut right = 0_f32;
+            for slot in &layout.slots {
+                left = left.min(slot.rect.x);
+                right = right.max(slot.rect.right());
+            }
+            if right > left {
+                rect.x = left;
+                rect.w = right - left;
+            }
+        }
+        let affine = Affine::scale_about((0., rect.h / 2.), scale);
+        panel_quad(out, rect.expand(pad, 0.), affine, &placement, panel);
+    }
     let cy = layout.geometry.height / 2.0;
     for slot in &layout.slots {
         for glyph in &slot.glyphs {
@@ -1483,7 +1664,10 @@ mod tests {
             hover_scale: (1.0, 0.0),
             hover_color: None,
             held_pulse: None,
+            shadow_hover: 0.,
+            hide_shadow: false,
             browsing_sung: false,
+            plate_scale: 1.,
             hovered: 0.0,
             saturate,
             brightness,

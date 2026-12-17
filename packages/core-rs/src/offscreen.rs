@@ -301,7 +301,7 @@ impl Renderer {
             let live = timed && lyric >= line.start_s && lyric < until;
             let phase = if timed && lyric + if self.playing { 2. } else { 0. } >= line.start_s && lyric < until {
                 Phase::Live
-            } else if timed && lyric >= until && ((lyric - until) as f64) * 1000. < paint::exit_ms(theme) {
+            } else if timed && lyric >= until && ((lyric - until) as f64) * 1000. < paint::line_exit_ms(theme, line) {
                 Phase::Exiting { since_ms: until as f64 * 1000., lyric_s: until }
             } else {
                 Phase::Idle
@@ -348,7 +348,10 @@ impl Renderer {
                 hover_scale: (1., 0.),
                 hover_color: None,
                 held_pulse: None,
+                shadow_hover: 0.,
+                hide_shadow: false,
                 browsing_sung: false,
+                plate_scale: 1.,
                 hovered: 0.,
                 saturate: look.saturate,
                 brightness: look.brightness,
@@ -388,7 +391,14 @@ impl Renderer {
             if let Some(pose) = pose {
                 paint::paint_line(&mut quads, &mut under, &mut blurs, layout, placement, pose);
             } else {
-                paint::paint_static(&mut quads, layout, layout.static_color, placement, theme.rest_scale);
+                paint::paint_static(
+                    &mut quads,
+                    layout,
+                    layout.static_color,
+                    placement,
+                    theme.rest_scale,
+                    &theme.typography,
+                );
             }
             texture.place(&mut quads);
             texture.place(&mut under);
@@ -447,10 +457,21 @@ mod tests {
     #[test]
     #[ignore = "requires a native wgpu adapter"]
     fn ring_timing_and_text_pulses_seek_without_history() {
-        for icon in ["ring", r#""A""#] {
+        let mut horizontal = None;
+        for (icon, direction) in [("ring", "inline"), ("dots", "inline"), ("dots", "up"), (r#""A""#, "inline")] {
             let mut program = ThemeProgram::default();
             for (name, value) in [
                 ("instrumental-icon", icon),
+                ("timing-offset", "0ms"),
+                ("richsync-timing-offset", "0ms"),
+                ("instrumental-idle-opacity", "0"),
+                ("instrumental-enter-delay", "100ms"),
+                ("instrumental-opacity-duration", "100ms"),
+                ("instrumental-dot-wave", "0.4"),
+                ("instrumental-dot-direction", direction),
+                ("instrumental-dot-spacing", "6"),
+                ("instrumental-dot-radius", "2"),
+                ("instrumental-dot-feather", "0.6"),
                 ("ring-delay", "1s"),
                 ("ring-trim", "0.8s"),
                 ("ring-arc-color", "#ffaaaa"),
@@ -479,12 +500,21 @@ mod tests {
                 r.render(time).unwrap();
                 r.readback().unwrap()
             };
+            assert!(frame(0.05).iter().all(|&x| x == 0));
             let start = frame(0.25);
             assert!(start.iter().any(|&x| x != 0));
             if icon == "ring" {
                 assert!(start == frame(0.75));
             }
-            assert!(start != frame(2.25));
+            let midway = frame(2.25);
+            assert!(start != midway);
+            if icon == "dots" {
+                if direction == "up" {
+                    assert!(horizontal.as_ref() != Some(&midway));
+                } else {
+                    horizontal = Some(midway);
+                }
+            }
             assert!(start == frame(0.25));
         }
     }

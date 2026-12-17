@@ -90,6 +90,59 @@ impl Host {
             |key: &str, default: f32| distance(&resolve(&program.values, key), root, root, page).unwrap_or(default);
         let mut theme =
             Theme::resolve(program.settings.clone(), root, page, self.reduced_motion, &program.keyframes, |key| {
+                if self.mode != LayoutMode::Scroll
+                    && matches!(
+                        key,
+                        "--blyrics-line-inset"
+                            | "--blyrics-line-border-radius"
+                            | "--blyrics-line-blur"
+                            | "--blyrics-font-size"
+                            | "--blyrics-translated-font-size"
+                            | "--blyrics-font-weight"
+                            | "--blyrics-letter-spacing"
+                            | "--blyrics-padding"
+                            | "--blyrics-scroll-timing-offset"
+                            | "--blyrics-credits-padding-inline"
+                            | "--blyrics-credits-color"
+                            | "--blyrics-credits-font-size"
+                            | "--blyrics-credits-opacity"
+                            | "--blyrics-credits-focused-opacity"
+                            | "--blyrics-animate-decoration-entry"
+                    )
+                {
+                    let suffix = if key == "--blyrics-credits-focused-opacity" {
+                        "credits-opacity"
+                    } else {
+                        &key["--blyrics-".len()..]
+                    };
+                    let modes: &[&str] = match self.mode {
+                        LayoutMode::PipStage => &["pip", "stage"],
+                        LayoutMode::Stage => &["stage"],
+                        _ => &["pip"],
+                    };
+                    for mode in modes {
+                        let name = format!("--blyrics-{mode}-{suffix}");
+                        if program.values.contains_key(&name) {
+                            let v = resolve(&program.values, &name);
+                            if suffix == "animate-decoration-entry" {
+                                return if v == "false" { "0".into() } else { "1".into() };
+                            }
+                            if self.mode != LayoutMode::Stage
+                                && matches!(suffix, "font-size" | "translated-font-size" | "padding")
+                            {
+                                if let Some(n) = distance(&v, root, root, viewport) {
+                                    let scale = if self.mode.stage() && suffix != "padding" {
+                                        self.stage_scale.clamp(0.1, 4.)
+                                    } else {
+                                        1.
+                                    };
+                                    return format!("{}px", n * scale);
+                                }
+                            }
+                            return v;
+                        }
+                    }
+                }
                 let value = match (self.mode, key) {
                     (LayoutMode::Pip, "--blyrics-font-size") => (viewport.0 * 0.05).clamp(root, root * 2.4),
                     (LayoutMode::Pip, "--blyrics-translated-font-size") => {
@@ -118,6 +171,11 @@ impl Host {
             let value = resolve(&program.values, key);
             let singer = theme.typography.singers.entry(id.to_owned()).or_default();
             match field {
+                "icon-origin" => singer.icon_origin = value.parse::<f32>().ok().filter(|n| (-4.0..=4.).contains(n)),
+                "icon-margin-right" => {
+                    singer.icon_margin_right = distance(&value, theme.typography.instrumental_size, root, viewport)
+                        .map(|x| x.clamp(-4096., 4096.))
+                }
                 "align" => singer.align = align(&value),
                 "active-color" => singer.active = read_color(&value),
                 "color" => singer.inactive = read_color(&value),
@@ -136,6 +194,8 @@ impl Host {
                     s.align = s.align.or(defaults.align);
                     s.active = s.active.or(defaults.active);
                     s.inactive = s.inactive.or(defaults.inactive);
+                    s.icon_origin = s.icon_origin.or(defaults.icon_origin);
+                    s.icon_margin_right = s.icon_margin_right.or(defaults.icon_margin_right);
                     s.glow = s.glow.or(defaults.glow);
                 }
             }
@@ -409,6 +469,7 @@ fn distance(expression: &str, em: f32, root: f32, viewport: (f32, f32)) -> Optio
             ("em", em),
             ("px", 1.),
             ("%", em * 0.01),
+            ("cqw", viewport.0 * 0.01),
             ("vw", viewport.0 * 0.01),
             ("vh", viewport.1 * 0.01),
         ] {
@@ -451,6 +512,7 @@ fn eval(expr: &str, depth: u8, literal: &impl Fn(&str) -> Option<f64>) -> Option
             "min" => Some(a.min(parts.next()??)),
             "max" => Some(a.max(parts.next()??)),
             "clamp" => Some(parts.next()??.min(parts.next()??).max(a)),
+            "hypot" => Some(a.hypot(parts.next()??)),
             "log" => Some(a.log(parts.next()??)),
             _ => None,
         };
@@ -461,6 +523,48 @@ fn eval(expr: &str, depth: u8, literal: &impl Fn(&str) -> Option<f64>) -> Option
 pub(crate) fn read_color(text: &str) -> Option<Rgba> {
     fn parse(text: &str, depth: u8) -> Option<Rgba> {
         let next = depth.checked_sub(1)?;
+        if let Some(inner) = text.strip_prefix("light-dark(").and_then(|v| v.strip_suffix(')')) {
+            let parts = split_top_level(inner, ',');
+            if parts.len() != 2 {
+                return None;
+            }
+            return parse(parts[1], next);
+        }
+        if text.starts_with("oklab(from ") || text.starts_with("oklch(from ") {
+            let lab = text.starts_with("oklab(");
+            let inner = text[11..].strip_suffix(')')?;
+            let pieces = split_top_level(inner, '/');
+            let args = split_top_level(pieces.first()?, ' ');
+            if args.len() != 4 || pieces.len() > 2 {
+                return None;
+            }
+            let base = color::AlphaColor::<color::Srgb>::new(parse(args[0], next)?);
+            let [l, a, b, alpha] =
+                if lab { base.convert::<color::Oklab>().components } else { base.convert::<color::Oklch>().components };
+            let channel = |expr: &str| {
+                let n = eval(expr, 32, &|key| match key {
+                    "l" => Some(l as f64),
+                    "a" if lab => Some(a as f64),
+                    "b" if lab => Some(b as f64),
+                    "c" if !lab => Some(a as f64),
+                    "h" if !lab => Some(b as f64),
+                    "alpha" => Some(alpha as f64),
+                    n => n.parse().ok(),
+                })? as f32;
+                n.is_finite().then_some(n)
+            };
+            let rgba = [
+                channel(args[1])?,
+                channel(args[2])?,
+                channel(args[3])?,
+                channel(pieces.get(1).copied().unwrap_or("alpha"))?,
+            ];
+            return Some(if lab {
+                color::AlphaColor::<color::Oklab>::new(rgba).convert::<color::Srgb>().components
+            } else {
+                color::AlphaColor::<color::Oklch>::new(rgba).convert::<color::Srgb>().components
+            });
+        }
         if let Some(inner) = text.strip_prefix("color-mix(").and_then(|v| v.strip_suffix(')')) {
             let parts = split_top_level(inner, ',');
             let color = |v: &str| {
@@ -492,7 +596,8 @@ pub(crate) fn read_color(text: &str) -> Option<Rgba> {
         }
         Some(color::parse_color(text).ok()?.to_alpha_color::<color::Srgb>().components.map(|v| v.clamp(0., 1.)))
     }
-    parse(text.trim(), 12)
+    let value = parse(text.trim(), 12)?;
+    value.iter().all(|n| n.is_finite()).then(|| value.map(|n| n.clamp(0., 1.)))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -500,15 +605,30 @@ pub struct Singer {
     pub align: Option<Align>,
     pub active: Option<Rgba>,
     pub inactive: Option<Rgba>,
+    pub icon_origin: Option<f32>,
+    pub icon_margin_right: Option<f32>,
     pub glow: Option<Rgba>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Typography {
     pub singers: BTreeMap<String, Singer>,
+    pub active_shadows: Vec<(Rgba, f32, f32, f32)>,
+    pub hot_shadows: Vec<(Rgba, f32, f32, f32)>,
     pub shadows: Vec<(Rgba, f32, f32, f32)>,
     pub backing_margin: f32,
     pub backing_weight: f32,
+    pub balance: bool,
+    pub word_spacing: f32,
+    pub optical: bool,
+    pub backing_opacity: f32,
+    pub backing_leading: Option<f32>,
+    pub backing_spacing: Option<f32>,
+    pub paired_color: Option<Rgba>,
+    pub credit_align: Option<Align>,
+    pub credit_family: String,
+    pub credit_leading: f32,
+    pub credit_padding: [f32; 3],
     pub backing_size: f32,
     pub paired_size: Option<f32>,
     pub long_glow: Option<Rgba>,
@@ -525,6 +645,7 @@ pub struct Typography {
     pub content_bottom: Option<f32>,
     pub content_left: f32,
     pub content_right: f32,
+    pub instrumental_align: Option<Align>,
     pub instrumental_size: f32,
     pub instrumental_leading: f32,
     pub active: Rgba,
@@ -541,6 +662,10 @@ pub struct Typography {
     pub(crate) margin_inline: f32,
     pub(crate) margin_block: f32,
     pub(crate) margin_top: Option<f32>,
+    pub icon_box: LineBox,
+    pub icon_padding: f32,
+    pub credit_box: LineBox,
+    pub credit_fit: bool,
     pub line_box: LineBox,
     pub stage_box: Option<LineBox>,
     pub rtl_align: Option<Align>,
@@ -625,6 +750,8 @@ impl Typography {
         let message_size = len("message-size", size, size).clamp(1., 256.);
         let icon_size = len("icon-size", size, size).clamp(1., 256.);
         let secondary_size = len("translated-font-size", size, 2. * root).clamp(1., 256.);
+        let credit_size = len("credits-font-size", size, (0.4 * size).max(12.)).max(12.);
+        let backing_size = len("backing-font-size", size, 0.75 * size).clamp(1., 256.);
         let instrumental_size = len("instrumental-font-size", size, size).clamp(1., 256.);
         let decoration = |name: &str, roman: bool| {
             let field = |key: &str| format!("{name}-{key}");
@@ -670,10 +797,15 @@ impl Typography {
                 ),
             }
         };
-        Self {
-            singers: BTreeMap::new(),
-            paired_size: distance(&prop("paired-font-size"), size, root, viewport).map(|v| v.clamp(1., 256.)),
-            shadows: crate::theme::parse_text_shadows(&prop("word-text-shadow"), size, root, "black")
+        let panel = |name: &str, em: f32| LineBox {
+            fill: color(&format!("{name}-background")).unwrap_or_default(),
+            border: color(&format!("{name}-border-color")).unwrap_or_default(),
+            border_px: len(&format!("{name}-border-width"), em, 0.).clamp(0., 128.),
+            radius: len(&format!("{name}-border-radius"), em, 0.).max(0.),
+            ..LineBox::default()
+        };
+        let shadows = |name: &str| {
+            crate::theme::parse_text_shadows(&prop(name), size, root, "black")
                 .into_iter()
                 .take(4)
                 .filter_map(|s| {
@@ -684,10 +816,33 @@ impl Typography {
                         s.blur.min(128.) * 0.5,
                     ))
                 })
-                .collect(),
+                .collect()
+        };
+        Self {
+            singers: BTreeMap::new(),
+            paired_size: distance(&prop("paired-font-size"), size, root, viewport).map(|v| v.clamp(1., 256.)),
+            shadows: shadows("word-text-shadow"),
+            active_shadows: shadows("line-active-shadow"),
+            hot_shadows: shadows("line-hover-active-shadow"),
             backing_margin: len("backing-margin-top", size, 0.1 * size),
             backing_weight: num("backing-font-weight", 500.).clamp(1., 1000.),
-            backing_size: len("backing-font-size", size, 0.75 * size).clamp(1., 256.),
+            backing_size,
+            balance: prop("text-wrap") == "balance",
+            word_spacing: len("word-spacing", size, 0.).clamp(-size, size * 4.),
+            optical: prop("font-optical-sizing") == "auto",
+            backing_opacity: num("backing-opacity", 1.).clamp(0., 1.),
+            backing_leading: prop("backing-line-height").parse::<f32>().ok().filter(|n| (0.1..=10.).contains(n)),
+            backing_spacing: distance(&prop("backing-letter-spacing"), backing_size, root, viewport),
+            paired_color: color("paired-color"),
+            credit_align: align(&prop("credits-align")),
+            credit_family: prop("credits-font-family"),
+            credit_leading: num("credits-line-height", leading),
+            credit_padding: [
+                len("credits-padding-top", credit_size, root),
+                len("credits-padding-bottom", credit_size, root),
+                len("credits-padding-inline", credit_size, 0.0),
+            ],
+
             long_glow: color("long-glow-color"),
             long_threshold: num("long-glow-threshold", 1500.) * 0.001,
             family: prop("font-family"),
@@ -712,6 +867,7 @@ impl Typography {
             content_left: len("content-left", size, 0.).max(0.),
             content_right: len("content-right", size, 0.).max(0.),
             padding: len("padding", size, 2. * root).max(0.),
+            instrumental_align: align(&raw("--blyrics-instrumental-align")),
             instrumental_size,
             instrumental_leading: num("instrumental-line-height", leading),
             active,
@@ -740,6 +896,10 @@ impl Typography {
                     ..LineBox::default()
                 })
             },
+            icon_box: panel("instrumental", instrumental_size),
+            icon_padding: len("instrumental-icon-padding", instrumental_size, 0.).clamp(0., 512.),
+            credit_box: panel("credits", credit_size),
+            credit_fit: prop("credits-fit-content") == "true",
             line_box: LineBox {
                 squircle: false,
                 fill: color("line-bg-color").unwrap_or_default(),
@@ -771,7 +931,7 @@ impl Typography {
             credit_weight: num("credits-font-weight", 400.).clamp(1., 1000.),
             credit_spacing: len("credits-letter-spacing", size, spacing),
             pill_radius: len("romanized-border-radius", secondary_size, secondary_size * 0.35).max(0.),
-            credit_size: len("credits-font-size", size, (0.4 * size).max(12.)).max(12.),
+            credit_size,
             credits_label: if label.is_empty() { "Written by".into() } else { label.trim_matches(['"', '\'']).into() },
         }
     }
@@ -781,6 +941,69 @@ impl Typography {
 mod tests {
     use super::*;
     use crate::{model::SyncType, scroll::Side};
+
+    #[test]
+    fn relative_palette_uses_unclipped_channels_and_host_seed() {
+        let mut values = Properties::default();
+        values.insert(
+            "surface".into(),
+            "light-dark(white, oklch(from var(--blyrics-album-primary, #b69df8) .8 clamp(.07, c, .16) h))".into(),
+        );
+        let color = |v: &Properties| read_color(&resolve(v, "surface")).unwrap();
+        let a = color(&values);
+        assert!(a[2] > a[1]);
+        values.insert("--blyrics-album-primary".into(), "#ff4400".into());
+        assert!(color(&values)[0] > a[0]);
+        let c=read_color("oklab(from oklab(from #c3352e l calc(a/ max(hypot(a,b),.00001)) calc(b/ max(hypot(a,b),.00001)) / hypot(a,b)) l calc(a*alpha) calc(b*alpha) / 1)").unwrap();
+        for (x, y) in c.into_iter().zip(read_color("#c3352e").unwrap()) {
+            assert!((x - y).abs() < 0.0001);
+        }
+        assert!(read_color("oklab(from #fff l calc(a/0) b)").is_none());
+    }
+
+    #[test]
+    fn stage_and_pip_use_independent_dimensions() {
+        let mut p = ThemeProgram::default();
+        for (k, v) in [
+            ("font-size", "27px"),
+            ("stage-font-size", "3.5rem"),
+            ("stage-letter-spacing", "-0.2px"),
+            ("pip-font-size", "5cqw"),
+            ("stage-animate-decoration-entry", "false"),
+        ] {
+            p.values.insert(format!("--blyrics-{k}"), v.into());
+        }
+        let resolve = |mode| Host { mode, page_width: Some(1280.), ..Default::default() }.resolve(&p, (400., 300.));
+        assert_eq!(resolve(LayoutMode::Scroll).typography.size, 27.);
+        assert_eq!(resolve(LayoutMode::Stage).typography.size, 35.);
+        assert!(!resolve(LayoutMode::Stage).animate_decoration_entry);
+        assert_eq!(resolve(LayoutMode::Pip).typography.size, 20.);
+        assert_eq!(resolve(LayoutMode::PipStage).typography.spacing, -0.2);
+    }
+
+    #[test]
+    fn active_and_hover_shadows_use_independent_layers() {
+        let mut p = ThemeProgram::default();
+        for (k, v) in [
+            ("line-active-shadow", "0 2px 6px red"),
+            ("line-hover-active-shadow", "0 0 10px #fff, 0 0 20px #abc"),
+            ("line-shadow-duration", "300ms"),
+            ("line-browsing-scale-duration", "250ms"),
+            ("instrumental-border-width", "2px"),
+            ("credits-background", "#00ff00"),
+        ] {
+            p.values.insert(format!("--blyrics-{k}"), v.into());
+        }
+        let t = p.theme(10.);
+        assert!(t.tracks_hover());
+        assert!(t.typography.shadows.is_empty());
+        assert_eq!(t.typography.active_shadows[0].3, 3.);
+        assert_eq!(t.typography.hot_shadows.len(), 2);
+        assert_eq!(t.shadow_duration, 0.3);
+        assert_eq!(t.browsing_scale_timing.0, 0.25);
+        assert_eq!(t.typography.icon_box.border_px, 2.);
+        assert_eq!(t.typography.credit_box.fill, [0., 1., 0., 1.]);
+    }
 
     #[test]
     fn browsing_and_hover_have_separate_timing() {

@@ -40,7 +40,10 @@ pub enum Ink {
     /// The instrumental note, drawn from its SVG path.
     Note,
     /// Three dots in the note's place (`--blyrics-instrumental-icon: dots`), filling the rect.
-    Dots,
+    Dots {
+        radius: f32,
+        spacing: f32,
+    },
     /// The romanization's rounded background: a solid fill in the colour a theme set, or else
     /// the default's faint fill and border.
     Pill {
@@ -217,6 +220,7 @@ pub struct LineGeometry {
     /// The height autoscroll centres the line by. The DOM renderer read it as the line's scroll
     /// height, which its sweep cells' 2rem clip margin stretched below the last row of words, and
     /// where lines settle depends on it, so it is kept.
+    pub decoration_heights: [f32; 2],
     pub scroll_height: Option<f32>,
     pub left: f32,
     pub width: f32,

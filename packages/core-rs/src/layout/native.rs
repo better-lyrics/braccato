@@ -37,7 +37,7 @@ struct CachedParagraph {
     lang: String,
     families: String,
     variations: String,
-    metrics: [f32; 4],
+    metrics: [f32; 5],
     layout: parley::Layout<()>,
 }
 
@@ -48,9 +48,11 @@ struct Paragraph<'a> {
     size: f32,
     weight: f32,
     leading: f32,
+    word_spacing: f32,
     spacing: f32,
     align: Align,
     families: &'a str,
+    balance: bool,
     variations: &'a str,
 }
 
@@ -139,6 +141,7 @@ pub struct Viewport {
 }
 
 struct RowMetrics {
+    shift: f32,
     height: f32,
     width: f32,
     baseline: f32,
@@ -223,7 +226,7 @@ impl Typesetter {
     }
 
     fn shape(&mut self, p: Paragraph<'_>) -> Option<(RowInk, RowMetrics)> {
-        let metrics = [p.size, p.weight, p.leading, p.spacing];
+        let metrics = [p.size, p.weight, p.leading, p.spacing, p.word_spacing];
         let index = self.cursor;
         self.text_bytes = self.text_bytes.saturating_add(p.text.len());
         let cacheable = index < 512 && self.text_bytes <= 65536;
@@ -260,6 +263,9 @@ impl Typesetter {
                 } else {
                     LineHeight::NORMAL
                 }));
+                if p.word_spacing != 0. {
+                    b.push_default(StyleProperty::WordSpacing(p.word_spacing));
+                }
                 b.push_default(StyleProperty::LetterSpacing(p.spacing));
                 b.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
                 b.push_default(StyleProperty::Locale(p.lang.parse().ok()));
@@ -293,12 +299,38 @@ impl Typesetter {
             },
             Default::default(),
         );
-        layout.break_all_lines(Some(p.width.max(1.)));
+        let width = p.width.max(1.);
+        layout.break_all_lines(Some(width));
+        let mut shift = 0.;
+        if p.balance && (2..=6).contains(&layout.len()) {
+            let rows = layout.len();
+            let (mut lo, mut hi) = (width / rows as f32, width);
+            for _ in 0..10 {
+                if hi - lo <= 0.5 {
+                    break;
+                }
+                let mid = (lo + hi) * 0.5;
+                layout.break_all_lines(Some(mid));
+                if layout.len() > rows {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            layout.break_all_lines(Some(hi));
+            shift = (width - hi)
+                * match p.align {
+                    Align::Center => 0.5,
+                    Align::Right => 1.,
+                    Align::Left => 0.,
+                };
+        }
         let ink =
             if cacheable { RowInk::Cached(index) } else { RowInk::Uncached(Self::clusters(layout, p.text, p.weight)) };
         Some((
             ink,
             RowMetrics {
+                shift,
                 height: layout.height(),
                 width: layout.width(),
                 baseline: layout.first_baseline().unwrap_or(0.),
@@ -441,9 +473,17 @@ impl Typesetter {
             small.typography.size = style.credit_size;
             small.typography.weight = style.credit_weight;
             small.typography.spacing = style.credit_spacing;
-            small.typography.padding = root_px;
-            small.typography.align = Some(Align::Center);
-            let pending = self.line(&line, None, left, y, width, &small, None)?;
+            small.typography.padding = style.credit_padding[0].max(0.);
+            small.typography.leading = style.credit_leading;
+            small.typography.align = style.credit_align.or(Some(Align::Center));
+            if !style.credit_family.is_empty() {
+                small.typography.family.clone_from(&style.credit_family);
+            }
+            let inset = style.credit_padding[2].max(0.).min(width * 0.45);
+            let mut pending = self.line(&line, None, left + inset, y, width - 2. * inset, &small, None)?;
+            pending.geometry.height =
+                (pending.geometry.height + style.credit_padding[1].max(0.) - small.typography.padding).max(1.);
+            pending.geometry.scroll_height = Some(pending.geometry.height);
             y += pending.geometry.height;
             self.lines.push(Some(pending));
             let mut credits = self.take_line(lines.len(), &line, &small)?;
@@ -492,17 +532,20 @@ impl Typesetter {
             0.1 * size
         } else if line.instrumental {
             style.instrumental_padding
+                + style.icon_padding
+                + style.icon_box.border_px
                 + if theme.instrumental_icon == InstrumentalIcon::Ring { theme.ring_margin } else { 0. }
         } else {
             style.padding
         };
         let bottom = y;
         let inset = if self.no_lyrics || line.instrumental || (line.icon.is_some() && line.rows.is_empty()) {
-            size * 0.25
+            size * 0.25 + if line.instrumental { style.icon_padding + style.icon_box.border_px } else { 0. }
         } else {
             style.inset.min(width * 0.45)
         };
         let align = stage
+            .or(if line.instrumental { style.instrumental_align } else { None })
             .or(if self.no_lyrics { style.message_align } else { None })
             .or_else(|| style.singer(line.agent.as_deref()).and_then(|s| s.align))
             .or(if line.rtl { style.rtl_align.or(style.align) } else { style.align })
@@ -517,6 +560,7 @@ impl Typesetter {
             left,
             width,
             height: 0.,
+            decoration_heights: [0.; 2],
             scroll_height: None,
             font_px: size,
             origin_x: match align {
@@ -532,11 +576,12 @@ impl Typesetter {
         } else if let (true, InstrumentalIcon::Text(text)) = (line.instrumental, &theme.instrumental_icon) {
             rows.push((text.as_str(), line.lang.as_str(), Owner::Note, None, RowKind::Main));
         } else if line.instrumental {
+            let margin = style.singer(line.agent.as_deref()).and_then(|s| s.icon_margin_right).unwrap_or(0.);
             let rect = Rect {
                 x: match align {
                     Align::Left => inset - size / 6.,
-                    Align::Right => width - size - inset + size / 6.,
-                    Align::Center => (width - size) / 2.,
+                    Align::Right => width - size - inset + size / 6. - margin,
+                    Align::Center => (width - size - margin) / 2.,
                 },
                 y,
                 w: size,
@@ -545,7 +590,7 @@ impl Typesetter {
             slots.push(Slot {
                 ink: match theme.instrumental_icon {
                     InstrumentalIcon::Ring => Ink::Ring,
-                    InstrumentalIcon::Dots => Ink::Dots,
+                    InstrumentalIcon::Dots => Ink::Dots { radius: theme.dot_radius, spacing: theme.dot_spacing },
                     _ => Ink::Note,
                 },
                 owner: Owner::Note,
@@ -585,6 +630,7 @@ impl Typesetter {
         };
         let mut previous_margin = 0.0_f32;
         for (text, lang, owner, row, kind) in rows {
+            let start_y = y;
             let background = matches!(kind, RowKind::Background(_));
             let decoration = match (kind, owner) {
                 (RowKind::Romanization, _) => Some(&decorations?.romanization),
@@ -598,9 +644,11 @@ impl Typesetter {
                 lang,
                 size,
                 weight,
+                balance: style.balance && kind == RowKind::Main && row.is_some(),
                 variations: &style.variations,
                 width: width - inset * 2.,
                 leading,
+                word_spacing: if row.is_some() { style.word_spacing } else { 0. },
                 spacing,
                 align,
                 families,
@@ -646,7 +694,14 @@ impl Typesetter {
                 em = style.backing_size;
                 paragraph.size = em;
                 paragraph.weight = style.backing_weight;
-                paragraph.leading = size * leading / em;
+                paragraph.leading = style.backing_leading.unwrap_or(size * leading / em);
+                paragraph.spacing = style.backing_spacing.unwrap_or(paragraph.spacing);
+            }
+            let axes;
+            if style.optical && !paragraph.variations.contains("opsz") {
+                let separator = if paragraph.variations.is_empty() { "" } else { ", " };
+                axes = format!("{}{separator}'opsz' {}", paragraph.variations, paragraph.size * 0.75);
+                paragraph.variations = &axes;
             }
             let available = paragraph.width;
             let (ink, metrics) = self.shape(paragraph)?;
@@ -681,8 +736,11 @@ impl Typesetter {
                 }
                 0.
             };
-            pending.push(PendingRow { ink, row, owner, x, y: y + baseline_shift, em });
+            pending.push(PendingRow { ink, row, owner, x: x + metrics.shift, y: y + baseline_shift, em });
             y += metrics.height + bottom_inset;
+            if decoration.is_some() {
+                geometry.decoration_heights[usize::from(owner == Owner::Translation)] += y - start_y;
+            }
         }
         geometry.height = (y + bottom).max(size);
         geometry.scroll_height = Some(geometry.height);
@@ -736,7 +794,13 @@ impl Typesetter {
             static_color: if self.no_lyrics {
                 style.icon_color.unwrap_or(active)
             } else {
-                dec.map_or(active, |d| d.translation.color)
+                dec.map_or(active, |d| {
+                    if line.romanization.is_some() {
+                        style.paired_color.unwrap_or(d.translation.color)
+                    } else {
+                        d.translation.color
+                    }
+                })
             },
             romanization_color: dec.map_or(active, |d| d.romanization.color),
             static_active: dec.and_then(|d| d.translation.active),
@@ -949,6 +1013,8 @@ mod tests {
             size: 32.,
             weight: 500.,
             leading: 1.3,
+            balance: false,
+            word_spacing: 0.,
             spacing: 0.,
             align: Align::Left,
             families: "sans-serif",

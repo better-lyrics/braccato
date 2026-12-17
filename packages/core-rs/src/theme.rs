@@ -254,6 +254,7 @@ pub struct Theme {
     pub decoration_easing: Easing,
     pub decoration_offset: Motion,
     pub decoration_top: bool,
+    pub decoration_flow: bool,
     pub decoration_reveal: f32,
     pub translation_delay_s: f32,
     pub reduced_motion: bool,
@@ -325,6 +326,13 @@ pub struct Theme {
     pub line_effects: LineEffects,
 
     /// What the line under the pointer eases to.
+    pub shadow_duration: f32,
+    pub shadow_ease: Easing,
+    pub hide_shadow_browsing: bool,
+    pub hover_plate_scale: f32,
+    pub hover_plate_duration: f32,
+    pub hover_plate_easing: Easing,
+    pub hover_plate_lyrics_only: bool,
     pub line_hover: LineHover,
     /// The opacity lines other than the sung and hovered ones ease to while the pointer is over the
     /// lyrics or a reader scrolls (`--blyrics-line-opacity-browsing`), using the browsing transition.
@@ -332,6 +340,7 @@ pub struct Theme {
     pub line_blur_browsing: Option<f32>,
     pub lead_opacity: Option<f32>,
     pub lead_blur: Option<f32>,
+    pub browsing_scale_timing: (f32, Easing),
     pub browsing_blur_timing: (f32, Easing),
     pub browsing_timing: (f32, Easing),
     pub browsing_active_border: Option<Rgba>,
@@ -371,6 +380,8 @@ pub struct Theme {
     pub ring_amplitude: f32,
     pub pulse: WordPulse,
     pub(crate) weight_stages: crate::weights::Stages,
+    pub backing_active: Option<Rgba>,
+    pub backing_inactive: Option<Rgba>,
     pub backing_color: Option<Rgba>,
     pub instrumental_pulse_scale: f32,
     /// The note's opacity at the pulse's swell (`--blyrics-instrumental-pulse-opacity`), 1 for none.
@@ -379,6 +390,22 @@ pub struct Theme {
     pub pause_pulse_browsing: bool,
     /// The note's opacity while its break is not playing (`--blyrics-instrumental-idle-opacity`),
     /// easing to 1 as it starts on the line scale's timing.
+    pub icon_enter_delay: f32,
+    pub icon_exit_delay: f32,
+    pub icon_fade: Option<f32>,
+    pub icon_ease: Easing,
+    pub pulse_delay: f32,
+    pub icon_origin: f32,
+    pub pulse_from_scale: f32,
+    pub icon_browsing_opacity: Option<f32>,
+    pub dot_wave: f32,
+    pub dot_wavelength: f32,
+    pub dot_start: f32,
+    pub dot_end: f32,
+    pub dot_up: bool,
+    pub dot_radius: f32,
+    pub dot_spacing: f32,
+    pub dot_feather: f32,
     pub instrumental_idle_opacity: f32,
 
     /// The message shown when there are no lyrics, in place of the host's
@@ -401,11 +428,12 @@ impl Theme {
     /// Whether the line under the pointer matters: it has a hover look, or it is the line the
     /// browsing opacity leaves alone.
     pub fn tracks_hover(&self) -> bool {
-        self.line_hover.is_set() || self.tracks_browsing()
+        self.line_hover.is_set() || !self.typography.hot_shadows.is_empty() || self.tracks_browsing()
     }
 
     pub fn tracks_browsing(&self) -> bool {
         self.pause_pulse_browsing
+            || self.hide_shadow_browsing
             || self.line_opacity_browsing.is_some()
             || self.line_blur_browsing.is_some()
             || self.browsing_active_border.is_some()
@@ -1077,6 +1105,7 @@ impl Theme {
             decoration_duration_s: secs("--blyrics-decoration-duration", 0.35),
             decoration_easing: ease("--blyrics-decoration-easing", Easing::Bezier(0.25, 1., 0.5, 1.)),
             decoration_top: raw("--blyrics-decoration-origin") == "top",
+            decoration_flow: matches!(raw("--blyrics-decoration-flow").as_str(), "true" | "1"),
             decoration_reveal: length_px("--blyrics-decoration-reveal", 0.).clamp(0., 10000.),
             decoration_offset: motion("--blyrics-decoration-from", "translateY(-0.4em)"),
             translation_delay_s: parse_seconds(&raw("--blyrics-translation-delay")).unwrap_or(0.).max(0.),
@@ -1190,6 +1219,13 @@ impl Theme {
                     weight: if reduced_motion { Effect::default() } else { effect("weight") },
                 }
             },
+            shadow_duration: secs("--blyrics-line-shadow-duration", 0.),
+            shadow_ease: ease("--blyrics-line-shadow-easing", Easing::EASE),
+            hide_shadow_browsing: raw("--blyrics-line-hide-shadow-browsing") == "true",
+            hover_plate_scale: num("--blyrics-line-hover-plate-scale", 1.).clamp(0., 4.),
+            hover_plate_duration: secs("--blyrics-line-hover-plate-duration", 0.2),
+            hover_plate_easing: ease("--blyrics-line-hover-plate-easing", Easing::EASE),
+            hover_plate_lyrics_only: raw("--blyrics-line-hover-plate-lyrics-only") == "true",
             line_hover: LineHover {
                 color: read_color(&raw("--blyrics-line-hover-color")),
                 bg: read_color(&raw("--blyrics-line-hover-bg-color")),
@@ -1209,6 +1245,10 @@ impl Theme {
                 .copied()
                 .map(|v| v.clamp(0., 128.)),
             browsing_timing,
+            browsing_scale_timing: (
+                secs("--blyrics-line-browsing-scale-duration", 0.),
+                ease("--blyrics-line-browsing-scale-easing", Easing::EASE),
+            ),
             browsing_blur_timing: (
                 secs("--blyrics-line-browsing-blur-duration", browsing_timing.0),
                 ease("--blyrics-line-browsing-blur-easing", browsing_timing.1),
@@ -1244,6 +1284,8 @@ impl Theme {
                     value => Some(Easing::parse(value)),
                 },
             },
+            backing_active: read_color(&raw("--blyrics-backing-active-color")),
+            backing_inactive: read_color(&raw("--blyrics-backing-inactive-color")),
             backing_color: read_color(&raw("--blyrics-backing-color")),
             ring_arc_color: crate::program::read_color(&raw("--blyrics-ring-arc-color")),
             ring_track_color: crate::program::read_color(&raw("--blyrics-ring-track-color")),
@@ -1273,6 +1315,31 @@ impl Theme {
             instrumental_pulse_scale: num("--blyrics-instrumental-pulse-scale", 1.0).max(0.0),
             instrumental_pulse_opacity: num("--blyrics-instrumental-pulse-opacity", 1.0).clamp(0.0, 1.0),
             instrumental_pulse_s: secs("--blyrics-instrumental-pulse-duration", 1.5),
+            icon_enter_delay: parse_seconds(&raw("--blyrics-instrumental-enter-delay")).unwrap_or(0.).max(0.),
+            icon_exit_delay: parse_seconds(&raw("--blyrics-instrumental-exit-delay")).unwrap_or(0.).max(0.),
+            icon_fade: parse_seconds(&raw("--blyrics-instrumental-opacity-duration"))
+                .or_else(|| {
+                    (!raw("--blyrics-instrumental-enter-delay").is_empty()
+                        || !raw("--blyrics-instrumental-exit-delay").is_empty())
+                    .then_some(0.)
+                })
+                .map(|s| s.max(0.001)),
+            icon_ease: ease("--blyrics-instrumental-opacity-easing", Easing::EASE),
+            pulse_delay: parse_seconds(&raw("--blyrics-instrumental-pulse-delay")).unwrap_or(0.).max(0.),
+            icon_origin: num("--blyrics-instrumental-icon-origin", 0.5).clamp(-4., 4.),
+            pulse_from_scale: num("--blyrics-instrumental-pulse-from-scale", 1.).clamp(0.01, 4.),
+            icon_browsing_opacity: raw("--blyrics-instrumental-browsing-opacity")
+                .parse::<f32>()
+                .ok()
+                .filter(|n| (0.0..=1.).contains(n)),
+            dot_wave: num("--blyrics-instrumental-dot-wave", 0.).clamp(0., 6.),
+            dot_wavelength: num("--blyrics-instrumental-dot-wavelength", 12.).clamp(1., 96.),
+            dot_start: num("--blyrics-instrumental-dot-start", 0.).clamp(-12., 36.),
+            dot_end: num("--blyrics-instrumental-dot-end", 24.).clamp(-12., 36.),
+            dot_up: raw("--blyrics-instrumental-dot-direction") == "up",
+            dot_radius: num("--blyrics-instrumental-dot-radius", 3.).clamp(0.1, 6.),
+            dot_spacing: num("--blyrics-instrumental-dot-spacing", 8.).clamp(0., 12.),
+            dot_feather: num("--blyrics-instrumental-dot-feather", 1.).clamp(0.001, 2.),
             instrumental_idle_opacity: num("--blyrics-instrumental-idle-opacity", 1.0).clamp(0.0, 1.0),
             no_lyrics_text: css_string(&raw("--blyrics-no-lyrics-text")),
             no_lyrics_icon: css_string(&raw("--blyrics-no-lyrics-icon")).filter(|t| !t.trim().is_empty()),

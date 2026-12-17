@@ -86,6 +86,7 @@ impl ScrollLine {
 /// A line's offset easing from `from` px back to zero.
 #[derive(Clone, Copy, Debug)]
 pub struct Curve {
+    pub reveal_ratio: f32,
     pub from: f32,
     pub start_ms: f64,
     pub duration_ms: f64,
@@ -93,9 +94,20 @@ pub struct Curve {
 }
 
 impl Curve {
+    pub fn decoration(from: f32, now: f64, height: f32, delay: f32, theme: &crate::theme::Theme) -> Self {
+        Self {
+            from,
+            start_ms: now + f64::from(delay) * 1000.,
+            duration_ms: f64::from(theme.decoration_duration_s) * 1000.,
+            easing: theme.decoration_easing,
+            reveal_ratio: (theme.decoration_reveal / height.max(1.)).max(1.),
+        }
+    }
+
     pub fn value(&self, now_ms: f64) -> f32 {
         let progress = ((now_ms - self.start_ms) / self.duration_ms).clamp(0.0, 1.0) as f32;
-        self.from * (1.0 - self.easing.at(progress))
+        let amount = self.easing.at(progress);
+        self.from * (1.0 - if self.reveal_ratio > 0. { (amount * self.reveal_ratio).clamp(0., 1.) } else { amount })
     }
 
     pub fn done(&self, now_ms: f64) -> bool {
@@ -383,7 +395,7 @@ pub fn start_glides(
         let (own, easing) = timings.at(Side::of(index, plan.lead, delta), index.abs_diff(plan.lead));
         let duration = active + (own - active) * squeeze;
         let from = delta + shifts.get(index).copied().unwrap_or(0.0);
-        curves[index].push(Curve { from, start_ms: now_ms, duration_ms: duration.max(1.0), easing });
+        curves[index].push(Curve { reveal_ratio: 0., from, start_ms: now_ms, duration_ms: duration.max(1.0), easing });
     }
 }
 
@@ -484,10 +496,24 @@ mod tests {
     }
 
     #[test]
+    fn reveal_delays_and_saturates_at_the_row_height() {
+        let mut p = crate::program::ThemeProgram::default();
+        for (key, value) in
+            [("decoration-reveal", "500px"), ("decoration-duration", "500ms"), ("decoration-easing", "linear")]
+        {
+            p.values.insert(format!("--blyrics-{key}"), value.into());
+        }
+        let curve = Curve::decoration(-50., 0., 50., 0.125, &p.theme(10.));
+        assert_eq!(curve.value(120.), -50.);
+        assert!((curve.value(150.) + 25.).abs() < 0.01);
+        assert_eq!(curve.value(180.), 0.);
+    }
+
+    #[test]
     fn curves_add_and_expire() {
         let mut curves = vec![
-            Curve { from: 100.0, start_ms: 0.0, duration_ms: 100.0, easing: Easing::Linear },
-            Curve { from: 50.0, start_ms: 50.0, duration_ms: 100.0, easing: Easing::Linear },
+            Curve { reveal_ratio: 0., from: 100.0, start_ms: 0.0, duration_ms: 100.0, easing: Easing::Linear },
+            Curve { reveal_ratio: 0., from: 50.0, start_ms: 50.0, duration_ms: 100.0, easing: Easing::Linear },
         ];
         assert_eq!(offset(&mut curves, 50.0), 100.0);
         assert_eq!(offset(&mut curves, 200.0), 0.0);

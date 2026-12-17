@@ -71,7 +71,7 @@ impl Rasterizer {
 
         let mut pixels = native::draw(layout, &masks, w, h)?;
         for slot in &layout.slots {
-            if slot.ink != Ink::Note && slot.ink != Ink::Dots {
+            if !matches!(slot.ink, Ink::Note | Ink::Dots { .. }) {
                 continue;
             }
             let p = &slot.placement;
@@ -79,15 +79,14 @@ impl Rasterizer {
             let side = rect.w * dpr;
             let x0 = p.tex.0 + rect.x * dpr - p.origin.0;
             let y0 = p.tex.1 + rect.y * dpr - p.origin.1;
-            let dot = slot.ink == Ink::Dots;
+
             for y in y0.floor() as u32..((y0 + side).ceil() as u32).min(h) {
                 for x in x0.floor() as u32..((x0 + side).ceil() as u32).min(w) {
                     let u = (x as f32 + 0.5 - x0) * 24. / side;
                     let v = (y as f32 + 0.5 - y0) * 24. / side;
-                    let distance = if dot {
-                        ((u - 12.).hypot(v - 12.) - 3.)
-                            .min((u - 4.).hypot(v - 12.) - 3.)
-                            .min((u - 20.).hypot(v - 12.) - 3.)
+                    let distance = if let Ink::Dots { radius, spacing } = slot.ink {
+                        let x = (u - 12.).abs();
+                        x.min((x - spacing).abs()).hypot(v - 12.) - radius
                     } else {
                         ((u - 10.).hypot(v - 17.) - 4.)
                             .min((u - 13.).abs().max((v - 10.).abs() - 6.) - 1.)
