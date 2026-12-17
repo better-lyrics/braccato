@@ -1,18 +1,11 @@
-// Run against either WebGPU module. Supply an outline Latin TTF for the native path.
 // Compare medians on the same machine. Refresh rate affects time to the first draw.
-import { readFileSync } from "node:fs";
 import { runCheck } from "./harness";
 
-const font = process.env.BRACCATO_TEST_FONT;
-const encoded = font ? readFileSync(font).toString("base64") : "";
-
 runCheck(async check => {
-  const result = await check.evaluate<{ native: boolean; nodes: number; samples: unknown[] }>(`(async () => {
+  const result = await check.evaluate<{ nodes: number; samples: unknown[] }>(`(async () => {
     const { Renderer } = await import("/pkg/braccato_core_rs.js");
     const mount = document.getElementById("mount");
     const renderer = new Renderer(mount);
-    const bytes = "${encoded}";
-    if (bytes) renderer.setFonts([Uint8Array.from(atob(bytes), c => c.charCodeAt(0))]);
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     const measure = async action => {
       renderer.stats();
@@ -50,11 +43,10 @@ runCheck(async check => {
       const resize = await measure(() => { mount.style.width = "65%"; renderer.relayout(); });
       samples.push({ load, resize });
     }
-    const result = { native: !!renderer.stats().nativeText, nodes: mount.querySelectorAll("*").length, samples };
+    const result = { nodes: mount.querySelectorAll("*").length, samples };
     renderer.destroy();
     renderer.free();
     return result;
   })()`);
-  check.expect("requested layout active", result.native === Boolean(font));
   console.log(JSON.stringify(result, null, 2));
 });

@@ -33,11 +33,10 @@
 //! arrives the view is woken to draw. A view whose browser has no WebGPU is told
 //! through `poll`, once.
 
-// Only wasm makes a device, so a native build (the unit tests) leaves most of this unused.
+// Only wasm creates a device, so unit tests leave most of this unused.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::*;
-use crate::raster::Pixels;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,8 +165,6 @@ type Connection = Rc<RefCell<Option<Result<Context, String>>>>;
 pub struct Gpu {
     pub drawn: u64,
     uploads: u64,
-    #[cfg(feature = "gpu-raster")]
-    pub glyph_instances: u64,
     fade: [(f32, f32); 2],
     canvas: HtmlCanvasElement,
     context: Option<Context>,
@@ -191,7 +188,7 @@ pub struct Gpu {
 }
 
 /// GPU time per frame, from timestamp queries, when profiling is on and the browser allows them.
-/// Time the main submission from its first mask, mip or composite pass through the canvas.
+/// Time the main submission from its first mip or composite pass through the canvas.
 /// Earlier uploads and exceptional mid-frame flushes are outside this span.
 struct Timer {
     queries: wgpu::QuerySet,
@@ -307,16 +304,6 @@ impl Timer {
     }
 }
 
-/// One line's reserved scissor rectangle and instance range in the frame's edge buffer.
-#[cfg(feature = "gpu-raster")]
-struct MaskLine {
-    layer: u32,
-    at: (u32, u32),
-    held: (u32, u32),
-    instances: std::ops::Range<u32>,
-    clears: Vec<[u32; 4]>,
-}
-
 /// Entries describe the last completed atlas, in packing order. A hit must
 /// occupy exactly the same rectangle and use the same source pixels, colours,
 /// transforms and kernel. Current regions never overlap, so a dirty entry can
@@ -378,14 +365,6 @@ struct Context {
     clear_blur: wgpu::RenderPipeline,
     blur_cache: BlurCache,
     clear_page: wgpu::RenderPipeline,
-    #[cfg(feature = "gpu-raster")]
-    glyphs: wgpu::RenderPipeline,
-    #[cfg(feature = "gpu-raster")]
-    glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
-    #[cfg(feature = "gpu-raster")]
-    geometry: crate::raster::Geometry,
-    #[cfg(feature = "gpu-raster")]
-    lines: Vec<MaskLine>,
     downsample: wgpu::RenderPipeline,
 
     /// The quad's four corners, shared by every draw.
@@ -689,37 +668,6 @@ impl Context {
         };
         let blur = blur_pipeline("blur", "fs_main");
         let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
-        #[cfg(feature = "gpu-raster")]
-        let glyphs = {
-            let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("glyph edges"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-            let add = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            };
-            pipeline(Spec {
-                label: "glyph masks",
-                layout: &layout("glyphs", &[&inputs]),
-                module: &module("glyphs", include_str!("../shaders/glyphs.wgsl")),
-                fragment: "fs_main",
-                buffers: &[],
-                strip: true,
-                format: PAGES_FORMAT,
-                blend: Some(wgpu::BlendState { color: add, alpha: add }),
-            })
-        };
         let clear_page = pipeline(Spec {
             label: "clear a line's space",
             layout: &clear_pipeline_layout,
@@ -803,14 +751,6 @@ impl Context {
             clear_blur,
             blur_cache: BlurCache::default(),
             clear_page,
-            #[cfg(feature = "gpu-raster")]
-            glyphs,
-            #[cfg(feature = "gpu-raster")]
-            glyph_data: None,
-            #[cfg(feature = "gpu-raster")]
-            geometry: Default::default(),
-            #[cfg(feature = "gpu-raster")]
-            lines: Vec::new(),
             downsample,
             corners,
             line_sampler,
@@ -895,8 +835,6 @@ impl Context {
 
     /// Doubles the pages' layers, keeping every line where it is, mip levels and all.
     fn grow_pages(&mut self) -> Option<()> {
-        #[cfg(feature = "gpu-raster")]
-        self.flush_records();
         let old = self.pages.as_ref()?;
         let (width, height, count) = (old.shelves.width, old.shelves.height, old.shelves.layers.len() as u32);
         if count >= MAX_LAYERS {
@@ -928,103 +866,9 @@ impl Context {
         Some(())
     }
 
-    /// Preserve ordering before a page copy, a CPU upload or a bounded batch rollover.
-    #[cfg(feature = "gpu-raster")]
-    fn flush_records(&mut self) {
-        if !self.lines.is_empty() {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.record_masks(&mut encoder);
-            self.queue.submit([encoder.finish()]);
-        }
-    }
-
-    /// Write all edge lists once. Render consecutive lines on the same page layer in
-    /// one pass, retaining clear/draw order for shelf allocations reused in this frame.
-    #[cfg(feature = "gpu-raster")]
-    fn record_masks(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self.lines.is_empty() {
-            return;
-        }
-        let pages = self.pages.as_ref().unwrap();
-        let bytes = as_bytes(&self.geometry.pending);
-        let size = bytes.len() as u64;
-        if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("glyph edges"),
-                size: size.next_power_of_two().max(crate::raster::Geometry::CAPACITY as u64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("glyph edges"),
-                layout: &self.glyphs.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
-            });
-            self.glyph_data = Some((buffer, group));
-        }
-        let (buffer, group) = self.glyph_data.as_ref().unwrap();
-        self.queue.write_buffer(buffer, self.geometry.offset(), bytes);
-
-        let mut i = 0;
-        while i < self.lines.len() {
-            let layer = self.lines[i].layer;
-            let mut pass = render_pass(
-                encoder,
-                &pages.targets[layer as usize][0],
-                None,
-                self.timer.as_ref().and_then(|t| t.writes(false)),
-            );
-            while i < self.lines.len() && self.lines[i].layer == layer {
-                let MaskLine { at, held, instances, clears, .. } = &self.lines[i];
-                pass.set_pipeline(&self.clear_page);
-                for &[x, y, w, h] in clears {
-                    pass.set_scissor_rect(at.0 + x, at.1 + y, w, h);
-                    pass.draw(0..3, 0..1);
-                }
-                if clears.len() != 1 {
-                    pass.set_scissor_rect(at.0, at.1, held.0, held.1);
-                }
-                if clears.is_empty() {
-                    pass.draw(0..3, 0..1);
-                }
-                pass.set_pipeline(&self.glyphs);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..4, instances.clone());
-                i += 1;
-            }
-        }
-        self.geometry.submitted();
-        self.lines.clear();
-    }
-
-    #[cfg(feature = "gpu-raster")]
-    fn queue_masks(
-        &mut self,
-        data: crate::raster::Batch,
-        layer: u32,
-        at: (u32, u32),
-        held: (u32, u32),
-        clears: Vec<[u32; 4]>,
-    ) {
-        if !self.geometry.fits(&data) {
-            self.flush_records();
-            self.geometry.reset();
-        }
-        let pages = self.pages.as_ref().unwrap();
-        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height));
-        self.lines.push(MaskLine { layer, at, held, instances, clears });
-    }
-
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
     /// it may hold a line released earlier. The first blur that needs a smaller level builds it.
-    fn place_line(&mut self, source: Pixels<'_>, layer: u32, at: (u32, u32), held: (u32, u32)) {
-        #[cfg(feature = "gpu-raster")]
-        if let Pixels::Edges(data, ..) = source {
-            self.queue_masks(data, layer, at, held, Vec::new());
-            return;
-        }
-        #[cfg(feature = "gpu-raster")]
-        self.flush_records();
+    fn place_line(&mut self, source: &HtmlCanvasElement, layer: u32, at: (u32, u32), held: (u32, u32)) {
         let Some(pages) = self.pages.as_ref() else { return };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -1034,15 +878,8 @@ impl Context {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
-        let (width, height) = source.size();
-        let texels = match source {
-            Pixels::Canvas(canvas) => premultiplied_pixels(canvas),
-            #[cfg(feature = "native-text")]
-            Pixels::Rgba(bytes, ..) => Some(bytes),
-            #[cfg(feature = "gpu-raster")]
-            Pixels::Edges(..) => None,
-        };
-        if let Some(pixels) = texels {
+        let (width, height) = (source.width(), source.height());
+        if let Some(pixels) = premultiplied_pixels(source) {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &pages.texture,
@@ -1224,8 +1061,6 @@ impl Gpu {
         Ok(Gpu {
             drawn: 0,
             uploads: 0,
-            #[cfg(feature = "gpu-raster")]
-            glyph_instances: 0,
             fade: [(0., 0.); 2],
             canvas: canvas.clone(),
             context: None,
@@ -1291,11 +1126,6 @@ impl Gpu {
     /// "webgpu", once there is a device.
     pub fn backend(&self) -> Option<&'static str> {
         self.is_ready().then_some("webgpu")
-    }
-
-    #[cfg(feature = "gpu-raster")]
-    pub fn supports_glyphs(&self) -> bool {
-        self.context.is_some()
     }
 
     pub fn hdr(&self) -> bool {
@@ -1365,9 +1195,9 @@ impl Gpu {
 
     /// Copies a rasterized line into the pages. None when it does not fit: too large for the pages,
     /// which `needs_page_reset` then reports, or no room left in them; or when there is no device.
-    pub fn upload_line(&mut self, source: Pixels<'_>) -> Option<LineTexture> {
+    pub fn upload_line(&mut self, source: &HtmlCanvasElement) -> Option<LineTexture> {
         let context = self.context.as_mut()?;
-        let (width, height) = source.size();
+        let (width, height) = (source.width(), source.height());
         if width == 0 || height == 0 {
             return None;
         }
@@ -1398,10 +1228,6 @@ impl Gpu {
             }
         };
         let (layer, x, y) = place;
-        #[cfg(feature = "gpu-raster")]
-        if let Pixels::Edges(batch, ..) = &source {
-            self.glyph_instances += batch.len() as u64;
-        }
         context.place_line(source, layer, (x, y), held);
         self.changed = true;
         self.uploads += 1;
@@ -1409,35 +1235,6 @@ impl Gpu {
         let pages = context.pages.as_mut().unwrap();
         pages.mips.push(LineMips { upload, layer, at: (x, y), held, ready: 0, wanted: 0 });
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload })
-    }
-
-    /// A partial write keeps the shelf allocation but invalidates its derived
-    /// mip levels and every blur that still names the previous upload.
-    #[cfg(feature = "gpu-raster")]
-    pub(crate) fn patch_line(
-        &mut self,
-        texture: &mut LineTexture,
-        batch: crate::raster::Batch,
-        clears: Vec<[u32; 4]>,
-    ) -> bool {
-        let Some(context) = self.context.as_mut() else {
-            return false;
-        };
-        let Some(pages) = context.pages.as_mut().filter(|p| p.generation == texture.generation) else {
-            return false;
-        };
-        let Some(mip) = pages.mips.iter_mut().find(|m| m.upload == texture.upload) else {
-            return false;
-        };
-        self.uploads += 1;
-        texture.upload = self.uploads;
-        mip.upload = texture.upload;
-        mip.ready = 0;
-        mip.wanted = 0;
-        self.changed = true;
-        self.glyph_instances += batch.len() as u64;
-        context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, clears);
-        true
     }
 
     /// A fresh variable weight often replaces a line before any blur samples it.
@@ -1471,11 +1268,6 @@ impl Gpu {
         self.changed = true;
         if let Some(context) = self.context.as_mut() {
             context.pages = None;
-            #[cfg(feature = "gpu-raster")]
-            {
-                context.lines.clear();
-                context.geometry.reset();
-            }
             context.bindings = Bindings::default();
         }
     }
@@ -1542,8 +1334,6 @@ impl Gpu {
             && context.configured
             && (context.config.width, context.config.height) == size
             && upload == context.shown;
-        #[cfg(feature = "gpu-raster")]
-        let same = same && context.lines.is_empty();
         if same {
             context.upload = upload;
             return;
@@ -1604,8 +1394,6 @@ impl Gpu {
         }
 
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        #[cfg(feature = "gpu-raster")]
-        context.record_masks(&mut encoder);
         if blurring {
             context.prepare_mips(&mut encoder);
         }

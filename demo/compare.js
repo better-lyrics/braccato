@@ -8,7 +8,6 @@
 //   t       seconds to start from (the view is paused there unless `play` is set)
 //   play    start playing, muted, from `t`
 //   mode    split | dom | rs (the other view is taken off the page, so it does no work)
-//   fonts   comma-separated local TTF/OTF names under public/fonts, for build:native or build:webgpu
 //   expressive   play a sample intensity/stretch curve and two theme animations
 //   bench   turn off the page's own per-frame work (`pnpm bench` sets it)
 
@@ -179,18 +178,7 @@ domView.addEventListener("braccato:lyrics-loaded", () => {
   );
 });
 
-const fontList = params.get("fonts");
 const expressive = params.has("expressive");
-if (fontList && shownViews.includes(rsView)) {
-  rsView.fonts = await Promise.all(
-    fontList.split(",").map(async name => {
-      if (!/^[a-zA-Z0-9_.-]+\.(ttf|otf)$/i.test(name)) throw new Error("Use filenames under demo/public/fonts");
-      const response = await fetch("/fonts/" + name);
-      if (!response.ok) throw new Error("Missing demo font " + name);
-      return new Uint8Array(await response.arrayBuffer());
-    })
-  );
-}
 
 const animationCss = `
 .blyrics-container { --blyrics-syllable-animation: pulse; --blyrics-word-animation: hop; }
@@ -240,7 +228,6 @@ function syncUrl() {
     theme: state.theme,
     mode: state.mode,
     layout: state.layout,
-    ...(fontList ? { fonts: fontList } : {}),
     ...(expressive ? { expressive: "" } : {}),
     ...(state.repeat > 1 ? { repeat: String(state.repeat) } : {}),
   });

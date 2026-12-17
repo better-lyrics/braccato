@@ -3,7 +3,6 @@
 // connects (or before the wasm has loaded) are kept and applied once the renderer exists.
 
 import { Renderer } from "../pkg/braccato_core_rs.js";
-import { newView } from "./fonts.js";
 import { load } from "./renderer.js";
 
 export { load };
@@ -11,7 +10,6 @@ export { load };
 const OBSERVED = ["source", "theme", "current-time", "playing", "layout"];
 /** What a page can write before the element is defined, in the order they are applied again. */
 const UPGRADED = [
-	"fonts",
 	"lyricsOptions",
 	"lyrics",
 	"tickOptions",
@@ -36,8 +34,6 @@ export class BraccatoLyricsElement extends HTMLElement {
 	#playing = false;
 	#tickOptions = {};
 	#theme = "";
-	#fonts;
-	#automatic;
 	#host = {};
 	#decorations = { translations: true, romanizations: true };
 	#layout = "scroll";
@@ -59,9 +55,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 			() => {
 				if (this.#connecting !== generation || !this.isConnected || this.#renderer) return;
 				try {
-					const created = newView(Renderer, this, this.#fonts);
-					this.#renderer = created.renderer;
-					this.#automatic = created.automatic;
+					this.#renderer = new Renderer(this);
 				} catch (error) {
 					this.#emitError("connect", error);
 					return;
@@ -74,8 +68,6 @@ export class BraccatoLyricsElement extends HTMLElement {
 
 	disconnectedCallback() {
 		this.#connecting = null;
-		this.#automatic?.stop();
-		this.#automatic = undefined;
 		this.#renderer?.destroy();
 		this.#renderer?.free();
 		this.#renderer = null;
@@ -105,8 +97,6 @@ export class BraccatoLyricsElement extends HTMLElement {
 
 	#applyAll() {
 		const renderer = this.#renderer;
-		this.#automatic?.theme(this.#theme);
-		if (this.#fonts?.length) this.fonts = this.#fonts;
 		renderer.setLayout(this.#layout);
 		renderer.setScrollElement(this.#host.getScrollElement?.() ?? null);
 		renderer.setTheme(this.#theme);
@@ -119,7 +109,6 @@ export class BraccatoLyricsElement extends HTMLElement {
 
 	#applyLyrics() {
 		try {
-			this.#automatic?.song(this.#lyrics ?? [], this.#lyricsOptions.noLyrics, this.#decorations);
 			this.#renderer?.setLyrics(this.#lyrics, this.#lyricsOptions);
 		} catch (error) {
 			this.#emitError("lyrics", error);
@@ -215,7 +204,6 @@ export class BraccatoLyricsElement extends HTMLElement {
 	}
 	set theme(value) {
 		this.#theme = String(value ?? "");
-		this.#automatic?.theme(this.#theme);
 		this.#renderer?.setTheme(this.#theme);
 	}
 
@@ -243,26 +231,9 @@ export class BraccatoLyricsElement extends HTMLElement {
 	}
 	set decorations(value) {
 		this.#decorations = { translations: Boolean(value?.translations), romanizations: Boolean(value?.romanizations) };
-		if (this.#lyrics) this.#automatic?.song(this.#lyrics, this.#lyricsOptions.noLyrics, this.#decorations);
 		this.#renderer?.setDecorations(this.#decorations.translations, this.#decorations.romanizations);
 	}
 
-	get fonts() {
-		return this.#fonts ?? [];
-	}
-	set fonts(files) {
-		try {
-			if (this.#renderer) {
-				if (typeof this.#renderer.setFonts === "function") this.#renderer.setFonts(files);
-				else if (files.length) throw new Error("Build @braccato/core with native-text to supply fonts");
-			}
-			this.#automatic?.stop();
-			this.#automatic = undefined;
-			this.#fonts = files;
-		} catch (error) {
-			this.#emitError("fonts", error);
-		}
-	}
 	get renderer() {
 		return this.#renderer;
 	}

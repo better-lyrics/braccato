@@ -15,27 +15,13 @@
 import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 
-const wasmPack = (output = "pkg") => ["wasm-pack", "build", "--target", "web", "--out-dir", output, "--no-pack"];
-const WASM_PACK = wasmPack();
-const native = {
-	needs: ["cargo", "wasm-pack"],
-	run: [[...WASM_PACK, "--release", "--features", "full-dictionaries,gpu-raster"]],
-};
+const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--out-dir", "pkg", "--no-pack"];
 
 const STEPS = {
 	build: {
 		needs: ["cargo", "wasm-pack"],
-		run: [
-			[...WASM_PACK, "--release"],
-			[...wasmPack("pkg/native"), "--release", "--features", "gpu-raster"],
-		],
+		run: [[...WASM_PACK, "--release"]],
 	},
-	"build:native": native,
-	"build:cpu-raster": {
-		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release", "--features", "full-dictionaries"]],
-	},
-	"build:gpu-raster": native,
 	"build:profiling": {
 		needs: ["cargo", "wasm-pack"],
 		run: [[...WASM_PACK, "--profiling"]],
@@ -46,14 +32,11 @@ const STEPS = {
 			["cargo", "fmt", "--check"],
 			// The wasm target: the renderer's code only compiles there.
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"],
-			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--features", "native-text", "--", "-D", "warnings"],
-			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--features", "gpu-raster", "--", "-D", "warnings"],
-			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--all-features", "--", "-D", "warnings"],
 		],
 	},
 	test: {
 		needs: ["cargo"],
-		run: [["cargo", "test", "--lib", "--features", "gpu-raster"]],
+		run: [["cargo", "test", "--lib"]],
 	},
 };
 
@@ -79,5 +62,5 @@ for (const [command, ...args] of step.run) {
 	if (result.status !== 0) process.exit(result.status ?? 1);
 	// wasm-pack adds a nested "*" ignore file that strips the binaries
 	// from npm pack. The package's own .gitignore already excludes pkg/.
-	if (command === "wasm-pack") rmSync(`${args[args.indexOf("--out-dir") + 1]}/.gitignore`, { force: true });
+	if (command === "wasm-pack") rmSync("pkg/.gitignore", { force: true });
 }

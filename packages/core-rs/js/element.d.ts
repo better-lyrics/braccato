@@ -51,7 +51,7 @@ export interface StageLayoutDetail {
 }
 
 export interface LyricsErrorDetail {
-	phase: "fonts" | "gpu" | "connect" | "lyrics" | "source";
+	phase: "gpu" | "connect" | "lyrics" | "source";
 	error: unknown;
 }
 
@@ -78,8 +78,6 @@ export class BraccatoLyricsElement extends HTMLElement {
 	tickOptions: LyricsElementTickOptions;
 	/** A stylesheet of `--blyrics-*` properties and `blyrics-*` comment settings. */
 	theme: string;
-	/** Ordered SFNT fonts for the optional native-text build. Empty restores browser text. */
-	fonts: Uint8Array[];
 	host: LyricsElementHost;
 	layout: LyricsLayout;
 	decorations: LyricsElementDecorations;

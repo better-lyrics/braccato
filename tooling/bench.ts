@@ -5,8 +5,7 @@
 //   pnpm bench --scenarios kettle:sustain --runs 5 --seconds 20
 //   pnpm bench --save before.json                then, after a change:
 //   pnpm bench --baseline before.json            which prints each number's change and whether it is noise
-//   pnpm bench --expressive --fonts Variable.ttf,NotoSansArabic-Regular.ttf  (demo/public/fonts)
-//   pnpm bench --expressive --fonts Variable.ttf --weight-stages exact   (or 3 through 17)
+//   pnpm bench --expressive --weight-stages exact   (or 3 through 17)
 //   pnpm bench --profile                         adds one CPU-profiled run per scenario (see below)
 //
 // A scenario is `song[:theme[:layout]]`: a song id from demo/song.js, a theme from demo/themes.js
@@ -63,7 +62,6 @@ const { values: args } = parseArgs({
     },
     renderers: { type: "string", default: "rs" },
     timing: { type: "string", default: "syllables" },
-    fonts: { type: "string" },
     expressive: { type: "boolean" },
     "weight-stages": { type: "string" },
     runs: { type: "string", default: "3" },
@@ -343,8 +341,6 @@ interface PageProfile {
   frames: number[] | null;
   gpu: number[] | null;
   quads: number | null;
-  nativeText: boolean;
-  gpuGlyphs: number | null;
   backend: string;
   canvas: string | null;
   songTime: number;
@@ -400,7 +396,6 @@ async function measure(
     theme: scenario.theme,
     layout: scenario.layout,
     timing: args.timing,
-    ...(args.fonts && renderer === "rs" ? { fonts: args.fonts } : {}),
     ...(args.expressive ? { expressive: "" } : {}),
     mode: renderer,
     t: String(START),
@@ -456,8 +451,6 @@ async function measure(
 			frames: profile ? Array.from(profile.frames) : null,
 			gpu: profile ? Array.from(profile.gpu) : null,
 			quads: stats?.quads ?? null,
-			nativeText: !!stats?.nativeText,
-			gpuGlyphs: stats?.gpuGlyphs ?? null,
 			backend: stats?.backend ?? "unavailable",
 			canvas: canvas ? canvas.width + "x" + canvas.height : null,
 			songTime: player.currentTime,
@@ -465,10 +458,7 @@ async function measure(
 		};
 	})()`);
   if (!result) throw new Reloaded();
-  if (renderer === "rs" && args.fonts && !result.nativeText) {
-    throw new Error("Native text was requested but inactive. Check the wasm build and font coverage.");
-  }
-  if (renderer === "rs" && (args.fonts || args.expressive || stages)) {
+  if (renderer === "rs" && (args.expressive || stages)) {
     // Take the snapshot after all counters stop. Submitting a nonempty draw
     // list does not guarantee successful texture uploads.
     const visible = await page.evaluate<boolean>(`(() => {
@@ -478,14 +468,8 @@ async function measure(
       for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 16) return true;
       return false;
     })()`);
-    if (!visible)
-      throw new Error(
-        `Empty canvas at the end of the sample (${result.backend}, ${result.quads} quads, ${result.gpuGlyphs ?? 0} GPU glyphs)`
-      );
-    const masks = result.gpuGlyphs == null ? "" : ` · ${result.gpuGlyphs} GPU glyphs since load`;
-    console.log(
-      `  ${result.backend} · ${result.nativeText ? "native" : "browser"} text · ${result.quads} quads${masks}`
-    );
+    if (!visible) throw new Error(`Empty canvas at the end of the sample (${result.backend}, ${result.quads} quads)`);
+    console.log(`  ${result.backend} · ${result.quads} quads`);
   }
   if (result.ended) throw new Error(`${label(scenario, renderer)}: the song ended during the measurement`);
   if (cpuProfile && profileTo) await writeFile(profileTo, JSON.stringify(cpuProfile));

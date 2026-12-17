@@ -15,8 +15,7 @@ radius shrinks from `--blyrics-highlight-glow-radius-from` to nothing.
 
 Use a secure context with WebGPU available. Adapter and device requests run asynchronously.
 Listen on the mount for `braccato:error` with `event.detail.phase === "gpu"` to show a message
-if the browser cannot provide a device. The renderer retries after device loss. Both browser
-and native text use WebGPU for compositing.
+if the browser cannot provide a device. The renderer retries after device loss.
 
 ### As 1.x's renderer
 
@@ -108,7 +107,7 @@ Anything the host puts in the container stays ordinary, visible DOM (a footer, b
 anything it puts in the credits (a source card), which moves with the credits on the stage. The
 lines' text is transparent rather than hidden, so it can be selected and copied.
 
-See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, automatic font loading, and Rust text layout.
+See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, CSS fonts and variable weights.
 
 ## Theming
 
@@ -423,10 +422,9 @@ frame. The host can still read the original words immediately. Timed romanizatio
 lines become available in `view.lines` as their rows finish.
 
 Browser text is drawn with Canvas 2D and copied into the line pages, an array texture with mipmaps.
-The native module shapes text in Rust and rasterizes glyph outlines directly into these pages with
-WebGPU. It can fall back to CPU masks without changing shaping or line breaks. The shader tints the
-resulting coverage. During exact weight animations the GPU replaces only the shaped clusters whose
-outlines change. If an outline outgrows its cell, the renderer repacks that line. See [GPU glyph rasterization](EXPRESSIVE.md#gpu-glyph-rasterization).
+Themes can blend cached weight samples or request exact weights. In exact mode the renderer
+redraws a line into the staging canvas when its weights change, keeping the same measured wraps.
+See [Font weight quality](EXPRESSIVE.md#font-weight-quality).
 
 Every frame, Rust works out each visible line's state from the lyric clock: its scale, how far the
 sweep has got, the glow's radius, the wobble and any letter transforms. It writes one quad per letter or
@@ -442,22 +440,20 @@ the same placement, source masks, local quads and kernel. An instanced clear let
 share the atlas with those cached results. A frame with unchanged instances, textures and viewport
 skips the draw.
 
-The shaders are written in WGSL and validated at build time by naga. A persistent storage buffer
-holds shared outlines and glyph instances. Each frame appends new outlines and positions together. Consecutive
-lines on one layer share a render pass. Normally the masks, mip levels, blur and canvas share one
-queue submission. Page growth, CPU uploads and oversized batches can flush pending work earlier.
+The shaders are written in WGSL and validated at build time by naga. The renderer
+generates the smaller texture levels on demand for blur jobs.
 
 | File | What it holds |
 | ---- | ------------- |
 | `src/model.rs` | The `Lyric` input shapes |
 | `src/song.rs` | Lyrics into lines, rows, word groups and timed parts (core's rules) |
 | `src/layout.rs`, `src/style.rs` | The hidden DOM and its measurement into drawable slots |
-| `src/raster.rs` | Packing native glyph outlines, CPU masks and canvas text for the line pages |
+| `src/raster.rs` | Packing Canvas 2D text and icons for the line pages |
 | `src/paint.rs` | What every line looks like at a given moment, as quads |
 | `src/scroll.rs` | Autoscroll targets and the per-line glide |
 | `src/stage.rs` | The stage layout's roles and motion |
 | `src/clock.rs` | Smoothing the media clock between reports |
-| `src/shaders/*.wgsl` | The glyph, quad and blur shaders, in WGSL |
+| `src/shaders/*.wgsl` | The page, quad and blur shaders, in WGSL |
 | `build.rs` | Validates the WGSL with naga |
 | `src/gpu.rs`, `src/gpu/webgpu.rs` | WebGPU pipelines, instance buffers, the line pages and their allocator, the blur atlas |
 | `src/renderer.rs` | The view: state, a frame, events |

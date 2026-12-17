@@ -1,19 +1,14 @@
-//! Rasterizes a line once, or when direct weights change. Native masks can be rasterized in Rust or on the GPU.
-//! Browser text, icons and mixed content use a staging canvas.
+//! Rasterizes a line once, or when direct weights change. Text and icons share a staging canvas.
 //!
 //! Browser layout uses the page's text engine for shaping, fallback fonts and hinting.
 //! Text is drawn as coverage in the red channel, which the shader tints. Glyphs with colours of
 //! their own (emoji) are drawn as they are. Nothing is blurred here: glows and blurred lines are
 //! blurred on the GPU from the same texture (see `gpu.rs`), at whatever radius they have that frame.
 
-#[cfg(feature = "native-text")]
-mod native;
 use crate::dom;
 use crate::layout::{Ink, LineLayout, Placement, Rect, TextRun};
 use crate::theme::TextShadow;
 use crate::weights::Stages;
-#[cfg(feature = "gpu-raster")]
-pub(crate) use native::edges::{Batch, Geometry};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, Path2d};
 
@@ -25,30 +20,7 @@ const MAX_TEXTURE_WIDTH: f32 = 4096.0;
 const SHADOW_AWAY_PX: f32 = 100_000.0;
 const GAP: f32 = 2.0;
 
-/// Premultiplied pixels for upload or glyph edges to fill directly on the page.
-pub enum Pixels<'a> {
-    Canvas(&'a HtmlCanvasElement),
-    #[cfg(feature = "native-text")]
-    Rgba(Vec<u8>, u32, u32),
-    #[cfg(feature = "gpu-raster")]
-    Edges(Batch, u32, u32),
-}
-
-impl Pixels<'_> {
-    pub fn size(&self) -> (u32, u32) {
-        match self {
-            Self::Canvas(canvas) => (canvas.width(), canvas.height()),
-            #[cfg(feature = "native-text")]
-            Self::Rgba(_, w, h) => (*w, *h),
-            #[cfg(feature = "gpu-raster")]
-            Self::Edges(_, w, h) => (*w, *h),
-        }
-    }
-}
-
 pub struct Rasterizer {
-    #[cfg(feature = "native-text")]
-    masks: native::Masks,
     canvas: HtmlCanvasElement,
     context: CanvasRenderingContext2d,
     note: Option<Path2d>,
@@ -70,8 +42,6 @@ impl Rasterizer {
             canvas.get_context_with_context_options("2d", &options).unwrap().unwrap().unchecked_into();
         let has_filter = js_sys::Reflect::has(context.as_ref(), &JsValue::from_str("filter")).unwrap_or(false);
         Rasterizer {
-            #[cfg(feature = "native-text")]
-            masks: Default::default(),
             canvas,
             context,
             note: Path2d::new_with_path_string(NOTE_PATH).ok(),
@@ -80,90 +50,26 @@ impl Rasterizer {
         }
     }
 
-    /// Patch changed native clusters in their existing cells. Any failure
-    /// requires the caller to repack the entire line before painting it.
-    #[cfg(feature = "gpu-raster")]
-    pub fn patch_line(
-        &mut self,
-        layout: &mut LineLayout,
-        dpr: f32,
-        gpu: &mut crate::gpu::Gpu,
-        texture: &mut crate::gpu::LineTexture,
-    ) -> bool {
-        if !layout.slots.iter().any(|s| s.placement.cell.0 != 0) {
-            return false;
-        }
-        let mut clears = Vec::new();
-        let Some(stamps) = self.masks.prepare(layout, dpr, true, Some(&mut clears)) else {
-            return false;
-        };
-        if clears.is_empty() {
-            return true;
-        }
-        let Some(batch) = native::edges::batch(layout, stamps) else {
-            return false;
-        };
-        gpu.patch_line(texture, batch, clears)
-    }
-
-    /// Pack each slot and prepare its pixels or outlines for the selected GPU backend.
-    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, gpu: &crate::gpu::Gpu) -> Option<Pixels<'_>> {
-        let page_width = gpu.packing_width();
+    /// Pack each slot on the canvas for upload to the line pages.
+    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, page_width: u32) -> Option<&HtmlCanvasElement> {
         if layout.slots.is_empty() {
             return None;
         }
-        #[cfg(feature = "native-text")]
-        let native_only =
-            layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Pill { .. }));
-        #[cfg(feature = "gpu-raster")]
-        if let Some(stamps) =
-            (native_only && gpu.supports_glyphs()).then(|| self.masks.prepare(layout, dpr, true, None)).flatten()
-        {
-            let (w, h) = pack(layout, dpr, page_width, true);
-            if let Some(data) = native::edges::batch(layout, stamps) {
-                return Some(Pixels::Edges(data, w as u32, h as u32));
-            }
-        }
-        #[cfg(feature = "native-text")]
-        let masks = self.masks.prepare(
-            layout,
-            dpr,
-            #[cfg(feature = "gpu-raster")]
-            false,
-            #[cfg(feature = "gpu-raster")]
-            None,
-        )?;
-        let (width, height) = pack(layout, dpr, page_width, false);
+        let (width, height) = pack(layout, dpr, page_width);
         let (w, h) = (width as u32, height as u32);
-        #[cfg(feature = "native-text")]
-        if native_only {
-            return Some(Pixels::Rgba(native::draw(layout, &masks, w, h)?, w, h));
-        }
         self.canvas.set_width(w);
         self.canvas.set_height(h);
         let ctx = &self.context;
-        // Only mixed icon/text lines need a canvas to composite their masks.
-        #[cfg(feature = "native-text")]
-        if layout.slots.iter().any(|slot| matches!(slot.ink, Ink::Native(..))) {
-            let pixels = native::draw(layout, &masks, w, h)?;
-            let image =
-                web_sys::ImageData::new_with_u8_clamped_array_and_sh(wasm_bindgen::Clamped(&pixels), w, h).ok()?;
-            ctx.put_image_data(&image, 0., 0.).ok()?;
-        }
         ctx.set_global_composite_operation("lighter").ok();
         ctx.set_text_align("left");
         ctx.set_text_baseline("alphabetic");
 
         let mut direct = layout.exact_weights.iter();
         for slot in &layout.slots {
-            #[cfg(feature = "native-text")]
-            if matches!(slot.ink, Ink::Native(..)) {
-                continue;
-            }
             if matches!(slot.ink, Ink::Ring | Ink::Pill { .. }) {
                 continue;
             }
-            let Placement { tex, origin, weight_stride, .. } = slot.placement;
+            let Placement { tex, origin, weight_stride } = slot.placement;
             let strips = if slot.weighted() { layout.stages.strips() } else { 1 };
             for strip in 0..strips {
                 let tex = (tex.0, tex.1 + strip as f32 * weight_stride);
@@ -177,7 +83,7 @@ impl Rasterizer {
                 ctx.begin_path();
                 ctx.rect(region.x as f64, region.y as f64, region.w as f64, region.h as f64);
                 ctx.clip();
-                if matches!(slot.ink, Ink::WeightedText(_)) {
+                if slot.weighted() {
                     // The three masks add into independent channels. Opaque black
                     // prevents unpremultiplication from changing their coverage.
                     ctx.set_fill_style_str("#000");
@@ -187,8 +93,6 @@ impl Rasterizer {
                 let (dx, dy) = ((tex.0 - origin.0) as f64, (tex.1 - origin.1) as f64);
                 ctx.set_transform(dpr as f64, 0.0, 0.0, dpr as f64, dx, dy).ok();
                 match &slot.ink {
-                    #[cfg(feature = "native-text")]
-                    Ink::Native(..) => (),
                     Ink::Text(runs) if slot.color => {
                         // Emoji keep their colours: drawn plainly, white where the font leaves it to us.
                         ctx.set_global_composite_operation("source-over").ok();
@@ -229,7 +133,7 @@ impl Rasterizer {
                 ctx.restore();
             }
         }
-        Some(Pixels::Canvas(&self.canvas))
+        Some(&self.canvas)
     }
 
     /// Draws `runs` as coverage in `channel`.
@@ -397,7 +301,7 @@ fn set_optional(ctx: &CanvasRenderingContext2d, key: &str, value: &str) {
 
 /// Shelf-packs the slots of a line, rows left to right. Each slot's origin is a whole device pixel
 /// in line space so that, drawn at rest, every texel lands on one device pixel.
-fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32, _gpu: bool) -> (f32, f32) {
+fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
     for slot in &mut layout.slots {
         // Rounded backgrounds and rings are drawn by the GPU without a texture.
@@ -406,22 +310,7 @@ fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32, _gpu: bool) -> (f32,
             continue;
         }
         let rect = slot.rect;
-        #[cfg(feature = "native-text")]
-        let rect = slot.placement.crop.unwrap_or(rect);
         let (ox, oy, w, h) = mask_bounds(rect, slot.margin, dpr);
-        #[cfg(feature = "gpu-raster")]
-        let (w, h) = {
-            // Leave a few device pixels for heavier outlines. A larger change
-            // takes the normal packing path without clipping the new outline.
-            if _gpu && layout.stages == Stages::Exact && slot.weighted() {
-                let cell = (w as u32 + 3, h as u32 + 2);
-                slot.placement.cell = cell;
-                (cell.0 as f32, cell.1 as f32)
-            } else {
-                slot.placement.cell = (0, 0);
-                (w, h)
-            }
-        };
         let strips = if slot.weighted() { layout.stages.strips() } else { 1 };
         slot.placement.weight_stride = if strips > 1 { h + GAP } else { 0. };
         sizes.push((ox, oy, w, h + slot.placement.weight_stride * (strips - 1) as f32));

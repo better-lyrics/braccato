@@ -239,8 +239,7 @@ fn push_line_box(
     under.push(rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px));
 }
 
-/// Draw backgrounds directly, keeping decorated native lines on the same
-/// mask upload path as plain text. Colours are already premultiplied.
+/// Draw backgrounds directly using premultiplied colours.
 fn rounded_box(
     rect: Rect,
     affine: Affine,
@@ -704,19 +703,12 @@ pub(crate) fn paint_line(
 
     let entry_slide = |entry: f32| Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
     let romanization = DECORATION_EASE.at(placement.romanization_entry);
-    // Native clusters in a timed part share the same word transform, sweep
+    // Fragments of a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
     let mut glow_part = None;
     let mut previous = None;
     for slot in &layout.slots {
-        #[cfg(feature = "native-text")]
-        if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
-            if matches!(slot.owner, Owner::Part(_)) && !matches!(slot.ink, Ink::Shadow(..)) {
-                changes.by_ref().take(slot.glyphs.len()).for_each(drop);
-            }
-            continue;
-        }
         let (shadow, shadow_share) = match slot.ink {
             Ink::Shadow(_, _, states) if states == ShadowStates::ALL => (true, 1.0),
             Ink::Shadow(_, _, states) => (true, states.share(active, placement.hovered)),
@@ -822,7 +814,7 @@ pub(crate) fn paint_line(
                     } else {
                         (0, 0.)
                     };
-                    let rect = glyph.visible_rect(slot);
+                    let rect = glyph.rect;
                     let mut uv = uv_of(slot, rect, dpr);
                     let offset = strip as f32 * slot.placement.weight_stride;
                     uv[1] += offset;
@@ -902,7 +894,7 @@ pub(crate) fn paint_line(
                     continue;
                 }
                 for glyph in &slot.glyphs {
-                    let rect = glyph.visible_rect(slot);
+                    let rect = glyph.rect;
                     let quad = Quad {
                         rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
                         uv: uv_of(slot, rect, dpr),

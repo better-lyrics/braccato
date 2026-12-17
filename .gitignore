@@ -1,7 +1,6 @@
 node_modules
 dist
 demo/public/generated
-demo/public/fonts/
 .turbo
 *.tsbuildinfo
 test-data/

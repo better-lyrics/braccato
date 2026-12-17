@@ -1,18 +1,10 @@
-// BRACCATO_TEST_FONT=/path/to/Variable.ttf pnpm exec tsx tooling/browser/expressive.ts
-// Pass a native-text build as argv[2]. Without a font, also runs on the small build.
-import { readFileSync } from "node:fs";
 import { runCheck } from "./harness";
-
-const file = process.env.BRACCATO_TEST_FONT;
-const encoded = file ? readFileSync(file).toString("base64") : "";
 
 runCheck(async check => {
   const report = await check.evaluate<Record<string, boolean>>(`(async () => {
     const { Renderer } = await import("/pkg/braccato_core_rs.js");
     const mount = document.getElementById("mount");
     const renderer = new Renderer(mount);
-    const bytes = "${encoded}";
-    if (bytes) renderer.setFonts([Uint8Array.from(atob(bytes), c => c.charCodeAt(0))]);
     const settle = async () => {
       for (let i=0; i<6; i++) await new Promise(resolve => requestAnimationFrame(resolve));
     };
@@ -45,17 +37,6 @@ runCheck(async check => {
       seek: Math.abs(dim-again) < dim*.01,
       expression: quiet < plain*.1,
     };
-    if(bytes) {
-      checks.native = renderer.stats().nativeText;
-      checks.semantics = !!mount.querySelector("[data-native-text]") && mount.textContent.includes(text)
-        && !mount.querySelector(".blyrics--letter, .blyrics--word");
-      renderer.setLyrics(lyrics("缺"),{});
-      await settle();
-      checks.fallback = !renderer.stats().nativeText && !!mount.querySelector(".blyrics--word");
-      renderer.setLyrics(lyrics(text),{});
-      await settle();
-      checks.recovery = renderer.stats().nativeText;
-    }
     renderer.destroy();
     renderer.free();
     return checks;

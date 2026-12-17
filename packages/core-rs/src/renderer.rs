@@ -325,10 +325,6 @@ pub struct View {
     pub container: HtmlElement,
     pub(crate) gpu: Gpu,
     raster: Rasterizer,
-    #[cfg(feature = "native-text")]
-    pub native: Option<layout::native::Typesetter>,
-    #[cfg(feature = "native-text")]
-    pub missing_font: bool,
 
     lyrics: Vec<Lyric>,
     /// Decorations hung on each line by the host, by line.
@@ -491,10 +487,6 @@ impl View {
         Ok(View {
             host,
             raster: Rasterizer::new(&doc),
-            #[cfg(feature = "native-text")]
-            native: None,
-            #[cfg(feature = "native-text")]
-            missing_font: false,
             doc,
             now: dom::Now::of(&win),
             win,
@@ -589,21 +581,12 @@ impl View {
     pub fn set_lyrics(&mut self, lyrics: Vec<Lyric>, options: LyricsOptions) -> bool {
         let same_song = options.song_key.is_some() && options.song_key == self.options.song_key;
         if same_song && self.song.is_some() && !options.no_lyrics && !self.options.no_lyrics {
-            #[cfg(feature = "native-text")]
-            if self.missing_font {
-                self.missing_font = false;
-                self.change_text_layout();
-            }
             self.swap(lyrics, options);
             return false;
         }
         if !same_song {
             self.last_lyric = 0.0;
             self.passive = (0.0, None);
-            #[cfg(feature = "native-text")]
-            {
-                self.missing_font = false;
-            }
             self.fresh_song = true;
         }
         self.hung = vec![Hung::default(); lyrics.len()];
@@ -682,8 +665,7 @@ impl View {
             }
             // The opening lines and the final line determine padding. Keep the viewport
             // and its prefetch margin together for a single settle around the current line.
-            let distant =
-                !self.theme.native_text && i >= 5 && i + 1 < count && !self.stage && self.lines[i].texture.is_none();
+            let distant = i >= 5 && i + 1 < count && !self.stage && self.lines[i].texture.is_none();
             if distant
                 && line.rows.last().is_some_and(|row| row.kind == song::RowKind::Romanization)
                 && old.parts != line.parts
@@ -896,22 +878,7 @@ impl View {
     }
 
     /// The element of every line, and of every part in it.
-    pub fn line_elements(&mut self) -> Vec<(HtmlElement, Vec<HtmlElement>)> {
-        // The compatibility adapter asks for per-part handles. The custom element
-        // never needs them and creates no word or letter elements in native mode.
-        if self.theme.native_text {
-            if let (Some(dom), Some(song)) = (&mut self.dom, &self.song) {
-                for (shell, line) in dom.lines.iter_mut().zip(&song.lines) {
-                    if shell.words.is_empty() {
-                        shell.words.extend(line.parts.iter().map(|p| {
-                            let word = element(&self.doc, "span", "blyrics--word");
-                            word.set_text_content(Some(&p.text));
-                            word
-                        }));
-                    }
-                }
-            }
-        }
+    pub fn line_elements(&self) -> Vec<(HtmlElement, Vec<HtmlElement>)> {
         self.dom
             .as_ref()
             .map(|d| d.lines.iter().map(|l| (l.element.clone(), l.words.clone())).collect())
@@ -958,10 +925,6 @@ impl View {
     }
 
     fn drop_song(&mut self) {
-        #[cfg(feature = "native-text")]
-        if let Some(native) = &mut self.native {
-            native.clear();
-        }
         self.deferred_rows.clear();
         self.release_textures();
         self.song = None;
@@ -1114,10 +1077,6 @@ impl View {
     fn read_theme(&mut self) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.theme = Theme::read(&self.container, self.settings.clone(), root_font_px(&self.doc));
-        #[cfg(feature = "native-text")]
-        {
-            self.theme.native_text = self.native.is_some() && !self.missing_font;
-        }
         self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1.)
             && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
@@ -1151,25 +1110,6 @@ impl View {
             }
         }
         self.needs_layout = true;
-    }
-
-    /// Swap layout engines without replacing the host’s line handles, changing the
-    /// playback clock or reporting a second song load. Refill the same shells.
-    #[cfg(feature = "native-text")]
-    pub fn change_text_layout(&mut self) {
-        let native = self.native.is_some() && !self.missing_font;
-        self.relayout(true);
-        self.release_textures();
-        if self.theme.native_text == native {
-            return;
-        }
-        self.theme.native_text = native;
-        let (Some(song), Some(dom)) = (&self.song, &mut self.dom) else { return };
-        for (i, (line, shell)) in song.lines.iter().zip(&mut dom.lines).enumerate() {
-            *shell = layout::fill_line(&self.doc, shell.element.clone(), line, i, &self.theme);
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.mark_layout(song, self.dom.as_ref().unwrap());
     }
 
     /// The elements whose size, if it changes, means the layout must be measured again: the
@@ -1519,9 +1459,6 @@ impl View {
     fn reconcile_heights(&mut self) -> bool {
         let (Some(measured), Some(dom)) = (&self.measured, &self.dom) else { return false };
         let sizes = self.outer_sizes();
-        if self.theme.native_text {
-            return sizes == self.outer_sizes;
-        }
         let [host, container, scroller] = sizes;
         if scroller != self.outer_sizes[2] || host.0 != self.outer_sizes[0].0 || container.0 != self.outer_sizes[1].0 {
             return false;
@@ -1587,10 +1524,6 @@ impl View {
     }
 
     fn layout(&mut self, resize_only: bool) {
-        self.layout_pass(resize_only, true);
-    }
-
-    fn layout_pass(&mut self, resize_only: bool, allow_reflow: bool) {
         self.ink_queue.clear();
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.scroll_changed();
@@ -1619,22 +1552,6 @@ impl View {
         self.measure_viewport();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
         let root = root_font_px(&self.doc);
-        let initial_width = (allow_reflow && self.theme.native_text).then(|| self.container.client_width());
-        #[cfg(feature = "native-text")]
-        let mut measured = if let Some(native) = self.native.as_mut().filter(|_| !self.missing_font) {
-            let Some(result) = native.measure(dom_, song, &self.theme, root) else {
-                // Font coverage must never turn a lyric into missing-glyph boxes.
-                native.clear();
-                self.missing_font = true;
-                self.change_text_layout();
-                self.layout(false);
-                return;
-            };
-            result
-        } else {
-            layout::measure(dom_, song, root)
-        };
-        #[cfg(not(feature = "native-text"))]
         let mut measured = layout::measure(dom_, song, root);
 
         // Room above the first line and below the last so both can reach the target position, handed
@@ -1708,15 +1625,6 @@ impl View {
             }
         }
         self.measure_viewport();
-
-        // Publishing native line heights and scroll padding can introduce a
-        // scrollbar. Break cached paragraphs once more at the final width,
-        // before saving outer_sizes would hide the change from ResizeObserver.
-        if initial_width.is_some_and(|width| width != self.container.client_width()) {
-            self.prior = Some(prior);
-            self.layout_pass(resize_only, false);
-            return;
-        }
 
         for state in &mut self.lines {
             state.needs_ink = true;
@@ -2060,19 +1968,7 @@ impl View {
             let mut ink = match state.pending_ink.take() {
                 Some(ink) => *ink,
                 None => {
-                    #[cfg(feature = "native-text")]
-                    let native = self.native.as_mut().and_then(|n| {
-                        n.take_line(index, &song.lines[index], &self.theme, &dom.lines[index].element, measured.root_px)
-                    });
-                    #[cfg(not(feature = "native-text"))]
-                    let native: Option<LineLayout> = None;
-                    let ink = match native {
-                        Some(mut ink) => {
-                            ink.geometry = measured.lines[index];
-                            ink
-                        }
-                        None => layout::measure_ink(measured, index, dom, song, &self.theme),
-                    };
+                    let ink = layout::measure_ink(measured, index, dom, song, &self.theme);
                     // Leave the old line intact if drawing and uploading would run over.
                     // On the next slice consume the measurement before checking time again.
                     if idle_end.is_some_and(|end| self.now.ms() + 0.5 >= end) {
@@ -2099,7 +1995,9 @@ impl View {
             state.needs_ink = false;
         }
         if state.texture.is_none() {
-            if let Some(canvas) = state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, &self.gpu)) {
+            if let Some(canvas) =
+                state.ink.as_mut().and_then(|ink| self.raster.draw_line(ink, self.dpr, self.gpu.packing_width()))
+            {
                 state.texture = self.gpu.upload_line(canvas);
             }
         }
@@ -2649,18 +2547,11 @@ impl View {
                 );
                 if frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
-                    #[cfg(feature = "gpu-raster")]
-                    let patched =
-                        self.raster.patch_line(layout, self.dpr, &mut self.gpu, state.texture.as_mut().unwrap());
-                    #[cfg(not(feature = "gpu-raster"))]
-                    let patched = false;
-                    if !patched {
-                        self.gpu.release(state.texture.take().unwrap());
-                        state.texture = self
-                            .raster
-                            .draw_line(layout, self.dpr, &self.gpu)
-                            .and_then(|pixels| self.gpu.upload_line(pixels));
-                    }
+                    self.gpu.release(state.texture.take().unwrap());
+                    state.texture = self
+                        .raster
+                        .draw_line(layout, self.dpr, self.gpu.packing_width())
+                        .and_then(|pixels| self.gpu.upload_line(pixels));
                     self.profile.lap(profile::Phase::Raster);
                 }
                 let Some(texture) = &state.texture else { continue };
@@ -2738,7 +2629,7 @@ impl View {
             if stage_opacity > 0.001 && y + credits.geometry.height > 0.0 && y < view_h {
                 if self.credits_texture.is_none() {
                     self.profile.lap(profile::Phase::Paint);
-                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, &self.gpu) {
+                    if let Some(canvas) = self.raster.draw_line(credits, self.dpr, self.gpu.packing_width()) {
                         self.credits_texture = self.gpu.upload_line(canvas);
                     }
                     self.profile.lap(profile::Phase::Raster);

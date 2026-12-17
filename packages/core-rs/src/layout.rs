@@ -1,7 +1,4 @@
-//! Produces `LineLayout` from either browser metrics or the native typesetter.
-//! Native layout uses line shells for document semantics and styling. Glyph
-//! positions, mirroring, wrap boundaries and hit geometry come from Rust.
-//!
+//! Produces `LineLayout` from browser metrics.
 //! The DOM mirrors the DOM renderer's markup (minus its highlight copies), so wrapping, bidi
 //! reordering, font fallback and per-language glyph choice are exactly what CSS produces. It stays in
 //! the page with `opacity: 0`: it is what the scroll element scrolls, what a click lands on, and what
@@ -21,8 +18,6 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, Document, DomRect, Element, HtmlCanvasElement, HtmlElement, Node, Range};
 
-#[cfg(feature = "native-text")]
-pub mod native;
 pub type Rgba = [f32; 4];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -74,8 +69,6 @@ pub struct TextRun {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ink {
-    #[cfg(feature = "native-text")]
-    Native(native::Shape, f32, f32),
     Text(Vec<TextRun>),
     /// A browser font with an animatable weight.
     WeightedText(Vec<TextRun>),
@@ -177,19 +170,6 @@ pub struct SweepMap {
     pub rtl: bool,
 }
 
-impl Glyph {
-    pub fn visible_rect(&self, _slot: &Slot) -> Rect {
-        #[cfg(feature = "native-text")]
-        if let Some(crop) = _slot.placement.crop {
-            // Preserve the caret boundary of a ligature split across timed parts.
-            let left = crop.x.max(self.rect.x);
-            let right = crop.right().min(self.rect.right());
-            return Rect { x: left, w: (right - left).max(0.), ..crop };
-        }
-        self.rect
-    }
-}
-
 impl SweepMap {
     /// The word-width position of line x.
     pub fn at(&self, x: f32) -> f32 {
@@ -214,18 +194,8 @@ pub struct Placement {
     pub tex: (f32, f32),
     /// Vertical distance in atlas pixels between sampled weight triples.
     pub weight_stride: f32,
-    #[cfg(feature = "native-text")]
-    pub has_weight_axis: bool,
     /// The slot's origin in line device pixels, a whole number so texels land on device pixels.
     pub origin: (f32, f32),
-    /// Tight native mask bounds. Glyph geometry stays intact for letter pivots and timing.
-    #[cfg(feature = "native-text")]
-    pub crop: Option<Rect>,
-    /// Reserved mask cell and the exact weight currently rasterized in it.
-    #[cfg(feature = "gpu-raster")]
-    pub cell: (u32, u32),
-    #[cfg(feature = "gpu-raster")]
-    pub mask_weight: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -443,10 +413,6 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
     for name in LINE_ATTRIBUTES {
         let _ = el.remove_attribute(name);
     }
-    if el.has_attribute("data-native-text") {
-        let _ = el.remove_attribute("data-native-text");
-        let _ = el.style().remove_property("height");
-    }
     el.set_class_name("blyrics--line");
     set_attr(&el, "dir", "auto");
     set_attr(&el, "data-line-number", &index.to_string());
@@ -474,13 +440,6 @@ pub fn fill_line(doc: &Document, el: HtmlElement, line: &Line, index: usize, the
     if line.instrumental {
         el.class_list().add_1("blyrics--instrumental").ok();
         set_attr(&el, "data-instrumental", "true");
-    }
-    if theme.native_text {
-        set_attr(&el, "data-native-text", "");
-        semantic_text(&el, line);
-        return dom;
-    }
-    if line.instrumental {
         // The DOM renderer's icon class, so a theme's rule sizes the note as it sized the icon.
         let note = element(doc, "span", "brs-note blyrics--instrumental-icon");
         append(&el, &note);
@@ -644,17 +603,6 @@ fn add_translation(doc: &Document, dom: &mut LineDom, line: &Line) {
 }
 
 /// A refresh changes a line's language or decorations, never the original words.
-fn semantic_text(el: &HtmlElement, line: &Line) {
-    let mut text = line.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>();
-    if let Some(roman) = &line.romanization {
-        text.push(roman)
-    }
-    if let Some((tr, _)) = &line.translation {
-        text.push(tr)
-    }
-    el.set_text_content(Some(&text.join("\n")));
-}
-
 pub fn refresh_line(doc: &Document, dom: &mut LineDom, before: &Line, line: &Line, theme: &Theme) {
     if before.lang != line.lang {
         if line.lang.is_empty() {
@@ -662,11 +610,6 @@ pub fn refresh_line(doc: &Document, dom: &mut LineDom, before: &Line, line: &Lin
         } else {
             set_attr(&dom.element, "lang", &line.lang);
         }
-    }
-    if theme.native_text {
-        semantic_text(&dom.element, line);
-        dom.words.clear();
-        return;
     }
     if before.translation != line.translation {
         if let Some(old) = dom.translation.take() {
@@ -1052,12 +995,7 @@ fn collapse_spaces(text: &str) -> String {
 
 impl Slot {
     pub(crate) fn weighted(&self) -> bool {
-        match &self.ink {
-            Ink::WeightedText(_) => true,
-            #[cfg(feature = "native-text")]
-            Ink::Native(..) => self.placement.has_weight_axis,
-            _ => false,
-        }
+        matches!(self.ink, Ink::WeightedText(_))
     }
 
     /// Whether the two would draw the same pixels into a line texture, wherever it was packed.
