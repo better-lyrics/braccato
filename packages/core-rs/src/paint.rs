@@ -430,18 +430,24 @@ fn past(part: &Part, lyric: f32, theme: &Theme) -> f32 {
     }
 }
 
-/// The opacity a word is drawn at for having been sung (`--blyrics-word-past-opacity`): 1 until
-/// its time is over, easing to the past opacity, and back to 1 as the line ends.
-fn past_opacity(part: &Part, style: &PartStyle, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    if style.past_opacity == 1.0 || !word_timed(part, moment) {
-        return 1.0;
+/// Word-state opacity on the active line. Idle rows use their line opacity.
+fn word_opacity(part: &Part, style: &PartStyle, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
+    let text = &theme.typography;
+    if (style.past_opacity == 1. && text.upcoming_opacity == 1. && text.active_opacity == 1.)
+        || !word_timed(part, moment)
+    {
+        return 1.;
+    }
+    if phase == Phase::Live && moment.lyric < part.start_s {
+        return text.upcoming_opacity;
     }
     let faded = match phase {
         Phase::Idle => 0.0,
         Phase::Live => past(part, moment.lyric, theme),
         Phase::Exiting { since_ms, lyric_s } => past(part, lyric_s, theme) * (1.0 - exit_fade(since_ms, moment, theme)),
     };
-    1.0 + (style.past_opacity - 1.0) * faded
+    let active = if phase == Phase::Live { text.active_opacity } else { 1. };
+    active + (style.past_opacity - active) * faded
 }
 
 /// How far a line's exit fade has run.
@@ -707,6 +713,11 @@ pub(crate) fn paint_line(
     // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
+    let shadow_start = blurs.len();
+    let shadows = &theme.typography.shadows;
+    for &(_, _, _, sigma) in shadows.iter().rev() {
+        blurs.push(Blur { quads: Vec::new(), sigma });
+    }
     let mut glow_part = None;
     let mut previous = None;
     for slot in &layout.slots {
@@ -758,7 +769,7 @@ pub(crate) fn paint_line(
                             .then(Affine::about(centre(bounds), pose.motion, style.em))
                             .then(Affine::about(wobble_centre, wobble, style.em))
                             .then(Affine::about(centre(&group_rect), rest, style.em));
-                        let opacity = alpha * word.alpha * pose.alpha * past_opacity(part, style, phase, moment, theme);
+                        let opacity = alpha * word.alpha * pose.alpha * word_opacity(part, style, phase, moment, theme);
                         let look = word_look(part, phase, moment, theme, style.glow);
 
                         let pulse = frame.pulse(index);
@@ -834,6 +845,15 @@ pub(crate) fn paint_line(
                         ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
                         wave: [weight, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
                     };
+                    if !shadows.is_empty() && !slot.color {
+                        for (i, &(color, x, y, _)) in shadows.iter().rev().enumerate() {
+                            let mut rect = quad.rect;
+                            rect[0] += x;
+                            rect[1] += y;
+                            let shadow = fade_letter(premultiply(color, opacity));
+                            blurs[shadow_start + i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                        }
+                    }
                     if glowing {
                         let lit = fade_letter(glow_color.map(|c| c * custom.glow));
                         blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });

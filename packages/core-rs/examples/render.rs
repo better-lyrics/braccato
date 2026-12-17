@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 6 {
         return Err(
-            "Usage: render lyrics.json theme.css|theme.json seconds width height output.png [--mode scroll|stage|pip|pip-stage] [--hdr (output.rgba16f)] [--paused] [--fullscreen] [--root px] [--stage-scale ratio] [font.ttf|font.woff2 ...]"
+            "Usage: render lyrics.json theme.css|theme.json seconds width height output.png [--mode scroll|stage|pip|pip-stage] [--hdr (output.rgba16f)] [--paused] [--fullscreen] [--root px] [--page-width px] [--stage-scale ratio] [font.ttf|font.woff2 ...]"
                 .into(),
         );
     }
@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 host.mode =
                     serde_json::from_value(serde_json::Value::String(options.next().ok_or("Missing mode")?.clone()))?
             }
+            "--page-width" => host.page_width = Some(options.next().ok_or("Missing page width")?.parse()?),
             "--paused" => host.playing = false,
             "--fullscreen" => host.fullscreen = true,
             "--reduced-motion" => host.reduced_motion = true,
@@ -44,8 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if hdr != args[5].ends_with(".rgba16f") {
         return Err("Use --hdr and an .rgba16f path together".into());
     }
-    if !(1. ..=256.).contains(&host.root) || scale.is_some_and(|s| !(0.1..=4.).contains(&s)) {
-        return Err("Invalid root size or stage scale".into());
+    if host.page_width.is_some_and(|w| !w.is_finite() || w <= 0.)
+        || !(1. ..=256.).contains(&host.root)
+        || scale.is_some_and(|s| !(0.1..=4.).contains(&s))
+    {
+        return Err("Invalid page width, root size or stage scale".into());
     }
     let sync = braccato_core_rs::model::detect_sync_type(&lyrics, false);
     let program = if args[1].ends_with(".json") {

@@ -27,6 +27,7 @@ pub struct Typesetter {
     cursor: usize,
     text_bytes: usize,
     decorations: Option<Decorations>,
+    no_lyrics: bool,
 }
 
 // Keep only the current song's first 512 paragraphs (up to 64 KiB of
@@ -35,6 +36,7 @@ struct CachedParagraph {
     text: String,
     lang: String,
     families: String,
+    variations: String,
     metrics: [f32; 4],
     layout: parley::Layout<()>,
 }
@@ -49,6 +51,7 @@ struct Paragraph<'a> {
     spacing: f32,
     align: Align,
     families: &'a str,
+    variations: &'a str,
 }
 
 struct PendingLine {
@@ -101,8 +104,8 @@ impl Decorations {
                 size: spec.size,
                 weight: spec.weight,
                 spacing: spec.spacing,
-                leading: 1.3,
-                families: style.family.clone(),
+                leading: spec.leading,
+                families: spec.family.clone(),
                 color: fade(if roman { style.romanized } else { style.translated }),
                 active: if roman {
                     style.romanized_active.or(style.translated_active)
@@ -121,7 +124,7 @@ impl Decorations {
             romanization: read(true),
             fill: style.pill,
             solid: style.pill_solid,
-            radius: style.secondary_size * 0.35,
+            radius: style.pill_radius,
         }
     }
 }
@@ -226,7 +229,11 @@ impl Typesetter {
         let cacheable = index < 512 && self.text_bytes <= 65536;
         let hit = cacheable
             && self.cache.get(index).is_some_and(|entry| {
-                entry.metrics == metrics && entry.text == p.text && entry.lang == p.lang && entry.families == p.families
+                entry.metrics == metrics
+                    && entry.variations == p.variations
+                    && entry.text == p.text
+                    && entry.lang == p.lang
+                    && entry.families == p.families
             });
         let mut fresh;
         let layout = if hit {
@@ -244,6 +251,9 @@ impl Typesetter {
                 let mut b = self.context.ranged_builder(&mut self.fonts, p.text, 1., true);
                 b.push_default(FontFamily::Source(families.into()));
                 b.push_default(StyleProperty::FontSize(p.size));
+                if !p.variations.is_empty() {
+                    b.push_default(StyleProperty::FontVariations(p.variations.into()));
+                }
                 b.push_default(StyleProperty::FontWeight(FontWeight::new(p.weight)));
                 b.push_default(StyleProperty::LineHeight(if p.leading > 0. {
                     LineHeight::FontSizeRelative(p.leading)
@@ -260,6 +270,7 @@ impl Typesetter {
                     text: p.text.into(),
                     lang: p.lang.into(),
                     families: p.families.into(),
+                    variations: p.variations.into(),
                     metrics,
                     layout: fresh,
                 };
@@ -366,11 +377,16 @@ impl Typesetter {
 
     pub fn measure(&mut self, viewport: Viewport, song: &Song, theme: &Theme, root_px: f32) -> Option<Measured> {
         let Viewport { width, left, top, stage } = viewport;
+        let text = &theme.typography;
+        let inset_left = text.content_left.min(width * 0.45);
+        let left = left + inset_left;
+        let width = width - inset_left - text.content_right.min(width * 0.45);
         let mut y = top;
         let mut lines = Vec::with_capacity(song.lines.len());
         self.lines.clear();
         self.cursor = 0;
         self.text_bytes = 0;
+        self.no_lyrics = song.no_lyrics;
         let decorations = song
             .lines
             .iter()
@@ -418,7 +434,8 @@ impl Typesetter {
             };
             let mut small = theme.clone();
             small.typography.size = style.credit_size;
-            small.typography.weight = 400.;
+            small.typography.weight = style.credit_weight;
+            small.typography.spacing = style.credit_spacing;
             small.typography.padding = root_px;
             small.typography.align = Some(Align::Center);
             let pending = self.line(&line, None, left, y, width, &small, None)?;
@@ -449,9 +466,15 @@ impl Typesetter {
         decorations: Option<&Decorations>,
     ) -> Option<PendingLine> {
         let style = &theme.typography;
-        let size = if line.instrumental { style.instrumental_size } else { style.size };
+        let size = if self.no_lyrics {
+            style.message_size
+        } else if line.instrumental {
+            style.instrumental_size
+        } else {
+            style.size
+        };
         let leading = if line.instrumental { style.instrumental_leading } else { style.leading };
-        let weight = style.weight;
+        let weight = if self.no_lyrics { style.message_weight } else { style.weight };
         let families = &style.family;
         let mut y = if stage.is_some() {
             0.1 * size
@@ -461,10 +484,21 @@ impl Typesetter {
             style.padding
         };
         let bottom = y;
-        let inset = size * 0.25;
+        let inset = if self.no_lyrics || line.instrumental || (line.icon.is_some() && line.rows.is_empty()) {
+            size * 0.25
+        } else {
+            style.inset.min(width * 0.45)
+        };
         let align = stage
+            .or(if self.no_lyrics { style.message_align } else { None })
+            .or_else(|| style.singer(line.agent.as_deref()).and_then(|s| s.align))
             .or(if line.rtl { style.rtl_align.or(style.align) } else { style.align })
-            .unwrap_or(if line.rtl { Align::Right } else { Align::Left });
+            .unwrap_or(match line.agent.as_deref() {
+                Some("v1000") => Align::Center,
+                Some("v2" | "v3") => Align::Right,
+                _ if line.rtl => Align::Right,
+                _ => Align::Left,
+            });
         let mut geometry = LineGeometry {
             top,
             left,
@@ -524,7 +558,13 @@ impl Typesetter {
         }
         let mut pending = Vec::with_capacity(rows.len());
         let mut main_baseline = None;
-        let spacing = if line.rtl { style.rtl_spacing } else { style.spacing };
+        let spacing = if self.no_lyrics {
+            style.message_spacing
+        } else if line.rtl {
+            style.rtl_spacing
+        } else {
+            style.spacing
+        };
         for (text, lang, owner, row, kind) in rows {
             let background = matches!(kind, RowKind::Background(_));
             let decoration = match (kind, owner) {
@@ -534,10 +574,27 @@ impl Typesetter {
             };
             let mut x = inset;
             let mut em = size;
-            let mut paragraph =
-                Paragraph { text, lang, size, weight, width: width - inset * 2., leading, spacing, align, families };
+            let mut paragraph = Paragraph {
+                text,
+                lang,
+                size,
+                weight,
+                variations: &style.variations,
+                width: width - inset * 2.,
+                leading,
+                spacing,
+                align,
+                families,
+            };
             let mut bottom_inset = 0.;
-            if let Some(d) = decoration {
+            if self.no_lyrics && owner == Owner::Icon {
+                em = style.icon_size;
+                paragraph.size = em;
+                paragraph.weight = style.icon_weight;
+                paragraph.leading = style.icon_leading;
+                paragraph.spacing = style.spacing;
+                bottom_inset = style.icon_gap;
+            } else if let Some(d) = decoration {
                 let [l, t, r, b] = d.inset;
                 if !d.visible {
                     continue;
@@ -549,19 +606,24 @@ impl Typesetter {
                 x += l + d.margin[0];
                 paragraph.width -= d.margin[0] + d.margin[2];
                 bottom_inset = b + d.margin[3];
-                em = d.size;
+                em = if matches!(owner, Owner::Translation) && line.romanization.is_some() {
+                    style.paired_size.unwrap_or(d.size)
+                } else {
+                    d.size
+                };
                 paragraph.size = em;
                 paragraph.weight = d.weight;
                 paragraph.width -= l + r;
                 paragraph.leading = d.leading;
                 paragraph.spacing = d.spacing;
                 paragraph.families = &d.families;
+                paragraph.variations = "";
             } else if background {
                 // The smaller inline backing vocal sits on the parent line's baseline.
-                y += size * 0.1;
-                em = size * 0.75;
+                y += style.backing_margin;
+                em = style.backing_size;
                 paragraph.size = em;
-                paragraph.weight = 500.;
+                paragraph.weight = style.backing_weight;
                 paragraph.leading = size * leading / em;
             }
             let available = paragraph.width;
@@ -611,8 +673,15 @@ impl Typesetter {
         let PendingLine { geometry, slots, rows } = self.lines.get_mut(index)?.take()?;
         let size = geometry.font_px;
         let style = &theme.typography;
-        let (active, inactive, glow, past_opacity, rest) =
-            (style.active, style.inactive, style.glow, style.past_opacity, style.rest);
+        let singer = style.singer(line.agent.as_deref());
+        let active = singer.and_then(|s| s.active).unwrap_or(style.active);
+        let inactive = singer.and_then(|s| s.inactive).unwrap_or(style.inactive);
+        let (active, inactive) = match style.message_color.filter(|_| self.no_lyrics) {
+            Some(color) => (color, color),
+            None => (active, inactive),
+        };
+        let glow = singer.and_then(|s| s.glow).unwrap_or(style.glow);
+        let (past_opacity, rest) = (style.past_opacity, style.rest);
         let dec = self.decorations.as_ref();
         let mut layout = LineLayout {
             stages: theme.weight_stages,
@@ -642,14 +711,22 @@ impl Typesetter {
             slots,
             inactive: if line.instrumental { style.instrumental_color.unwrap_or(inactive) } else { inactive },
             active,
-            static_color: dec.map_or(active, |d| d.translation.color),
+            static_color: if self.no_lyrics {
+                style.icon_color.unwrap_or(active)
+            } else {
+                dec.map_or(active, |d| d.translation.color)
+            },
             romanization_color: dec.map_or(active, |d| d.romanization.color),
             static_active: dec.and_then(|d| d.translation.active),
             romanization_active: dec.and_then(|d| d.romanization.active),
             pill_color: dec.map_or([0.; 4], |d| d.fill),
             static_em: dec.map_or(size, |d| {
                 if line.translation.is_some() {
-                    d.translation.size
+                    if line.romanization.is_some() {
+                        style.paired_size.unwrap_or(d.translation.size)
+                    } else {
+                        d.translation.size
+                    }
                 } else {
                     d.romanization.size
                 }
@@ -659,6 +736,13 @@ impl Typesetter {
             state_shadows: false,
         };
 
+        if let Some(color) = style.long_glow {
+            for (part, paint) in line.parts.iter().zip(&mut layout.parts) {
+                if part.duration_s > style.long_threshold {
+                    paint.glow = color;
+                }
+            }
+        }
         let dynamic_weight = theme.dynamic_weight()
             || line.parts.iter().any(|p| p.expression.as_ref().is_some_and(|e| e.0.contains_key("intensity")));
         for PendingRow { ink, row, owner, x: inset, y, em } in rows {
@@ -842,6 +926,7 @@ mod tests {
             spacing: 0.,
             align: Align::Left,
             families: "sans-serif",
+            variations: "",
         };
         let (ink, height) = engine.shape(shape(700.)).unwrap();
         let clusters = engine.resolve(ink);

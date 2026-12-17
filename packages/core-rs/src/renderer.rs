@@ -1026,6 +1026,11 @@ impl View {
             _ => LayoutMode::Scroll,
         };
         self.environment.mode = env.mode;
+        if env.page_width.is_none()
+            && self.program.values.values().any(|v| v.contains("responsive(") || v.contains("vw"))
+        {
+            env.page_width = self.win.inner_width().ok().and_then(|n| n.as_f64()).map(|w| w as f32);
+        }
         env.reduced_motion |=
             self.win.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches());
         self.theme =
@@ -1149,7 +1154,7 @@ impl View {
         let entered = self.pointer.is_some() != client.is_some();
         self.pointer = client;
         let Some(song) = &self.song else { return false };
-        (entered && self.theme.line_opacity_browsing.is_some())
+        (entered && (self.theme.line_opacity_browsing.is_some() || self.theme.line_blur_browsing.is_some()))
             || self.pointed_line(song, self.now.ms()) != self.lines.iter().position(|state| state.hover.to == 1.0)
     }
 
@@ -2106,7 +2111,9 @@ impl View {
         // is over the lyrics or a reader scrolls.
         let hover_timing = (self.theme.line_hover.duration_s, self.theme.line_hover.easing);
         let browsing_opacity = self.theme.line_opacity_browsing.filter(|_| !self.stage && !song.no_lyrics);
-        let browsing = browsing_opacity.is_some() && (self.pointer.is_some() || !following);
+        let browsing_blur = self.theme.line_blur_browsing.filter(|_| !self.stage && !song.no_lyrics);
+        let has_browsing = browsing_opacity.is_some() || browsing_blur.is_some();
+        let browsing = has_browsing && (self.pointer.is_some() || !following);
         // Unsynced lyrics have nothing to follow, so they drift instead.
         if self.on_page
             && song.sync == SyncType::None
@@ -2175,7 +2182,7 @@ impl View {
                 }
                 state.hover.at(now_ms, hover.duration_s, hover.easing)
             };
-            if browsing_opacity.is_some() {
+            if has_browsing {
                 // The lines being sung now, not the ones autoscroll last followed, which stand
                 // still while a reader has paused it. A line is live a little before it starts,
                 // to prepare its animation; it is sung from its start.
@@ -2230,10 +2237,15 @@ impl View {
                 }
             }
             let mut line_blur = look.blur;
-            if let Some(to) = browsing_opacity {
+            if has_browsing {
                 let share = state.browse.at(now_ms, hover_timing.0, hover_timing.1) * (1.0 - hovered);
                 if share > 0.0 {
-                    opacity += (to - opacity) * share;
+                    if let Some(to) = browsing_opacity {
+                        opacity += (to - opacity) * share;
+                    }
+                    if let Some(to) = browsing_blur {
+                        line_blur += (to - line_blur) * share;
+                    }
                 }
             }
             if hovered > 0.0 {

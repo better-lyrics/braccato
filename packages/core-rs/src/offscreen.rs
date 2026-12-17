@@ -328,7 +328,7 @@ impl Renderer {
                 translation_dy: 0.,
                 translation_entry: 1.,
                 romanization_entry: 1.,
-                hover_scale: (1., 1.),
+                hover_scale: (1., 0.),
                 hover_color: None,
                 hovered: 0.,
                 saturate: look.saturate,
@@ -415,6 +415,12 @@ mod tests {
         assert!(first.iter().any(|&b| b != 0));
         assert!(frame(1.25) != first);
         assert!(frame(0.25) == first);
+        renderer.theme.animate_line_scale = false;
+        renderer.theme.rest_scale = 0.55;
+        renderer.render(0.25).unwrap();
+        let shrunk = renderer.readback().unwrap();
+        let ink = |frame: &[u8]| frame.as_chunks::<4>().0.iter().map(|px| u64::from(px[3])).sum::<u64>();
+        assert!(ink(&shrunk) > 0 && ink(&shrunk) < ink(&first));
         renderer.resize((517, 335)).unwrap();
         renderer.render(0.5).unwrap();
         assert_eq!(renderer.readback().unwrap().len(), 517 * 335 * 4);

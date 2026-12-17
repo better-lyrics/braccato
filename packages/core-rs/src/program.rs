@@ -26,6 +26,7 @@ impl LayoutMode {
 pub struct Host {
     pub mode: LayoutMode,
     pub root: f32,
+    pub page_width: Option<f32>,
     pub fullscreen: bool,
     pub reduced_motion: bool,
     pub stage_scale: f32,
@@ -37,6 +38,7 @@ impl Default for Host {
         Self {
             mode: LayoutMode::Scroll,
             root: 10.,
+            page_width: None,
             fullscreen: false,
             reduced_motion: false,
             stylized: true,
@@ -57,6 +59,9 @@ impl Host {
         if self.mode.stage() {
             return 0.;
         }
+        if let Some(px) = theme.typography.content_bottom {
+            return px;
+        }
         let last = measured.credits.as_ref().map(|c| &c.geometry).filter(|c| c.height > 0.).or(measured.lines.last());
         let below = vh * (1. - theme.target_scroll_ratio);
         last.map_or(0., |line| (below - line.height * 0.5).max(vh - measured.content_height - top).max(0.).ceil())
@@ -64,6 +69,9 @@ impl Host {
     pub fn top(&self, measured: &crate::layout::Measured, theme: &Theme, height: f32) -> f32 {
         if self.mode.stage() {
             return 0.;
+        }
+        if let Some(px) = theme.typography.content_top {
+            return px;
         }
         let target =
             (height * theme.target_scroll_ratio - measured.lines.first().map_or(0., |g| g.height * 0.5)).max(0.);
@@ -77,10 +85,11 @@ impl Host {
     }
     pub fn resolve(&self, program: &ThemeProgram, viewport: (f32, f32)) -> Theme {
         let root = self.root.clamp(1., 256.);
+        let page = (self.page_width.filter(|w| w.is_finite() && *w > 0.).unwrap_or(viewport.0), viewport.1);
         let size =
-            |key: &str, default: f32| distance(&resolve(&program.values, key), root, root, viewport).unwrap_or(default);
+            |key: &str, default: f32| distance(&resolve(&program.values, key), root, root, page).unwrap_or(default);
         let mut theme =
-            Theme::resolve(program.settings.clone(), root, viewport, self.reduced_motion, &program.keyframes, |key| {
+            Theme::resolve(program.settings.clone(), root, page, self.reduced_motion, &program.keyframes, |key| {
                 let value = match (self.mode, key) {
                     (LayoutMode::Pip, "--blyrics-font-size") => (viewport.0 * 0.05).clamp(root, root * 2.4),
                     (LayoutMode::Pip, "--blyrics-translated-font-size") => {
@@ -102,6 +111,35 @@ impl Host {
                 };
                 format!("{value}px")
             });
+        for key in program.values.keys() {
+            let Some((id, field)) = key.strip_prefix("--blyrics-singer-").and_then(|k| k.split_once('-')) else {
+                continue;
+            };
+            let value = resolve(&program.values, key);
+            let singer = theme.typography.singers.entry(id.to_owned()).or_default();
+            match field {
+                "align" => singer.align = align(&value),
+                "active-color" => singer.active = read_color(&value),
+                "color" => singer.inactive = read_color(&value),
+                "glow-color" => singer.glow = read_color(&value),
+                _ => {}
+            }
+        }
+        if self.mode == LayoutMode::Pip {
+            if let Some(ratio) = fraction(&resolve(&program.values, "--blyrics-pip-target-scroll-pos-ratio")) {
+                theme.target_scroll_ratio = ratio.clamp(0., 1.);
+            }
+        }
+        if let Some(defaults) = theme.typography.singers.get("secondary").cloned() {
+            for (id, s) in &mut theme.typography.singers {
+                if id != "v1" {
+                    s.align = s.align.or(defaults.align);
+                    s.active = s.active.or(defaults.active);
+                    s.inactive = s.inactive.or(defaults.inactive);
+                    s.glow = s.glow.or(defaults.glow);
+                }
+            }
+        }
         if self.mode.stage() {
             theme.fade_top = (0., 0.);
             theme.fade_bottom = (0., 0.);
@@ -343,6 +381,19 @@ pub(crate) fn duration_ms(expression: &str) -> Option<f64> {
     })
 }
 fn distance(expression: &str, em: f32, root: f32, viewport: (f32, f32)) -> Option<f32> {
+    let mut expression = expression;
+    if let Some(args) = expression.strip_prefix("responsive(").and_then(|v| v.strip_suffix(')')) {
+        let parts = split_top_level(args, ',');
+        expression = parts.first()?;
+        for pair in &parts[1..] {
+            let (limit, value) = pair.split_once(' ')?;
+            let maximum = limit.starts_with("<=");
+            let limit = limit.trim_start_matches("<=").strip_suffix("px")?.parse::<f32>().ok()?;
+            if if maximum { viewport.0 <= limit } else { viewport.0 >= limit } {
+                expression = value.trim();
+            }
+        }
+    }
     eval(expression, 24, &|expr| {
         for (suffix, multiplier) in [
             ("rem", root),
@@ -435,8 +486,24 @@ pub(crate) fn read_color(text: &str) -> Option<Rgba> {
     parse(text.trim(), 12)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Singer {
+    pub align: Option<Align>,
+    pub active: Option<Rgba>,
+    pub inactive: Option<Rgba>,
+    pub glow: Option<Rgba>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Typography {
+    pub singers: BTreeMap<String, Singer>,
+    pub shadows: Vec<(Rgba, f32, f32, f32)>,
+    pub backing_margin: f32,
+    pub backing_weight: f32,
+    pub backing_size: f32,
+    pub paired_size: Option<f32>,
+    pub long_glow: Option<Rgba>,
+    pub long_threshold: f32,
     pub family: String,
     pub size: f32,
     pub weight: f32,
@@ -444,12 +511,20 @@ pub struct Typography {
     pub spacing: f32,
     pub align: Option<Align>,
     pub padding: f32,
+    pub inset: f32,
+    pub content_top: Option<f32>,
+    pub content_bottom: Option<f32>,
+    pub content_left: f32,
+    pub content_right: f32,
     pub instrumental_size: f32,
     pub instrumental_leading: f32,
     pub active: Rgba,
     pub inactive: Rgba,
     pub glow: Rgba,
     pub past_opacity: f32,
+    pub upcoming_opacity: f32,
+    pub active_opacity: f32,
+    pub variations: String,
     pub rest: Motion,
     pub line_box: LineBox,
     pub rtl_align: Option<Align>,
@@ -466,11 +541,26 @@ pub struct Typography {
     pub romanized_active: Option<Rgba>,
     pub pill: Rgba,
     pub pill_solid: bool,
+    pub message_size: f32,
+    pub message_weight: f32,
+    pub message_spacing: f32,
+    pub message_color: Option<Rgba>,
+    pub message_align: Option<Align>,
+    pub icon_size: f32,
+    pub icon_weight: f32,
+    pub icon_color: Option<Rgba>,
+    pub icon_leading: f32,
+    pub icon_gap: f32,
     pub credit_size: f32,
+    pub credit_weight: f32,
+    pub credit_spacing: f32,
+    pub pill_radius: f32,
     pub credits_label: String,
 }
 #[derive(Clone, Debug)]
 pub struct DecorationStyle {
+    pub family: String,
+    pub leading: f32,
     pub size: f32,
     pub weight: f32,
     pub spacing: f32,
@@ -482,13 +572,18 @@ pub struct DecorationStyle {
 }
 fn align(value: &str) -> Option<Align> {
     match value {
-        "left" => Some(Align::Left),
-        "right" => Some(Align::Right),
+        "start" | "left" => Some(Align::Left),
+        "end" | "right" => Some(Align::Right),
         "center" => Some(Align::Center),
         _ => None,
     }
 }
 impl Typography {
+    pub(crate) fn singer(&self, id: Option<&str>) -> Option<&Singer> {
+        let id = id?;
+        self.singers.get(id).or_else(|| if id == "v1" { None } else { self.singers.get("secondary") })
+    }
+
     pub(crate) fn read(raw: impl Fn(&str) -> String, root: f32, viewport: (f32, f32)) -> Self {
         let prop = |name: &str| raw(&format!("--blyrics-{name}"));
         let num =
@@ -511,6 +606,8 @@ impl Typography {
         let leading = num("line-height", 1.333);
         let label = prop("credits-label");
         let spacing = len("letter-spacing", size, 0.);
+        let message_size = len("message-size", size, size).clamp(1., 256.);
+        let icon_size = len("icon-size", size, size).clamp(1., 256.);
         let secondary_size = len("translated-font-size", size, 2. * root).clamp(1., 256.);
         let instrumental_size = len("instrumental-font-size", size, size).clamp(1., 256.);
         let decoration = |name: &str, roman: bool| {
@@ -534,7 +631,16 @@ impl Typography {
                     _ => default,
                 }
             };
+            let mut family = prop(&field("font-family"));
+            if family.is_empty() && roman {
+                family = prop("translated-font-family");
+            }
+            if family.is_empty() || family == "inherit" {
+                family = prop("font-family");
+            }
             DecorationStyle {
+                family,
+                leading: num(&field("line-height"), 1.3).clamp(0.5, 5.),
                 size: em,
                 weight: num(&field("font-weight"), 600.),
                 spacing: len(&field("letter-spacing"), em, spacing),
@@ -549,6 +655,25 @@ impl Typography {
             }
         };
         Self {
+            singers: BTreeMap::new(),
+            paired_size: distance(&prop("paired-font-size"), size, root, viewport).map(|v| v.clamp(1., 256.)),
+            shadows: crate::theme::parse_text_shadows(&prop("word-text-shadow"), size, root, "black")
+                .into_iter()
+                .take(4)
+                .filter_map(|s| {
+                    Some((
+                        read_color(&s.color)?,
+                        s.x.clamp(-256., 256.),
+                        s.y.clamp(-256., 256.),
+                        s.blur.min(128.) * 0.5,
+                    ))
+                })
+                .collect(),
+            backing_margin: len("backing-margin-top", size, 0.1 * size),
+            backing_weight: num("backing-font-weight", 500.).clamp(1., 1000.),
+            backing_size: len("backing-font-size", size, 0.75 * size).clamp(1., 256.),
+            long_glow: color("long-glow-color"),
+            long_threshold: num("long-glow-threshold", 1500.) * 0.001,
             family: prop("font-family"),
             size,
             weight: num("font-weight", 700.),
@@ -565,12 +690,20 @@ impl Typography {
             .max(0.),
             instrumental_color: color("instrumental-lyric-inactive-color"),
             credit_color: color("credits-color").unwrap_or(active),
+            inset: len("line-inset", size, size * 0.25).max(0.),
+            content_top: distance(&prop("content-top"), size, root, viewport).map(|v| v.max(0.)),
+            content_bottom: distance(&prop("content-bottom"), size, root, viewport).map(|v| v.max(0.)),
+            content_left: len("content-left", size, 0.).max(0.),
+            content_right: len("content-right", size, 0.).max(0.),
             padding: len("padding", size, 2. * root).max(0.),
             instrumental_size,
             instrumental_leading: num("instrumental-line-height", leading),
             active,
             inactive: color("lyric-inactive-color").unwrap_or(inactive),
             glow: color("glow-color").or_else(|| color("highlight-color")).unwrap_or([1., 1., 1., 0.5]),
+            variations: prop("font-variation-settings"),
+            upcoming_opacity: fraction(&prop("word-upcoming-opacity")).unwrap_or(1.).clamp(0., 1.),
+            active_opacity: fraction(&prop("word-active-opacity")).unwrap_or(1.).clamp(0., 1.),
             past_opacity: fraction(&prop("word-past-opacity")).unwrap_or(1.),
             rest: Motion::parse(&prop("word-rest-transform")),
             line_box: LineBox {
@@ -590,6 +723,19 @@ impl Typography {
             romanized_active: color("romanized-active-color"),
             pill: pill.unwrap_or([1., 1., 1., 0.05]),
             pill_solid: pill.is_some(),
+            message_size,
+            message_weight: num("message-weight", num("font-weight", 700.)).clamp(1., 1000.),
+            message_spacing: len("message-spacing", message_size, spacing),
+            message_color: color("message-color"),
+            message_align: align(&prop("message-align")),
+            icon_size,
+            icon_weight: num("icon-weight", num("font-weight", 700.)).clamp(1., 1000.),
+            icon_color: color("icon-color"),
+            icon_leading: num("icon-line-height", leading).clamp(0.1, 10.),
+            icon_gap: len("icon-gap", icon_size, 0.),
+            credit_weight: num("credits-font-weight", 400.).clamp(1., 1000.),
+            credit_spacing: len("credits-letter-spacing", size, spacing),
+            pill_radius: len("romanized-border-radius", secondary_size, secondary_size * 0.35).max(0.),
             credit_size: len("credits-font-size", size, (0.4 * size).max(12.)).max(12.),
             credits_label: if label.is_empty() { "Written by".into() } else { label.trim_matches(['"', '\'']).into() },
         }
@@ -600,6 +746,35 @@ impl Typography {
 mod tests {
     use super::*;
     use crate::{model::SyncType, scroll::Side};
+
+    #[test]
+    fn responsive_size_and_singer_overrides() {
+        assert_eq!(distance("responsive(1rem, <=900px 2rem)", 16., 10., (900., 700.)), Some(20.));
+        let mut p = ThemeProgram::default();
+        for (k, v) in [
+            ("font-size", "responsive(3rem, 1200px 4rem, 1600px 5rem)"),
+            ("message-size", "2rem"),
+            ("message-spacing", "-0.05em"),
+            ("icon-size", "3rem"),
+            ("icon-gap", "0.5em"),
+            ("singer-v2-align", "right"),
+            ("singer-v2-active-color", "red"),
+            ("backing-font-size", "0.9em"),
+        ] {
+            p.values.insert(format!("--blyrics-{k}"), v.into());
+        }
+        for (width, px) in [(1199., 30.), (1200., 40.), (1700., 50.)] {
+            let host = Host { page_width: Some(width), ..Default::default() };
+            let t = host.resolve(&p, (560., 640.)).typography;
+            assert_eq!(t.size, px);
+            assert_eq!((t.message_size, t.message_spacing, t.icon_size, t.icon_gap), (20., -1., 30., 15.));
+            assert_eq!(t.backing_size, px * 0.9);
+            assert!(t.singer(Some("v1")).is_none());
+            let second = t.singer(Some("v2")).unwrap();
+            assert!(matches!(second.align, Some(Align::Right)));
+            assert_eq!(second.active, Some([1., 0., 0., 1.]));
+        }
+    }
 
     #[test]
     fn compiled_theme_resolves_without_a_document() {

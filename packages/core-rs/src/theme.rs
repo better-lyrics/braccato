@@ -323,6 +323,7 @@ pub struct Theme {
     /// The opacity lines other than the sung and hovered ones ease to while the pointer is over the
     /// lyrics or a reader scrolls (`--blyrics-line-opacity-browsing`), over the hover's duration.
     pub line_opacity_browsing: Option<f32>,
+    pub line_blur_browsing: Option<f32>,
     /// How far in from the view's top and bottom edges the lyrics fade in (`--blyrics-fade-top`,
     /// `--blyrics-fade-bottom`, or `--blyrics-fade` for both), as px plus a fraction of the view's
     /// height. The renderer draws the fade itself, which costs far less than a CSS mask over the view.
@@ -365,7 +366,7 @@ impl Theme {
     /// Whether the line under the pointer matters: it has a hover look, or it is the line the
     /// browsing opacity leaves alone.
     pub fn tracks_hover(&self) -> bool {
-        self.line_hover.is_set() || self.line_opacity_browsing.is_some()
+        self.line_hover.is_set() || self.line_opacity_browsing.is_some() || self.line_blur_browsing.is_some()
     }
 }
 
@@ -584,6 +585,10 @@ pub enum Step {
     Lines,
     /// This many seconds of song.
     Time(f32),
+    Relative {
+        ratio: f32,
+        delay: f32,
+    },
     /// Lines, or this many seconds of song where that puts the line nearer to being sung.
     Nearer(f32),
 }
@@ -619,6 +624,10 @@ impl EffectList {
         match self.step {
             Step::Lines => distance.lines,
             Step::Time(step) => distance.seconds / step,
+            Step::Relative { ratio, delay } => {
+                distance.seconds.signum() * (distance.seconds.abs() - delay).max(0.)
+                    / (distance.inputs.line_ms * 0.001 * ratio).max(0.001)
+            }
             // The nearer of the two, and 0 (sung) where they disagree on the side: a line is before
             // or after only once both say so.
             Step::Nearer(step) => {
@@ -860,6 +869,13 @@ pub fn resolve_step(settings: &[&str]) -> Step {
     for setting in settings {
         let words: Vec<&str> = setting.split_whitespace().collect();
         match words.as_slice() {
+            ["duration", ratio, delay] => {
+                if let (Ok(ratio), Some(delay)) = (ratio.parse::<f32>(), parse_seconds(delay)) {
+                    if ratio.is_finite() && ratio > 0. && delay.is_finite() && delay >= 0. {
+                        return Step::Relative { ratio, delay };
+                    }
+                }
+            }
             ["none" | "lines"] => return Step::Lines,
             [one] => {
                 if let Some(step) = time(one) {
@@ -1134,6 +1150,10 @@ impl Theme {
                     root_font_px,
                 )
             },
+            line_blur_browsing: parse_list(&raw("--blyrics-line-blur-browsing"), root_font_px)
+                .first()
+                .copied()
+                .map(|v| v.clamp(0., 128.)),
             line_opacity_browsing: fraction(&raw("--blyrics-line-opacity-browsing")),
             fade_top: fade("--blyrics-fade-top"),
             fade_bottom: fade("--blyrics-fade-bottom"),
@@ -1464,6 +1484,17 @@ mod tests {
         assert_eq!(set("blyrics-line-scroll-duration"), Some("700ms"), "the last one wins");
         assert_eq!(set("blyrics-line-scroll-above-start-easing"), Some("linear"));
         assert_eq!(s.line_scroll.len(), 2, "translates are not read");
+    }
+
+    #[test]
+    fn relative_steps_follow_line_duration_and_delay() {
+        let mut list = lines(&[0., 1.]);
+        list.step = resolve_step(&["duration 0.5 400ms"]);
+        for (line_ms, seconds, expected) in [(4000., -1.4, -0.5), (2000., 1.4, 1.), (1000., 0.1, 0.)] {
+            let mut d = away(seconds);
+            d.inputs.line_ms = line_ms;
+            assert!((list.steps(d) - expected).abs() < 0.001);
+        }
     }
 
     #[test]
