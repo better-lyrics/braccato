@@ -1,57 +1,82 @@
-// Record the common WebGPU upload, glow pass and text pass in one call from
-// Wasm. Rust still selects the shaders, packs the records, acquires the surface
-// and decides whether a frame needs the general wgpu encoder.
-export function glowPipelines(device, format, textSource, glowSource, stride) {
-	const module = device.createShaderModule({ code: textSource });
-	const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
+// Record a common frame in one call from Wasm. Rust selects the work, supplies
+// the shaders and instance buffers, and acquires and presents the surface.
+const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
+
+function pipeline(device, label, module, format, stride, blend, vertex = "vs_main", fragment = "fs_main") {
 	const attributes = Array.from({ length: stride / 16 }, (_, index) => ({
 		format: "float32x4",
 		offset: index * 16,
 		shaderLocation: index + 1,
 	}));
-	const text = device.createRenderPipeline({
-		label: "batched text",
+	const buffers = stride ? [{ arrayStride: stride, stepMode: "instance", attributes }] : [];
+	return device.createRenderPipeline({
+		label,
 		layout: "auto",
-		vertex: { module, entryPoint: "vs_text", buffers: [{ arrayStride: stride, stepMode: "instance", attributes }] },
-		fragment: { module, entryPoint: "fs_text", targets: [{ format, blend: { color: over, alpha: over } }] },
+		vertex: { module, entryPoint: vertex, buffers },
+		fragment: { module, entryPoint: fragment, targets: [{ format, blend: blend && { color: blend, alpha: blend } }] },
 		primitive: { topology: "triangle-strip" },
 	});
-	const glow = device.createComputePipeline({
-		label: "batched glow",
-		layout: "auto",
-		compute: { module: device.createShaderModule({ code: glowSource }), entryPoint: "cs_main" },
-	});
+}
+
+export function textPipelines(device, format, source, stride) {
+	const module = device.createShaderModule({ code: source });
+	const text = pipeline(device, "batched text", module, format, stride, over, "vs_text", "fs_text");
 	const filter = { magFilter: "linear", minFilter: "linear" };
 	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
 	const blur = device.createSampler(filter);
-	return { device, text, glow, line, blur, stride };
+	return { device, module, stride, text, line, blur };
 }
 
-function bind(device, pipeline, ...resources) {
+function bind(device, program, ...resources) {
 	return device.createBindGroup({
-		layout: pipeline.getBindGroupLayout(0),
+		layout: program.getBindGroupLayout(0),
 		entries: resources.map((resource, binding) => ({ binding, resource })),
 	});
 }
 
-// Owned by the same page bindings as the wgpu path. Buffer growth and page
-// replacement both discard the groups. The two canvases have separate uniforms.
-export function glowBindings(pipelines, pages, atlas, buffer, size) {
-	const { device, glow, line } = pipelines;
-	const source = bind(device, glow, { buffer, size }, pages, line, atlas);
-	const targets = new Map();
-	return { pipelines, pages, atlas, buffer, source, targets };
+function begin(encoder, view, keep = false) {
+	return encoder.beginRenderPass({
+		colorAttachments: [{ view, loadOp: keep ? "load" : "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }],
+	});
 }
 
-export function submitGlow(groups, texture, globals, data, x, y, depth, count) {
-	const { pipelines, pages, atlas, buffer, source, targets } = groups;
-	const { device, text, glow, line, blur, stride } = pipelines;
+function draw(pass, program, group, buffer, offset, count) {
+	pass.setPipeline(program);
+	pass.setBindGroup(0, group);
+	pass.setVertexBuffer(0, buffer, offset);
+	pass.draw(4, count);
+}
+
+// The base canvas and the moving rows have separate uniforms. Their groups
+// live with the corresponding page bindings, including across band changes.
+function present(groups, encoder, texture, globals, offset, count) {
+	const { programs, pages, atlas, buffer, targets } = groups;
+	const { device, text, line, blur } = programs;
 	let target = targets.get(globals);
 	if (!target) {
 		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur);
 		targets.set(globals, target);
 	}
+	const pass = begin(encoder, texture.createView());
+	draw(pass, text, target, buffer, offset, count);
+	pass.end();
+	device.queue.submit([encoder.finish()]);
+}
 
+export function glowBindings(programs, pages, atlas, buffer, code, size) {
+	const { device, line } = programs;
+	programs.glow ??= device.createComputePipeline({
+		label: "batched glow",
+		layout: "auto",
+		compute: { module: device.createShaderModule({ code }), entryPoint: "cs_main" },
+	});
+	const source = bind(device, programs.glow, { buffer, size }, pages, line, atlas);
+	return { programs, pages, atlas, buffer, source, targets: new Map() };
+}
+
+export function submitGlow(groups, texture, globals, data, x, y, depth, count) {
+	const { programs, buffer, source } = groups;
+	const { device, glow, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
 	device.queue.writeBuffer(buffer, 0, data);
@@ -61,14 +86,96 @@ export function submitGlow(groups, texture, globals, data, x, y, depth, count) {
 	compute.setBindGroup(0, source);
 	compute.dispatchWorkgroups(x, y, depth);
 	compute.end();
+	present(groups, encoder, texture, globals, data.byteLength - count * stride, count);
+}
 
-	const pass = encoder.beginRenderPass({
-		colorAttachments: [{ view: texture.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }],
-	});
-	pass.setPipeline(text);
-	pass.setBindGroup(0, target);
-	pass.setVertexBuffer(0, buffer, data.byteLength - count * stride);
-	pass.draw(4, count);
-	pass.end();
-	device.queue.submit([encoder.finish()]);
+// The single-channel coverage pass uses source alpha to clear stale ink.
+// The other three pipelines use the same half-float atlas as the wgpu path.
+function maskPipelines(programs, glyphCode, blurCode, region) {
+	const { device, module, stride } = programs;
+	const glyphs = device.createShaderModule({ code: glyphCode });
+	const effects = device.createShaderModule({ code: blurCode });
+	const add = { srcFactor: "one", dstFactor: "src-alpha" };
+	const masks = pipeline(device, "glyph masks", glyphs, "r8unorm", 0, add);
+	const compose = pipeline(device, "quads into the atlas", module, "rgba16float", stride, over);
+	const clear = pipeline(
+		device,
+		"clear blur regions",
+		effects,
+		"rgba16float",
+		region,
+		undefined,
+		"vs_main",
+		"fs_clear",
+	);
+	const filter = pipeline(device, "blur", effects, "rgba16float", region);
+	return { masks, compose, clear, filter, region };
+}
+
+export function maskBindings(
+	programs,
+	pages,
+	buffer,
+	edges,
+	atlas,
+	scratch,
+	globals,
+	empty,
+	glyphCode,
+	blurCode,
+	region,
+) {
+	const { device, line, blur } = programs;
+	programs.effects ??= maskPipelines(programs, glyphCode, blurCode, region);
+	const { masks, compose, clear, filter } = programs.effects;
+	const viewport = { buffer: globals };
+	const coverage = bind(device, masks, { buffer: edges });
+	const jobs = bind(device, compose, viewport, pages, line, empty, blur);
+	const wipe = bind(device, clear, viewport);
+	const across = bind(device, filter, viewport, atlas, blur);
+	const down = bind(device, filter, viewport, scratch, blur);
+	return { programs, pages, buffer, edges, atlas, scratch, coverage, jobs, wipe, across, down, targets: new Map() };
+}
+
+export function submitMasks(
+	groups,
+	texture,
+	globals,
+	layer,
+	data,
+	records,
+	offset,
+	ranges,
+	count,
+	sources,
+	dirty,
+	partial,
+) {
+	const { programs, buffer, edges, atlas, scratch, coverage, jobs, wipe, across, down } = groups;
+	const { device, stride, effects } = programs;
+	const { masks, compose, clear, filter, region } = effects;
+	device.queue.writeBuffer(buffer, 0, data);
+	device.queue.writeBuffer(edges, offset, records);
+	const encoder = device.createCommandEncoder();
+	const page = begin(encoder, layer, true);
+	page.setPipeline(masks);
+	page.setBindGroup(0, coverage);
+	for (let i = 0; i < ranges.length; i += 2) page.draw(4, ranges[i + 1], 0, ranges[i]);
+	page.end();
+
+	// The upload packs text, blur sources, horizontal and vertical regions
+	// in order. Partial redraws retain the other regions on both writes.
+	const horizontal = (count + sources) * stride;
+	const vertical = horizontal + dirty * region;
+	const source = begin(encoder, atlas, partial);
+	if (partial) draw(source, clear, wipe, buffer, vertical, dirty);
+	draw(source, compose, jobs, buffer, count * stride, sources);
+	source.end();
+	const first = begin(encoder, scratch);
+	draw(first, filter, across, buffer, horizontal, dirty);
+	first.end();
+	const second = begin(encoder, atlas, partial);
+	draw(second, filter, down, buffer, vertical, dirty);
+	second.end();
+	present(groups, encoder, texture, globals, 0, count);
 }

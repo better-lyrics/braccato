@@ -1,15 +1,19 @@
-// Compare one overlaid word before, during and after a failure in the browser
+// Compare both playback paths before, during and after a failure in the browser
 // command batch. Each snapshot takes a new time and must draw in that same call.
 import { runCheck } from "./harness";
 
 runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
+  for (const exact of [false, true]) {
+    const report = await check.evaluate<Record<string, boolean>>(`(async () => {
+    const exact = ${exact};
     const core = await import("/pkg/braccato_core_rs.js");
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;
     const original = proto.setPipeline;
-    let batched = 0, general = 0, failNext = false;
+    let batched = 0, general = 0, masks = 0, clears = 0, failNext = false;
     proto.setPipeline = function(pipeline) {
+      if (pipeline.label === "glyph masks") masks++;
+      if (pipeline.label === "clear blur regions") clears++;
       if (pipeline.label === "batched text") {
         batched++;
         if (failNext) {
@@ -26,27 +30,36 @@ runCheck(async check => {
       return copy.getContext("2d").getImageData(0, 0, copy.width, copy.height).data;
     };
     try {
-      view.setTheme(".blyrics-container { --blyrics-line-blur: 0; --blyrics-font-size: 40px; " +
-        "--blyrics-glow-color: red; --blyrics-highlight-glow-radius-from: 16px; }");
-      const part = { words: "Glowing", startTimeMs: 0, durationMs: 5000 };
-      view.setLyrics([{ ...part, parts: [part] }], {});
+      const settings = exact
+        ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px; " +
+          "--blyrics-font-weight-stages: exact; --blyrics-word-pulse-weight: 330; --blyrics-font-weight: 450; " +
+          "--blyrics-word-pulse-scope: letter; --blyrics-word-pulse-settle: 1s; " +
+          "--blyrics-word-pulse-width: 0.125; --blyrics-word-pulse-attack: .3s;"
+        : "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 16px;";
+      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + " }");
+      view.setLyrics(Array.from({ length: exact ? 4 : 1 }, (_, i) => {
+        const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: exact ? 1700 : 5000 };
+        return { ...part, durationMs: 5000, parts: [part] };
+      }), {});
       view.setTime(.1, false);
       for (let i = 0; i < 120 && !view.stats().drawnFrames; i++) await new Promise(requestAnimationFrame);
       freeze();
       passUndrawn(2000);
       pixels(.15);
-      batched = 0;
+      masks = clears = batched = 0;
       const expected = pixels(.35);
       const other = pixels(.65);
       const fast = batched;
+      const prepared = exact ? masks === 2 && clears === 2 : masks === 0;
       general = 0;
       failNext = true;
       const retry = pixels(.35);
       const next = pixels(.65);
       return {
-        "changing the glow uses one batch per frame": fast === 2 && expected.some((x,i) => x !== other[i]),
+        "changing the glow uses the expected batch": prepared && fast === 2 && expected.some((x,i) => x !== other[i]),
         "a rejected batch falls back for this frame and the next": !failNext && batched === fast + 1 && general === 2,
         "the fallback preserves pixels including the failed frame":
+          expected.length === retry.length && other.length === next.length &&
           expected.every((x,i) => x === retry[i]) && other.every((x,i) => x === next[i]),
       };
     } finally {
@@ -56,5 +69,7 @@ runCheck(async check => {
       view.free();
     }
   })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
+    for (const [name, ok] of Object.entries(report))
+      check.expect(name, ok, exact ? "(exact weights)" : "(compact glow)");
+  }
 });

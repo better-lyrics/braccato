@@ -61,6 +61,7 @@ const REGION_BYTES: u64 = std::mem::size_of::<BlurRegion>() as u64;
 
 /// The shaders, as written: build.rs has checked them.
 const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
+const GLYPH_SHADER: &str = include_str!("../shaders/glyphs.wgsl");
 const BLUR_SHADER: &str = include_str!("../shaders/blur.wgsl");
 const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 
@@ -228,7 +229,7 @@ impl Stream {
 #[derive(Default)]
 struct Bindings {
     #[cfg(target_arch = "wasm32")]
-    commands: Option<(u64, wasm_bindgen::JsValue)>,
+    commands: commands::Groups,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
     band: Option<wgpu::BindGroup>,
@@ -870,7 +871,7 @@ impl Context {
                 operation: wgpu::BlendOperation::Add,
             };
             let glyph_layout = layout("glyphs", &[&inputs]);
-            let glyph_module = module("glyphs", include_str!("../shaders/glyphs.wgsl"));
+            let glyph_module = module("glyphs", GLYPH_SHADER);
             [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rgba8Unorm].map(|format| PagePipelines {
                 format,
                 glyphs: pipeline(Spec {
@@ -1901,12 +1902,14 @@ impl Gpu {
         if blurring {
             context.blur_cache.remember(regions, jobs);
             #[cfg(target_arch = "wasm32")]
-            if let Some((x, y)) = tiles {
-                if context.submit_glow(texture.as_ref(), overlay.as_ref(), [x, y, dirty_count], canvas, &upload) {
-                    context.present_surfaces(texture, overlay);
-                    self.remember_frame(upload, scene, atlas_size);
-                    return;
-                }
+            if context.submit_batch(
+                texture.as_ref(),
+                overlay.as_ref(),
+                commands::Draw { canvas, upload: &upload, tiles, sources: job_count, dirty: dirty_count, partial },
+            ) {
+                context.present_surfaces(texture, overlay);
+                self.remember_frame(upload, scene, atlas_size);
+                return;
             }
             context.instances.write(&context.device, &context.queue, &upload);
         } else if !canvas.is_empty() {
