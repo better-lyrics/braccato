@@ -133,7 +133,10 @@ fn shade(in: Varyings) -> vec4<f32> {
         let half = in.ramp.xy;
         let radius = in.ramp.z;
         let q = abs(in.texel - half) - half + vec2<f32>(radius);
-        let distance = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        let outside = max(q, vec2<f32>(0.0));
+        var corner = length(outside);
+        if in.wave.x > 0.5 { corner = sqrt(length(outside * outside)); }
+        let distance = corner + min(max(q.x, q.y), 0.0) - radius;
         let inside = clamp(0.5 - distance, 0.0, 1.0);
         let within_border = clamp(0.5 - distance - in.ramp.w, 0.0, 1.0);
         // `lit` is the border already over the fill.

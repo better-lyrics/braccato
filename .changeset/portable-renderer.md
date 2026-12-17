@@ -9,3 +9,5 @@ Themes can also set per-singer colors and alignment, responsive type sizes, empt
 Add layered linear and elliptical gradients behind the scrollable panel or current line and adjust line margins independently of padding.
 
 Choose separate ring arc and track colors, stroke width, gap and playback timing. Text notes support a glow at the peak of the beat and an optional symbol for blank rows.
+
+Stage layouts can draw inset lyric plates with rounded or squircle corners and hide them in portrait PiP.

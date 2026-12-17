@@ -140,6 +140,14 @@ impl Host {
                 }
             }
         }
+        if !self.mode.stage() {
+            theme.typography.stage_box = None;
+        } else if self.mode == LayoutMode::PipStage
+            && viewport.0 <= viewport.1 * 0.8
+            && resolve(&program.values, "--blyrics-line-stage-hide-portrait") == "true"
+        {
+            theme.typography.stage_box = Some(LineBox::default());
+        }
         if self.mode.stage() {
             theme.fade_top = (0., 0.);
             theme.fade_bottom = (0., 0.);
@@ -532,6 +540,7 @@ pub struct Typography {
     pub(crate) margin_inline: f32,
     pub(crate) margin_block: f32,
     pub line_box: LineBox,
+    pub stage_box: Option<LineBox>,
     pub rtl_align: Option<Align>,
     pub rtl_spacing: f32,
     pub instrumental_padding: f32,
@@ -716,7 +725,20 @@ impl Typography {
             backdrop_opacity: num("line-active-backdrop-opacity", 1.).clamp(0., 1.),
             margin_inline: len("line-margin-inline", size, 0.),
             margin_block: len("line-margin-block", size, 0.).max(0.),
+            stage_box: {
+                let fill = color("line-stage-background");
+                let border = color("line-stage-border-color");
+                (fill.is_some() || border.is_some()).then(|| LineBox {
+                    fill: fill.unwrap_or_default(),
+                    border: border.unwrap_or_default(),
+                    radius: len("line-stage-radius", size, 0.).max(0.),
+                    border_px: len("line-stage-border-width", size, 0.).max(0.),
+                    squircle: prop("line-stage-corners") == "squircle",
+                    ..LineBox::default()
+                })
+            },
             line_box: LineBox {
+                squircle: false,
                 fill: color("line-bg-color").unwrap_or_default(),
                 border: color("line-border-color").unwrap_or_default(),
                 active_fill: color("line-active-bg-color"),
@@ -756,6 +778,29 @@ impl Typography {
 mod tests {
     use super::*;
     use crate::{model::SyncType, scroll::Side};
+
+    #[test]
+    fn stage_plates_follow_layout_and_pip_aspect() {
+        let mut p = ThemeProgram::default();
+        for (k, v) in [
+            ("background", "oklch(15% 0 0 / 0.8)"),
+            ("border-color", "white"),
+            ("border-width", "1px"),
+            ("radius", "0.5em"),
+            ("corners", "squircle"),
+            ("hide-portrait", "true"),
+        ] {
+            p.values.insert(format!("--blyrics-line-stage-{k}"), v.into());
+        }
+        let resolve = |mode, w| Host { mode, ..Default::default() }.resolve(&p, (w, 500.)).typography.stage_box;
+        assert!(resolve(LayoutMode::Scroll, 500.).is_none());
+        assert!(resolve(LayoutMode::Pip, 400.).is_none());
+        let plate = resolve(LayoutMode::Stage, 300.).unwrap();
+        assert!(plate.squircle);
+        assert_eq!((plate.fill[3], plate.border_px, plate.radius), (0.8, 1., 15.));
+        assert_eq!(resolve(LayoutMode::PipStage, 400.), Some(LineBox::default()));
+        assert_eq!(resolve(LayoutMode::PipStage, 401.).unwrap().fill[3], 0.8);
+    }
 
     #[test]
     fn responsive_size_and_singer_overrides() {

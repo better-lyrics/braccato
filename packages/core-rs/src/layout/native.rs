@@ -749,7 +749,11 @@ impl Typesetter {
                     d.romanization.size
                 }
             }),
-            line_box: style.line_box,
+            line_box: if line.instrumental || line.blank {
+                style.line_box
+            } else {
+                style.stage_box.unwrap_or(style.line_box)
+            },
             hover_shadows: false,
             state_shadows: false,
         };

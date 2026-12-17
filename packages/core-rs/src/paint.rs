@@ -236,7 +236,9 @@ fn push_line_box(
     let fill = fill.map(|c| c * placement.opacity);
     let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
     let border_px = if border[3] > 0.0 { line_box.border_px } else { 0.0 };
-    under.push(rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px));
+    let mut quad = rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px);
+    quad.wave[0] = if line_box.squircle { 1. } else { 0. };
+    under.push(quad);
 }
 
 /// Draw backgrounds directly, keeping decorated native lines on the same

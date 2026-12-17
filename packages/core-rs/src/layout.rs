@@ -270,6 +270,7 @@ pub struct LineBox {
     /// and `--blyrics-line-active-border-color`), when the theme sets them.
     pub active_fill: Option<Rgba>,
     pub active_border: Option<Rgba>,
+    pub squircle: bool,
     pub border_px: f32,
     pub radius: f32,
 }
