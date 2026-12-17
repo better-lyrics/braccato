@@ -16,7 +16,12 @@ runCheck(async check => {
     const results = {};
     const view = new native.Renderer(mount);
     const submit = GPUQueue.prototype.submit;
-    let submits = 0;
+    const pipeline = GPURenderPassEncoder.prototype.setPipeline;
+    let submits = 0, blurs = 0;
+    GPURenderPassEncoder.prototype.setPipeline = function(next) {
+      if (next.label === "blur") blurs++;
+      return pipeline.call(this, next);
+    };
     GPUQueue.prototype.submit = function(commands) {
       submits++;
       return submit.call(this, commands);
@@ -67,6 +72,31 @@ runCheck(async check => {
         }
         if (timed) results[stages+" GPU timer"] = view.takeProfile().gpu.some(ms => ms>0);
       }
+      view.setTheme(".blyrics-container { --blyrics-font-size: 42px; --blyrics-font-weight: 450; " +
+        "--blyrics-word-pulse-weight: 400; --blyrics-word-pulse-scope: letter; " +
+        "--blyrics-font-weight-stages: exact; --blyrics-line-blur: 0 5px; }");
+      view.setLyrics([
+        {words:"Glow in the moonlight", startTimeMs:0, durationMs:5000, parts:[
+          {words:"Glow", startTimeMs:0, durationMs:1200},
+          {words:" in the moonlight", startTimeMs:3500, durationMs:1500},
+        ]},
+        {words:"Still here", startTimeMs:6000, durationMs:3000},
+      ], {});
+      blurs = 0;
+      view.setTime(.15,false);
+      await wait(15);
+      const before = view.stats().gpuGlyphs;
+      view.setTime(.35,false);
+      await wait(10);
+      const delta = view.stats().gpuGlyphs - before;
+      results["only the singing word refreshes masks"] = delta > 0 && delta <= 4;
+      const frame = pixels();
+      const passes = blurs;
+      const drawn = view.stats().drawnFrames;
+      const repeat = pixels();
+      results["forced redraw reuses the blurred line"] = passes > 0 && passes === blurs &&
+        view.stats().drawnFrames > drawn && frame.some((v,i) => i%4===3 && v>100) &&
+        frame.length === repeat.length && frame.every((v,i) => repeat[i] === v);
       const count = view.stats().gpuGlyphs;
       view.setFonts([]);
       view.setTime(1.25,false);
@@ -75,6 +105,7 @@ runCheck(async check => {
       results["browser text after GPU masks"] = !view.stats().nativeText && view.stats().gpuGlyphs === count &&
         data.some((v,i) => i%4===3 && v>100);
     } finally {
+      GPURenderPassEncoder.prototype.setPipeline = pipeline;
       GPUQueue.prototype.submit = submit;
       view.destroy();
       view.free();

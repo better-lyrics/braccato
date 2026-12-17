@@ -41,12 +41,21 @@ impl Quad {
 
 /// One region of the atlas to blur in one direction.
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BlurRegion {
     /// x, y, width, height in atlas texels, rows counted from the top.
     pub rect: [f32; 4],
     /// Standard deviation in texels, then padding. The direction comes from the pass's `Globals`.
     pub params: [f32; 4],
+}
+
+/// The source upload is part of the key. Repainting a mask can change its
+/// contents without changing the UVs of any of the quads sampling it.
+#[derive(Clone, Debug)]
+pub struct BlurInput {
+    pub upload: u64,
+    pub quads: std::ops::Range<usize>,
+    pub region: BlurRegion,
 }
 
 /// Lines are placed on multiples of this many texels and keep at least this much empty margin to

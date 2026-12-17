@@ -12,6 +12,8 @@ use crate::dom;
 use crate::layout::{Ink, LineLayout, Placement, Rect, TextRun};
 use crate::theme::TextShadow;
 use crate::weights::Stages;
+#[cfg(feature = "gpu-raster")]
+pub(crate) use native::edges::{Batch, Geometry};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, Path2d};
 
@@ -29,7 +31,7 @@ pub enum Pixels<'a> {
     #[cfg(feature = "native-text")]
     Rgba(Vec<u8>, u32, u32),
     #[cfg(feature = "gpu-raster")]
-    Edges(Vec<[f32; 4]>, u32, u32, u32),
+    Edges(Batch, u32, u32),
 }
 
 impl Pixels<'_> {
@@ -39,7 +41,7 @@ impl Pixels<'_> {
             #[cfg(feature = "native-text")]
             Self::Rgba(_, w, h) => (*w, *h),
             #[cfg(feature = "gpu-raster")]
-            Self::Edges(_, _, w, h) => (*w, *h),
+            Self::Edges(_, w, h) => (*w, *h),
         }
     }
 }
@@ -78,6 +80,32 @@ impl Rasterizer {
         }
     }
 
+    /// Patch changed native clusters in their existing cells. Any failure
+    /// requires the caller to repack the entire line before painting it.
+    #[cfg(feature = "gpu-raster")]
+    pub fn patch_line(
+        &mut self,
+        layout: &mut LineLayout,
+        dpr: f32,
+        gpu: &mut crate::gpu::Gpu,
+        texture: &mut crate::gpu::LineTexture,
+    ) -> bool {
+        if !layout.slots.iter().any(|s| s.placement.cell.0 != 0) {
+            return false;
+        }
+        let mut clears = Vec::new();
+        let Some(stamps) = self.masks.prepare(layout, dpr, true, Some(&mut clears)) else {
+            return false;
+        };
+        if clears.is_empty() {
+            return true;
+        }
+        let Some(batch) = native::edges::batch(layout, stamps) else {
+            return false;
+        };
+        gpu.patch_line(texture, batch, clears)
+    }
+
     /// Pack each slot and prepare its pixels or outlines for the selected GPU backend.
     pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, gpu: &crate::gpu::Gpu) -> Option<Pixels<'_>> {
         let page_width = gpu.packing_width();
@@ -89,11 +117,11 @@ impl Rasterizer {
             layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Pill { .. }));
         #[cfg(feature = "gpu-raster")]
         if let Some(stamps) =
-            (native_only && gpu.supports_glyphs()).then(|| self.masks.prepare(layout, dpr, true)).flatten()
+            (native_only && gpu.supports_glyphs()).then(|| self.masks.prepare(layout, dpr, true, None)).flatten()
         {
-            let (w, h) = pack(layout, dpr, page_width);
-            if let Some(data) = native::edges::batch(layout, &stamps, w, h) {
-                return Some(Pixels::Edges(data, stamps.len() as u32, w as u32, h as u32));
+            let (w, h) = pack(layout, dpr, page_width, true);
+            if let Some(data) = native::edges::batch(layout, stamps) {
+                return Some(Pixels::Edges(data, w as u32, h as u32));
             }
         }
         #[cfg(feature = "native-text")]
@@ -102,8 +130,10 @@ impl Rasterizer {
             dpr,
             #[cfg(feature = "gpu-raster")]
             false,
+            #[cfg(feature = "gpu-raster")]
+            None,
         )?;
-        let (width, height) = pack(layout, dpr, page_width);
+        let (width, height) = pack(layout, dpr, page_width, false);
         let (w, h) = (width as u32, height as u32);
         #[cfg(feature = "native-text")]
         if native_only {
@@ -367,7 +397,7 @@ fn set_optional(ctx: &CanvasRenderingContext2d, key: &str, value: &str) {
 
 /// Shelf-packs the slots of a line, rows left to right. Each slot's origin is a whole device pixel
 /// in line space so that, drawn at rest, every texel lands on one device pixel.
-fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
+fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32, _gpu: bool) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
     for slot in &mut layout.slots {
         // Rounded backgrounds and rings are drawn by the GPU without a texture.
@@ -378,10 +408,20 @@ fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
         let rect = slot.rect;
         #[cfg(feature = "native-text")]
         let rect = slot.placement.crop.unwrap_or(rect);
-        let ox = ((rect.x - slot.margin) * dpr).floor();
-        let oy = ((rect.y - slot.margin) * dpr).floor();
-        let w = ((rect.right() + slot.margin) * dpr).ceil() - ox;
-        let h = ((rect.bottom() + slot.margin) * dpr).ceil() - oy;
+        let (ox, oy, w, h) = mask_bounds(rect, slot.margin, dpr);
+        #[cfg(feature = "gpu-raster")]
+        let (w, h) = {
+            // Leave a few device pixels for heavier outlines. A larger change
+            // takes the normal packing path without clipping the new outline.
+            if _gpu && layout.stages == Stages::Exact && slot.weighted() {
+                let cell = (w as u32 + 3, h as u32 + 2);
+                slot.placement.cell = cell;
+                (cell.0 as f32, cell.1 as f32)
+            } else {
+                slot.placement.cell = (0, 0);
+                (w, h)
+            }
+        };
         let strips = if slot.weighted() { layout.stages.strips() } else { 1 };
         slot.placement.weight_stride = if strips > 1 { h + GAP } else { 0. };
         sizes.push((ox, oy, w, h + slot.placement.weight_stride * (strips - 1) as f32));
@@ -403,4 +443,12 @@ fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32) -> (f32, f32) {
         shelf_height = shelf_height.max(h);
     }
     (used_width.max(1.0), (y + shelf_height).max(1.0))
+}
+
+fn mask_bounds(rect: Rect, margin: f32, dpr: f32) -> (f32, f32, f32, f32) {
+    let ox = ((rect.x - margin) * dpr).floor();
+    let oy = ((rect.y - margin) * dpr).floor();
+    let w = ((rect.right() + margin) * dpr).ceil() - ox;
+    let h = ((rect.bottom() + margin) * dpr).ceil() - oy;
+    (ox, oy, w, h)
 }

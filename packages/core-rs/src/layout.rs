@@ -221,6 +221,11 @@ pub struct Placement {
     /// Tight native mask bounds. Glyph geometry stays intact for letter pivots and timing.
     #[cfg(feature = "native-text")]
     pub crop: Option<Rect>,
+    /// Reserved mask cell and the exact weight currently rasterized in it.
+    #[cfg(feature = "gpu-raster")]
+    pub cell: (u32, u32),
+    #[cfg(feature = "gpu-raster")]
+    pub mask_weight: f32,
 }
 
 #[derive(Clone, Debug)]

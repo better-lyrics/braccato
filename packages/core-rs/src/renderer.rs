@@ -7,7 +7,7 @@
 use crate::clock::Clock;
 use crate::dom::{self, element, set_style};
 use crate::easing::Easing;
-use crate::gpu::{BlurRegion, Gpu, LineTexture, Quad};
+use crate::gpu::{BlurInput, BlurRegion, Gpu, LineTexture, Quad};
 use crate::layout::{self, LayoutDom, LineDom, LineGeometry, LineLayout, Measured, Owner, Rect};
 use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
 use crate::paint::{self, Moment, Phase, Placement};
@@ -2645,11 +2645,18 @@ impl View {
                 );
                 if frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
-                    self.gpu.release(state.texture.take().unwrap());
-                    state.texture = self
-                        .raster
-                        .draw_line(layout, self.dpr, &self.gpu)
-                        .and_then(|pixels| self.gpu.upload_line(pixels));
+                    #[cfg(feature = "gpu-raster")]
+                    let patched =
+                        self.raster.patch_line(layout, self.dpr, &mut self.gpu, state.texture.as_mut().unwrap());
+                    #[cfg(not(feature = "gpu-raster"))]
+                    let patched = false;
+                    if !patched {
+                        self.gpu.release(state.texture.take().unwrap());
+                        state.texture = self
+                            .raster
+                            .draw_line(layout, self.dpr, &self.gpu)
+                            .and_then(|pixels| self.gpu.upload_line(pixels));
+                    }
                     self.profile.lap(profile::Phase::Raster);
                 }
                 let Some(texture) = &state.texture else { continue };
@@ -2820,7 +2827,7 @@ fn effect_strength(effects: (f32, f32, f64), now_ms: f64) -> f32 {
 }
 
 /// `submit`'s lists, kept between frames (see `View::submit_scratch`).
-type SubmitScratch = (Vec<Quad>, Vec<BlurRegion>, Vec<(usize, [f32; 4], f32, Rect)>);
+type SubmitScratch = (Vec<Quad>, Vec<BlurInput>, Vec<(usize, [f32; 4], f32, Rect)>);
 
 impl View {
     fn effect_strength(&self, now_ms: f64) -> f32 {
@@ -2869,6 +2876,7 @@ impl View {
             if ds > 1.0 {
                 self.gpu.require_mip(job.upload, ds.log2() as u32);
             }
+            let first = job_quads.len();
             for quad in &job.quads {
                 let mut q = *quad;
                 q.rect = [
@@ -2880,7 +2888,11 @@ impl View {
                 q.wave[3] = ds.log2();
                 job_quads.push(q);
             }
-            regions.push(BlurRegion { rect: [x, y, w, h], params: [blur_sigma(sigma_px, ds) / ds, 0.0, 0.0, 0.0] });
+            regions.push(BlurInput {
+                upload: job.upload,
+                quads: first..job_quads.len(),
+                region: BlurRegion { rect: [x, y, w, h], params: [blur_sigma(sigma_px, ds) / ds, 0.0, 0.0, 0.0] },
+            });
             placed.push((job_index, [x, y, w, h], scale, region));
             x += w;
             row_h = row_h.max(h);

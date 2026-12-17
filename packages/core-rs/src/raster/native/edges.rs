@@ -2,7 +2,11 @@
 //! Keep scaled outlines in font coordinates so all four x phases share an entry.
 use super::{Glyph, Key, Masks, Stamp};
 use crate::layout::LineLayout;
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use swash::{
     scale::outline::Outline,
     zeno::{Command, PathData, Placement, Point},
@@ -13,6 +17,7 @@ type Edge = [f32; 4];
 
 pub(super) struct Path {
     edges: Vec<Edge>,
+    resident: Cell<(u64, u32)>,
     min: Point,
     max: Point,
 }
@@ -79,7 +84,12 @@ impl Path {
         if !(0.0..=1024.).contains(&height) || bounds.width() > 1024. {
             return None;
         }
-        Some(Self { edges: bands(&edges, top, height as usize)?, min: bounds.min, max: bounds.max })
+        Some(Self {
+            resident: Cell::default(),
+            edges: bands(&edges, top, height as usize)?,
+            min: bounds.min,
+            max: bounds.max,
+        })
     }
 }
 
@@ -143,41 +153,159 @@ impl Masks {
     }
 }
 
-// Two records per instance followed by shared edge lists. The shader maps
-// fragment centres back to font coordinates using the second record's zw.
-pub(crate) fn batch(layout: &LineLayout, stamps: &[Stamp], w: f32, h: f32) -> Option<Vec<Edge>> {
-    const MAX_RECORDS: usize = 8 * 1024 * 1024 / size_of::<Edge>();
-    if stamps.is_empty() || stamps.len() > MAX_RECORDS / 2 {
+/// Each stamp refers to a shared outline. No edge data is copied until the
+/// destination page and the current GPU buffer generation are known.
+pub struct Batch {
+    glyphs: Vec<Instance>,
+    max_records: usize,
+}
+
+struct Instance {
+    path: Rc<Path>,
+    rect: Edge,
+    info: Edge,
+}
+
+impl Batch {
+    pub(crate) fn len(&self) -> u32 {
+        self.glyphs.len() as u32
+    }
+}
+
+pub(crate) fn batch(layout: &LineLayout, stamps: Vec<Stamp>) -> Option<Batch> {
+    const LIMIT: usize = 8 * 1024 * 1024 / size_of::<Edge>();
+    if stamps.is_empty() || stamps.len() > LIMIT / 2 {
         return None;
     }
-    let mut data = vec![[0.; 4]; stamps.len() * 2 + 1];
-    data[0] = [w, h, 0., 0.];
-    let mut offsets = HashMap::new();
-    for (i, stamp) in stamps.iter().enumerate() {
-        let Glyph::Edges(path, phase) = &stamp.glyph else { return None };
+    let mut max_records = 1 + stamps.len() * 2;
+    let mut glyphs = Vec::with_capacity(stamps.len());
+    for stamp in stamps {
+        let Glyph::Edges(path, phase) = stamp.glyph else { return None };
+        max_records += path.edges.len();
         let placement = layout.slots[stamp.index].placement;
         let x = placement.tex.0 + stamp.left - placement.origin.0;
         let y = placement.tex.1 + stamp.top - placement.origin.1 + stamp.strip as f32 * placement.weight_stride;
-        let p = path.placement(*phase);
-        let offset = *offsets.entry(Rc::as_ptr(path)).or_insert_with(|| {
-            let offset = data.len();
-            data.extend_from_slice(&path.edges);
-            offset
-        });
-        if data.len() > MAX_RECORDS {
-            return None;
-        }
-        // Channel 3 writes the same mask to RGB.
+        let p = path.placement(phase);
         let channel = if stamp.variable { stamp.channel } else { 3 };
-        data[i * 2 + 1] = [x, y, p.width as f32, p.height as f32];
-        data[i * 2 + 2] = [offset as f32, channel as f32, p.left as f32 - *phase as f32 * 0.25, p.top as f32];
+        glyphs.push(Instance {
+            path,
+            rect: [x, y, p.width as f32, p.height as f32],
+            info: [0., channel as f32, p.left as f32 - phase as f32 * 0.25, p.top as f32],
+        });
     }
-    Some(data)
+    // Only count unique outlines on the exceptional path. A long repeated
+    // string can fit easily despite exceeding the conservative bound.
+    if max_records > LIMIT {
+        let mut seen = std::collections::HashSet::new();
+        max_records = 1 + glyphs.len() * 2;
+        for glyph in &glyphs {
+            if seen.insert(Rc::as_ptr(&glyph.path)) {
+                max_records += glyph.path.edges.len();
+                if max_records > LIMIT {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(Batch { glyphs, max_records })
+}
+
+/// Append instances and previously unseen outlines together, in one write per
+/// frame. Once full, start again at zero after submitting all outstanding draws.
+/// Old path offsets can never alias new data, even after replacing the device.
+#[derive(Default)]
+pub(crate) struct Geometry {
+    generation: u64,
+    uploaded: usize,
+    pub(crate) pending: Vec<Edge>,
+}
+
+impl Geometry {
+    pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
+    pub(crate) fn offset(&self) -> u64 {
+        (self.uploaded * size_of::<Edge>()) as u64
+    }
+    pub(crate) fn fits(&self, batch: &Batch) -> bool {
+        (self.uploaded + self.pending.len() + batch.max_records) * size_of::<Edge>() <= Self::CAPACITY
+    }
+    pub(crate) fn reset(&mut self) {
+        self.pending.clear();
+        self.uploaded = 0;
+    }
+    pub(crate) fn submitted(&mut self) {
+        self.uploaded += self.pending.len();
+        self.pending.clear();
+        // Leave room for a typical animated frame. Rolling over here avoids
+        // a second queue submission in the middle of the next frame.
+        if self.uploaded * size_of::<Edge>() > Self::CAPACITY - 256 * 1024 {
+            self.reset();
+        }
+    }
+    pub(crate) fn append(&mut self, batch: Batch, at: (u32, u32), page: (u32, u32)) -> std::ops::Range<u32> {
+        if self.uploaded == 0 && self.pending.is_empty() {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
+            self.pending.push([page.0 as f32, page.1 as f32, 0., 0.]);
+        }
+        // The shader fetches instance i at 1 + 2*i, even after odd-sized outlines.
+        if (self.uploaded + self.pending.len()).is_multiple_of(2) {
+            self.pending.push([0.; 4]);
+        }
+        let base = self.pending.len();
+        let start = ((self.uploaded + base) / 2) as u32;
+        let count = batch.len();
+        self.pending.resize(base + 2 * count as usize, [0.; 4]);
+        for (i, Instance { path, mut rect, mut info }) in batch.glyphs.into_iter().enumerate() {
+            let (generation, mut offset) = path.resident.get();
+            if generation != self.generation {
+                offset = (self.uploaded + self.pending.len()) as u32;
+                self.pending.extend_from_slice(&path.edges);
+                path.resident.set((self.generation, offset));
+            }
+            rect[0] += at.0 as f32;
+            rect[1] += at.1 as f32;
+            info[0] = offset as f32;
+            self.pending[base + 2 * i] = rect;
+            self.pending[base + 2 * i + 1] = info;
+        }
+        start..start + count
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outlines_persist_between_submissions_but_not_across_resets() {
+        let path = Rc::new(Path {
+            edges: vec![[7.; 4]; 3],
+            resident: Cell::default(),
+            min: Point::default(),
+            max: Point::default(),
+        });
+        let batch = || Batch {
+            glyphs: vec![Instance { path: path.clone(), rect: [1., 2., 3., 4.], info: [0., 3., 0., 0.] }],
+            max_records: 6,
+        };
+        let mut geometry = Geometry::default();
+        assert_eq!(geometry.append(batch(), (0, 0), (128, 64)), 0..1);
+        assert_eq!(geometry.pending[2][0], 3.);
+        assert_eq!(geometry.pending.len(), 6);
+        geometry.submitted();
+        assert_eq!(geometry.append(batch(), (9, 8), (128, 64)), 3..4);
+        assert_eq!(geometry.pending, [[0.; 4], [10., 10., 3., 4.], [3., 3., 0., 0.]]);
+        geometry.reset();
+        assert_eq!(geometry.append(batch(), (0, 0), (256, 64)), 0..1);
+        assert_eq!(geometry.pending[0][0], 256.);
+        assert_eq!(&geometry.pending[3..], &path.edges);
+        geometry.uploaded = Geometry::CAPACITY / 16;
+        assert!(!geometry.fits(&batch()));
+        geometry.submitted();
+        assert_eq!(geometry.offset(), 0);
+        assert_eq!(geometry.append(batch(), (0, 0), (256, 64)), 0..1);
+        assert_eq!(&geometry.pending[3..], &path.edges);
+    }
 
     #[test]
     fn bands_cover_each_intersected_row_once_in_either_direction() {

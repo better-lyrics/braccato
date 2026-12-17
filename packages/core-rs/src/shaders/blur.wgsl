@@ -81,3 +81,10 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     }
     return sum / total;
 }
+
+// Only clear the jobs that will be redrawn. Other regions of the final
+// texture are still valid and the canvas can sample them directly.
+@fragment
+fn fs_clear(in: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.);
+}

@@ -1,6 +1,5 @@
-//! The GPU side, through wgpu: using the browser WebGPU backend. Two
-//! pipelines draw everything, over the line pages that rasterized lines live in and an atlas that
-//! blurs are drawn and blurred in.
+//! WebGPU rendering through wgpu. Line pages hold rasterized lines and
+//! an atlas holds the most recent blur results.
 //!
 //! After updating the line pages a frame has at most four render passes: the blur jobs into the
 //! atlas, the two blur passes, and the canvas. Each instance is an axis-aligned quad cut out of a
@@ -14,7 +13,7 @@
 //! painted in the line's own texel coordinates and moved onto its place by `LineTexture::place`.
 //! A draw only builds mip levels requested by blur jobs, using `src/shaders/pages.wgsl`.
 //!
-//! Glows, the instrumental note's glow and blurred lines are real Gaussian blurs, made each frame:
+//! Glows, the instrumental note's glow and blurred lines are Gaussian blurs. For changed regions:
 //!
 //! 1. What is to be blurred (a glowing word's lit letters in the glow colour, the note's filled part,
 //!    a whole line) is drawn with the ordinary quads into a region of the atlas, scaled down so its
@@ -315,33 +314,44 @@ struct MaskLine {
     at: (u32, u32),
     held: (u32, u32),
     instances: std::ops::Range<u32>,
+    clears: Vec<[u32; 4]>,
 }
 
-/// Keep one page viewport and rebase each line's positions and edge references.
-/// The shader fetches instance i at 1 + 2*i, even after an odd number of edges.
-#[cfg(feature = "gpu-raster")]
-fn append_mask(
-    records: &mut Vec<[f32; 4]>,
-    data: &[[f32; 4]],
-    count: u32,
-    at: (u32, u32),
-    page: (u32, u32),
-) -> std::ops::Range<u32> {
-    if records.is_empty() {
-        records.push([page.0 as f32, page.1 as f32, 0., 0.]);
+/// Entries describe the last completed atlas, in packing order. A hit must
+/// occupy exactly the same rectangle and use the same source pixels, colours,
+/// transforms and kernel. Current regions never overlap, so a dirty entry can
+/// be cleared and replaced without disturbing any hits.
+#[derive(Default)]
+struct BlurCache {
+    inputs: Vec<BlurInput>,
+    quads: Vec<Quad>,
+    dirty: Vec<usize>,
+}
+
+impl BlurCache {
+    fn compare(&mut self, inputs: &[BlurInput], quads: &[Quad], resized: bool) {
+        self.dirty.clear();
+        for (i, input) in inputs.iter().enumerate() {
+            if !resized
+                && self.inputs.get(i).is_some_and(|old| {
+                    old.upload == input.upload
+                        && old.region == input.region
+                        && as_bytes::<_, u8>(&self.quads[old.quads.clone()])
+                            == as_bytes::<_, u8>(&quads[input.quads.clone()])
+                })
+            {
+                continue;
+            }
+            self.dirty.push(i);
+        }
     }
-    if records.len().is_multiple_of(2) {
-        records.push([0.; 4]);
+
+    fn remember(&mut self, inputs: &[BlurInput], quads: &[Quad]) {
+        self.inputs.clear();
+        self.inputs.extend_from_slice(inputs);
+        self.quads.clear();
+        self.quads.extend_from_slice(quads);
     }
-    let base = records.len() - 1;
-    records.extend_from_slice(&data[1..]);
-    for pair in records[base + 1..base + 1 + 2 * count as usize].as_chunks_mut::<2>().0 {
-        pair[0][0] += at.0 as f32;
-        pair[0][1] += at.1 as f32;
-        pair[1][0] += base as f32;
-    }
-    let start = base as u32 / 2;
-    start..start + count
 }
 
 /// Everything made from the device: what a frame draws with, and what it draws from.
@@ -363,13 +373,15 @@ struct Context {
     quad_to_canvas: wgpu::RenderPipeline,
     quad_to_atlas: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    clear_blur: wgpu::RenderPipeline,
+    blur_cache: BlurCache,
     clear_page: wgpu::RenderPipeline,
     #[cfg(feature = "gpu-raster")]
     glyphs: wgpu::RenderPipeline,
     #[cfg(feature = "gpu-raster")]
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     #[cfg(feature = "gpu-raster")]
-    records: Vec<[f32; 4]>,
+    geometry: crate::raster::Geometry,
     #[cfg(feature = "gpu-raster")]
     lines: Vec<MaskLine>,
     downsample: wgpu::RenderPipeline,
@@ -661,16 +673,20 @@ impl Context {
             format: atlas_format,
             blend: over,
         });
-        let blur = pipeline(Spec {
-            label: "blur",
-            layout: &blur_pipeline_layout,
-            module: &blur_module,
-            fragment: "fs_main",
-            buffers: &region_buffers,
-            strip: true,
-            format: atlas_format,
-            blend: None,
-        });
+        let blur_pipeline = |label, fragment| {
+            pipeline(Spec {
+                label,
+                layout: &blur_pipeline_layout,
+                module: &blur_module,
+                fragment,
+                buffers: &region_buffers,
+                strip: true,
+                format: atlas_format,
+                blend: None,
+            })
+        };
+        let blur = blur_pipeline("blur", "fs_main");
+        let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
         #[cfg(feature = "gpu-raster")]
         let glyphs = {
             let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -777,13 +793,15 @@ impl Context {
             quad_to_canvas,
             quad_to_atlas,
             blur,
+            clear_blur,
+            blur_cache: BlurCache::default(),
             clear_page,
             #[cfg(feature = "gpu-raster")]
             glyphs,
             #[cfg(feature = "gpu-raster")]
             glyph_data: None,
             #[cfg(feature = "gpu-raster")]
-            records: Vec::new(),
+            geometry: Default::default(),
             #[cfg(feature = "gpu-raster")]
             lines: Vec::new(),
             downsample,
@@ -921,12 +939,12 @@ impl Context {
             return;
         }
         let pages = self.pages.as_ref().unwrap();
-        let bytes = as_bytes(&self.records);
+        let bytes = as_bytes(&self.geometry.pending);
         let size = bytes.len() as u64;
         if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("glyph edges"),
-                size: size.next_power_of_two(),
+                size: size.next_power_of_two().max(crate::raster::Geometry::CAPACITY as u64),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -938,7 +956,7 @@ impl Context {
             self.glyph_data = Some((buffer, group));
         }
         let (buffer, group) = self.glyph_data.as_ref().unwrap();
-        self.queue.write_buffer(buffer, 0, bytes);
+        self.queue.write_buffer(buffer, self.geometry.offset(), bytes);
 
         let mut i = 0;
         while i < self.lines.len() {
@@ -950,34 +968,52 @@ impl Context {
                 self.timer.as_ref().and_then(|t| t.writes(false)),
             );
             while i < self.lines.len() && self.lines[i].layer == layer {
-                let MaskLine { at, held, instances, .. } = &self.lines[i];
-                pass.set_scissor_rect(at.0, at.1, held.0, held.1);
+                let MaskLine { at, held, instances, clears, .. } = &self.lines[i];
                 pass.set_pipeline(&self.clear_page);
-                pass.draw(0..3, 0..1);
+                for &[x, y, w, h] in clears {
+                    pass.set_scissor_rect(at.0 + x, at.1 + y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
+                if clears.len() != 1 {
+                    pass.set_scissor_rect(at.0, at.1, held.0, held.1);
+                }
+                if clears.is_empty() {
+                    pass.draw(0..3, 0..1);
+                }
                 pass.set_pipeline(&self.glyphs);
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..4, instances.clone());
                 i += 1;
             }
         }
-        self.records.clear();
+        self.geometry.submitted();
         self.lines.clear();
+    }
+
+    #[cfg(feature = "gpu-raster")]
+    fn queue_masks(
+        &mut self,
+        data: crate::raster::Batch,
+        layer: u32,
+        at: (u32, u32),
+        held: (u32, u32),
+        clears: Vec<[u32; 4]>,
+    ) {
+        if !self.geometry.fits(&data) {
+            self.flush_records();
+            self.geometry.reset();
+        }
+        let pages = self.pages.as_ref().unwrap();
+        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height));
+        self.lines.push(MaskLine { layer, at, held, instances, clears });
     }
 
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
     /// it may hold a line released earlier. The first blur that needs a smaller level builds it.
     fn place_line(&mut self, source: Pixels<'_>, layer: u32, at: (u32, u32), held: (u32, u32)) {
         #[cfg(feature = "gpu-raster")]
-        if let Pixels::Edges(data, count, ..) = source {
-            // At most 16 MiB of pending records, well within exact f32 index range.
-            // A single line is bounded to 8 MiB by the edge packer.
-            if self.records.len() + data.len() + 1 > 1 << 20 {
-                self.flush_records();
-            }
-            let pages = self.pages.as_ref().unwrap();
-            let instances =
-                append_mask(&mut self.records, &data, count, at, (pages.shelves.width, pages.shelves.height));
-            self.lines.push(MaskLine { layer, at, held, instances });
+        if let Pixels::Edges(data, ..) = source {
+            self.queue_masks(data, layer, at, held, Vec::new());
             return;
         }
         #[cfg(feature = "gpu-raster")]
@@ -1016,21 +1052,28 @@ impl Context {
 
     fn prepare_mips(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pages) = self.pages.as_mut() else { return };
-        for line in &mut pages.mips {
-            let LineMips { at, held, layer, .. } = *line;
-            for level in line.ready + 1..=line.wanted {
+        // Complete each level before sampling it. Consecutive lines that
+        // target the same layer can share the attachment and pipeline.
+        let last = pages.mips.iter().filter(|line| line.ready < line.wanted).map(|line| line.wanted).max().unwrap_or(0);
+        for level in 1..=last {
+            let mut lines = pages.mips.iter_mut().filter(|line| line.ready < level && line.wanted >= level).peekable();
+            while let Some(first) = lines.peek() {
+                let layer = first.layer;
                 let mut pass = render_pass(
                     encoder,
                     &pages.targets[layer as usize][level as usize],
                     None,
                     self.timer.as_ref().and_then(|t| t.writes(false)),
                 );
-                pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
                 pass.set_pipeline(&self.downsample);
                 pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
-                pass.draw(0..3, layer..layer + 1);
+                while let Some(line) = lines.next_if(|line| line.layer == layer) {
+                    let LineMips { at, held, .. } = *line;
+                    pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
+                    pass.draw(0..3, layer..layer + 1);
+                    line.ready = level;
+                }
             }
-            line.ready = line.wanted;
         }
     }
 
@@ -1310,8 +1353,8 @@ impl Gpu {
         };
         let (layer, x, y) = place;
         #[cfg(feature = "gpu-raster")]
-        if let Pixels::Edges(_, count, ..) = &source {
-            self.glyph_instances += *count as u64;
+        if let Pixels::Edges(batch, ..) = &source {
+            self.glyph_instances += batch.len() as u64;
         }
         context.place_line(source, layer, (x, y), held);
         self.changed = true;
@@ -1320,6 +1363,35 @@ impl Gpu {
         let pages = context.pages.as_mut().unwrap();
         pages.mips.push(LineMips { upload, layer, at: (x, y), held, ready: 0, wanted: 0 });
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload })
+    }
+
+    /// A partial write keeps the shelf allocation but invalidates its derived
+    /// mip levels and every blur that still names the previous upload.
+    #[cfg(feature = "gpu-raster")]
+    pub(crate) fn patch_line(
+        &mut self,
+        texture: &mut LineTexture,
+        batch: crate::raster::Batch,
+        clears: Vec<[u32; 4]>,
+    ) -> bool {
+        let Some(context) = self.context.as_mut() else {
+            return false;
+        };
+        let Some(pages) = context.pages.as_mut().filter(|p| p.generation == texture.generation) else {
+            return false;
+        };
+        let Some(mip) = pages.mips.iter_mut().find(|m| m.upload == texture.upload) else {
+            return false;
+        };
+        self.uploads += 1;
+        texture.upload = self.uploads;
+        mip.upload = texture.upload;
+        mip.ready = 0;
+        mip.wanted = 0;
+        self.changed = true;
+        self.glyph_instances += batch.len() as u64;
+        context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, clears);
+        true
     }
 
     /// A fresh variable weight often replaces a line before any blur samples it.
@@ -1356,7 +1428,7 @@ impl Gpu {
             #[cfg(feature = "gpu-raster")]
             {
                 context.lines.clear();
-                context.records.clear();
+                context.geometry.reset();
             }
             context.bindings = Bindings::default();
         }
@@ -1401,36 +1473,28 @@ impl Gpu {
     /// Draws a frame: `jobs` into the atlas, sized at least `atlas_used`, `regions` of it blurred,
     /// and `canvas` onto the canvas. A frame that would draw exactly what the canvas already shows is
     /// skipped, so a still view costs neither the GPU nor the browser's WebGPU calls anything.
-    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurRegion], atlas_used: (u32, u32)) {
+    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurInput], atlas_used: (u32, u32)) {
         let size = self.canvas_px;
-        let changed = std::mem::take(&mut self.changed);
+        let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
-        let blurring = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
+        let atlas_size = (!jobs.is_empty() && !regions.is_empty() && context.pages.is_some())
+            .then(|| context.atlas_size_for(atlas_used.0, atlas_used.1));
+        let resized = atlas_size != context.shown_atlas;
+        context.blur_cache.compare(regions, jobs, resized);
+        let dirty = &context.blur_cache.dirty;
+        let blurring = atlas_size.is_some() && !dirty.is_empty();
+        let partial = dirty.len() < regions.len();
 
-        // Everything the frame's draws read, in one buffer written once: the canvas's quads, the
-        // jobs' quads, and the regions across and then down, as the two blur passes read them.
+        // An unchanged atlas only needs the canvas draw, even when scrolling.
         let mut upload = std::mem::take(&mut context.upload);
         upload.clear();
         upload.extend_from_slice(as_bytes(canvas));
         let jobs_at = upload.len() as u64;
-        if blurring {
-            upload.extend_from_slice(as_bytes(jobs));
-            for direction in [[1.0, 0.0], [0.0, 1.0]] {
-                for region in regions {
-                    let mut region = *region;
-                    region.params[1] = direction[0];
-                    region.params[2] = direction[1];
-                    upload.extend_from_slice(as_bytes(&[region]));
-                }
-            }
-        }
-        let regions_at = jobs_at + std::mem::size_of_val(jobs) as u64 * blurring as u64;
-        let regions_bytes = regions.len() as u64 * REGION_BYTES;
-        let atlas_size = blurring.then(|| context.atlas_size_for(atlas_used.0, atlas_used.1));
         let same = !changed
+            && !resized
+            && !blurring
             && context.configured
             && (context.config.width, context.config.height) == size
-            && context.shown_atlas == atlas_size
             && upload == context.shown;
         #[cfg(feature = "gpu-raster")]
         let same = same && context.lines.is_empty();
@@ -1465,6 +1529,26 @@ impl Gpu {
                 context.bindings = Bindings::default();
             }
         }
+        // Only dirty regions need source quads and two blur instances.
+        // Keep the comparison data until the swapchain image is acquired.
+        let dirty_count = dirty.len() as u32;
+        for &i in dirty {
+            upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
+        }
+        let regions_at = upload.len() as u64;
+        let job_count = ((regions_at - jobs_at) / QUAD_BYTES) as u32;
+        let regions_bytes = dirty_count as u64 * REGION_BYTES;
+        for direction in [[1.0, 0.0], [0.0, 1.0]] {
+            for &i in dirty {
+                let mut region = regions[i].region;
+                region.params[1] = direction[0];
+                region.params[2] = direction[1];
+                upload.extend_from_slice(as_bytes(&[region]));
+            }
+        }
+        if blurring {
+            context.blur_cache.remember(regions, jobs);
+        }
         if !upload.is_empty() {
             context.instances.write(&context.device, &context.queue, &upload);
         }
@@ -1482,31 +1566,49 @@ impl Gpu {
         let view = texture.texture.create_view(&Default::default());
         {
             let Context {
-                atlas, bindings, quad_to_atlas, quad_to_canvas, blur, corners, instances, timer, pages, ..
+                atlas,
+                bindings,
+                quad_to_atlas,
+                quad_to_canvas,
+                blur,
+                clear_blur,
+                corners,
+                instances,
+                timer,
+                pages,
+                ..
             } = &*context;
             let writes = |pass| timer.as_ref().and_then(|t| t.writes(pass));
             let transparent = Some(wgpu::Color::TRANSPARENT);
             if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
                 (blurring, atlas.as_ref(), bindings.jobs.as_ref(), bindings.blur.as_ref())
             {
-                let mut pass = render_pass(&mut encoder, &atlas.views[0], transparent, writes(false));
+                let clear = if partial { None } else { transparent };
+                let mut pass = render_pass(&mut encoder, &atlas.views[0], clear, writes(false));
+                if partial {
+                    pass.set_pipeline(clear_blur);
+                    pass.set_bind_group(0, &blur_binds[1], &[]);
+                    pass.set_vertex_buffer(0, corners.slice(..));
+                    pass.set_vertex_buffer(1, instances.buffer.slice(regions_at..regions_at + regions_bytes));
+                    pass.draw(0..4, 0..dirty_count);
+                }
                 pass.set_pipeline(quad_to_atlas);
                 pass.set_bind_group(0, jobs_bind, &[]);
                 pass.set_vertex_buffer(0, corners.slice(..));
                 pass.set_vertex_buffer(1, instances.buffer.slice(jobs_at..regions_at));
-                pass.draw(0..4, 0..jobs.len() as u32);
+                pass.draw(0..4, 0..job_count);
                 drop(pass);
                 // Across from the first texture into the second, then down back into the first,
-                // where the canvas reads it. Each pass writes every texel the next reads, so neither
-                // keeps what was there.
+                // where the canvas reads it. Only the final texture holds cached regions.
                 for (index, (from, to)) in [(0usize, 1usize), (1, 0)].into_iter().enumerate() {
-                    let mut pass = render_pass(&mut encoder, &atlas.views[to], transparent, None);
+                    let mut pass =
+                        render_pass(&mut encoder, &atlas.views[to], if to == 0 { clear } else { transparent }, None);
                     pass.set_pipeline(blur);
                     pass.set_bind_group(0, &blur_binds[from], &[]);
                     pass.set_vertex_buffer(0, corners.slice(..));
                     let start = regions_at + regions_bytes * index as u64;
                     pass.set_vertex_buffer(1, instances.buffer.slice(start..start + regions_bytes));
-                    pass.draw(0..4, 0..regions.len() as u32);
+                    pass.draw(0..4, 0..dirty_count);
                 }
             }
             let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
@@ -1521,10 +1623,12 @@ impl Gpu {
         let timed = context.timer.as_mut().and_then(|t| t.end(&mut encoder));
         context.queue.submit([encoder.finish()]);
         context.queue.present(texture);
+        self.changed = false;
         self.drawn += 1;
         if let (Some(timer), Some(timed)) = (context.timer.as_ref(), timed) {
             timer.read(timed);
         }
+        upload.truncate(jobs_at as usize);
         context.upload = std::mem::replace(&mut context.shown, upload);
         context.shown_atlas = atlas_size;
     }
@@ -1534,20 +1638,27 @@ impl Gpu {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "gpu-raster")]
     #[test]
-    fn mask_instances_preserve_earlier_lines_and_relative_band_offsets() {
-        let mut records = Vec::new();
-        let line = [[20., 10., 0., 0.], [1., 2., 3., 4.], [3., 1., 0., 0.], [1., 1., 0., 0.], [5.; 4], [6.; 4]];
-        for (n, x, start) in [(6, 0, 0), (5, 20, 3), (6, 40, 5)] {
-            assert_eq!(append_mask(&mut records, &line[..n], 1, (x, 8), (128, 64)), start..start + 1);
-        }
-        assert_eq!(records[0], [128., 64., 0., 0.]);
-        for (i, x) in [(1, 1.), (7, 21.), (11, 41.)] {
-            assert_eq!(records[i], [x, 10., 3., 4.]);
-            assert_eq!(records[i + 1], [(i + 2) as f32, 1., 0., 0.]);
-            assert_eq!(&records[i + 2..i + 4], &line[3..5]);
-        }
+    fn blur_cache_needs_matching_upload_geometry_kernel_and_atlas() {
+        let mut cache = BlurCache::default();
+        let mut inputs: Vec<_> = (0..4)
+            .map(|i| BlurInput {
+                upload: i as u64,
+                quads: i..i + 1,
+                region: BlurRegion { rect: [(i * 10) as f32, 0., 10., 12.], params: [2., 0., 0., 0.] },
+            })
+            .collect();
+        let mut quads = [Quad::default(); 4];
+        cache.remember(&inputs, &quads);
+        cache.compare(&inputs, &quads, false);
+        assert!(cache.dirty.is_empty());
+        inputs[0].upload += 1;
+        inputs[1].region.params[0] = 3.;
+        quads[2].lit[0] = 0.5;
+        cache.compare(&inputs, &quads, false);
+        assert_eq!(cache.dirty, [0, 1, 2]);
+        cache.compare(&inputs, &quads, true);
+        assert_eq!(cache.dirty, [0, 1, 2, 3]);
     }
 
     #[test]

@@ -187,11 +187,11 @@ BRACCATO_TEST_FONTS=/path/Latin.ttf:/path/Arabic.ttf cargo test --lib --all-feat
 
 ### GPU glyph rasterization
 
-The native module enables `gpu-raster`. Rust handles bidi, wrapping, shaping, variable font coordinates and outline flattening. The shader reads a storage buffer and integrates coverage from edges in four-row bands. It supports exact weights and RGB weight samples. Repeated glyphs on a line share edges across subpixel positions.
+The native module enables `gpu-raster`. Rust handles bidi, wrapping, shaping, variable font coordinates and outline flattening. The shader reads a storage buffer and integrates coverage from edges in four-row bands. It supports exact weights and RGB weight samples. Repeated glyphs share edges across subpixel positions, lines and frames. The renderer lazily allocates a 4 MiB storage buffer and reuses it from the beginning when it fills. A single large batch can use up to 8 MiB.
 
-Changed lines share a frame upload. Each glyph has its own position in the texture and a reference to its edge list. A layer can receive several lines in a single pass. Most frames submit those passes together with the blur and canvas. Mixed content and unusually complex outlines can use CPU masks. The browser module uses Canvas 2D for text. Both modules build smaller texture levels only when a blur needs them.
+Exact weights update individual shaped clusters in place. A cluster that outgrows its reserved space triggers a fresh packing of the line texture. Neither operation changes wrapping. Changed lines share a frame upload. Each glyph has its own position in the texture and a reference to its edge list. A layer can receive several lines in a single pass. Most frames submit those passes together with the blur and canvas. Mixed content and unusually complex outlines can use CPU masks. The browser module uses Canvas 2D for text. Both modules build smaller texture levels only when a blur needs them.
 
-`Renderer.stats().gpuGlyphs` counts submitted mask instances since creation, including weight samples. A steady count is expected when the line textures stay cached. To check exact and staged weights, seek stability, CPU uploads and submission counts, run this after a regular build.
+`Renderer.stats().gpuGlyphs` counts submitted mask instances since creation, including weight samples. A steady count is expected when the line textures stay cached. To check exact and staged weights, seek stability, partial updates, blur reuse, CPU uploads and submission counts, run this after a regular build.
 
 ```sh
 BRACCATO_TEST_FONTS=Variable.woff2:Arabic.woff2 pnpm exec tsx tooling/browser/glyph-raster.ts

@@ -425,8 +425,8 @@ lines become available in `view.lines` as their rows finish.
 Browser text is drawn with Canvas 2D and copied into the line pages, an array texture with mipmaps.
 The native module shapes text in Rust and rasterizes glyph outlines directly into these pages with
 WebGPU. It can fall back to CPU masks without changing shaping or line breaks. The shader tints the
-resulting coverage. Exact weight animations redraw a line when its weight changes. Other lines reuse
-their cached textures. See [GPU glyph rasterization](EXPRESSIVE.md#gpu-glyph-rasterization).
+resulting coverage. During exact weight animations the GPU replaces only the shaped clusters whose
+outlines change. If an outline outgrows its cell, the renderer repacks that line. See [GPU glyph rasterization](EXPRESSIVE.md#gpu-glyph-rasterization).
 
 Every frame, Rust works out each visible line's state from the lyric clock: its scale, how far the
 sweep has got, the glow's radius, the wobble and any letter transforms. It writes one quad per letter or
@@ -434,14 +434,16 @@ word, placed on its line's spot in the pages, and draws them all with one instan
 fragment shader mixes the inactive and lit colours across the sweep's edge.
 
 Glows, the instrumental note's glow and blurred lines are real Gaussian blurs of what is lit (the
-letters behind the sweep, the filled part of the note), made on the GPU each frame. What is to be
+letters behind the sweep, the filled part of the note), made on the GPU. What is to be
 blurred is drawn with the same quads into an atlas, scaled down so its standard deviation spans 1.5
 to 3 texels and reading the matching mip level, blurred across and then down with an instanced pass
-each, and drawn back onto the canvas as one quad among the rest. After line updates, compositing uses at most four draws for the blur jobs, the two
-blur passes, and the canvas. A frame with unchanged instances, textures and viewport skips the draw.
+each, and drawn back onto the canvas as one quad among the rest. The atlas retains regions with
+the same placement, source masks, local quads and kernel. An instanced clear lets changed regions
+share the atlas with those cached results. A frame with unchanged instances, textures and viewport
+skips the draw.
 
-The shaders are written in WGSL and validated at build time by naga. Each frame packs changed
-native glyph masks into one storage buffer with distinct edge offsets for each line. Consecutive
+The shaders are written in WGSL and validated at build time by naga. A persistent storage buffer
+holds shared outlines and glyph instances. Each frame appends new outlines and positions together. Consecutive
 lines on one layer share a render pass. Normally the masks, mip levels, blur and canvas share one
 queue submission. Page growth, CPU uploads and oversized batches can flush pending work earlier.
 

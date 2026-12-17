@@ -6,6 +6,7 @@ use crate::layout::{Ink, LineLayout, Rect};
 use crate::weights::Stages;
 use std::{collections::HashMap, rc::Rc};
 use swash::{
+    proxy::MetricsProxy,
     scale::{image::Image, outline::Outline, ScaleContext},
     zeno::{Mask, Origin, Scratch},
     FontRef,
@@ -72,37 +73,84 @@ impl Masks {
         layout: &mut LineLayout,
         dpr: f32,
         #[cfg(feature = "gpu-raster")] gpu: bool,
+        #[cfg(feature = "gpu-raster")] mut patch: Option<&mut Vec<[u32; 4]>>,
     ) -> Option<Vec<Stamp>> {
         let mut stamps = Vec::with_capacity(layout.slots.len());
         let mut direct = layout.exact_weights.iter();
+        // Consecutive clusters normally use the same face. Looking up tables
+        // twice per alternate weight costs more than a cached outline.
+        let mut face = None;
         for (index, slot) in layout.slots.iter_mut().enumerate() {
             let Ink::Native(shape, x, baseline) = &slot.ink else { continue };
-            let font = FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize)?;
+            // In native layout each weighted slot is one shaped cluster or joined run.
+            // Consume its weight even if its mask can stay on the page.
+            #[cfg(feature = "gpu-raster")]
+            let changed = if patch.is_some() {
+                if !slot.placement.has_weight_axis {
+                    continue;
+                }
+                let target = *direct.next()?;
+                if target == slot.placement.mask_weight {
+                    continue;
+                }
+                Some(target)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "gpu-raster"))]
+            let changed: Option<f32> = None;
             let id = [shape.font.data.id(), shape.font.index as u64];
-            let axis = font.variations().find(|a| a.tag() == swash::tag_from_bytes(b"wght"));
+            let (font, axis, axes, metrics) = match face {
+                Some((prev, info)) if prev == id => info,
+                _ => {
+                    let font = FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize)?;
+                    let mut variations = font.variations();
+                    let axes = variations.len();
+                    let axis = variations.find(|a| a.tag() == swash::tag_from_bytes(b"wght"));
+                    let info = (font, axis, axes, MetricsProxy::from_font(&font));
+                    face = Some((id, info));
+                    info
+                }
+            };
             let variable =
                 shape.dynamic_weight && axis.is_some() && matches!(slot.owner, crate::layout::Owner::Part(_));
             slot.placement.has_weight_axis = variable;
             let mut bounds: Option<Rect> = None;
             let sampled = variable && layout.stages != Stages::Exact;
             let strips = if sampled { layout.stages.strips() } else { 1 };
-            let requested =
-                if variable && !sampled { direct.next().copied().unwrap_or(shape.weight) } else { shape.weight };
+            let requested = if variable && !sampled {
+                changed.or_else(|| direct.next().copied()).unwrap_or(shape.weight)
+            } else {
+                shape.weight
+            };
+            #[cfg(feature = "gpu-raster")]
+            {
+                let old = std::mem::replace(&mut slot.placement.mask_weight, requested);
+                // Swash uses normalized coordinates for both metrics and outlines.
+                // Never quantize an exact weight beyond the font's own precision.
+                if changed.is_some()
+                    && old != shape.weight
+                    && requested != shape.weight
+                    && axis.is_some_and(|a| a.normalize(old) == a.normalize(requested))
+                {
+                    continue;
+                }
+            }
             for strip in 0..strips {
                 let weights =
                     if sampled { layout.stages.triple(shape.weight.clamp(100., 900.), strip) } else { [requested; 3] };
                 for (channel, &weight) in weights.iter().take(if sampled { 3 } else { 1 }).enumerate() {
                     let mut coords = shape.coords.clone();
                     if let Some(axis) = &axis {
-                        coords.resize(font.variations().len(), 0);
+                        coords.resize(axes, 0);
                         coords[axis.index()] = axis.normalize(weight);
                     }
                     // Keep each alternate outline centred on its original advance.
                     // In particular, heavy variable glyphs often grow on the right.
                     let advances = (weight != shape.weight).then(|| {
                         (
-                            font.glyph_metrics(&shape.coords).scale(shape.size),
-                            font.glyph_metrics(&coords).scale(shape.size),
+                            metrics.materialize_glyph_metrics(&font, &shape.coords).scale(shape.size),
+                            metrics.materialize_glyph_metrics(&font, &coords).scale(shape.size),
                         )
                     });
                     for &(glyph, gx, gy) in &shape.glyphs {
@@ -150,7 +198,29 @@ impl Masks {
                     }
                 }
             }
-            slot.placement.crop = Some(bounds.unwrap_or_default());
+            let bounds = bounds.unwrap_or_default();
+            slot.placement.crop = Some(bounds);
+            #[cfg(feature = "gpu-raster")]
+            if let Some(clears) = patch.as_deref_mut() {
+                let p = &mut slot.placement;
+                let (w, h) = p.cell;
+                let (ox, oy, width, height) = super::mask_bounds(bounds, slot.margin, dpr);
+                if w == 0 || h == 0 || width > w as f32 || height > h as f32 {
+                    return None;
+                }
+                p.origin = (ox, oy);
+                let (x, y) = (p.tex.0 as u32, p.tex.1 as u32);
+                // Adjacent dirty clusters share a clear. Never cross a shelf or
+                // include the cell of an unchanged cluster.
+                if let Some(last) = clears.last_mut() {
+                    if last[1] == y && last[0] + last[2] + super::GAP as u32 == x {
+                        last[2] = x + w - last[0];
+                        last[3] = last[3].max(h);
+                        continue;
+                    }
+                }
+                clears.push([x, y, w, h]);
+            }
         }
         Some(stamps)
     }

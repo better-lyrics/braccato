@@ -47,7 +47,11 @@ runCheck(async check => {
     const view = make();
     view.setLyrics(song("office"));
     view.tick(1, { isPlaying: false });
-    await wait();
+    // A fresh WebGPU device can take longer than seven frames to initialize.
+    // Wait for the first draw before reading back the initial text.
+    for (let i = 0; i < 120 && !view.renderer.stats().drawnFrames; i++) {
+      await new Promise(requestAnimationFrame);
+    }
     const native = () => view.renderer.stats().nativeText;
     const ink = () => {
       const c = view.renderer.snapshot();
