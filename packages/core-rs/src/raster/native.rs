@@ -3,7 +3,10 @@
 pub(crate) mod edges;
 use crate::layout::{Ink, LineLayout, Rect};
 use crate::weights::Stages;
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
 use swash::{
     proxy::MetricsProxy,
     scale::{image::Image, outline::Outline, ScaleContext},
@@ -22,19 +25,65 @@ struct Key {
     phase: u8,
 }
 
-/// The same letter often occurs several times during a line-wide weight
-/// transition. Its advance correction and outline are independent of the
-/// quarter-pixel phase at which each occurrence lands.
-#[derive(Clone)]
-struct Repeat {
-    glyph: u16,
+/// One axis, two sizes. The layout size determines the advance offset.
+/// The clamped device size determines the outline. The position and phase
+/// are applied separately for each occurrence of this glyph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SampleKey {
+    font: [u64; 2],
+    device_size: u32,
+    layout_size: u32,
+    base: Option<i16>,
     coord: i16,
+    glyph: u16,
+}
+
+impl SampleKey {
+    // Spread nearby weights of one glyph and different glyphs at one weight.
+    // A collision just replaces an entry. Check the entire key on lookup.
+    fn index(self) -> usize {
+        let pair = (self.glyph as u32) << 16 | self.coord as u16 as u32;
+        (pair.wrapping_mul(0x9e37_79b9) >> (u32::BITS - Samples::COUNT.ilog2())) as usize
+    }
+}
+
+#[derive(Clone)]
+struct Sample {
+    key: SampleKey,
     delta: f32,
-    path: Rc<edges::Path>,
+    path: Weak<edges::Path>,
+}
+
+/// Repeated exact weights can skip both font metrics and point scaling.
+/// Only allocate the table for animated, single-axis outlines. It must
+/// never keep edge buffers alive past the normal outline cache eviction.
+#[derive(Default)]
+struct Samples(Vec<Option<Sample>>);
+
+impl Samples {
+    const COUNT: usize = 16_384;
+
+    fn get(&self, key: SampleKey) -> Option<(f32, Rc<edges::Path>)> {
+        let sample = self.0.get(key.index())?.as_ref()?;
+        if sample.key != key {
+            return None;
+        }
+        let path = sample.path.upgrade()?;
+        path.reused.set(true);
+        Some((sample.delta, path))
+    }
+
+    fn insert(&mut self, key: SampleKey, delta: f32, path: &Rc<edges::Path>) {
+        if self.0.is_empty() {
+            self.0.resize(Self::COUNT, None);
+        }
+        self.0[key.index()] = Some(Sample { key, delta, path: Rc::downgrade(path) });
+    }
 }
 
 #[derive(Default)]
 pub struct Masks {
+    samples: Samples,
     scale: ScaleContext,
     outline: Outline,
     scratch: Scratch,
@@ -96,7 +145,7 @@ impl Masks {
         let mut outlines = None;
         let mut rest = None;
         let mut normalized = None;
-        let mut recent: [Option<Repeat>; 64] = std::array::from_fn(|_| None);
+
         let mut key = Key::default();
         for (index, slot) in layout.slots.iter_mut().enumerate() {
             let Ink::Native(shape, x, baseline) = &slot.ink else { continue };
@@ -182,43 +231,51 @@ impl Masks {
                     }
                     // Keep each alternate outline centred on its original advance.
                     // In particular, heavy variable glyphs often grow on the right.
-                    let advances = (weight != shape.weight).then(|| {
-                        let base = match rest {
-                            Some((size, coords, base)) if size == shape.size && coords == &shape.coords => base,
-                            _ => {
-                                // A change of face, size or base coordinates changes
-                                // the nominal advance of every repeated glyph.
-                                recent.fill(None);
-                                let base = metrics.materialize_glyph_metrics(&font, &shape.coords).scale(shape.size);
-                                rest = Some((shape.size, &shape.coords, base));
-                                base
-                            }
-                        };
-                        (base, metrics.materialize_glyph_metrics(&font, &key.coords).scale(shape.size))
+                    let repeat = coord.filter(|_| {
+                        gpu && changed.is_some() && axes == 1 && weight != shape.weight && shape.coords.len() <= 1
                     });
-                    let repeat = coord.filter(|_| gpu && changed.is_some() && axes == 1 && advances.is_some());
+                    let mut advances = None;
                     for &(glyph, gx, gy) in &shape.glyphs {
-                        let entry = &mut recent[glyph as usize % 64];
-                        let hit = entry.as_ref().filter(|r| Some(r.coord) == repeat && r.glyph == glyph);
-                        let delta = match (hit, advances) {
-                            (Some(r), _) => r.delta,
-                            (_, Some((rest, sample))) => {
-                                (rest.advance_width(glyph) - sample.advance_width(glyph)) * 0.5
-                            }
-                            _ => 0.,
+                        key.glyph = glyph;
+                        let sample_key = repeat.map(|coord| SampleKey {
+                            font: id,
+                            device_size: key.size,
+                            layout_size: shape.size.to_bits(),
+                            base: shape.coords.first().copied(),
+                            coord,
+                            glyph,
+                        });
+                        let hit = sample_key.and_then(|key| self.samples.get(key));
+                        let delta = if let Some((delta, _)) = &hit {
+                            *delta
+                        } else if weight != shape.weight {
+                            let base = match rest {
+                                Some((size, coords, base)) if size == shape.size && coords == &shape.coords => base,
+                                _ => {
+                                    let base =
+                                        metrics.materialize_glyph_metrics(&font, &shape.coords).scale(shape.size);
+                                    rest = Some((shape.size, &shape.coords, base));
+                                    base
+                                }
+                            };
+                            let sample = advances.get_or_insert_with(|| {
+                                metrics.materialize_glyph_metrics(&font, &key.coords).scale(shape.size)
+                            });
+                            (base.advance_width(glyph) - sample.advance_width(glyph)) * 0.5
+                        } else {
+                            0.
                         };
                         let gx = gx + delta;
                         // Chromium places advances at subpixel positions. Keep four
                         // horizontal coverage variants per glyph, sharing every line.
                         let quarter = ((x + gx) * dpr * 4.).round() as i32;
-                        key.glyph = glyph;
                         let phase = (quarter & 3) as u8;
-                        let glyph = if let Some(r) = hit {
-                            Glyph::Edges(r.path.clone(), phase)
+                        let glyph = if let Some((_, path)) = hit {
+                            Glyph::Edges(path, phase)
                         } else if gpu {
                             let path = self.path(font, &key, &mut outlines, changed.is_some())?;
-                            if let Some(coord) = repeat {
-                                *entry = Some(Repeat { glyph, coord, delta, path: path.clone() });
+                            if let Some(key) = sample_key {
+                                self.samples.insert(key, delta, &path);
                             }
                             Glyph::Edges(path, phase)
                         } else {

@@ -28,6 +28,7 @@ const MAX_SIDE: usize = 1024;
 pub(super) struct Path {
     pub(super) stamp: u64,
     edges: Vec<Edge>,
+    pub(super) reused: Cell<bool>,
     resident: Cell<(u64, u32)>,
     min: Point,
     max: Point,
@@ -60,7 +61,14 @@ impl Path {
         // evicted while a stamp is still on a page, so its address isn't an id.
         static NEXT_STAMP: AtomicU64 = AtomicU64::new(4);
         let stamp = NEXT_STAMP.fetch_add(4, Ordering::Relaxed);
-        Some(Self { stamp, resident: Cell::default(), edges: bands(&pen.edges, top, height as usize)?, min, max })
+        Some(Self {
+            stamp,
+            reused: Cell::default(),
+            resident: Cell::default(),
+            edges: bands(&pen.edges, top, height as usize)?,
+            min,
+            max,
+        })
     }
 }
 
@@ -352,7 +360,7 @@ impl OutlineKey<'_> {
 #[derive(Default)]
 struct PathShard {
     // Mark hits so the next sweep can keep frequently drawn outlines.
-    entries: foldhash::HashMap<OutlineKey<'static>, (Rc<Path>, Cell<bool>)>,
+    entries: foldhash::HashMap<OutlineKey<'static>, Rc<Path>>,
     bytes: usize,
 }
 
@@ -383,13 +391,13 @@ impl Paths {
         let shard = &mut self.shards[hash as usize % SHARDS];
         let (font, glyph) = (key.font, key.glyph);
         let search = OutlineKey::Scaled { font, glyph, hash, points: Cow::Borrowed(points) };
-        if let Some((hit, reused)) = shard.entries.get(&search) {
-            reused.set(true);
+        if let Some(hit) = shard.entries.get(&search) {
+            hit.reused.set(true);
             return Some(hit.clone());
         }
         let path = Rc::new(build()?);
         let id = OutlineKey::Scaled { font, glyph, hash, points: Cow::Owned(points.to_vec()) };
-        shard.entries.insert(id, (path.clone(), Cell::new(false)));
+        shard.entries.insert(id, path.clone());
         shard.bytes += points.len();
         shard.account(&path, limit);
         Some(path)
@@ -399,15 +407,15 @@ impl Paths {
         let limit = self.limit();
         let shard = self.shard(key);
         let entry = match shard.entries.entry(OutlineKey::Raw(key.clone())) {
-            std::collections::hash_map::Entry::Occupied(mut hit) => {
-                let (path, reused) = hit.get_mut();
-                reused.set(true);
+            std::collections::hash_map::Entry::Occupied(hit) => {
+                let path = hit.get();
+                path.reused.set(true);
                 return Some(path.clone());
             }
             std::collections::hash_map::Entry::Vacant(entry) => entry,
         };
         let path = Rc::new(build()?);
-        entry.insert((path.clone(), Cell::new(false)));
+        entry.insert(path.clone());
         shard.account(&path, limit);
         Some(path)
     }
@@ -441,15 +449,15 @@ impl PathShard {
         // space free so a hot working set cannot trigger a sweep every miss.
         let mut bytes = 0;
         let mut count = 0;
-        self.entries.retain(|id, (path, reused)| {
-            if !reused.get() || count >= Self::ENTRIES * 3 / 4 {
+        self.entries.retain(|id, path| {
+            if !path.reused.get() || count >= Self::ENTRIES * 3 / 4 {
                 return false;
             }
             let size = id.bytes() + path.edges.capacity() * size_of::<Edge>();
             if bytes + size > limit * 3 / 4 {
                 return false;
             }
-            reused.set(false);
+            path.reused.set(false);
             bytes += size;
             count += 1;
             true
@@ -641,6 +649,48 @@ mod tests {
     }
 
     #[test]
+    fn exact_samples_check_both_sizes_and_release_evicted_outlines() {
+        use super::super::{SampleKey, Samples};
+        let mut samples = Samples::default();
+        let key = SampleKey {
+            font: [3, 0],
+            device_size: 48f32.to_bits(),
+            layout_size: 32f32.to_bits(),
+            glyph: 19,
+            coord: 3000,
+            base: Some(0),
+        };
+        assert!(samples.get(key).is_none());
+        assert!(samples.0.is_empty());
+        let path = Rc::new(Path::new(&Pen::default()).unwrap());
+        samples.insert(key, 0.25, &path);
+        assert!(!path.reused.get());
+        let collision = SampleKey { font: [3, 1], ..key };
+        for other in [
+            collision,
+            SampleKey { font: [4, 0], ..key },
+            SampleKey { layout_size: 40f32.to_bits(), ..key },
+            SampleKey { device_size: 49f32.to_bits(), ..key },
+            SampleKey { base: None, ..key },
+            SampleKey { base: Some(500), ..key },
+            SampleKey { coord: -3000, ..key },
+            SampleKey { glyph: 23, ..key },
+        ] {
+            assert!(samples.get(other).is_none());
+        }
+        let (delta, same) = samples.get(key).unwrap();
+        assert_eq!(delta, 0.25);
+        assert!(Rc::ptr_eq(&path, &same));
+        assert!(path.reused.get());
+        assert_eq!(collision.index(), key.index());
+        samples.insert(collision, -0.25, &path);
+        assert!(samples.get(key).is_none());
+        assert_eq!(samples.get(collision).unwrap().0, -0.25);
+        drop((path, same));
+        assert!(samples.get(collision).is_none());
+    }
+
+    #[test]
     fn scaled_cache_matches_the_whole_outline_in_its_face() {
         let mut paths = Paths::default();
         let mut key = cache_key(1);
@@ -686,6 +736,7 @@ mod tests {
             Some(Path {
                 stamp: 4,
                 edges: vec![[1.; 4]; block / size_of::<Edge>()],
+                reused: Cell::default(),
                 resident: Cell::default(),
                 min: Point::default(),
                 max: Point::default(),
@@ -703,7 +754,7 @@ mod tests {
         }
         let shard = paths.shard(&cache_key(0));
         assert_eq!((shard.entries.len(), shard.bytes), (1, block));
-        assert!(Rc::ptr_eq(&hot, &shard.entries[&OutlineKey::Raw(cache_key(0))].0));
+        assert!(Rc::ptr_eq(&hot, &shard.entries[&OutlineKey::Raw(cache_key(0))]));
 
         // Without another hit the once-hot entry expires at the next sweep.
         for face in 4..7 {
@@ -737,6 +788,7 @@ mod tests {
         let path = Rc::new(Path {
             stamp: 4,
             edges: vec![[7.; 4]; 3],
+            reused: Cell::default(),
             resident: Cell::default(),
             min: Point::default(),
             max: Point::default(),
