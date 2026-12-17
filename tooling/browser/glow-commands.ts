@@ -1,12 +1,13 @@
-// Compare both playback paths before, during and after a failure in the browser
+// Compare the playback paths before, during and after a failure in the browser
 // command batch. Each snapshot takes a new time and must draw in that same call.
 import { runCheck } from "./harness";
 
 runCheck(async check => {
-  for (const mode of ["compact glow", "blur atlas", "exact weights"]) {
+  for (const mode of ["text only", "compact glow", "blur atlas", "exact weights"]) {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
     const exact = ${mode === "exact weights"};
-    const atlas = ${mode !== "compact glow"};
+    const atlas = ${mode === "blur atlas" || mode === "exact weights"};
+    const plain = ${mode === "text only"};
     const core = await import("/pkg/braccato_core_rs.js");
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;
@@ -31,9 +32,11 @@ runCheck(async check => {
       return copy.getContext("2d").getImageData(0, 0, copy.width, copy.height).data;
     };
     try {
-      const settings = atlas
-        ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px;"
-        : "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 16px;";
+      const settings = plain
+        ? "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 0px;"
+        : atlas
+          ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px;"
+          : "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 16px;";
       const weight = exact
         ? "--blyrics-font-weight-stages: exact; --blyrics-word-pulse-weight: 330; --blyrics-font-weight: 450; " +
           "--blyrics-word-pulse-scope: letter; --blyrics-word-pulse-settle: 1s; " +
@@ -59,7 +62,7 @@ runCheck(async check => {
       const retry = pixels(.35);
       const next = pixels(.65);
       return {
-        "changing the glow uses the expected batch": prepared && fast === 2 && expected.some((x,i) => x !== other[i]),
+        "playback uses the expected batch": prepared && fast === 2 && expected.some((x,i) => x !== other[i]),
         "a rejected batch falls back for this frame and the next": !failNext && batched === fast + 1 && general === 2,
         "the fallback preserves pixels including the failed frame":
           expected.length === retry.length && other.length === next.length &&

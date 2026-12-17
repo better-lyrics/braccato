@@ -1909,19 +1909,27 @@ impl Gpu {
         }
         if blurring {
             context.blur_cache.remember(regions, jobs);
+        }
+        if blurring || !canvas.is_empty() {
+            let data = if blurring { &upload[..] } else { as_bytes(canvas) };
             #[cfg(target_arch = "wasm32")]
             if context.submit_batch(
                 texture.as_ref(),
                 overlay.as_ref(),
-                commands::Draw { canvas, upload: &upload, tiles, sources: job_count, dirty: dirty_count, partial },
+                commands::Draw {
+                    canvas,
+                    upload: data,
+                    tiles,
+                    sources: job_count,
+                    dirty: if blurring { dirty_count } else { 0 },
+                    partial,
+                },
             ) {
                 context.present_surfaces(texture, overlay);
                 self.remember_frame(upload, scene, atlas_size);
                 return;
             }
-            context.instances.write(&context.device, &context.queue, &upload);
-        } else if !canvas.is_empty() {
-            context.instances.write(&context.device, &context.queue, as_bytes(canvas));
+            context.instances.write(&context.device, &context.queue, data);
         }
         context.bind();
         if tiles.is_some() {

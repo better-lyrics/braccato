@@ -9,6 +9,17 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(catch, js_name = textPipelines)]
     fn programs(device: &JsValue, format: &str, text: &str, stride: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = textBindings)]
+    fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
+        -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = submitText)]
+    fn submit_text(
+        groups: &JsValue,
+        texture: &JsValue,
+        globals: &JsValue,
+        data: &[u8],
+        count: u32,
+    ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = glowBindings)]
     fn glow_bindings(
         program: &JsValue,
@@ -72,6 +83,9 @@ pub(super) enum Commands {
 #[derive(Default)]
 pub(super) struct Groups {
     capacity: u64,
+    // A cached blur can switch between the compact and regular atlases
+    // without replacing either texture.
+    text: Option<(bool, JsValue)>,
     glow: Option<JsValue>,
     masks: Option<(u64, JsValue)>,
 }
@@ -81,6 +95,7 @@ pub(super) struct Draw<'a> {
     pub upload: &'a [u8],
     pub tiles: Option<(u32, u32)>,
     pub sources: u32,
+    /// Number of blur regions to rebuild. Zero draws from resident textures.
     pub dirty: u32,
     pub partial: bool,
 }
@@ -117,7 +132,7 @@ impl Context {
         }
 
         let mut ranges = [[0; 2]; MAX_LINES];
-        let masks = if draw.tiles.is_some() {
+        let masks = if draw.dirty == 0 || draw.tiles.is_some() {
             if !self.lines.is_empty() {
                 return false;
             }
@@ -200,6 +215,25 @@ impl Context {
                     draw.partial,
                 )
                 .ok()
+            } else if draw.dirty == 0 {
+                if groups.text.as_ref().is_none_or(|(kind, _)| *kind != self.tiled) {
+                    let view = if self.tiled {
+                        self.glow_view.as_ref()?
+                    } else {
+                        self.atlas.as_ref().map(|a| &a.views[0]).unwrap_or(&self.empty)
+                    };
+                    groups.text = Some((
+                        self.tiled,
+                        text_bindings(
+                            program,
+                            pages.view.as_webgpu()?.as_ref(),
+                            view.as_webgpu()?.as_ref(),
+                            stream.buffer.as_webgpu()?.as_ref(),
+                        )
+                        .ok()?,
+                    ));
+                }
+                submit_text(&groups.text.as_ref()?.1, texture.as_ref(), globals.as_ref(), draw.upload, count).ok()
             } else {
                 let (x, y) = draw.tiles?;
                 if groups.glow.is_none() {

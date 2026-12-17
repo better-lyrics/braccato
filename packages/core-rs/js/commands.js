@@ -63,6 +63,16 @@ function present(groups, encoder, texture, globals, offset, count) {
 	device.queue.submit([encoder.finish()]);
 }
 
+export function textBindings(programs, pages, atlas, buffer) {
+	return { programs, pages, atlas, buffer, targets: new Map() };
+}
+
+export function submitText(groups, texture, globals, data, count) {
+	const { device } = groups.programs;
+	device.queue.writeBuffer(groups.buffer, 0, data);
+	present(groups, device.createCommandEncoder(), texture, globals, 0, count);
+}
+
 export function glowBindings(programs, pages, atlas, buffer, code, size) {
 	const { device, line } = programs;
 	programs.glow ??= device.createComputePipeline({
