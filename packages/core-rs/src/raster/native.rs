@@ -48,6 +48,7 @@ pub struct Masks {
 
 impl Masks {
     fn image(&mut self, font: FontRef<'_>, key: Key) -> &Rc<Image> {
+        self.paths.reserve_images();
         if self.bytes > 8 * 1024 * 1024 || self.cache.len() >= 8192 {
             self.cache.clear();
             self.bytes = 0;
@@ -132,6 +133,7 @@ impl Masks {
             let variable =
                 shape.dynamic_weight && axis.is_some() && matches!(slot.owner, crate::layout::Owner::Part(_));
             slot.placement.has_weight_axis = variable;
+            let start = stamps.len();
             let mut bounds: Option<Rect> = None;
             let sampled = variable && layout.stages != Stages::Exact;
             let strips = if sampled { layout.stages.strips() } else { 1 };
@@ -244,6 +246,15 @@ impl Masks {
                 }
             }
             let bounds = bounds.unwrap_or_default();
+            let stamp = match &stamps[start..] {
+                [Stamp { glyph: Glyph::Edges(path, phase), variable: false, .. }] => path.stamp | u64::from(*phase),
+                _ => 0,
+            };
+            let old = std::mem::replace(&mut slot.placement.mask_stamp, stamp);
+            if patch.is_some() && stamp != 0 && stamp == old && slot.placement.crop == Some(bounds) {
+                stamps.truncate(start);
+                continue;
+            }
             slot.placement.crop = Some(bounds);
             if let Some(clears) = patch.as_deref_mut() {
                 let p = &mut slot.placement;

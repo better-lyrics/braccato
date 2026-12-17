@@ -175,6 +175,8 @@ pub struct Placement {
     pub mask_weight: f32,
     /// Normalized weight actually used for this mask, after the font's axis mapping.
     pub mask_coord: Option<i16>,
+    /// Single exact outline and quarter-pixel phase currently in this cell.
+    pub mask_stamp: u64,
 }
 
 #[derive(Clone, Debug)]

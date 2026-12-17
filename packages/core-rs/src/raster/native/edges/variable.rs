@@ -22,17 +22,32 @@ pub(crate) struct Templates {
     scratch: Vec<Point<i32>>,
 }
 
+pub(super) struct Scaled<'a> {
+    glyph: &'a Template,
+    points: &'a [Point<F26Dot6>],
+}
+
+impl Scaled<'_> {
+    pub(super) fn bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(self.points)
+    }
+
+    pub(super) fn draw(&self, pen: &mut Pen) -> bool {
+        outline_to_path(self.points, &self.glyph.flags, &self.glyph.contours, PathContourStart::default(), pen)
+    }
+}
+
 impl Templates {
-    pub(super) fn draw(&mut self, font: &[u8], key: &Key, pen: &mut Pen) -> bool {
-        let &[coord] = key.coords.as_slice() else { return false };
+    pub(super) fn scale(&mut self, font: &[u8], key: &Key) -> Option<Scaled<'_>> {
+        let &[coord] = key.coords.as_slice() else { return None };
         // Keep a bounded number of both decoded glyphs and unsupported outlines.
         if self.glyphs.len() >= 512 {
             self.glyphs.clear();
         }
-        let glyph = self.glyphs.entry((key.font, key.glyph)).or_insert_with(|| Template::read(font, key));
+        let glyph = self.glyphs.entry((key.font, key.glyph)).or_insert_with(|| Template::read(font, key)).as_ref()?;
         glyph
-            .as_ref()
-            .is_some_and(|g| g.draw(coord, f32::from_bits(key.size), pen, &mut self.scaled, &mut self.scratch))
+            .scale(coord, f32::from_bits(key.size), &mut self.scaled, &mut self.scratch)
+            .then_some(Scaled { glyph, points: &self.scaled })
     }
 }
 
@@ -154,14 +169,7 @@ impl Template {
         Some(Self { units, points, flags, contours, regions })
     }
 
-    fn draw(
-        &self,
-        coord: i16,
-        size: f32,
-        pen: &mut Pen,
-        scaled: &mut Vec<Point<F26Dot6>>,
-        scratch: &mut Vec<Point<i32>>,
-    ) -> bool {
+    fn scale(&self, coord: i16, size: f32, scaled: &mut Vec<Point<F26Dot6>>, scratch: &mut Vec<Point<i32>>) -> bool {
         let scale = Fixed::from_bits((size * 64.) as i32) / Fixed::from_bits(self.units);
         let mut active = self.regions.iter().filter_map(|r| {
             let s = r.scalar(i32::from(coord));
@@ -208,7 +216,7 @@ impl Template {
             }
             scaled.extend(self.points.iter().zip(scratch).map(|(p, d)| map(p, d.x, d.y)));
         }
-        outline_to_path(scaled, &self.flags, &self.contours, PathContourStart::default(), pen)
+        true
     }
 }
 

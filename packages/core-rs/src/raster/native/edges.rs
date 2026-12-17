@@ -3,7 +3,9 @@
 use super::{Glyph, Key, Masks, Stamp};
 use crate::layout::LineLayout;
 use std::{
+    borrow::Cow,
     cell::Cell,
+    hash::{BuildHasher, Hash, Hasher},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -24,6 +26,7 @@ const MAX_EDGES: usize = 1024;
 const MAX_SIDE: usize = 1024;
 
 pub(super) struct Path {
+    pub(super) stamp: u64,
     edges: Vec<Edge>,
     resident: Cell<(u64, u32)>,
     min: Point,
@@ -53,7 +56,11 @@ impl Path {
         {
             return None;
         }
-        Some(Self { resident: Cell::default(), edges: bands(&pen.edges, top, height as usize)?, min, max })
+        // Leave the low two bits for the subpixel phase. A path can be
+        // evicted while a stamp is still on a page, so its address isn't an id.
+        static NEXT_STAMP: AtomicU64 = AtomicU64::new(4);
+        let stamp = NEXT_STAMP.fetch_add(4, Ordering::Relaxed);
+        Some(Self { stamp, resident: Cell::default(), edges: bands(&pen.edges, top, height as usize)?, min, max })
     }
 }
 
@@ -309,29 +316,99 @@ fn pack_rows(
 const SHARDS: usize = 8;
 
 #[derive(Default)]
-pub(super) struct Paths([PathShard; SHARDS]);
+pub(super) struct Paths {
+    shards: [PathShard; SHARDS],
+    expanded: bool,
+}
+
+// A simple glyph in one face has fixed contour endpoints and point flags.
+// Weight and size affect the pen only through the scaled F26.6 points.
+// Compare every byte on a hit, including when two hashes coincide.
+#[derive(PartialEq, Eq)]
+enum OutlineKey<'a> {
+    Raw(Key),
+    Scaled { font: [u64; 2], glyph: u16, hash: u64, points: Cow<'a, [u8]> },
+}
+
+impl Hash for OutlineKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Reuse the point hash used for sharding on lookup and insertion.
+        match self {
+            Self::Raw(key) => key.hash(state),
+            Self::Scaled { font, glyph, hash, .. } => (font, glyph, hash).hash(state),
+        }
+    }
+}
+
+impl OutlineKey<'_> {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Raw(_) => 0,
+            Self::Scaled { points, .. } => points.len(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct PathShard {
     // Mark hits so the next sweep can keep frequently drawn outlines.
-    entries: foldhash::HashMap<Key, (Rc<Path>, bool)>,
+    entries: foldhash::HashMap<OutlineKey<'static>, (Rc<Path>, Cell<bool>)>,
     bytes: usize,
 }
 
 impl Paths {
+    // While the CPU image cache is empty, exact animations can borrow
+    // space for their many distinct outlines. Reclaim it before the first
+    // fallback image so the two caches still fit the same combined budget.
+    pub(super) fn reserve_images(&mut self) {
+        if self.expanded {
+            self.expanded = false;
+            for shard in &mut self.shards {
+                shard.trim(PathShard::BYTES);
+            }
+        }
+    }
+
+    fn limit(&self) -> usize {
+        if self.expanded {
+            PathShard::EXPANDED
+        } else {
+            PathShard::BYTES
+        }
+    }
+
+    fn scaled(&mut self, key: &Key, points: &[u8], build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
+        let hash = foldhash::fast::FixedState::default().hash_one(points);
+        let limit = self.limit();
+        let shard = &mut self.shards[hash as usize % SHARDS];
+        let (font, glyph) = (key.font, key.glyph);
+        let search = OutlineKey::Scaled { font, glyph, hash, points: Cow::Borrowed(points) };
+        if let Some((hit, reused)) = shard.entries.get(&search) {
+            reused.set(true);
+            return Some(hit.clone());
+        }
+        let path = Rc::new(build()?);
+        let id = OutlineKey::Scaled { font, glyph, hash, points: Cow::Owned(points.to_vec()) };
+        shard.entries.insert(id, (path.clone(), Cell::new(false)));
+        shard.bytes += points.len();
+        shard.account(&path, limit);
+        Some(path)
+    }
+
     fn get_or_draw(&mut self, key: &Key, build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
+        let limit = self.limit();
         let shard = self.shard(key);
-        let entry = match shard.entries.entry(key.clone()) {
+        let entry = match shard.entries.entry(OutlineKey::Raw(key.clone())) {
             std::collections::hash_map::Entry::Occupied(mut hit) => {
                 let (path, reused) = hit.get_mut();
-                *reused = true;
+                reused.set(true);
                 return Some(path.clone());
             }
             std::collections::hash_map::Entry::Vacant(entry) => entry,
         };
         let path = Rc::new(build()?);
-        entry.insert((path.clone(), false));
-        shard.account(&path);
+        entry.insert((path.clone(), Cell::new(false)));
+        shard.account(&path, limit);
         Some(path)
     }
 
@@ -341,17 +418,22 @@ impl Paths {
         let coord = key.coords.first().copied().unwrap_or(0);
         let pair = (coord as u32) << 16 | u32::from(key.glyph);
         let index = pair.wrapping_mul(0x9e37_79b9) >> (u32::BITS - SHARDS.ilog2());
-        &mut self.0[index as usize]
+        &mut self.shards[index as usize]
     }
 }
 
 impl PathShard {
     const BYTES: usize = 8 * 1024 * 1024 / SHARDS;
+    const EXPANDED: usize = 14 * 1024 * 1024 / SHARDS;
     const ENTRIES: usize = 8192 / SHARDS;
 
-    fn account(&mut self, path: &Path) {
+    fn account(&mut self, path: &Path, limit: usize) {
         self.bytes += path.edges.capacity() * size_of::<Edge>();
-        if self.bytes < Self::BYTES && self.entries.len() < Self::ENTRIES {
+        self.trim(limit);
+    }
+
+    fn trim(&mut self, limit: usize) {
+        if self.bytes < limit && self.entries.len() < Self::ENTRIES {
             return;
         }
 
@@ -359,15 +441,15 @@ impl PathShard {
         // space free so a hot working set cannot trigger a sweep every miss.
         let mut bytes = 0;
         let mut count = 0;
-        self.entries.retain(|_, (path, reused)| {
-            if !*reused || count >= Self::ENTRIES * 3 / 4 {
+        self.entries.retain(|id, (path, reused)| {
+            if !reused.get() || count >= Self::ENTRIES * 3 / 4 {
                 return false;
             }
-            let size = path.edges.capacity() * size_of::<Edge>();
-            if bytes + size > Self::BYTES * 3 / 4 {
+            let size = id.bytes() + path.edges.capacity() * size_of::<Edge>();
+            if bytes + size > limit * 3 / 4 {
                 return false;
             }
-            *reused = false;
+            reused.set(false);
             bytes += size;
             count += 1;
             true
@@ -384,24 +466,36 @@ impl Masks {
         outlines: &mut Option<OutlineGlyphCollection<'a>>,
         animating: bool,
     ) -> Option<Rc<Path>> {
-        self.paths.get_or_draw(key, || {
-            self.pen.reset();
-            if !animating || !self.templates.draw(font.data, key, &mut self.pen) {
-                // Resolve font tables once per run, on its first miss. Cached
-                // variable contours need no further font table lookups.
-                let collection = match outlines {
-                    Some(collection) => collection,
-                    None => outlines.insert(OutlineGlyphCollection::new(
-                        &skrifa::FontRef::from_index(font.data, key.font[1] as u32).ok()?,
-                    )),
-                };
-                self.coords.clear();
-                self.coords.extend(key.coords.iter().copied().map(NormalizedCoord::from_bits));
-                let location = LocationRef::new(&self.coords);
-                let size = Size::new(f32::from_bits(key.size));
-                self.pen.reset();
-                collection.get(skrifa::GlyphId::from(key.glyph))?.draw((size, location), &mut self.pen).ok()?;
+        if animating {
+            if let Some(glyph) = self.templates.scale(font.data, key) {
+                self.paths.expanded |= self.cache.is_empty();
+                if let Some(path) = self.paths.scaled(key, glyph.bytes(), || {
+                    self.pen.reset();
+                    if !glyph.draw(&mut self.pen) {
+                        return None;
+                    }
+                    self.pen.close();
+                    Path::new(&self.pen)
+                }) {
+                    return Some(path);
+                }
             }
+        }
+        self.paths.get_or_draw(key, || {
+            // Resolve font tables once per run, on its first miss. Cached
+            // variable contours need no further font table lookups.
+            let collection = match outlines {
+                Some(collection) => collection,
+                None => outlines.insert(OutlineGlyphCollection::new(
+                    &skrifa::FontRef::from_index(font.data, key.font[1] as u32).ok()?,
+                )),
+            };
+            self.coords.clear();
+            self.coords.extend(key.coords.iter().copied().map(NormalizedCoord::from_bits));
+            let location = LocationRef::new(&self.coords);
+            let size = Size::new(f32::from_bits(key.size));
+            self.pen.reset();
+            collection.get(skrifa::GlyphId::from(key.glyph))?.draw((size, location), &mut self.pen).ok()?;
             self.pen.close();
             Path::new(&self.pen)
         })
@@ -547,11 +641,50 @@ mod tests {
     }
 
     #[test]
+    fn scaled_cache_matches_the_whole_outline_in_its_face() {
+        let mut paths = Paths::default();
+        let mut key = cache_key(1);
+        let draw = || Path::new(&Pen::default());
+        let points = [1; 16];
+        let original = paths.scaled(&key, &points, draw).unwrap();
+        key.coords.push(57);
+        key.size = 30f32.to_bits();
+        let same = paths.scaled(&key, &points, || panic!("rebuilt an identical outline")).unwrap();
+        assert!(Rc::ptr_eq(&original, &same));
+        let mut changed = points;
+        changed[15] += 1;
+        let different = paths.scaled(&key, &changed, draw).unwrap();
+        let raw = paths.get_or_draw(&key, draw).unwrap();
+        key.glyph += 1;
+        let other_glyph = paths.scaled(&key, &points, draw).unwrap();
+        key.glyph -= 1;
+        key.font[1] += 1;
+        let other_face = paths.scaled(&key, &points, draw).unwrap();
+        for path in [different, raw, other_glyph, other_face] {
+            assert!(!Rc::ptr_eq(&original, &path));
+        }
+        assert_eq!(paths.shards.iter().map(|s| s.bytes).sum::<usize>(), 4 * points.len());
+    }
+
+    #[test]
+    fn image_fallback_returns_the_borrowed_outline_budget() {
+        let mut paths = Paths { expanded: true, ..Default::default() };
+        let points = vec![0; PathShard::BYTES];
+        let path = paths.scaled(&cache_key(1), &points, || Path::new(&Pen::default())).unwrap();
+        assert!(paths.shards.iter().any(|s| s.bytes >= PathShard::BYTES));
+        paths.reserve_images();
+        assert_eq!(paths.limit(), PathShard::BYTES);
+        assert!(paths.shards.iter().all(|s| s.bytes == 0 && s.entries.is_empty()));
+        assert!(path.edges.is_empty());
+    }
+
+    #[test]
     fn outline_sweeps_keep_hits_for_one_more_pass_and_leave_queued_paths_valid() {
         let mut paths = Paths::default();
         let block = PathShard::BYTES / 4;
         let draw = || {
             Some(Path {
+                stamp: 4,
                 edges: vec![[1.; 4]; block / size_of::<Edge>()],
                 resident: Cell::default(),
                 min: Point::default(),
@@ -570,7 +703,7 @@ mod tests {
         }
         let shard = paths.shard(&cache_key(0));
         assert_eq!((shard.entries.len(), shard.bytes), (1, block));
-        assert!(Rc::ptr_eq(&hot, &shard.entries[&cache_key(0)].0));
+        assert!(Rc::ptr_eq(&hot, &shard.entries[&OutlineKey::Raw(cache_key(0))].0));
 
         // Without another hit the once-hot entry expires at the next sweep.
         for face in 4..7 {
@@ -602,6 +735,7 @@ mod tests {
     #[test]
     fn outlines_persist_between_submissions_but_not_across_resets() {
         let path = Rc::new(Path {
+            stamp: 4,
             edges: vec![[7.; 4]; 3],
             resident: Cell::default(),
             min: Point::default(),
@@ -752,6 +886,18 @@ mod tests {
         let mut masks = Masks::default();
         let patched = masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap();
         assert_eq!(patched.len(), weights.len());
+        // Force re-evaluation even when the font coordinate already agrees.
+        // The mask can stay only while both the phase and bounds agree too.
+        for (x, expected) in [(0., 0), (0.25, 1), (1.25, 1), (1.25, 0), (0., 1)] {
+            let slot = &mut layout.slots[0];
+            let Ink::Native(_, left, _) = &mut slot.ink else { unreachable!() };
+            *left = x;
+            slot.placement.mask_weight = f32::NAN;
+            slot.placement.mask_coord = None;
+            let mut clears = Vec::new();
+            let changed = masks.prepare(&mut layout, 1., true, Some(&mut clears)).unwrap();
+            assert_eq!((changed.len(), clears.len()), (expected, expected));
+        }
         let full = Masks::default().prepare(&mut layout, 1., true, None).unwrap();
         assert_eq!(full.len(), patched.len());
         let mut phases = [false; 4];
@@ -766,6 +912,16 @@ mod tests {
         assert!(phases.into_iter().all(|p| p));
         layout.exact_weights[0] += 0.0001;
         assert!(masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap().is_empty());
+        let Ink::Native(shape, _, _) = &mut layout.slots[0].ink else { unreachable!() };
+        shape.glyphs.push(shape.glyphs[0]);
+        for _ in 0..2 {
+            layout.slots[0].placement.mask_weight = f32::NAN;
+            layout.slots[0].placement.mask_coord = None;
+            let mut clears = Vec::new();
+            assert_eq!(masks.prepare(&mut layout, 1., true, Some(&mut clears)).unwrap().len(), 2);
+            assert_eq!(clears.len(), 1);
+            assert_eq!(layout.slots[0].placement.mask_stamp, 0);
+        }
     }
 
     #[test]
@@ -829,7 +985,7 @@ mod tests {
                             glyph,
                         };
                         pen.reset();
-                        if templates.draw(&data, &key, &mut pen) {
+                        if templates.scale(&data, &key).is_some_and(|g| g.draw(&mut pen)) {
                             pen.close();
                             let coords = [NormalizedCoord::from_bits(coord)];
                             let loc = LocationRef::new(&coords);
