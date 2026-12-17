@@ -409,7 +409,12 @@ impl Typesetter {
                     Align::Left
                 }
             });
-            let pending = self.line(line, stage_align, left, y, width, theme, decorations.as_ref())?;
+            let margin = if stage { 0. } else { text.margin_inline.clamp(-width * 0.45, width * 0.45) };
+            let gap = if stage { 0. } else { text.margin_block };
+            y += gap;
+            let pending =
+                self.line(line, stage_align, left + margin, y, width - 2. * margin, theme, decorations.as_ref())?;
+            y += gap;
             lines.push(pending.geometry);
             y += pending.geometry.height;
             self.lines.push(Some(pending));

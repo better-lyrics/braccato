@@ -695,13 +695,23 @@ pub(crate) fn paint_line(
     }
     let fade = theme.swipe_fade();
     let line_box = layout.line_box;
-    let sung_looks = layout.state_shadows
+    let sung_looks = !theme.typography.active_backdrop.is_empty()
+        || layout.state_shadows
         || line_box.active_fill.is_some()
         || line_box.active_border.is_some()
         || layout.static_active.is_some()
         || layout.romanization_active.is_some();
     let active = if sung_looks { active_share(line, phase, moment, theme) } else { 0.0 };
     push_line_box(under, layout, line_affine, &placement, theme, active);
+    if active > 0. && !theme.typography.active_backdrop.is_empty() {
+        let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
+        crate::backdrop::paint(
+            under,
+            &theme.typography.active_backdrop,
+            to_canvas(line_affine.rect(rect), &placement),
+            placement.opacity * active * theme.typography.backdrop_opacity,
+        );
+    }
     // Keep the background and pointer hit box stable as the lettering narrows.
     let line_affine =
         line_affine.then(Affine { sx: placement.scale_x, sy: 1., tx: pivot.0 * (1. - placement.scale_x), ty: 0. });

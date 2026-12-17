@@ -2134,6 +2134,19 @@ impl View {
         let canvas_top = if self.stage { 0.0 } else { self.canvas_top_at(self.scroll_top()) };
         self.profile.lap(profile::Phase::Update);
         self.compositor.clear();
+        if let Some(measured) = &self.measured {
+            crate::backdrop::paint(
+                &mut self.compositor.quads,
+                &self.theme.typography.backdrop,
+                [
+                    0.,
+                    -canvas_top,
+                    self.canvas_size.0,
+                    if self.stage { self.canvas_size.1 } else { measured.content_height },
+                ],
+                1.,
+            );
+        }
         let view_h = self.canvas_size.1;
         self.ink_queue.clear();
         // When playback is taking us forward, keep less behind us. Leaving three

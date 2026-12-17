@@ -122,6 +122,12 @@ fn ring(in: Varyings) -> vec4<f32> {
 }
 
 fn shade(in: Varyings) -> vec4<f32> {
+    if in.wave.z == -4.0 { return mix(in.unlit, in.lit, dot(in.texel, in.ramp.xy)); }
+    if in.wave.z == -5.0 {
+        let r = length(in.texel);
+        if r < in.ramp.x || r >= in.ramp.y { return vec4<f32>(0.0); }
+        return mix(in.unlit, in.lit, (r - in.ramp.x) * in.ramp.z);
+    }
     if in.wave.z == -3.0 { return ring(in); }
     if in.wave.z == 0.0 {
         let half = in.ramp.xy;

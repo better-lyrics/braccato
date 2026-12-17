@@ -247,6 +247,12 @@ impl Renderer {
             let previous = if focus == 0 { y } else { self.scroll.target(song.lines[focus - 1].start_s) };
             (y, y - previous)
         };
+        crate::backdrop::paint(
+            &mut self.compositor.quads,
+            &theme.typography.backdrop,
+            [0., -offset, width, if self.timeline.is_some() { height } else { self.measured.content_height }],
+            1.,
+        );
         let velocity = if delta == 0. || theme.reduced_motion {
             0.
         } else {

@@ -1,5 +1,6 @@
 //! Portable lyric layout, animation and wgpu drawing.
 pub mod animation;
+mod backdrop;
 pub mod clock;
 mod compositor;
 #[cfg(target_arch = "wasm32")]
