@@ -34,6 +34,8 @@
 //! through `poll`, once.
 
 use super::*;
+#[cfg(target_arch = "wasm32")]
+mod commands;
 mod glow;
 #[cfg(target_arch = "wasm32")]
 mod presentation;
@@ -225,6 +227,8 @@ impl Stream {
 /// The bind groups the frame's draws use, made again when the pages or the atlas they name change.
 #[derive(Default)]
 struct Bindings {
+    #[cfg(target_arch = "wasm32")]
+    commands: Option<(u64, wasm_bindgen::JsValue)>,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
     band: Option<wgpu::BindGroup>,
@@ -528,6 +532,8 @@ struct Context {
     candidate: Candidate,
     #[cfg(target_arch = "wasm32")]
     band: Option<Band>,
+    #[cfg(target_arch = "wasm32")]
+    commands: commands::Commands,
     shown_atlas: Option<(u32, u32)>,
     canvas_globals: Globals,
     atlas_globals: Globals,
@@ -928,6 +934,8 @@ impl Context {
             candidate: Candidate::default(),
             #[cfg(target_arch = "wasm32")]
             band: None,
+            #[cfg(target_arch = "wasm32")]
+            commands: commands::Commands::default(),
             shown_atlas: None,
             canvas_globals: Globals::new(&device, "canvas globals"),
             atlas_globals: Globals::new(&device, "atlas globals"),
@@ -1892,6 +1900,14 @@ impl Gpu {
         }
         if blurring {
             context.blur_cache.remember(regions, jobs);
+            #[cfg(target_arch = "wasm32")]
+            if let Some((x, y)) = tiles {
+                if context.submit_glow(texture.as_ref(), overlay.as_ref(), [x, y, dirty_count], canvas, &upload) {
+                    context.present_surfaces(texture, overlay);
+                    self.remember_frame(upload, scene, atlas_size);
+                    return;
+                }
+            }
             context.instances.write(&context.device, &context.queue, &upload);
         } else if !canvas.is_empty() {
             context.instances.write(&context.device, &context.queue, as_bytes(canvas));
@@ -2022,11 +2038,16 @@ impl Gpu {
         context.queue.submit([encoder.finish()]);
         #[cfg(target_arch = "wasm32")]
         context.present_surfaces(texture, overlay);
-        self.changed = false;
-        self.drawn += 1;
         if let (Some(timer), Some(timed)) = (context.timer.as_ref(), timed) {
             timer.read(timed);
         }
+        self.remember_frame(upload, scene, atlas_size);
+    }
+
+    fn remember_frame(&mut self, upload: Vec<u8>, scene: &[Quad], atlas_size: Option<(u32, u32)>) {
+        self.changed = false;
+        self.drawn += 1;
+        let context = self.context.as_mut().unwrap();
         context.upload = upload;
         context.shown.clear();
         context.shown.extend_from_slice(scene);

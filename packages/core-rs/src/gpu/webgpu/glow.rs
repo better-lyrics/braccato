@@ -4,7 +4,7 @@ use super::*;
 
 const MAX_JOBS: usize = 4;
 const MAX_GLYPHS: usize = 16;
-const MAX_BYTES: u64 = MAX_JOBS as u64 * (REGION_BYTES + MAX_GLYPHS as u64 * QUAD_BYTES);
+pub(super) const MAX_BYTES: u64 = MAX_JOBS as u64 * (REGION_BYTES + MAX_GLYPHS as u64 * QUAD_BYTES);
 
 pub(super) const SIZE: wgpu::Extent3d = wgpu::Extent3d { width: 512, height: 256, depth_or_array_layers: 1 };
 
@@ -52,10 +52,12 @@ impl Gpu {
     }
 }
 
+pub(super) const SHADER: &str = include_str!("../../shaders/glow.wgsl");
+
 pub(super) fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("glow"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/glow.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("glow"),
