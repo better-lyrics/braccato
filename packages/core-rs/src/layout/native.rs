@@ -411,7 +411,7 @@ impl Typesetter {
             });
             let margin = if stage { 0. } else { text.margin_inline.clamp(-width * 0.45, width * 0.45) };
             let gap = if stage { 0. } else { text.margin_block };
-            y += gap;
+            y += if stage { 0. } else { text.margin_top.unwrap_or(gap) };
             let pending =
                 self.line(line, stage_align, left + margin, y, width - 2. * margin, theme, decorations.as_ref())?;
             y += gap;
@@ -583,6 +583,7 @@ impl Typesetter {
         } else {
             style.spacing
         };
+        let mut previous_margin = 0.0_f32;
         for (text, lang, owner, row, kind) in rows {
             let background = matches!(kind, RowKind::Background(_));
             let decoration = match (kind, owner) {
@@ -620,7 +621,10 @@ impl Typesetter {
                 if let Some(a) = d.align {
                     paragraph.align = a;
                 }
-                y += d.margin[1] + t;
+                // Adjoining block margins share the larger gap.
+                let top = d.margin[1];
+                y += top + t - previous_margin.max(0.).min(top.max(0.)) - previous_margin.min(0.).max(top.min(0.));
+                previous_margin = d.margin[3];
                 x += l + d.margin[0];
                 paragraph.width -= d.margin[0] + d.margin[2];
                 bottom_inset = b + d.margin[3];

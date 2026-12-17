@@ -66,6 +66,8 @@ pub struct Placement {
     pub hover_color: Option<(Rgba, f32)>,
     /// How far the line has eased to its hover look, 0 to 1.
     pub hovered: f32,
+    pub browsing_sung: bool,
+    pub held_pulse: Option<f32>,
     /// The line's `saturate()` and `brightness()`, 1 for none.
     pub saturate: f32,
     pub brightness: f32,
@@ -81,8 +83,6 @@ pub struct Placement {
     /// so they never jump to the grid as a glide starts or ends.
     pub snap: bool,
 }
-
-const DECORATION_EASE: Easing = Easing::Bezier(0.25, 1.0, 0.5, 1.0);
 
 /// How long the exit takes, after which the line is idle again.
 pub fn exit_ms(theme: &Theme) -> f64 {
@@ -204,7 +204,11 @@ fn push_line_box(
     theme: &Theme,
     active: f32,
 ) {
-    let line_box = layout.line_box;
+    let mut line_box = layout.line_box;
+    if let (true, Some(border)) = (placement.browsing_sung, theme.browsing_active_border) {
+        line_box.border = border;
+        line_box.active_border = None;
+    }
     let hover = &theme.line_hover;
     if line_box.fill[3] <= 0.0
         && line_box.border[3] <= 0.0
@@ -720,8 +724,13 @@ pub(crate) fn paint_line(
     // What goes under the line's text but over its box.
     let floor = under.len();
 
-    let entry_slide = |entry: f32| Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
-    let romanization = DECORATION_EASE.at(placement.romanization_entry);
+    let entry_slide = |entry: f32| {
+        let from = theme.decoration_offset;
+        let (x, y) = from.offset_px(layout.static_em);
+        let k = 1. - entry;
+        Affine { sx: 1. + (from.sx - 1.) * k, sy: 1. + (from.sy - 1.) * k, tx: x * k, ty: y * k }
+    };
+    let romanization = theme.decoration_easing.at(placement.romanization_entry);
     // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
@@ -874,7 +883,8 @@ pub(crate) fn paint_line(
                 }
             }
             Owner::Note => {
-                let swell = swell(line, phase, moment, theme);
+                let swell =
+                    swell(line, phase, Moment { lyric: placement.held_pulse.unwrap_or(moment.lyric), ..moment }, theme);
                 let mut pivot = centre(&slot.rect);
                 if theme.instrumental_pulse_bottom {
                     pivot.1 = slot.rect.y + slot.rect.h;
@@ -936,7 +946,7 @@ pub(crate) fn paint_line(
                 };
                 // Decorations fade in and settle from 0.4em above when they first appear.
                 let entry = match slot.owner {
-                    Owner::Translation => DECORATION_EASE.at(placement.translation_entry),
+                    Owner::Translation => theme.decoration_easing.at(placement.translation_entry),
                     Owner::Pill | Owner::Romanization => romanization,
                     _ => 1.0,
                 };
@@ -1442,6 +1452,8 @@ mod tests {
             translation_dy: 0.0,
             hover_scale: (1.0, 0.0),
             hover_color: None,
+            held_pulse: None,
+            browsing_sung: false,
             hovered: 0.0,
             saturate,
             brightness,

@@ -11,3 +11,7 @@ Add layered linear and elliptical gradients behind the scrollable panel or curre
 Choose separate ring arc and track colors, stroke width, gap and playback timing. Text notes support a glow at the peak of the beat and an optional symbol for blank rows.
 
 Stage layouts can draw inset lyric plates with rounded or squircle corners and hide them in portrait PiP.
+
+Set independent timing for hover and browsing, outline the sung row while browsing and set a top margin on scrolling rows.
+
+Apply multi-stop vertical alpha masks in the canvas pass without a separate render target.

@@ -136,7 +136,7 @@ impl Renderer {
             return Err("Invalid dimensions".into());
         }
         gpu.resize(w as f32, h as f32, 1.);
-        gpu.set_fade(theme.fade_top, theme.fade_bottom);
+        gpu.set_fade(theme.fade_top, theme.fade_bottom, theme.mask);
         let stage = host.mode.stage();
         let mut measured = typesetter
             .measure(Viewport { width: w as f32, left: 0., top: 0., stage }, song, theme, root)
@@ -247,6 +247,9 @@ impl Renderer {
             let previous = if focus == 0 { y } else { self.scroll.target(song.lines[focus - 1].start_s) };
             (y, y - previous)
         };
+        if let Some(mask) = theme.mask {
+            self.gpu.set_mask_region(mask, offset, self.measured.content_height);
+        }
         crate::backdrop::paint(
             &mut self.compositor.quads,
             &theme.typography.backdrop,
@@ -336,6 +339,8 @@ impl Renderer {
                 romanization_entry: 1.,
                 hover_scale: (1., 0.),
                 hover_color: None,
+                held_pulse: None,
+                browsing_sung: false,
                 hovered: 0.,
                 saturate: look.saturate,
                 brightness: look.brightness,
@@ -472,6 +477,22 @@ mod tests {
         let shrunk = renderer.readback().unwrap();
         let ink = |frame: &[u8]| frame.as_chunks::<4>().0.iter().map(|px| u64::from(px[3])).sum::<u64>();
         assert!(ink(&shrunk) > 0 && ink(&shrunk) < ink(&first));
+        let mask =
+            crate::backdrop::mask("linear-gradient(to bottom, transparent 0%, transparent 50%, transparent 100%)")
+                .unwrap();
+        renderer.gpu.set_fade((0., 0.), (0., 0.), Some(mask));
+        renderer.render(0.25).unwrap();
+        assert_eq!(ink(&renderer.readback().unwrap()), 0);
+        let edge =
+            crate::backdrop::mask("linear-gradient(to bottom, transparent 0%, transparent 50%, black 50%, black 100%)")
+                .unwrap();
+        renderer.gpu.set_mask_region(edge, 0., 438.);
+        renderer.render(0.25).unwrap();
+        assert_eq!(ink(&renderer.readback().unwrap()), 0);
+        renderer.gpu.set_mask_region(edge, 219., 438.);
+        renderer.render(0.25).unwrap();
+        assert_eq!(ink(&renderer.readback().unwrap()), ink(&shrunk));
+        renderer.gpu.set_fade((0., 0.), (0., 0.), None);
         renderer.resize((517, 335)).unwrap();
         renderer.render(0.5).unwrap();
         assert_eq!(renderer.readback().unwrap().len(), 517 * 335 * 4);

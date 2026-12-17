@@ -54,7 +54,7 @@ const BLUR_SHADER: &str = include_str!("../shaders/blur.wgsl");
 const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 
 /// `Globals` in the shaders: the target's size, padded to 16 bytes.
-const GLOBALS_BYTES: u64 = 16;
+const GLOBALS_BYTES: u64 = 96;
 
 /// The line pages hold coverage, and emoji in their colours, in 8 bits a channel.
 const PAGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -110,9 +110,15 @@ impl Globals {
     }
 
     /// Writes the target size and edge fade.
-    fn write(&mut self, queue: &wgpu::Queue, size: (f32, f32), fade: [(f32, f32); 2]) {
+    fn write(&mut self, queue: &wgpu::Queue, size: (f32, f32), fade: [(f32, f32); 2], mask: Option<[f32; 20]>) {
         let [top, bottom] = fade.map(|(px, fraction)| (px + fraction * size.1).max(0.));
-        queue.write_buffer(&self.buffer, 0, as_bytes(&[size.0, size.1, top, bottom]));
+        let mut data = [0.; 24];
+        data[..4].copy_from_slice(&[size.0, size.1, top, bottom]);
+        if let Some(stops) = mask {
+            data[2] = -1.;
+            data[4..].copy_from_slice(&stops);
+        }
+        queue.write_buffer(&self.buffer, 0, as_bytes(&data));
     }
 }
 
@@ -169,6 +175,7 @@ pub struct Gpu {
     pub(crate) uploads: u64,
     pub glyph_instances: u64,
     fade: [(f32, f32); 2],
+    mask: Option<[f32; 20]>,
     #[cfg(target_arch = "wasm32")]
     canvas: HtmlCanvasElement,
     context: Option<Context>,
@@ -559,7 +566,7 @@ impl Context {
         };
         let globals_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -1205,6 +1212,7 @@ impl Gpu {
             uploads: 0,
             glyph_instances: 0,
             fade: [(0., 0.); 2],
+            mask: None,
             #[cfg(target_arch = "wasm32")]
             canvas: canvas.clone(),
             context: None,
@@ -1256,7 +1264,7 @@ impl Gpu {
         self.connecting = None;
         match arrived {
             Ok(mut context) => {
-                context.canvas_globals.write(&context.queue, self.canvas_css, self.fade);
+                context.canvas_globals.write(&context.queue, self.canvas_css, self.fade, self.mask);
                 if self.profiling && context.timestamps {
                     context.timer = Some(Timer::new(&context.device));
                 }
@@ -1320,10 +1328,20 @@ impl Gpu {
     pub fn redraw(&mut self) {
         self.changed = true;
     }
-    pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32)) {
+    /// CSS masks move with the whole lyric stack, including the offscreen rows.
+    pub fn set_mask_region(&mut self, mut stops: [f32; 20], offset: f32, height: f32) {
+        for pair in stops.as_chunks_mut::<2>().0 {
+            pair[0] = (pair[0] * height - offset) / self.canvas_css.1.max(1.);
+        }
+        if self.mask != Some(stops) {
+            self.set_fade(self.fade[0], self.fade[1], Some(stops));
+        }
+    }
+    pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32), mask: Option<[f32; 20]>) {
+        self.mask = mask;
         self.fade = [top, bottom];
         if let Some(c) = &mut self.context {
-            c.canvas_globals.write(&c.queue, self.canvas_css, self.fade);
+            c.canvas_globals.write(&c.queue, self.canvas_css, self.fade, self.mask);
         }
         self.changed = true;
     }
@@ -1345,7 +1363,7 @@ impl Gpu {
         self.canvas_px = (width, height);
         self.canvas_css = css;
         if let Some(context) = self.context.as_mut() {
-            context.canvas_globals.write(&context.queue, css, self.fade);
+            context.canvas_globals.write(&context.queue, css, self.fade, self.mask);
         }
         self.changed = true;
     }
@@ -1576,7 +1594,7 @@ impl Gpu {
         if let Some((width, height)) = atlas_size {
             if context.atlas.as_ref().is_none_or(|a| a.width != width || a.height != height) {
                 context.atlas = Some(context.create_atlas(width, height));
-                context.atlas_globals.write(&context.queue, (width as f32, height as f32), [(0., 0.); 2]);
+                context.atlas_globals.write(&context.queue, (width as f32, height as f32), [(0., 0.); 2], None);
                 context.bindings = Bindings::default();
             }
         }

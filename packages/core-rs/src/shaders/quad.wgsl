@@ -16,6 +16,8 @@ struct Globals {
     // How far in from the top and bottom edges the canvas fades in, in CSS pixels; 0 for no fade,
     // and in the atlas.
     fade: vec2<f32>,
+    // With a negative top fade, two (position, opacity) pairs per vector.
+    stops: array<vec4<f32>,5>,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -66,7 +68,9 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     out.ramp = instance.ramp;
     out.wave = instance.wave;
     out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));
-    if globals.fade.x <= 0.0 {
+    if globals.fade.x < 0.0 {
+        out.fade.x = pos.y / max(globals.viewport.y, 1.0);
+    } else if globals.fade.x == 0.0 {
         out.fade.x = 1.0;
     }
     if globals.fade.y <= 0.0 {
@@ -80,7 +84,20 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
 
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
-    let fade = clamp(min(in.fade.x, in.fade.y), 0.0, 1.0);
+    var fade = clamp(min(in.fade.x, in.fade.y), 0.0, 1.0);
+    if globals.fade.x < 0.0 {
+        var a = globals.stops[0].xy;
+        fade = globals.stops[4].w;
+        for (var i = 1u; i < 10u; i++) {
+            let pair = globals.stops[i / 2u];
+            let b = select(pair.xy, pair.zw, i % 2u == 1u);
+            if in.fade.x < b.x {
+                fade = mix(a.y, b.y, clamp((in.fade.x-a.x)/max(b.x-a.x,1e-6),0.0,1.0));
+                break;
+            }
+            a = b;
+        }
+    }
     return shade(in) * fade;
 }
 

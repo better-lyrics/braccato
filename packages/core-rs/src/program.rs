@@ -149,6 +149,7 @@ impl Host {
             theme.typography.stage_box = Some(LineBox::default());
         }
         if self.mode.stage() {
+            theme.mask = None;
             theme.fade_top = (0., 0.);
             theme.fade_bottom = (0., 0.);
         }
@@ -539,6 +540,7 @@ pub struct Typography {
     pub(crate) backdrop_opacity: f32,
     pub(crate) margin_inline: f32,
     pub(crate) margin_block: f32,
+    pub(crate) margin_top: Option<f32>,
     pub line_box: LineBox,
     pub stage_box: Option<LineBox>,
     pub rtl_align: Option<Align>,
@@ -724,6 +726,7 @@ impl Typography {
             active_backdrop: crate::backdrop::layers(&prop("line-active-backdrop")),
             backdrop_opacity: num("line-active-backdrop-opacity", 1.).clamp(0., 1.),
             margin_inline: len("line-margin-inline", size, 0.),
+            margin_top: distance(&prop("line-margin-top"), size, root, viewport).map(|v| v.max(0.)),
             margin_block: len("line-margin-block", size, 0.).max(0.),
             stage_box: {
                 let fill = color("line-stage-background");
@@ -778,6 +781,18 @@ impl Typography {
 mod tests {
     use super::*;
     use crate::{model::SyncType, scroll::Side};
+
+    #[test]
+    fn browsing_and_hover_have_separate_timing() {
+        let mut p = ThemeProgram::default();
+        p.values.insert("--blyrics-line-hover-duration".into(), "100ms".into());
+        assert_eq!(p.theme(10.).browsing_timing.0, 0.1);
+        p.values.insert("--blyrics-line-browsing-duration".into(), "300ms".into());
+        p.values.insert("--blyrics-line-browsing-active-border-color".into(), "white".into());
+        let theme = p.theme(10.);
+        assert_eq!((theme.line_hover.duration_s, theme.browsing_timing.0), (0.1, 0.3));
+        assert!(theme.tracks_browsing());
+    }
 
     #[test]
     fn stage_plates_follow_layout_and_pip_aspect() {

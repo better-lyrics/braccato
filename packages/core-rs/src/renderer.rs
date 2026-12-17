@@ -43,7 +43,7 @@ const PREFETCH_VIEWPORTS: f32 = 1.0;
 const EVICT_VIEWPORTS: f32 = 3.0;
 /// Leave room for input and compositing even on a 240 Hz display.
 const IDLE_SLICE_MS: f64 = 2.0;
-const DECORATION_ENTRY_MS: f64 = 350.0;
+
 /// How long lines take to slide to where a swap or a new decoration moved them.
 const SETTLE_MS: f64 = 350.0;
 
@@ -71,6 +71,7 @@ struct LineState {
     /// How far the line has eased to the theme's browsing opacity, 0 to 1: toward 1 while the
     /// pointer is over the lyrics or a reader scrolls, unless the line is being sung.
     browse: Tween,
+    held_pulse: Option<f32>,
     /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
     sung: bool,
     /// What the line drew last while idle, which an idle line draws again as long as nothing it is
@@ -1037,7 +1038,7 @@ impl View {
             env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
         self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1.)
             && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
-        self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom);
+        self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask);
     }
 
     /// Measures again on the next frame, and with `settle` slides the lines that moved from where
@@ -1154,7 +1155,7 @@ impl View {
         let entered = self.pointer.is_some() != client.is_some();
         self.pointer = client;
         let Some(song) = &self.song else { return false };
-        (entered && (self.theme.line_opacity_browsing.is_some() || self.theme.line_blur_browsing.is_some()))
+        (entered && self.theme.tracks_browsing())
             || self.pointed_line(song, self.now.ms()) != self.lines.iter().position(|state| state.hover.to == 1.0)
     }
 
@@ -1942,6 +1943,9 @@ impl View {
                 moving = true;
             }
             let sung = state.phase == Phase::Live && lyric >= line.start_s;
+            if jumped || !sung {
+                state.held_pulse = None;
+            }
             if sung && line.instrumental && self.theme.instrumental_icon == crate::theme::InstrumentalIcon::Ring {
                 moving |= self.ring_motion.moving(now_ms, 0.4);
             }
@@ -2109,10 +2113,10 @@ impl View {
         }
         // Lines other than the sung and hovered ones ease to the browsing opacity while the pointer
         // is over the lyrics or a reader scrolls.
-        let hover_timing = (self.theme.line_hover.duration_s, self.theme.line_hover.easing);
+        let browse_timing = self.theme.browsing_timing;
         let browsing_opacity = self.theme.line_opacity_browsing.filter(|_| !self.stage && !song.no_lyrics);
         let browsing_blur = self.theme.line_blur_browsing.filter(|_| !self.stage && !song.no_lyrics);
-        let has_browsing = browsing_opacity.is_some() || browsing_blur.is_some();
+        let has_browsing = !self.stage && !song.no_lyrics && self.theme.tracks_browsing();
         let browsing = has_browsing && (self.pointer.is_some() || !following);
         // Unsynced lyrics have nothing to follow, so they drift instead.
         if self.on_page
@@ -2135,6 +2139,9 @@ impl View {
         self.profile.lap(profile::Phase::Update);
         self.compositor.clear();
         if let Some(measured) = &self.measured {
+            if let Some(mask) = self.theme.mask {
+                self.gpu.set_mask_region(mask, canvas_top, measured.content_height);
+            }
             crate::backdrop::paint(
                 &mut self.compositor.quads,
                 &self.theme.typography.backdrop,
@@ -2200,8 +2207,8 @@ impl View {
                 // still while a reader has paused it. A line is live a little before it starts,
                 // to prepare its animation; it is sung from its start.
                 let target = if browsing && !state.sung { 1.0 } else { 0.0 };
-                state.browse.aim(target, now_ms, hover_timing.0, hover_timing.1);
-                if state.browse.moving(now_ms, hover_timing.0) {
+                state.browse.aim(target, now_ms, browse_timing.0, browse_timing.1);
+                if state.browse.moving(now_ms, browse_timing.0) {
                     moving = true;
                 }
             }
@@ -2251,7 +2258,7 @@ impl View {
             }
             let mut line_blur = look.blur;
             if has_browsing {
-                let share = state.browse.at(now_ms, hover_timing.0, hover_timing.1) * (1.0 - hovered);
+                let share = state.browse.at(now_ms, browse_timing.0, browse_timing.1) * (1.0 - hovered);
                 if share > 0.0 {
                     if let Some(to) = browsing_opacity {
                         opacity += (to - opacity) * share;
@@ -2269,7 +2276,10 @@ impl View {
                     line_blur += (to - line_blur) * hovered;
                 }
             }
-            let hover_scale = hover.scale.map(|to| (to, hovered)).unwrap_or((1.0, 0.0));
+            let hover_scale = match (browsing, self.theme.browsing_scale) {
+                (true, Some(scale)) => (scale + (hover.scale.unwrap_or(scale) - scale) * hovered, 1.),
+                _ => hover.scale.map(|to| (to, hovered)).unwrap_or((1.0, 0.0)),
+            };
             let margin = layout.font_px;
             let visible = opacity > 0.001 && y + layout.height + margin > 0.0 && y - margin < view_h;
             let near = y + layout.height > -view_h * PREFETCH_VIEWPORTS && y < view_h * (1.0 + PREFETCH_VIEWPORTS);
@@ -2297,7 +2307,11 @@ impl View {
             let Some(layout) = &mut state.ink else { continue };
             let translation_dy = scroll::offset(&mut state.translation_curves, now_ms);
             moving |= !state.translation_curves.is_empty();
-            let translation_entry = decoration_entry(state.translated_ms, now_ms, &self.theme);
+            let translation_entry = decoration_entry(
+                state.translated_ms + 1000. * self.theme.translation_delay_s as f64,
+                now_ms,
+                &self.theme,
+            );
             let romanization_entry = decoration_entry(state.romanized_ms, now_ms, &self.theme);
             if (translation_entry < 1.0 && line.translation.is_some())
                 || (romanization_entry < 1.0 && (line.romanization.is_some() || line.rows.len() > 1))
@@ -2316,6 +2330,17 @@ impl View {
                 hover_scale,
                 hover_color: hover.color.map(|color| (color, hovered)),
                 // An easing that overshoots moves the line, but no colour or shadow past its own.
+                held_pulse: if browsing
+                    && state.sung
+                    && self.theme.pause_pulse_browsing
+                    && (line.instrumental || line.blank)
+                {
+                    Some(*state.held_pulse.get_or_insert(lyric))
+                } else {
+                    state.held_pulse = None;
+                    None
+                },
+                browsing_sung: browsing && state.sung,
                 hovered: hovered.clamp(0.0, 1.0),
                 saturate: look.saturate,
                 brightness: look.brightness,
@@ -2426,6 +2451,8 @@ impl View {
                         translation_dy: 0.0,
                         hover_scale: (1.0, 0.0),
                         hover_color: None,
+                        held_pulse: None,
+                        browsing_sung: false,
                         hovered: 0.0,
                         saturate: 1.0,
                         brightness: 1.0,
@@ -2590,10 +2617,10 @@ impl View {
 const DECORATION_EASE: crate::easing::Easing = crate::easing::Easing::Bezier(0.25, 1.0, 0.5, 1.0);
 
 fn decoration_entry(decorated_ms: f64, now_ms: f64, theme: &Theme) -> f32 {
-    if !theme.animate_decoration_entry {
+    if theme.reduced_motion || !theme.animate_decoration_entry {
         return 1.0;
     }
-    (((now_ms - decorated_ms) / DECORATION_ENTRY_MS) as f32).clamp(0.0, 1.0)
+    (((now_ms - decorated_ms) / (theme.decoration_duration_s as f64 * 1000.)) as f32).clamp(0.0, 1.0)
 }
 
 fn distance(rect: layout::Rect, x: f32, y: f32) -> f32 {

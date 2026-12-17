@@ -76,6 +76,24 @@ fn parse(s: &str) -> Option<Gradient> {
     Some(Gradient { axis, stops })
 }
 
+/// At most eight authored stops plus two constant extensions at the edges.
+pub(crate) fn mask(s: &str) -> Option<[f32; 20]> {
+    let gradient = parse(s)?;
+    if !matches!(gradient.axis, Axis::Vertical) {
+        return None;
+    }
+    let mut result = [0.; 20];
+    let mut stops = gradient.stops.iter();
+    let mut last = (0., [0.; 4]);
+    for pair in result.as_chunks_mut::<2>().0 {
+        if let Some(&next) = stops.next() {
+            last = next;
+        }
+        pair.copy_from_slice(&[last.0, last.1[3]]);
+    }
+    Some(result)
+}
+
 pub(crate) fn layers(s: &str) -> Vec<Gradient> {
     if s.is_empty() || s == "none" {
         return vec![];
