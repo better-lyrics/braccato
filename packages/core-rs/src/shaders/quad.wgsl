@@ -42,7 +42,7 @@ struct Instance {
     // texels in their own colours, and 3 for the blur atlas; 0 reads nothing and draws a rounded
     // box (uv: the box in pixels; ramp: half width, half height, radius, border width).
     // wave.w: the mip level to read, 0 on the canvas, coarser when drawn into the blur atlas at a
-    // fraction of the size.
+    // fraction of the size. Negative values give the filter width in base texels.
     @location(6) wave: vec4<f32>,
 }
 
@@ -195,6 +195,38 @@ fn ring(in: Varyings) -> vec4<f32> {
     return in.lit * arc + in.unlit * track * (1.0 - arc * in.lit.a);
 }
 
+// Linear filtering at a 2 x 2 block's centre averages its four base texels.
+// For a 4 x 4 block, average four such samples. Only SDR text masks take this
+// path, which skips rounding to eight bits at the intermediate mip levels.
+fn block_mask(uv: vec2<f32>, layer: i32, inv: vec2<f32>, width: f32) -> f32 {
+    if width == 2.0 {
+        return textureSampleLevel(line_pages, line_sampler, uv, layer, 0.0).r;
+    }
+    let diagonal = vec2<f32>(inv.x, -inv.y);
+    return 0.25 * (
+        textureSampleLevel(line_pages, line_sampler, uv - inv, layer, 0.0).r +
+        textureSampleLevel(line_pages, line_sampler, uv + diagonal, layer, 0.0).r +
+        textureSampleLevel(line_pages, line_sampler, uv - diagonal, layer, 0.0).r +
+        textureSampleLevel(line_pages, line_sampler, uv + inv, layer, 0.0).r
+    );
+}
+
+// Interpolate the four adjacent blocks on the same grid as a mip lookup.
+fn filtered_mask(texel: vec2<f32>, layer: i32, size: vec2<f32>, width: f32) -> f32 {
+    let inv = 1.0 / size;
+    // Clamp on the mip grid so the page edge repeats a whole block.
+    let at = clamp(texel / width - 0.5, vec2<f32>(0.0), size / width - 1.0);
+    let uv = (floor(at) + 0.5) * width * inv;
+    let dx = vec2<f32>(width * inv.x, 0.0);
+    let dy = vec2<f32>(0.0, width * inv.y);
+    let a = block_mask(uv, layer, inv, width);
+    let b = block_mask(uv + dx, layer, inv, width);
+    let c = block_mask(uv + dy, layer, inv, width);
+    let d = block_mask(uv + dx + dy, layer, inv, width);
+    let f = fract(at);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 fn shade(in: Varyings) -> vec4<f32> {
     // Keep the two common cases out of the branches for procedural shapes
     // and the note's moving wave. The kind is constant across the quad.
@@ -205,6 +237,9 @@ fn shade(in: Varyings) -> vec4<f32> {
     let kind = in.wave.z - layer * 4.0;
     let size = vec2<f32>(textureDimensions(line_pages).xy);
     if in.wave.z > 0.0 && kind == 1.0 && in.ramp.w == 0.0 {
+        if in.wave.w < 0.0 {
+            return tint(in, filtered_mask(in.texel, i32(layer), size, -in.wave.w));
+        }
         // The red mask is the resting weight. A signed blend selects either neighbour.
         let mask = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
         let coverage = mix(mask.r, select(mask.b, mask.g, in.wave.x > 0.0), abs(in.wave.x));

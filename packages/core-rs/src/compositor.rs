@@ -34,6 +34,14 @@ fn blur_sigma(sigma_px: f32, ds: f32) -> f32 {
     }
 }
 
+// A line can get a fresh mask every frame as its weight animates. For a
+// small box filter, reading the original masks costs less than encoding
+// separate mip passes. The compact compute shader reads real mips, and HDR
+// keeps the original rounding at every level.
+fn filter_in_atlas(ds: f32, compact: bool, hdr: bool, source: &[Quad]) -> bool {
+    matches!(ds, 2. | 4.) && !compact && !hdr && source.iter().all(Quad::plain_mask)
+}
+
 /// Moves quads down by `dy`.
 fn shift(quads: &mut [Quad], dy: f32) {
     if dy != 0.0 {
@@ -129,10 +137,15 @@ impl Compositor {
                 unplaced.push(job_index);
                 continue;
             }
-            let mip = ds.log2();
-            if ds > 1.0 {
-                gpu.require_mip(job.upload, mip as u32);
-            }
+            let mip = if ds == 1. {
+                0.
+            } else if filter_in_atlas(ds, compact, gpu.hdr(), source) {
+                -ds
+            } else {
+                let level = ds.log2();
+                gpu.require_mip(job.upload, level as u32);
+                level
+            };
             for q in source {
                 q.rect = [
                     (q.rect[0] - region.x) * scale + x + 1.0,
@@ -181,5 +194,31 @@ impl Compositor {
         }
 
         gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used, compact);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_small_sdr_atlas_filters_can_read_plain_masks_directly() {
+        let mask = Quad { wave: [0., 0., 9., 0.], ..Quad::default() };
+        for ds in [2., 4.] {
+            assert!(filter_in_atlas(ds, false, false, &[mask]));
+            assert!(!filter_in_atlas(ds, true, false, &[mask]));
+            assert!(!filter_in_atlas(ds, false, true, &[mask]));
+            for code in [10., Quad::BLURRED, Quad::BOX, Quad::RING] {
+                let other = Quad { wave: [0., 0., code, 0.], ..mask };
+                assert!(!filter_in_atlas(ds, false, false, &[mask, other]));
+            }
+            let blend = Quad { wave: [0.5, 0., 9., 0.], ..mask };
+            assert!(!filter_in_atlas(ds, false, false, &[blend]));
+            let wave = Quad { ramp: [0., 0., 0., 1.], ..mask };
+            assert!(!filter_in_atlas(ds, false, false, &[wave]));
+        }
+        for ds in [1., 8., 16.] {
+            assert!(!filter_in_atlas(ds, false, false, &[mask]));
+        }
     }
 }

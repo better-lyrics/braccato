@@ -1470,6 +1470,11 @@ impl Gpu {
         self.context.as_ref().is_some_and(|c| c.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hdr(&self) -> bool {
+        self.context.as_ref().is_some_and(|c| c.config.hdr)
+    }
+
     /// Use the preferred 8-bit canvas unless both the theme and the display
     /// request HDR. Some browsers silently ignore the toneMapping dictionary.
     /// Verify it before painting any extended colours, once per switch.
@@ -2052,6 +2057,50 @@ mod tests {
         let mut pixels = (1..=24).collect::<Vec<u8>>();
         pad_rows(&mut pixels, (3, 2), (4, 3), 1);
         assert_eq!(pixels, [1, 5, 9, 0, 13, 17, 21, 0, 0, 0, 0, 0]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn direct_mask_filter_matches_interpolated_mips() {
+        let mut gpu = pollster::block_on(Gpu::offscreen()).unwrap();
+        gpu.resize(56., 40., 1.);
+        // Irregular coverage and a fractional origin exercise both the box
+        // averages and interpolation between adjacent mip texels.
+        let pixels = (0..80 * 56).flat_map(|i| [(i * 79 + i / 80 * 43) as u8, 0, 0, 255]).collect();
+        let mask = gpu.upload_line(Pixels::Rgba(pixels, 80, 56)).unwrap();
+        let regions = [BlurInput {
+            upload: mask.upload,
+            quads: 0..1,
+            region: BlurRegion { rect: [0., 0., 56., 40.], params: [1.75, 0., 0., 0.] },
+        }];
+        let canvas = [Quad {
+            rect: [0., 0., 56., 40.],
+            uv: [1., 1., 55., 39.],
+            wave: [0., 0., Quad::BLURRED, 0.],
+            ..Quad::default()
+        }];
+        for (level, width) in [(1, 2.), (2, 4.)] {
+            let mut jobs = [Quad {
+                rect: [7.25, 5.625, 78.5 / width, 54.5 / width],
+                uv: [0.75, 0.75, 79.25, 55.25],
+                lit: [1.; 4],
+                ramp: [0., 0., 1., 0.],
+                wave: [0., 0., Quad::TEXT, -width],
+                ..Quad::default()
+            }];
+            mask.place(&mut jobs);
+            gpu.draw(&canvas, &jobs, &regions, (56, 40), false);
+            let direct = gpu.readback().unwrap();
+            assert!(direct.iter().any(|&v| v > 64));
+
+            gpu.require_mip(mask.upload, level);
+            jobs[0].wave[3] = level as f32;
+            gpu.draw(&canvas, &jobs, &regions, (56, 40), false);
+            let reference = gpu.readback().unwrap();
+            let delta = reference.iter().zip(&direct).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(delta <= 2, "mip level {level} differed by {delta}");
+        }
     }
 
     #[test]

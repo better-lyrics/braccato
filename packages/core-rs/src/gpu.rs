@@ -20,7 +20,8 @@ pub struct Quad {
     pub ramp: [f32; 4],
     /// `wave[0..2]` as above. `wave[2]` says what the texel is: `TEXT` or `COLOR` while painted,
     /// then a code for the page layer and kind (see `LineTexture::place`), or `BLURRED`. `wave[3]` is
-    /// the mip level read: 0 on the canvas.
+    /// the mip level read, 0 on the canvas. A negative value requests a box
+    /// average from level zero with that width in texels, for small blurs.
     pub wave: [f32; 4],
 }
 
@@ -41,7 +42,7 @@ impl Quad {
     pub const RING: f32 = -3.0;
 
     /// A placed text mask with a linear ramp and no sampled weight blend.
-    fn plain_mask(&self) -> bool {
+    pub(crate) fn plain_mask(&self) -> bool {
         self.wave[0] == 0. && self.ramp[3] == 0. && (self.wave[2] as u32) & 3 == 1
     }
 
