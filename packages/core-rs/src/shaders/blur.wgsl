@@ -46,8 +46,12 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     // Each region has a transparent one-texel border outside the three-sigma
     // padding. The horizontal pass leaves the top and bottom rows transparent
     // for the vertical pass. Clamp to texel centres, never to a shared edge.
-    out.bounds = vec4(instance.rect.xy + 0.5, instance.rect.xy + instance.rect.zw - 0.5);
-    out.direction = instance.params.yz;
+    // The atlas is power-of-two sized. Normalize the tap direction and
+    // texel centre bounds here once per vertex, including the half texel
+    // that keeps bilinear samples in this region.
+    let scale = 1. / globals.viewport;
+    out.bounds = vec4(instance.rect.xy + 0.5, instance.rect.xy + instance.rect.zw - 0.5) * scale.xyxy;
+    out.direction = instance.params.yz * scale;
 
     // Compute the kernel at the corners instead of in every fragment. With
     // sigma <= 3 the largest kernel has four pairs and a ninth tap per side.
@@ -67,31 +71,30 @@ fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     return out;
 }
 
-fn pair(here: vec2<f32>, delta: vec2<f32>, bounds: vec4<f32>, scale: vec2<f32>) -> vec4<f32> {
+fn pair(here: vec2<f32>, delta: vec2<f32>, bounds: vec4<f32>) -> vec4<f32> {
     // Each fragment starts inside the region and both offsets are nonnegative.
     let lo = max(here - delta, bounds.xy);
     let hi = min(here + delta, bounds.zw);
-    return textureSampleLevel(source, linear_sampler, lo * scale, 0.)
-         + textureSampleLevel(source, linear_sampler, hi * scale, 0.);
+    return textureSampleLevel(source, linear_sampler, lo, 0.)
+         + textureSampleLevel(source, linear_sampler, hi, 0.);
 }
 
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
-    let here = in.position.xy;
-    let scale = 1. / vec2<f32>(textureDimensions(source));
-    var sum = textureLoad(source, vec2<i32>(here), 0) * in.centre_and_tail.x;
+    let here = in.position.xy / vec2<f32>(textureDimensions(source));
+    var sum = textureSampleLevel(source, linear_sampler, here, 0.) * in.centre_and_tail.x;
     // Fixed components let the compiler issue the first samples together,
     // without a loop and dynamically indexed varyings on every fragment.
-    sum += in.weights.x * pair(here, in.direction * in.offsets.x, in.bounds, scale);
-    sum += in.weights.y * pair(here, in.direction * in.offsets.y, in.bounds, scale);
+    sum += in.weights.x * pair(here, in.direction * in.offsets.x, in.bounds);
+    sum += in.weights.y * pair(here, in.direction * in.offsets.y, in.bounds);
     if in.weights.z > 0. {
-        sum += in.weights.z * pair(here, in.direction * in.offsets.z, in.bounds, scale);
+        sum += in.weights.z * pair(here, in.direction * in.offsets.z, in.bounds);
     }
     if in.weights.w > 0. {
-        sum += in.weights.w * pair(here, in.direction * in.offsets.w, in.bounds, scale);
+        sum += in.weights.w * pair(here, in.direction * in.offsets.w, in.bounds);
     }
     if in.centre_and_tail.y > 0. {
-        sum += in.centre_and_tail.y * pair(here, in.direction * 9., in.bounds, scale);
+        sum += in.centre_and_tail.y * pair(here, in.direction * 9., in.bounds);
     }
     return sum;
 }
