@@ -127,20 +127,29 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub fn next(&mut self, active: Option<Rows>, changed: Option<Rows>, height: u32) -> Option<Rows> {
-        const MARGIN: u32 = 12;
+        // Allow small movements without detaching and rebuilding the surface.
+        let margin = (height / 32).clamp(12, 24);
+        let padded = |rows: Rows| rows.bottom - rows.top + 2 * margin;
         if let (None, Some(mut rows)) = (active, changed) {
+            // On the last frames of a glide, several lines can change before
+            // only one word moves. Let that smaller region start a fresh run.
+            if padded(rows) <= height / 4 && self.pending.is_some_and(|last| padded(last) > height / 4) {
+                *self = Self::default();
+            }
             if let Some(last) = self.pending {
                 rows.top = rows.top.min(last.top);
                 rows.bottom = rows.bottom.max(last.bottom);
             }
-            if rows.bottom - rows.top + 2 * MARGIN <= height / 2 {
+            let span = padded(rows);
+            if span <= height / 2 {
                 self.pending = Some(rows);
                 self.frames += 1;
-                if self.frames < 3 {
+                let wait = if span <= height / 4 { 2 } else { 4 };
+                if self.frames < wait {
                     return None;
                 }
                 *self = Self::default();
-                return Some(Rows { top: rows.top.saturating_sub(MARGIN), bottom: (rows.bottom + MARGIN).min(height) });
+                return Some(Rows { top: rows.top.saturating_sub(margin), bottom: (rows.bottom + margin).min(height) });
             }
         }
         *self = Self::default();
@@ -223,16 +232,34 @@ mod tests {
     }
 
     #[test]
+    fn a_settling_glide_gives_way_to_the_smaller_word_region() {
+        let mut c = Candidate::default();
+        let glide = Some(Rows { top: 100, bottom: 410 });
+        let word = Some(Rows { top: 135, bottom: 205 });
+        for _ in 0..3 {
+            assert_eq!(c.next(None, glide, 800), None);
+        }
+        assert_eq!(c.next(None, word, 800), None);
+        let area = c.next(None, word, 800);
+        assert_eq!(area, Some(Rows { top: 111, bottom: 229 }));
+        assert_eq!(c.next(area, glide, 800), None);
+        for _ in 0..3 {
+            assert_eq!(c.next(None, glide, 800), None);
+        }
+        assert_eq!(c.next(None, glide, 800), Some(Rows { top: 76, bottom: 434 }));
+    }
+
+    #[test]
     fn wait_for_local_changes_and_abandon_the_strip_before_drawing_outside_it() {
         let mut c = Candidate::default();
         let one = Some(Rows { top: 120, bottom: 150 });
         let two = Some(Rows { top: 140, bottom: 180 });
         let far = Some(Rows { top: 560, bottom: 580 });
-        for rows in [one, far, two, one] {
+        for rows in [one, far, two] {
             assert_eq!(c.next(None, rows, 800), None);
         }
         let area = c.next(None, one, 800);
-        assert_eq!(area, Some(Rows { top: 108, bottom: 192 }));
+        assert_eq!(area, Some(Rows { top: 96, bottom: 204 }));
         assert_eq!(c.next(area, two, 800), area);
         assert_eq!(c.next(area, far, 800), None);
         assert_eq!(c.next(None, far, 800), None);
