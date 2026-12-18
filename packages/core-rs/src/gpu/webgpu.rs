@@ -1637,7 +1637,18 @@ impl Gpu {
             self.glyph_instances += batch.len() as u64;
         }
         context.place_line(source, layer, (x, y), held);
-        self.changed = true;
+        // A line can reuse the old shelf and UVs. Include the cleared
+        // padding so even a quad sampling its edge gets redrawn.
+        #[cfg(target_arch = "wasm32")]
+        if !self.changed && !self.stage && !self.single_canvas {
+            context.patches.push(Patch { layer, rect: [x, y, held.0, held.1] });
+        } else {
+            self.changed = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.changed = true;
+        }
         self.uploads += 1;
         let upload = self.uploads;
         let pages = context.pages.as_mut().unwrap();

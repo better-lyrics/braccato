@@ -30,8 +30,8 @@ pub(super) fn stage_skip(height: u32, css_height: f32, first_y: f32, skip: u32) 
     }
 }
 
-/// An in-place change to a line texture. A glyph can have identical geometry
-/// on consecutive frames but different ink at the same page coordinates.
+/// A glyph edit or a whole line upload. Even a new line can have
+/// identical geometry at the same page coordinates as its predecessor.
 pub(super) struct Patch {
     pub layer: u32,
     pub rect: [u32; 4],
@@ -365,6 +365,16 @@ mod tests {
         assert_eq!(damage(&[patch(1, 25)], &[]), Some(Rows { top: 49, bottom: 61 }));
         assert_eq!(damage(&[], &[0]), Some(Rows { top: 299, bottom: 311 }));
         assert_eq!(damage(&[patch(1, 25)], &[0]), Some(Rows { top: 49, bottom: 311 }));
+    }
+
+    #[test]
+    fn reusing_a_shelf_redraws_its_filtered_edge_but_keeps_unrelated_rows() {
+        let glyph = |y, u| Quad { wave: [0., 0., 5., 0.], uv: [u, 30., u + 16., 46.], ..line(y) };
+        let quads = [glyph(10., 0.), glyph(45., 47.5), glyph(80., 96.), glyph(115., 128.), glyph(170., 129.)];
+        let shelf = Patch { layer: 1, rect: [64, 16, 64, 48] };
+        let (damage, matched) = Rows::changed(&quads, &quads, 400, 400., &[shelf], &[], &[]);
+        assert_eq!(damage, Some(Rows { top: 44, bottom: 126 }));
+        assert_eq!(matched, Ends { prefix: 1, suffix: 1 });
     }
 
     #[test]

@@ -1246,8 +1246,14 @@ impl View {
         let entered = self.pointer.is_some() != client.is_some();
         self.pointer = client;
         let Some(song) = &self.song else { return false };
-        (entered && self.theme.tracks_browsing())
-            || self.pointed_line(song, self.now.ms()) != self.lines.iter().position(|state| state.hover.to == 1.0)
+        if entered && self.theme.tracks_browsing() {
+            return true;
+        }
+        let previous = match &self.windows.paint {
+            Some(window) => window.pointed,
+            None => self.lines.iter().position(|state| state.hover.to == 1.0),
+        };
+        self.pointed_line(song, self.now.ms()) != previous
     }
 
     /// Whether the line under the pointer matters: the theme has a hover look (a shadow of the
@@ -1261,16 +1267,24 @@ impl View {
         if self.stage || song.no_lyrics || !self.tracks_hover() {
             return None;
         }
-        self.keyboard_focus.or_else(|| self.line_at(self.pointer?, now_ms))
+        self.keyboard_focus.or_else(|| self.line_at(self.pointer?, now_ms, self.windows.paint.as_ref()))
     }
 
     /// The line drawn at `client`. Not the element there: while a glide runs the lines are drawn
     /// away from their boxes, which are already at its end.
-    fn line_at(&self, client: (f32, f32), now_ms: f64) -> Option<usize> {
+    fn line_at(&self, client: (f32, f32), now_ms: f64, previous: Option<&PaintWindow>) -> Option<usize> {
         let measured = self.measured.as_ref()?;
         let origin = self.container.get_bounding_client_rect();
         let (x, y) = (client.0 - origin.left() as f32, client.1 - origin.top() as f32);
-        measured.lines.iter().zip(&self.lines).position(|(layout, state)| {
+        // A paint window keeps every gliding line and several screens
+        // of still lines. Only narrow the search inside that viewport.
+        // Overlapping lines must still win in transcript order.
+        let mut rows = previous
+            .filter(|w| w.height * self.dpr >= 1. && (w.top..w.top + w.height).contains(&y))
+            .map_or(0..measured.lines.len().min(self.lines.len()), |w| w.lines.clone());
+        rows.find(|&index| {
+            let layout = &measured.lines[index];
+            let state = &self.lines[index];
             let top = layout.top + state.glide_offset(now_ms);
             (top..top + layout.height).contains(&y) && (layout.left..layout.left + layout.width).contains(&x)
         })
@@ -1295,7 +1309,7 @@ impl View {
                 return None;
             }
         }
-        self.line_at(client, drawn_ms)
+        self.line_at(client, drawn_ms, None)
     }
 
     /// A click on a line: the player time it seeks to, if any.
@@ -1322,7 +1336,7 @@ impl View {
                 .iter()
                 .filter_map(|slot| match slot.owner {
                     Owner::Part(p) => {
-                        let sweep = slot.glyphs.first()?.sweep;
+                        let sweep = slot.glyph.sweep;
                         Some((p, layout::Rect { x: sweep.x0, w: sweep.x1 - sweep.x0, ..slot.rect }))
                     }
                     _ => None,
@@ -2221,6 +2235,7 @@ impl View {
                     let landed = self.scroll_top();
                     let plan = scroll::Plan { to: landed, ..plan };
                     committed = true;
+                    self.windows.paint = None;
                     if !first && self.tick_options.smooth_scroll && self.theme.animate_scroll {
                         let (before, after) = (self.canvas_top_at(scroll_top), self.canvas_top_at(landed));
                         let dpr = self.dpr;
@@ -2324,12 +2339,14 @@ impl View {
             0.
         };
         let previous = self.windows.paint.take().filter(|w| {
-            !committed
-                && w.browsing == browsing
+            w.browsing == browsing
                 && w.top == canvas_top
                 && w.height == view_h
                 && w.keep_above == keep_above
-                && w.pointed == pointed
+                // Retarget both hover transitions in the same pass if the
+                // previous and new hit are still inside its line range.
+                && (w.pointed == pointed
+                   || [w.pointed, pointed].into_iter().flatten().all(|i| w.lines.contains(&i)))
         });
         // The clock, phase transitions and scroll planner still run at display
         // refresh. Skip only the drawing work between two stationary poses.

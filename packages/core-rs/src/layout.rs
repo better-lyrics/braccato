@@ -130,12 +130,13 @@ pub struct Placement {
 pub struct Slot {
     pub ink: Ink,
     pub owner: Owner,
-    /// The union of the slot's glyphs, in line coordinates.
+    /// The slot's raster bounds in line coordinates. The painted region can be narrower for split ligatures.
     pub rect: Rect,
     /// Room kept around `rect` in the texture for overhanging glyphs and the glow.
     pub margin: f32,
     pub halo: bool,
-    pub glyphs: Vec<Glyph>,
+    /// One painted region, even when shaping produced several font glyphs.
+    pub glyph: Glyph,
     pub placement: Placement,
 }
 

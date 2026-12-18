@@ -628,7 +628,7 @@ impl Typesetter {
                 rect,
                 margin: HALO_MARGIN,
                 halo: true,
-                glyphs: vec![Glyph { rect, letter: None, sweep: Default::default() }],
+                glyph: Glyph { rect, letter: None, sweep: Default::default() },
                 placement: Default::default(),
             });
             y += size * leading.max(1.);
@@ -751,7 +751,7 @@ impl Typesetter {
                         rect,
                         margin: 1.,
                         halo: false,
-                        glyphs: vec![Glyph { rect, letter: None, sweep: SweepMap::default() }],
+                        glyph: Glyph { rect, letter: None, sweep: SweepMap::default() },
                         placement: Placement::default(),
                     });
                 }
@@ -972,7 +972,7 @@ impl Typesetter {
                         rect,
                         margin: 1.,
                         halo: theme.animate_glow,
-                        glyphs: vec![piece.glyph],
+                        glyph: piece.glyph,
                         placement: Default::default(),
                     });
                 });
@@ -1005,7 +1005,7 @@ fn join(prev: &mut Slot, next: &Piece<'_>) -> bool {
     if *y != next.baseline || a.font != b.font || a.coords != b.coords || a.size != b.size || a.weight != b.weight {
         return false;
     }
-    let glyph = &mut prev.glyphs[0];
+    let glyph = &mut prev.glyph;
     let other = &next.glyph;
     if glyph.letter.is_some() || glyph.rect != prev.rect || other.rect != next.rect {
         return false;
