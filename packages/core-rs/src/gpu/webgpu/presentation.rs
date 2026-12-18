@@ -220,18 +220,22 @@ impl Context {
         canvas: &[Quad],
         regions: &[BlurInput],
         comparable: bool,
+        kept: Ends,
     ) -> Option<Surfaces> {
         let (damage, matched) =
             if comparable && !canvas.is_empty() && self.pages.is_some() && self.config.format == self.sdr_format {
-                Rows::changed(
-                    &self.shown,
-                    canvas,
+                let known = if self.patches.is_empty() { kept } else { Ends::default() };
+                let (damage, mut matched) = Rows::changed(
+                    known.middle(&self.shown),
+                    known.middle(canvas),
                     self.config.height,
                     view.css.1,
                     &self.patches,
                     regions,
                     &self.blur_cache.dirty,
-                )
+                );
+                matched.include(known);
+                (damage, matched)
             } else {
                 (None, Ends::default())
             };

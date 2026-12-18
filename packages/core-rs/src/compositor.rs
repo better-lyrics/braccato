@@ -67,7 +67,10 @@ pub(crate) struct Compositor {
 }
 impl Compositor {
     pub fn clear(&mut self) {
-        self.quads.clear();
+        self.restart(0);
+    }
+    pub fn restart(&mut self, retained: usize) {
+        self.quads.truncate(retained);
         self.blur_jobs.clear();
         self.blur_quads.clear();
     }

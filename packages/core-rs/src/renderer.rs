@@ -98,11 +98,22 @@ impl Windows {
     }
 }
 
+#[derive(Clone, Copy)]
+/// Only these lines can move on an otherwise settled clock tick.
+/// Preserve the unblurred quads before and after them in paint order.
+struct LiveRows {
+    first: usize,
+    end: usize,
+    prefix: usize,
+    suffix: usize,
+}
+
 /// With the scroll position unchanged, only the previous resident band and
 /// lines still in motion can come into view. A new glide or layout starts
 /// with a full pass. Stage placement and browsing can retarget any line.
 struct PaintWindow {
     still: bool,
+    live: Option<LiveRows>,
     top: f32,
     height: f32,
     keep_above: f32,
@@ -1882,6 +1893,7 @@ impl View {
         if !clock_only {
             if let Some(paint) = &mut self.windows.paint {
                 paint.still = false;
+                paint.live = None;
             }
         }
         if let Some(message) = self.gpu.poll() {
@@ -2354,8 +2366,7 @@ impl View {
         });
         // The clock, phase transitions and scroll planner still run at display
         // refresh. Skip only the drawing work between two stationary poses.
-        let held = between_phrases
-            && animating
+        let quiet = animating
             && playing
             && !moving
             && !effects_on
@@ -2363,7 +2374,10 @@ impl View {
             && self.riders.is_empty()
             && self.pointer.is_none()
             && self.settling_frames == 0
-            && self.ink_queue.is_empty()
+            && self.ink_queue.is_empty();
+        let static_rows = quiet && !self.stage && !committed && self.keyboard_focus.is_none();
+        let held = quiet
+            && between_phrases
             && phases.into_iter().all(|i| {
                 let state = &self.lines[i];
                 state.phase == Phase::Idle
@@ -2380,8 +2394,14 @@ impl View {
             self.drawn_ms = now_ms;
             return true;
         }
-        self.compositor.clear();
-        if let Some(measured) = &self.measured {
+        let retained =
+            previous.as_ref().and_then(|w| w.live).filter(|_| static_rows && unchanged && self.gpu.can_hold());
+        if let Some(live) = retained {
+            self.compositor.restart(live.prefix);
+        } else {
+            self.compositor.clear();
+        }
+        if let (None, Some(measured)) = (retained, &self.measured) {
             if let Some(mask) = self.theme.mask {
                 self.gpu.set_mask_region(mask, canvas_top, measured.content_height);
             }
@@ -2398,8 +2418,15 @@ impl View {
             );
         }
         self.ink_queue.clear();
-        let visit = previous.map_or(0..self.lines.len(), |w| w.lines);
-        let (mut start_line, mut end_line) = (self.lines.len(), 0);
+        let mut visit = previous.map_or(0..self.lines.len(), |w| w.lines);
+        let (mut start_line, mut end_line) = if let Some(rows) = retained {
+            let ends = (visit.start, visit.end);
+            visit = rows.first..rows.end;
+            ends
+        } else {
+            (self.lines.len(), 0)
+        };
+        let mut next = LiveRows { first: usize::MAX, end: 0, prefix: 0, suffix: 0 };
         // A later eviction can free space for a visible row that failed
         // to fit in the atlas. Keep retrying even in a stationary pose.
         let mut complete = true;
@@ -2508,7 +2535,7 @@ impl View {
                 || (browsing_blur.is_some() && state.browse_blur.moving(now_ms, blur_timing.0))
             {
                 start_line = start_line.min(index);
-                end_line = index + 1;
+                end_line = end_line.max(index + 1);
             }
             if distant {
                 state.previous = None;
@@ -2723,8 +2750,29 @@ impl View {
                 (&self.line_under, &self.line_quads, &self.line_blurs)
             };
             let upload = state.texture.as_ref().unwrap().upload;
+            let start = self.compositor.quads.len();
             self.compositor.line(upload, dy, line_blur, self.dpr, (under, quads, blurs));
+            if static_rows && retained.is_none() && (!idle || !blurs.is_empty() || line_blur != 0.) {
+                if next.first == usize::MAX {
+                    next.first = index;
+                    next.prefix = start;
+                }
+                next.end = index + 1;
+                next.suffix = self.compositor.quads.len();
+            }
         }
+        let live = if let Some(rows) = retained {
+            let scene = self.gpu.last_scene();
+            self.compositor.quads.extend_from_slice(&scene[scene.len() - rows.suffix..]);
+            Some(rows)
+        } else if next.end > 0 && (next.prefix > 0 || next.suffix < self.compositor.quads.len()) {
+            next.suffix = self.compositor.quads.len() - next.suffix;
+            Some(next)
+        } else {
+            None
+        };
+
+        let body_len = self.compositor.quads.len();
 
         // Credits.
         let mut rider_motion = None;
@@ -2809,6 +2857,10 @@ impl View {
 
         // Pop the most important job first, even when scrolling backwards.
         self.ink_queue.sort_unstable_by_key(|&(i, visible)| (visible, self.lines[i].sung, std::cmp::Reverse(i)));
+        let scene_len = self.compositor.quads.len();
+        if let Some(rows) = retained.filter(|_| body_len == scene_len) {
+            self.gpu.kept_edges(rows.prefix, rows.suffix);
+        }
         self.compositor.submit(&mut self.gpu, self.dpr);
         self.drawn_ms = now_ms;
         self.profile.lap(profile::Phase::Submit);
@@ -2817,6 +2869,14 @@ impl View {
         self.stats.resident = self.lines[lines.clone()].iter().filter(|l| l.texture.is_some()).count();
         self.windows.paint = Some(PaintWindow {
             still: held && !committed && complete && !moving && self.ink_queue.is_empty(),
+            live: live.filter(|_| {
+                static_rows
+                    && complete
+                    && !moving
+                    && self.ink_queue.is_empty()
+                    && body_len == scene_len
+                    && scene_len == self.compositor.quads.len()
+            }),
             top: canvas_top,
             height: view_h,
             keep_above,

@@ -97,9 +97,32 @@ runCheck(async check => {
         delete host.getBoundingClientRect;
       }
       const measuredWithoutOverlay = measured === 1;
+
+      // A custom plate can extend well past the text that owns it.
+      view.setTheme(".blyrics-container { --blyrics-font-size: 36px; --blyrics-line-hover-bg-color: #bc4328;" +
+        " --blyrics-line-hover-plate-clip: -.4 -1.2 1.35 -1.93 1.24 2.54 -.56 2.9;" +
+        " --blyrics-line-hover-duration: .25s; }");
+      frozenAt += 1200;
+      for (let i = 0; i < 12; i++) await tick(.2 + i * .017);
+      const quietQuads = view.stats().quads;
+      const plateReady = canvases() === 2;
+      const keptNeighbours = view.stats().residentLines === 4;
+      const transcript = host.querySelector(".blyrics-container");
+      const box = transcript.querySelector("[data-line-number]").getBoundingClientRect();
+      transcript.dispatchEvent(new PointerEvent("pointermove", {
+        pointerType: "mouse", clientX: box.left + box.width / 2, clientY: box.top + box.height / 2,
+      }));
+      for (let i = 0; i < 9; i++) await tick(.41 + i * .017);
+      const plateInView = view.stats().quads > quietQuads && canvases() === 1;
+      transcript.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+      for (let i = 0; i < 7; i++) await tick(.57 + i * .017);
+      const exitInView = canvases() === 1;
+      frozenAt += 500;
+      for (let i = 0; i < 10; i++) await tick(.75 + i * .017);
+      const overlayRestored = canvases() === 2;
       return {
         ...report, secondWord, trailingGlow, activeOpacityFading, heldInGap, resumed, backIntoGap,
-        hasOverlay, measuredWithoutOverlay,
+        hasOverlay, measuredWithoutOverlay, keptNeighbours, plateReady, plateInView, exitInView, overlayRestored,
       };
     } finally {
       performance.now = read;

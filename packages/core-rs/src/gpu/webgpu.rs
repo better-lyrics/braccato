@@ -530,6 +530,8 @@ struct Context {
     /// The instances being gathered for this frame, and those of the frame the canvas shows, with
     /// the atlas size it was drawn with.
     upload: Vec<u8>,
+    #[cfg(target_arch = "wasm32")]
+    kept: rows::Ends,
     shown: Vec<Quad>,
     #[cfg(target_arch = "wasm32")]
     patches: Vec<Patch>,
@@ -952,6 +954,8 @@ impl Context {
         Ok(Context {
             instances: Stream::new(&device, "instances", 512 * QUAD_BYTES),
             upload: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            kept: rows::Ends::default(),
             shown: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             patches: Vec::new(),
@@ -1497,6 +1501,16 @@ impl Gpu {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn last_scene(&self) -> &[Quad] {
+        &self.context.as_ref().unwrap().shown
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn kept_edges(&mut self, prefix: usize, suffix: usize) {
+        self.context.as_mut().unwrap().kept = rows::Ends::new(prefix, suffix);
+    }
+
     /// A failed acquisition, fresh surface or pending upload needs a real draw.
     #[cfg(target_arch = "wasm32")]
     pub fn can_hold(&self) -> bool {
@@ -1814,6 +1828,8 @@ impl Gpu {
         let size = (self.canvas_px.0, self.canvas_px.1 - self.skip);
         let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
+        #[cfg(target_arch = "wasm32")]
+        let kept = std::mem::take(&mut context.kept);
         let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
         // The glow texture has a fixed size independent of any large blur
         // rendered earlier. Seeking back always selects the same mip level.
@@ -1834,12 +1850,11 @@ impl Gpu {
         let comparable_pixels = context.patches.is_empty();
         #[cfg(not(target_arch = "wasm32"))]
         let comparable_pixels = true;
-        if comparable
-            && comparable_pixels
-            && !blurring
-            && context.lines.is_empty()
-            && as_bytes::<_, u8>(canvas) == as_bytes::<_, u8>(&context.shown)
-        {
+        #[cfg(target_arch = "wasm32")]
+        let compare = || as_bytes::<_, u8>(kept.middle(canvas)) == as_bytes::<_, u8>(kept.middle(&context.shown));
+        #[cfg(not(target_arch = "wasm32"))]
+        let compare = || as_bytes::<_, u8>(canvas) == as_bytes::<_, u8>(&context.shown);
+        if comparable && comparable_pixels && !blurring && context.lines.is_empty() && compare() {
             return;
         }
         if !configured {
@@ -1880,6 +1895,7 @@ impl Gpu {
             canvas,
             regions,
             comparable && !self.single_canvas && !self.stage,
+            kept,
         ) else {
             self.changed = true;
             return;
@@ -1973,7 +1989,7 @@ impl Gpu {
                 },
             ) {
                 context.present_surfaces(texture, overlay);
-                self.remember_frame(upload, scene, atlas_size);
+                self.remember_frame(upload, scene, atlas_size, kept);
                 return;
             }
             context.instances.write(&context.device, &context.queue, data);
@@ -2107,17 +2123,34 @@ impl Gpu {
         if let (Some(timer), Some(timed)) = (context.timer.as_ref(), timed) {
             timer.read(timed);
         }
-        self.remember_frame(upload, scene, atlas_size);
+        self.remember_frame(
+            upload,
+            scene,
+            atlas_size,
+            #[cfg(target_arch = "wasm32")]
+            kept,
+        );
     }
 
-    fn remember_frame(&mut self, upload: Vec<u8>, scene: &[Quad], atlas_size: Option<(u32, u32)>) {
+    fn remember_frame(
+        &mut self,
+        upload: Vec<u8>,
+        scene: &[Quad],
+        atlas_size: Option<(u32, u32)>,
+        #[cfg(target_arch = "wasm32")] kept: rows::Ends,
+    ) {
         self.changed = false;
         self.drawn += 1;
         let context = self.context.as_mut().unwrap();
         context.upload = upload;
+        context.shown_atlas = atlas_size;
+        #[cfg(target_arch = "wasm32")]
+        if kept != rows::Ends::default() && scene.len() == context.shown.len() {
+            kept.middle_mut(&mut context.shown).copy_from_slice(kept.middle(scene));
+            return;
+        }
         context.shown.clear();
         context.shown.extend_from_slice(scene);
-        context.shown_atlas = atlas_size;
     }
 }
 

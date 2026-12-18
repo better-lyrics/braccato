@@ -5,6 +5,12 @@ use super::{BlurInput, Quad};
 
 /// Overshooting animations can put a quad's far edge above its origin.
 pub(super) fn span(quad: &Quad) -> (f32, f32) {
+    // Custom plate vertices are fractions of the line box and can extend
+    // past any edge. Reprojecting a slanted edge onto a cropped viewport
+    // can also change which pixels it covers as the plate animates.
+    if quad.wave[2] == Quad::PLATE {
+        return (f32::NEG_INFINITY, f32::INFINITY);
+    }
     let y = quad.rect[1];
     let h = quad.rect[3];
     if h < 0. {
@@ -60,9 +66,23 @@ pub(super) struct Ends {
 }
 
 impl Ends {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn new(prefix: usize, suffix: usize) -> Self {
+        Self { prefix, suffix }
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn include(&mut self, other: Self) {
+        self.prefix += other.prefix;
+        self.suffix += other.suffix;
+    }
     pub fn retain(&mut self, matched: Self) {
         self.prefix = self.prefix.min(matched.prefix);
         self.suffix = self.suffix.min(matched.suffix);
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn middle_mut(self, quads: &mut [Quad]) -> &mut [Quad] {
+        let end = quads.len() - self.suffix;
+        &mut quads[self.prefix..end]
     }
     pub fn middle(self, quads: &[Quad]) -> &[Quad] {
         &quads[self.prefix..quads.len() - self.suffix]
@@ -223,6 +243,9 @@ impl Columns {
         const MARGIN: f32 = 50.;
         let (mut first, mut last) = (css, 0f32);
         for q in quads {
+            if q.wave[2] == Quad::PLATE {
+                return None;
+            }
             let [x, _, w, _] = q.rect;
             first = first.min(x.min(x + w));
             last = last.max(x.max(x + w));
@@ -293,6 +316,25 @@ mod tests {
         let entering = [before[0], before[1], line(62.), before[3]];
         hidden.retain(matches(&before, &entering));
         assert_eq!(hidden.middle(&entering).len(), 2);
+    }
+
+    #[test]
+    fn an_animated_plate_can_reach_beyond_the_line_box() {
+        let mut plate = line(50.);
+        plate.wave[2] = Quad::PLATE;
+        plate.rect = [40., 50., 30., 8.];
+        plate.ramp = [-0.5, -2., 1.5, -1.];
+        plate.uv = [1.4, 3., -0.6, 2.];
+        let glyph = line(50.);
+        let full = Rows { top: 0, bottom: 200 };
+        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 200, 100., &[], &[], &[]).0;
+        assert_eq!(damage(&[glyph], &[plate, glyph]), Some(full));
+        assert_eq!(damage(&[plate, glyph], &[glyph]), Some(full));
+        let strip = Rows { top: 68, bottom: 82 };
+        let quads = [plate, glyph];
+        let visible = strip.hidden(&quads, 200, 100.).middle(&quads);
+        assert_eq!(visible.len(), 1);
+        assert!(Columns::fit(visible, 960, 720., 4).is_none());
     }
 
     #[test]

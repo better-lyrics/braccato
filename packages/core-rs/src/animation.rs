@@ -342,10 +342,16 @@ impl Clips {
     }
 
     pub(crate) fn sample_prepared(&self, timing: Timing, elapsed_ms: f32, weight: f32) -> Pose {
-        let Some(progress) = timing.progress(elapsed_ms) else { return Pose::REST };
         let mut enabled = timing.enabled;
         if enabled == 0 {
             return Pose::REST;
+        }
+        let Some(progress) = timing.progress(elapsed_ms) else {
+            return Pose::REST;
+        };
+        if enabled == 1 {
+            let Binding::Keyframes(clip) = &self.0[0] else { unreachable!() };
+            return clip.at(progress, weight);
         }
         let sample = |mask: u16| {
             let index = mask.trailing_zeros() as usize;
