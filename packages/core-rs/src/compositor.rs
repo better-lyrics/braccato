@@ -17,10 +17,18 @@ struct BlurJob {
     composite: usize,
 }
 
-/// The atlas scale for a blur of `sigma_px` device pixels: as coarse as keeps at least 1.5 texels
-/// per sigma, by powers of two so it lands on mip levels.
-fn coarseness(sigma_px: f32) -> f32 {
-    2f32.powi((sigma_px.max(0.5) / 1.5).log2().floor().max(0.0) as i32)
+/// Keep at least one texel per sigma for compact glows and 1.5 for
+/// general blurs, rounding down to a whole mip level.
+fn coarseness(sigma_px: f32, compact: bool, extent_px: f32) -> f32 {
+    let minimum = if compact { 1.0 } else { 1.5 };
+    let step = 2f32.powi((sigma_px.max(0.5) / minimum).log2().floor().max(0.0) as i32);
+    // A dot or accent can cover just two samples at the compact scale.
+    // Keep the normal mip in that case to preserve its glow as it moves.
+    if compact && step > 1. && extent_px < 3. * step && sigma_px < 1.5 * step {
+        step * 0.5
+    } else {
+        step
+    }
 }
 
 /// The Gaussian to apply at scale `ds`: averaging down and filtering back up already widen the blur
@@ -31,6 +39,14 @@ fn blur_sigma(sigma_px: f32, ds: f32) -> f32 {
     } else {
         sigma_px
     }
+}
+
+// A line can get a fresh mask every frame as its weight animates. For a
+// small box filter, reading the original masks costs less than encoding
+// separate mip passes. The compact compute shader reads real mips, and HDR
+// keeps the original rounding at every level.
+fn filter_in_atlas(ds: f32, compact: bool, hdr: bool, source: &[Quad]) -> bool {
+    matches!(ds, 2. | 4.) && !compact && !hdr && source.iter().all(Quad::plain_mask)
 }
 
 /// Moves quads down by `dy`.
@@ -90,8 +106,12 @@ impl Compositor {
     /// Draws the frame: the blur jobs into the atlas and blurred there, then the canvas, where each
     /// job is one quad of the atlas in the place its quads would have been.
     pub fn submit(&mut self, gpu: &mut Gpu, dpr: f32) {
-        // Pack the jobs into rows of the atlas, each scaled down so its sigma spans 1.5 to 3 texels.
+        // A compact glow pass keeps one to two texels per sigma. Preserve
+        // the finer grid for whole lines, oversized radii and complex effects.
+        let compact = self.blur_jobs.iter().all(|j| !j.whole_line && j.sigma * dpr < 32.)
+            && gpu.compact_glows(self.blur_jobs.iter().map(|j| &self.blur_quads[j.quads.clone()]));
         const ROW_WIDTH: f32 = 1024.0;
+        let mut used_width = 0f32;
         let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
         self.blur_regions.clear();
         let mut unplaced = Vec::new();
@@ -107,10 +127,10 @@ impl Compositor {
                 .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
                 .reduce(|a, b| a.union(&b))
                 .unwrap_or_default();
+            let mut ds = coarseness(sigma_px, compact, region.w.max(region.h) * dpr);
             region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
             // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
             // until it fits; its blur hides the difference.
-            let mut ds = coarseness(sigma_px);
             let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
             while (size(ds).0 > ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
                 ds *= 2.0;
@@ -124,10 +144,15 @@ impl Compositor {
                 unplaced.push(job_index);
                 continue;
             }
-            let mip = ds.log2();
-            if ds > 1.0 {
-                gpu.require_mip(job.upload, mip as u32);
-            }
+            let mip = if ds == 1. {
+                0.
+            } else if filter_in_atlas(ds, compact, gpu.hdr(), source) {
+                -ds
+            } else {
+                let level = ds.log2();
+                gpu.require_mip(job.upload, level as u32);
+                level
+            };
             for q in source {
                 q.rect = [
                     (q.rect[0] - region.x) * scale + x + 1.0,
@@ -151,9 +176,10 @@ impl Compositor {
                 ..Default::default()
             };
             x += w;
+            used_width = used_width.max(x);
             row_h = row_h.max(h);
         }
-        let used = (ROW_WIDTH as u32, (y + row_h).ceil() as u32);
+        let used = (used_width as u32, (y + row_h).ceil() as u32);
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
         if !unplaced.is_empty() {
@@ -174,6 +200,42 @@ impl Compositor {
             self.quads = quads;
         }
 
-        gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used);
+        gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used, compact);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_highlights_keep_the_regular_filter_grid() {
+        for sigma in [1., 2.5, 3., 8.875, 12., 17.] {
+            let regular = coarseness(sigma, false, 1.);
+            assert_eq!(coarseness(sigma, true, 1.), regular);
+        }
+        assert_eq!(coarseness(8.875, true, 18.), 4.);
+        assert_eq!(coarseness(8.875, true, 24.), 8.);
+    }
+
+    #[test]
+    fn only_small_sdr_atlas_filters_can_read_plain_masks_directly() {
+        let mask = Quad { wave: [0., 0., 9., 0.], ..Quad::default() };
+        for ds in [2., 4.] {
+            assert!(filter_in_atlas(ds, false, false, &[mask]));
+            assert!(!filter_in_atlas(ds, true, false, &[mask]));
+            assert!(!filter_in_atlas(ds, false, true, &[mask]));
+            for code in [10., Quad::BLURRED, Quad::BOX, Quad::RING] {
+                let other = Quad { wave: [0., 0., code, 0.], ..mask };
+                assert!(!filter_in_atlas(ds, false, false, &[mask, other]));
+            }
+            let blend = Quad { wave: [0.5, 0., 9., 0.], ..mask };
+            assert!(!filter_in_atlas(ds, false, false, &[blend]));
+            let wave = Quad { ramp: [0., 0., 0., 1.], ..mask };
+            assert!(!filter_in_atlas(ds, false, false, &[wave]));
+        }
+        for ds in [1., 8., 16.] {
+            assert!(!filter_in_atlas(ds, false, false, &[mask]));
+        }
     }
 }

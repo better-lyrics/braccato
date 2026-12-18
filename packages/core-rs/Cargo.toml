@@ -10,12 +10,15 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+foldhash = "0.2"
+smallvec = "1.15"
 serde = { version = "1", features = ["derive"] }
 color = "0.3"
 unicode-segmentation = "1"
 parley = { version = "0.14", default-features = false, features = ["std", "complex-scripts"] }
 woff2-patched = "0.4"
 swash = "0.2"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 send_wrapper = "0.6"
@@ -54,10 +57,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O4"]
+
 # `pnpm build:profiling`: optimized like a release, but keeping function names so CPU profiles name
 # Rust functions instead of `wasm-function[123]`.
 [package.metadata.wasm-pack.profile.profiling]
-wasm-opt = ["-O", "-g"]
+wasm-opt = ["-O4", "-g"]
 
 # Limit inlining in the large font libraries without changing the frame loop.
 [profile.release.package.harfrust]

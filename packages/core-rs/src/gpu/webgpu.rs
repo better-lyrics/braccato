@@ -23,8 +23,8 @@
 //!    instanced draw per direction for all of them.
 //! 3. Each region is drawn onto the canvas as one quad, scaled back up with bilinear filtering.
 //!
-//! Sampled that finely the blur has nothing to ripple, and at that scale it costs a few texel reads
-//! per covered pixel.
+//! Small single-colour text glows combine steps 1 and 2 in a single compute pass.
+//! They composite and blur scalar coverage in workgroup memory at one to two texels per sigma.
 //!
 //! Coordinates follow WebGPU everywhere: row 0 of a texture, drawn into or read, is its top row.
 //!
@@ -34,7 +34,18 @@
 //! through `poll`, once.
 
 use super::*;
+#[cfg(target_arch = "wasm32")]
+mod commands;
+mod glow;
+#[cfg(target_arch = "wasm32")]
+mod presentation;
+#[cfg(any(target_arch = "wasm32", test))]
+mod rows;
 use crate::raster::Pixels;
+#[cfg(target_arch = "wasm32")]
+use presentation::Band;
+#[cfg(target_arch = "wasm32")]
+use rows::{Candidate, Patch, Rows};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -50,14 +61,31 @@ const REGION_BYTES: u64 = std::mem::size_of::<BlurRegion>() as u64;
 
 /// The shaders, as written: build.rs has checked them.
 const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
+const GLYPH_SHADER: &str = include_str!("../shaders/glyphs.wgsl");
 const BLUR_SHADER: &str = include_str!("../shaders/blur.wgsl");
 const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 
-/// `Globals` in the shaders: the target's size, padded to 16 bytes.
-const GLOBALS_BYTES: u64 = 96;
+/// `Globals` in the shaders: viewport, fades, visible rows, two padding floats, then five vec4s.
+const GLOBALS_BYTES: u64 = 112;
 
-/// The line pages hold coverage in 8 bits a channel.
-const PAGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Exact and static weights need only the red channel. Interpolated
+/// weights pack their three samples into the same texel.
+#[derive(Clone)]
+struct PagePipelines {
+    format: wgpu::TextureFormat,
+    glyphs: wgpu::RenderPipeline,
+    downsample: wgpu::RenderPipeline,
+}
+
+impl PagePipelines {
+    fn stride(&self) -> u32 {
+        if self.format == wgpu::TextureFormat::R8Unorm {
+            1
+        } else {
+            4
+        }
+    }
+}
 
 /// Levels of a resident line built so far and requested by blur jobs.
 struct LineMips {
@@ -67,10 +95,44 @@ struct LineMips {
     held: (u32, u32),
     ready: u32,
     wanted: u32,
+    /// On levels already built for the last upload, only the changed
+    /// rectangle needs to be averaged again.
+    patch_through: u32,
+    patch: [u32; 4],
+}
+
+impl LineMips {
+    fn update(&mut self, upload: u64, at: (u32, u32), size: (u32, u32)) {
+        self.upload = upload;
+        if self.ready == 0 && self.patch_through != 0 {
+            // Multiple dirty shelves can be updated before any mip is read.
+            let [x, y, w, h] = self.patch;
+            let (left, top) = (x.min(at.0), y.min(at.1));
+            self.patch = [left, top, (x + w).max(at.0 + size.0) - left, (y + h).max(at.1 + size.1) - top];
+        } else {
+            self.patch = [at.0, at.1, size.0, size.1];
+            // Rebuild levels skipped since an intervening downsample in full.
+            self.patch_through = self.ready;
+        }
+        self.ready = 0;
+        self.wanted = 0;
+    }
+
+    fn scissor(&self, level: u32) -> [u32; 4] {
+        let [x, y, w, h] = if level <= self.patch_through { self.patch } else { [0, 0, self.held.0, self.held.1] };
+        let step = 1 << level;
+        [
+            (self.at.0 + x) / step,
+            (self.at.1 + y) / step,
+            (x + w).div_ceil(step) - x / step,
+            (y + h).div_ceil(step) - y / step,
+        ]
+    }
 }
 
 /// The line pages: one array texture, and where the lines are in it.
 struct Pages {
+    pipelines: PagePipelines,
     mips: Vec<LineMips>,
     texture: wgpu::Texture,
     /// Every layer and level, as the quads read them.
@@ -93,6 +155,12 @@ struct Atlas {
     height: u32,
 }
 
+#[derive(Default)]
+struct Fade {
+    edges: [(f32, f32); 2],
+    mask: Option<[f32; 20]>,
+}
+
 /// One target's viewport and fade uniforms.
 struct Globals {
     buffer: wgpu::Buffer,
@@ -110,15 +178,18 @@ impl Globals {
     }
 
     /// Writes the target size and edge fade.
-    fn write(&mut self, queue: &wgpu::Queue, size: (f32, f32), fade: [(f32, f32); 2], mask: Option<[f32; 20]>) {
-        let [top, bottom] = fade.map(|(px, fraction)| (px + fraction * size.1).max(0.));
-        let mut data = [0.; 24];
-        data[..4].copy_from_slice(&[size.0, size.1, top, bottom]);
-        if let Some(stops) = mask {
+    fn write(&self, queue: &wgpu::Queue, size: (f32, f32), fade: &Fade, top_skip: f32, height: f32) {
+        let [top, bottom] = fade.edges.map(|(px, fraction)| (px + fraction * size.1).max(0.));
+        let viewport = [size.0, size.1, top, bottom, top_skip, height];
+        if let Some(stops) = &fade.mask {
+            let mut data = [0.; 28];
+            data[..6].copy_from_slice(&viewport);
             data[2] = -1.;
-            data[4..].copy_from_slice(&stops);
+            data[8..].copy_from_slice(stops);
+            queue.write_buffer(&self.buffer, 0, as_bytes(&data));
+        } else {
+            queue.write_buffer(&self.buffer, 0, as_bytes(&viewport));
         }
-        queue.write_buffer(&self.buffer, 0, as_bytes(&data));
     }
 }
 
@@ -138,7 +209,7 @@ impl Stream {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -157,10 +228,15 @@ impl Stream {
 /// The bind groups the frame's draws use, made again when the pages or the atlas they name change.
 #[derive(Default)]
 struct Bindings {
+    #[cfg(target_arch = "wasm32")]
+    commands: commands::Targets<commands::Groups>,
     canvas: Option<wgpu::BindGroup>,
+    #[cfg(target_arch = "wasm32")]
+    band: Option<wgpu::BindGroup>,
     jobs: Option<wgpu::BindGroup>,
     /// Reading the atlas's first texture, and its second.
     blur: Option<[wgpu::BindGroup; 2]>,
+    glow: Option<(u64, wgpu::BindGroup)>,
 }
 
 use bytemuck::cast_slice as as_bytes;
@@ -174,8 +250,7 @@ pub struct Gpu {
     pub drawn: u64,
     pub(crate) uploads: u64,
     pub glyph_instances: u64,
-    fade: [(f32, f32); 2],
-    mask: Option<[f32; 20]>,
+    fade: Fade,
     #[cfg(target_arch = "wasm32")]
     canvas: HtmlCanvasElement,
     context: Option<Context>,
@@ -187,9 +262,15 @@ pub struct Gpu {
     /// The canvas's size in device pixels, and in CSS pixels, which quads are given in.
     canvas_px: (u32, u32),
     canvas_css: (f32, f32),
+    skip: u32,
+    #[cfg(target_arch = "wasm32")]
+    stage: bool,
+    #[cfg(target_arch = "wasm32")]
+    single_canvas: bool,
     /// The size a line needed that the pages could not hold: the renderer resets them before the
     /// next frame, at least this large.
     pages_wanted: Option<(u32, u32)>,
+    sampled_masks: bool,
     pages_generation: u32,
     /// The lines' places are gone with a lost device's pages: the renderer releases every line.
     reset_wanted: bool,
@@ -317,18 +398,15 @@ impl Timer {
     }
 }
 
-/// One line's reserved scissor rectangle and instance range in the frame's edge buffer.
+/// Instances include the clearing rectangles, before the glyphs they clear for.
 struct MaskLine {
     layer: u32,
-    at: (u32, u32),
-    held: (u32, u32),
     instances: std::ops::Range<u32>,
-    clears: Vec<[u32; 4]>,
 }
 
 /// Entries describe the last completed atlas, in packing order. A hit must
-/// occupy exactly the same rectangle and use the same source pixels, colours,
-/// transforms and kernel. Current regions never overlap, so a dirty entry can
+/// occupy exactly the same rectangle and use the same source pixels.
+/// Current regions never overlap, so a dirty entry can
 /// be cleared and replaced without disturbing any hits.
 #[derive(Default)]
 struct BlurCache {
@@ -353,6 +431,45 @@ impl BlurCache {
             }
             self.dirty.push(i);
         }
+        // As a focus transition settles, the radius, padding and opacity
+        // can change by far less than a visible step. Retain the atlas only
+        // when *all* changes are that small. A partial redraw still replaces
+        // every differing region, so remember() always describes real pixels
+        // and we never accumulate the tolerance from one frame to the next.
+        if !resized && !self.dirty.is_empty() && self.dirty.iter().all(|&i| self.near(i, &inputs[i], quads)) {
+            self.dirty.clear();
+        }
+    }
+
+    fn near(&self, i: usize, input: &BlurInput, quads: &[Quad]) -> bool {
+        let Some(old) = self.inputs.get(i) else { return false };
+        if old.upload != input.upload
+            || old.region.rect != input.region.rect
+            || old.quads.len() != input.quads.len()
+            || (old.region.params[0] - input.region.params[0]).abs() > 1. / 128.
+            // The number of taps is discrete even when sigma changes smoothly.
+            || (3. * old.region.params[0]).ceil() != (3. * input.region.params[0]).ceil()
+        {
+            return false;
+        }
+        let prior = &self.quads[old.quads.clone()];
+        let current = &quads[input.quads.clone()];
+        prior.iter().zip(current).all(|(a, b)| {
+            // Allow only flat, tinted glyph masks. A shape, emoji,
+            // highlight sweep or high-gain colour keeps exact matching.
+            // Brighter edges get a proportionally smaller movement budget.
+            let shift = (a.rect[0] - b.rect[0]).abs().max((a.rect[1] - b.rect[1]).abs());
+            (a.wave[2] as u32) % 4 == 1
+                && a.ramp[3] == 0.
+                && a.unlit == a.lit
+                && b.unlit == b.lit
+                && a.uv == b.uv
+                && a.wave == b.wave
+                && a.ramp == b.ramp
+                && a.rect[2..] == b.rect[2..]
+                && shift * a.lit[3].max(b.lit[3]).max(0.25) <= 1. / 128.
+                && a.lit.iter().zip(b.lit).all(|(&x, y)| x <= a.lit[3] && y <= b.lit[3] && (x - y).abs() <= 1. / 2048.)
+        })
     }
 
     fn remember(&mut self, inputs: &[BlurInput], quads: &[Quad]) {
@@ -390,23 +507,33 @@ struct Context {
     quad_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
     quad_to_canvas: wgpu::RenderPipeline,
+    text_to_canvas: wgpu::RenderPipeline,
     quad_to_atlas: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
+    glow: Option<wgpu::ComputePipeline>,
+    glow_view: Option<wgpu::TextureView>,
+    tiled: bool,
     blur_cache: BlurCache,
-    clear_page: wgpu::RenderPipeline,
-    glyphs: wgpu::RenderPipeline,
+    page_pipelines: [PagePipelines; 2],
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     geometry: crate::raster::Geometry,
     lines: Vec<MaskLine>,
-    downsample: wgpu::RenderPipeline,
 
     /// A frame's instances: see `Gpu::draw`.
     instances: Stream,
     /// The instances being gathered for this frame, and those of the frame the canvas shows, with
     /// the atlas size it was drawn with.
     upload: Vec<u8>,
-    shown: Vec<u8>,
+    shown: Vec<Quad>,
+    #[cfg(target_arch = "wasm32")]
+    patches: Vec<Patch>,
+    #[cfg(target_arch = "wasm32")]
+    candidate: Candidate,
+    #[cfg(target_arch = "wasm32")]
+    band: Option<Band>,
+    #[cfg(target_arch = "wasm32")]
+    commands: commands::Targets<commands::Commands>,
     shown_atlas: Option<(u32, u32)>,
     canvas_globals: Globals,
     atlas_globals: Globals,
@@ -545,6 +672,8 @@ impl Context {
                     .flags
                     .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE | wgpu::TextureFormatFeatureFlags::BLENDABLE);
         let atlas_format = if half_float { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+        let glow = (half_float && half.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING))
+            .then(|| glow::pipeline(&device));
 
         let texture_entry = |binding: u32, dimension: wgpu::TextureViewDimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -555,6 +684,11 @@ impl Context {
                 multisampled: false,
             },
             count: None,
+        };
+        // The text vertex shader normalizes texel coordinates at each corner.
+        let quad_texture = |binding, dimension| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ..texture_entry(binding, dimension)
         };
         let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -576,9 +710,9 @@ impl Context {
             label: Some("quad"),
             entries: &[
                 globals_entry,
-                texture_entry(1, wgpu::TextureViewDimension::D2Array),
+                quad_texture(1, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(2),
-                texture_entry(3, wgpu::TextureViewDimension::D2),
+                quad_texture(3, wgpu::TextureViewDimension::D2),
                 sampler_entry(4),
             ],
         });
@@ -620,6 +754,7 @@ impl Context {
             label: &'static str,
             layout: Option<&'a wgpu::PipelineLayout>,
             module: &'a wgpu::ShaderModule,
+            vertex: &'static str,
             fragment: &'static str,
             buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
             strip: bool,
@@ -632,7 +767,7 @@ impl Context {
                 layout: spec.layout,
                 vertex: wgpu::VertexState {
                     module: spec.module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(spec.vertex),
                     compilation_options: Default::default(),
                     buffers: spec.buffers,
                 },
@@ -662,25 +797,28 @@ impl Context {
         };
         // Colours are premultiplied throughout.
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let quad_pipeline = |label, format| {
+        let quad_pipeline = |label, format, vertex, fragment| {
             pipeline(Spec {
                 label,
                 layout: Some(&quad_pipeline_layout),
                 module: &quad_module,
-                fragment: "fs_main",
+                vertex,
+                fragment,
                 buffers: &quad_buffers,
                 strip: true,
                 format,
                 blend: over,
             })
         };
-        let quad_to_canvas = quad_pipeline("quads onto the canvas", format);
-        let quad_to_atlas = quad_pipeline("quads into the atlas", atlas_format);
+        let quad_to_canvas = quad_pipeline("quads onto the canvas", format, "vs_main", "fs_main");
+        let text_to_canvas = quad_pipeline("text onto the canvas", format, "vs_text", "fs_text");
+        let quad_to_atlas = quad_pipeline("quads into the atlas", atlas_format, "vs_main", "fs_main");
         let blur_pipeline = |label, fragment| {
             pipeline(Spec {
                 label,
                 layout: Some(&blur_pipeline_layout),
                 module: &blur_module,
+                vertex: "vs_main",
                 fragment,
                 buffers: &region_buffers,
                 strip: true,
@@ -690,7 +828,7 @@ impl Context {
         };
         let blur = blur_pipeline("blur", "fs_main");
         let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
-        let glyphs = {
+        let page_pipelines = {
             let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("glyph edges"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -704,42 +842,42 @@ impl Context {
                     count: None,
                 }],
             });
+            // Coverage is additive, including across overlapping glyphs. Use
+            // source alpha as the destination factor so a draw can also
+            // clear a cell or replace a single glyph in place.
             let add = wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             };
-            pipeline(Spec {
-                label: "glyph masks",
-                layout: Some(&layout("glyphs", &inputs)),
-                module: &module("glyphs", include_str!("../shaders/glyphs.wgsl")),
-                fragment: "fs_main",
-                buffers: &[],
-                strip: true,
-                format: PAGES_FORMAT,
-                blend: Some(wgpu::BlendState { color: add, alpha: add }),
+            let glyph_layout = layout("glyphs", &inputs);
+            let glyph_module = module("glyphs", GLYPH_SHADER);
+            [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rgba8Unorm].map(|format| PagePipelines {
+                format,
+                glyphs: pipeline(Spec {
+                    label: "glyph masks",
+                    layout: Some(&glyph_layout),
+                    module: &glyph_module,
+                    vertex: "vs_main",
+                    fragment: "fs_main",
+                    buffers: &[],
+                    strip: true,
+                    format,
+                    blend: Some(wgpu::BlendState { color: add, alpha: add }),
+                }),
+                downsample: pipeline(Spec {
+                    label: "a line's mip levels",
+                    layout: None,
+                    module: &pages_module,
+                    vertex: "vs_main",
+                    fragment: "fs_downsample",
+                    buffers: &[],
+                    strip: false,
+                    format,
+                    blend: None,
+                }),
             })
         };
-        let clear_page = pipeline(Spec {
-            label: "clear a line's space",
-            layout: None,
-            module: &pages_module,
-            fragment: "fs_clear",
-            buffers: &[],
-            strip: false,
-            format: PAGES_FORMAT,
-            blend: None,
-        });
-        let downsample = pipeline(Spec {
-            label: "a line's mip levels",
-            layout: None,
-            module: &pages_module,
-            fragment: "fs_downsample",
-            buffers: &[],
-            strip: false,
-            format: PAGES_FORMAT,
-            blend: None,
-        });
 
         let sampler = |label: &'static str, mipmaps: wgpu::MipmapFilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -771,6 +909,14 @@ impl Context {
             instances: Stream::new(&device, "instances", 512 * QUAD_BYTES),
             upload: Vec::new(),
             shown: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            patches: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            candidate: Candidate::default(),
+            #[cfg(target_arch = "wasm32")]
+            band: None,
+            #[cfg(target_arch = "wasm32")]
+            commands: commands::Targets::default(),
             shown_atlas: None,
             canvas_globals: Globals::new(&device, "canvas globals"),
             atlas_globals: Globals::new(&device, "atlas globals"),
@@ -800,16 +946,18 @@ impl Context {
             quad_layout,
             blur_layout,
             quad_to_canvas,
+            text_to_canvas,
             quad_to_atlas,
             blur,
             clear_blur,
+            glow,
+            glow_view: None,
+            tiled: false,
             blur_cache: BlurCache::default(),
-            clear_page,
-            glyphs,
+            page_pipelines,
             glyph_data: None,
             geometry: Default::default(),
             lines: Vec::new(),
-            downsample,
             line_sampler,
             blur_sampler,
             empty,
@@ -824,14 +972,20 @@ impl Context {
 
     /// An array texture for the pages, `layers` deep, with its mip levels and the views and bind
     /// groups that keep them.
-    fn page_texture(&self, width: u32, height: u32, layers: u32) -> (wgpu::Texture, PageViews) {
+    fn page_texture(
+        &self,
+        width: u32,
+        height: u32,
+        layers: u32,
+        pipelines: &PagePipelines,
+    ) -> (wgpu::Texture, PageViews) {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("line pages"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
             mip_level_count: PAGE_LEVELS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: PAGES_FORMAT,
+            format: pipelines.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
@@ -873,7 +1027,7 @@ impl Context {
                 });
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("line pages level"),
-                    layout: &self.downsample.get_bind_group_layout(0),
+                    layout: &pipelines.downsample.get_bind_group_layout(0),
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(&view),
@@ -884,10 +1038,20 @@ impl Context {
         (texture, PageViews { view, targets, finer })
     }
 
-    fn create_pages(&self, width: u32, height: u32, generation: u32) -> Pages {
-        let (texture, views) = self.page_texture(width, height, 1);
+    fn create_pages(&self, width: u32, height: u32, generation: u32, sampled: bool) -> Pages {
+        let pipelines = self.page_pipelines[usize::from(sampled)].clone();
+        let (texture, views) = self.page_texture(width, height, 1, &pipelines);
         let PageViews { view, targets, finer } = views;
-        Pages { mips: Vec::new(), texture, view, targets, finer, shelves: Shelves::new(width, height, 1), generation }
+        Pages {
+            pipelines,
+            mips: Vec::new(),
+            texture,
+            view,
+            targets,
+            finer,
+            shelves: Shelves::new(width, height, 1),
+            generation,
+        }
     }
 
     /// Doubles the pages' layers, keeping every line where it is, mip levels and all.
@@ -899,7 +1063,7 @@ impl Context {
             return None;
         }
         let layers = (count * 2).min(MAX_LAYERS);
-        let (texture, views) = self.page_texture(width, height, layers);
+        let (texture, views) = self.page_texture(width, height, layers, &old.pipelines);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         for level in 0..PAGE_LEVELS {
             let at = |texture| wgpu::TexelCopyTextureInfo {
@@ -919,7 +1083,7 @@ impl Context {
         let mut shelves = old.shelves;
         shelves.add_layers(layers - count);
         let PageViews { view, targets, finer } = views;
-        self.pages = Some(Pages { mips: old.mips, texture, view, targets, finer, shelves, generation: old.generation });
+        self.pages = Some(Pages { texture, view, targets, finer, shelves, ..old });
         self.bindings = Bindings::default();
         Some(())
     }
@@ -951,7 +1115,7 @@ impl Context {
             });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("glyph edges"),
-                layout: &self.glyphs.get_bind_group_layout(0),
+                layout: &pages.pipelines.glyphs.get_bind_group_layout(0),
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
             });
             self.glyph_data = Some((buffer, group));
@@ -968,22 +1132,10 @@ impl Context {
                 None,
                 self.timer.as_ref().and_then(|t| t.writes(false)),
             );
+            pass.set_pipeline(&pages.pipelines.glyphs);
+            pass.set_bind_group(0, group, &[]);
             while i < self.lines.len() && self.lines[i].layer == layer {
-                let MaskLine { at, held, instances, clears, .. } = &self.lines[i];
-                pass.set_pipeline(&self.clear_page);
-                for &[x, y, w, h] in clears {
-                    pass.set_scissor_rect(at.0 + x, at.1 + y, w, h);
-                    pass.draw(0..3, 0..1);
-                }
-                if clears.len() != 1 {
-                    pass.set_scissor_rect(at.0, at.1, held.0, held.1);
-                }
-                if clears.is_empty() {
-                    pass.draw(0..3, 0..1);
-                }
-                pass.set_pipeline(&self.glyphs);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..4, instances.clone());
+                pass.draw(0..4, self.lines[i].instances.clone());
                 i += 1;
             }
         }
@@ -997,15 +1149,17 @@ impl Context {
         layer: u32,
         at: (u32, u32),
         held: (u32, u32),
-        clears: Vec<[u32; 4]>,
+        edits: Vec<crate::raster::MaskEdit>,
     ) {
-        if !self.geometry.fits(&data) {
+        let full = [crate::raster::MaskEdit { rect: [0, 0, held.0, held.1], clear: true }];
+        let edits = if edits.is_empty() { &full[..] } else { &edits };
+        if !self.geometry.fits(&data, edits.len()) {
             self.flush_records();
             self.geometry.reset();
         }
         let pages = self.pages.as_ref().unwrap();
-        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height));
-        self.lines.push(MaskLine { layer, at, held, instances, clears });
+        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height), edits);
+        self.lines.push(MaskLine { layer, instances });
     }
 
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
@@ -1017,32 +1171,26 @@ impl Context {
         }
         self.flush_records();
         let Some(pages) = self.pages.as_ref() else { return };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = render_pass(&mut encoder, &pages.targets[layer as usize][0], None, None);
-            pass.set_scissor_rect(at.0, at.1, held.0, held.1);
-            pass.set_pipeline(&self.clear_page);
-            pass.draw(0..3, 0..1);
-        }
-        self.queue.submit([encoder.finish()]);
         let (width, height) = source.size();
-        let texels = match source {
-            Pixels::Rgba(bytes, ..) => Some(bytes),
-            Pixels::Edges(..) => None,
-        };
-        if let Some(pixels) = texels {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &pages.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: at.0, y: at.1, z: layer },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &pixels,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-        }
+        let Pixels::Rgba(mut pixels, ..) = source else { unreachable!() };
+        let stride = pages.pipelines.stride();
+        pad_rows(&mut pixels, (width, height), held, stride);
+        let (width, height) = held;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pages.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: at.0, y: at.1, z: layer },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * stride),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
     }
 
     fn prepare_mips(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -1060,11 +1208,11 @@ impl Context {
                     None,
                     self.timer.as_ref().and_then(|t| t.writes(false)),
                 );
-                pass.set_pipeline(&self.downsample);
+                pass.set_pipeline(&pages.pipelines.downsample);
                 pass.set_bind_group(0, &pages.finer[level as usize - 1], &[]);
                 while let Some(line) = lines.next_if(|line| line.layer == layer) {
-                    let LineMips { at, held, .. } = *line;
-                    pass.set_scissor_rect(at.0 >> level, at.1 >> level, held.0 >> level, held.1 >> level);
+                    let [x, y, width, height] = line.scissor(level);
+                    pass.set_scissor_rect(x, y, width, height);
                     pass.draw(0..3, layer..layer + 1);
                     line.ready = level;
                 }
@@ -1114,9 +1262,17 @@ impl Context {
             })
         };
         let atlas_views = self.atlas.as_ref().map(|a| &a.views);
+        let result = if self.tiled {
+            self.glow_view.as_ref().unwrap()
+        } else {
+            atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)
+        };
         if self.bindings.canvas.is_none() {
-            self.bindings.canvas =
-                Some(quad(&self.canvas_globals.buffer, atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)));
+            self.bindings.canvas = Some(quad(&self.canvas_globals.buffer, result));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let (Some(band), None) = (&self.band, &self.bindings.band) {
+            self.bindings.band = Some(quad(&band.globals.buffer, result));
         }
         if self.bindings.jobs.is_none() {
             // Not the atlas, which the jobs are drawn into.
@@ -1139,6 +1295,26 @@ impl Context {
             };
             self.bindings.blur = Some([blur(&views[0]), blur(&views[1])]);
         }
+    }
+}
+
+/// Replace old pixels in the allocation's margins in the same upload. Copy
+/// bottom up so widening a row never overwrites unread source data.
+fn pad_rows(pixels: &mut Vec<u8>, size: (u32, u32), held: (u32, u32), stride: u32) {
+    if stride == 1 {
+        // CPU fallbacks (e.g. instrumental notes) supply RGBA. Compact
+        // first so no leftover channels appear in the padding below.
+        for i in 0..pixels.len() / 4 {
+            pixels[i] = pixels[i * 4];
+        }
+        pixels.truncate(pixels.len() / 4);
+    }
+    let src = (size.0 * stride) as usize;
+    let dst = (held.0 * stride) as usize;
+    pixels.resize(dst * held.1 as usize, 0);
+    for row in (0..size.1 as usize).rev() {
+        pixels.copy_within(row * src..(row + 1) * src, row * dst);
+        pixels[row * dst + src..(row + 1) * dst].fill(0);
     }
 }
 
@@ -1193,8 +1369,7 @@ impl Gpu {
             drawn: 0,
             uploads: 0,
             glyph_instances: 0,
-            fade: [(0., 0.); 2],
-            mask: None,
+            fade: Fade::default(),
             #[cfg(target_arch = "wasm32")]
             canvas: canvas.clone(),
             context: None,
@@ -1204,7 +1379,13 @@ impl Gpu {
             wake: None,
             canvas_px: (1, 1),
             canvas_css: (1.0, 1.0),
+            skip: 0,
+            #[cfg(target_arch = "wasm32")]
+            stage: false,
+            #[cfg(target_arch = "wasm32")]
+            single_canvas: false,
             pages_wanted: None,
+            sampled_masks: false,
             pages_generation: 0,
             reset_wanted: false,
             profiling: false,
@@ -1246,7 +1427,8 @@ impl Gpu {
         self.connecting = None;
         match arrived {
             Ok(mut context) => {
-                context.canvas_globals.write(&context.queue, self.canvas_css, self.fade, self.mask);
+                let top = self.skipped_css();
+                context.canvas_globals.write(&context.queue, self.canvas_css, &self.fade, top, self.canvas_css.1 - top);
                 if self.profiling && context.timestamps {
                     context.timer = Some(Timer::new(&context.device));
                 }
@@ -1255,6 +1437,14 @@ impl Gpu {
             }
             Err(message) => Some(message),
         }
+    }
+
+    /// A failed acquisition, fresh surface or pending upload needs a real draw.
+    #[cfg(target_arch = "wasm32")]
+    pub fn can_hold(&self) -> bool {
+        !self.changed
+            && !self.needs_page_reset()
+            && self.context.as_ref().is_some_and(|c| c.configured && c.lines.is_empty() && c.patches.is_empty())
     }
 
     /// Whether there is a device to draw with.
@@ -1272,6 +1462,11 @@ impl Gpu {
         self.context.as_ref().is_some_and(|c| c.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hdr(&self) -> bool {
+        self.context.as_ref().is_some_and(|c| c.config.hdr)
+    }
+
     /// Use the preferred 8-bit canvas unless both the theme and the display
     /// request HDR. Some browsers silently ignore the toneMapping dictionary.
     /// Verify it before painting any extended colours, once per switch.
@@ -1286,7 +1481,7 @@ impl Gpu {
         if hdr {
             c.config.format = wgpu::TextureFormat::Rgba16Float;
             c.config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgb;
-            (c.config.width, c.config.height) = self.canvas_px;
+            (c.config.width, c.config.height) = (self.canvas_px.0, self.canvas_px.1 - self.skip);
             c.surface.configure(&c.device, &c.config);
             if extended_canvas(&self.canvas) {
                 c.configured = true;
@@ -1311,37 +1506,35 @@ impl Gpu {
         for pair in stops.as_chunks_mut::<2>().0 {
             pair[0] = (pair[0] * height - offset) / self.canvas_css.1.max(1.);
         }
-        if self.mask != Some(stops) {
-            self.set_fade(self.fade[0], self.fade[1], Some(stops));
+        if self.fade.mask != Some(stops) {
+            self.fade.mask = Some(stops);
+            self.update_canvas_globals();
         }
     }
+
     pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32), mask: Option<[f32; 20]>) {
-        self.mask = mask;
-        self.fade = [top, bottom];
-        if let Some(c) = &mut self.context {
-            c.canvas_globals.write(&c.queue, self.canvas_css, self.fade, self.mask);
-        }
-        self.changed = true;
+        self.fade = Fade { edges: [top, bottom], mask };
+        self.update_canvas_globals();
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn resize(&mut self, css_width: f32, css_height: f32, dpr: f32) {
-        let width = (css_width * dpr).round().max(1.0) as u32;
-        let height = (css_height * dpr).round().max(1.0) as u32;
-        #[cfg(target_arch = "wasm32")]
-        if self.canvas.width() != width {
-            self.canvas.set_width(width);
+        let size = ((css_width * dpr).round().max(1.) as u32, (css_height * dpr).round().max(1.) as u32);
+        let css = (css_width.max(1.), css_height.max(1.));
+        if size != self.canvas_px || css != self.canvas_css {
+            self.canvas_px = size;
+            self.canvas_css = css;
+            self.update_canvas_globals();
         }
-        #[cfg(target_arch = "wasm32")]
-        if self.canvas.height() != height {
-            self.canvas.set_height(height);
-        }
-        let css = (css_width.max(1.0), css_height.max(1.0));
-        if (width, height) == self.canvas_px && css == self.canvas_css {
-            return;
-        }
-        self.canvas_px = (width, height);
-        self.canvas_css = css;
-        if let Some(context) = self.context.as_mut() {
-            context.canvas_globals.write(&context.queue, css, self.fade, self.mask);
+    }
+
+    fn skipped_css(&self) -> f32 {
+        self.skip as f32 * self.canvas_css.1 / self.canvas_px.1 as f32
+    }
+
+    fn update_canvas_globals(&mut self) {
+        let top = self.skipped_css();
+        if let Some(c) = self.context.as_mut() {
+            c.canvas_globals.write(&c.queue, self.canvas_css, &self.fade, top, self.canvas_css.1 - top);
         }
         self.changed = true;
     }
@@ -1363,7 +1556,8 @@ impl Gpu {
             let page_width = side(held.0.max(wanted.0).max(self.canvas_px.0 * 5 / 4));
             let page_height = side(held.1.max(wanted.1));
             self.pages_generation += 1;
-            context.pages = Some(context.create_pages(page_width, page_height, self.pages_generation));
+            context.pages =
+                Some(context.create_pages(page_width, page_height, self.pages_generation, self.sampled_masks));
             context.bindings = Bindings::default();
         }
         let shelves = &context.pages.as_ref().unwrap().shelves;
@@ -1389,7 +1583,16 @@ impl Gpu {
         self.uploads += 1;
         let upload = self.uploads;
         let pages = context.pages.as_mut().unwrap();
-        pages.mips.push(LineMips { upload, layer, at: (x, y), held, ready: 0, wanted: 0 });
+        pages.mips.push(LineMips {
+            upload,
+            layer,
+            at: (x, y),
+            held,
+            ready: 0,
+            wanted: 0,
+            patch: [0; 4],
+            patch_through: 0,
+        });
         Some(LineTexture { layer, x, y, held, generation: pages.generation, width, height, upload })
     }
 
@@ -1399,7 +1602,7 @@ impl Gpu {
         &mut self,
         texture: &mut LineTexture,
         batch: crate::raster::Batch,
-        clears: Vec<[u32; 4]>,
+        edits: Vec<crate::raster::MaskEdit>,
     ) -> bool {
         let Some(context) = self.context.as_mut() else {
             return false;
@@ -1412,12 +1615,23 @@ impl Gpu {
         };
         self.uploads += 1;
         texture.upload = self.uploads;
-        mip.upload = texture.upload;
-        mip.ready = 0;
-        mip.wanted = 0;
-        self.changed = true;
+        // Use the actual cells, including any old ink cleared around the new glyph.
+        // The union also covers non-adjacent edits on different shelves.
+        for edit in &edits {
+            let [x, y, w, h] = edit.rect;
+            mip.update(texture.upload, (x, y), (w, h));
+        }
+        #[cfg(target_arch = "wasm32")]
+        context.patches.extend(edits.iter().map(|edit| {
+            let [x, y, w, h] = edit.rect;
+            Patch { layer: texture.layer, rect: [texture.x + x, texture.y + y, w, h] }
+        }));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.changed = true;
+        }
         self.glyph_instances += batch.len() as u64;
-        context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, clears);
+        context.queue_masks(batch, texture.layer, (texture.x, texture.y), texture.held, edits);
         true
     }
 
@@ -1447,11 +1661,24 @@ impl Gpu {
         self.pages_wanted.is_some() || self.reset_wanted
     }
 
+    /// Return true if the caller must release resident lines. Rebuild them
+    /// in the new format before drawing, including on a theme-only change.
+    pub fn set_sampled_masks(&mut self, sampled: bool) -> bool {
+        if self.sampled_masks == sampled {
+            return false;
+        }
+        self.sampled_masks = sampled;
+        self.reset_pages();
+        true
+    }
+
     pub fn reset_pages(&mut self) {
         self.reset_wanted = false;
         self.changed = true;
         if let Some(context) = self.context.as_mut() {
             context.pages = None;
+            #[cfg(target_arch = "wasm32")]
+            context.patches.clear();
             {
                 context.lines.clear();
                 context.geometry.reset();
@@ -1465,7 +1692,13 @@ impl Gpu {
         self.context
             .as_ref()
             .and_then(|c| c.pages.as_ref())
-            .map(|p| (p.shelves.width * p.shelves.height) as usize * 4 * p.shelves.layers.len() * 4 / 3)
+            .map(|p| {
+                (p.shelves.width * p.shelves.height) as usize
+                    * p.pipelines.stride() as usize
+                    * p.shelves.layers.len()
+                    * 4
+                    / 3
+            })
             .unwrap_or(0)
     }
 
@@ -1499,36 +1732,48 @@ impl Gpu {
     /// Draws a frame: `jobs` into the atlas, sized at least `atlas_used`, `regions` of it blurred,
     /// and `canvas` onto the canvas. A frame that would draw exactly what the canvas already shows is
     /// skipped, so a still view costs neither the GPU nor the browser's WebGPU calls anything.
-    pub fn draw(&mut self, canvas: &[Quad], jobs: &[Quad], regions: &[BlurInput], atlas_used: (u32, u32)) {
-        let size = self.canvas_px;
+    pub fn draw(
+        &mut self,
+        canvas: &[Quad],
+        jobs: &[Quad],
+        regions: &[BlurInput],
+        atlas_used: (u32, u32),
+        compact: bool,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        self.fit_stage(canvas);
+        let size = (self.canvas_px.0, self.canvas_px.1 - self.skip);
         let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
-        let atlas_size = (!jobs.is_empty() && !regions.is_empty() && context.pages.is_some())
-            .then(|| context.atlas_size_for(atlas_used.0, atlas_used.1));
-        let resized = atlas_size != context.shown_atlas;
+        let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
+        // The glow texture has a fixed size independent of any large blur
+        // rendered earlier. Seeking back always selects the same mip level.
+        let tiled = has_jobs && compact && glow::fits(regions, atlas_used);
+        let atlas_size = has_jobs.then(|| {
+            if tiled {
+                (glow::SIZE.width, glow::SIZE.height)
+            } else {
+                context.atlas_size_for(atlas_used.0, atlas_used.1)
+            }
+        });
+        let resized = atlas_size != context.shown_atlas || tiled != context.tiled;
         context.blur_cache.compare(regions, jobs, resized);
-        let dirty = &context.blur_cache.dirty;
-        let blurring = atlas_size.is_some() && !dirty.is_empty();
-        let partial = dirty.len() < regions.len();
-
-        // An unchanged atlas only needs the canvas draw, even when scrolling.
-        let mut upload = std::mem::take(&mut context.upload);
-        upload.clear();
-        upload.extend_from_slice(as_bytes(canvas));
-        let jobs_at = upload.len() as u64;
-        let same = !changed
-            && !resized
+        let blurring = atlas_size.is_some() && !context.blur_cache.dirty.is_empty();
+        let configured = context.configured && (context.config.width, context.config.height) == size;
+        let comparable = configured && !changed && !resized;
+        #[cfg(target_arch = "wasm32")]
+        let comparable_pixels = context.patches.is_empty();
+        #[cfg(not(target_arch = "wasm32"))]
+        let comparable_pixels = true;
+        if comparable
+            && comparable_pixels
             && !blurring
-            && context.configured
-            && (context.config.width, context.config.height) == size
-            && upload == context.shown;
-        let same = same && context.lines.is_empty();
-        if same {
-            context.upload = upload;
+            && context.lines.is_empty()
+            && as_bytes::<_, u8>(canvas) == as_bytes::<_, u8>(&context.shown)
+        {
             return;
         }
-
-        if !context.configured || (context.config.width, context.config.height) != size {
+        if !configured {
             context.config.width = size.0;
             context.config.height = size.1;
             #[cfg(target_arch = "wasm32")]
@@ -1556,50 +1801,115 @@ impl Gpu {
             context.configured = true;
         }
         #[cfg(target_arch = "wasm32")]
-        let texture = match context.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                // Configured again next frame; this one keeps what the canvas shows.
-                context.configured = false;
-                context.upload = upload;
-                return;
-            }
-            _ => {
-                context.upload = upload;
-                return;
-            }
+        let Some((texture, overlay, area)) = context.acquire_surfaces(
+            &self.canvas,
+            self.canvas_css,
+            &self.fade,
+            canvas,
+            regions,
+            comparable && !self.single_canvas && !self.stage,
+        ) else {
+            self.changed = true;
+            return;
         };
-        if let Some((width, height)) = atlas_size {
+        if tiled != context.tiled {
+            context.tiled = tiled;
+            context.bindings.canvas = None;
+            #[cfg(target_arch = "wasm32")]
+            {
+                context.bindings.band = None;
+            }
+        }
+        if tiled {
+            context.glow_view.get_or_insert_with(|| glow::target(&context.device));
+        } else if let Some((width, height)) = atlas_size {
             if context.atlas.as_ref().is_none_or(|a| a.width != width || a.height != height) {
                 context.atlas = Some(context.create_atlas(width, height));
-                context.atlas_globals.write(&context.queue, (width as f32, height as f32), [(0., 0.); 2], None);
+                context.atlas_globals.write(
+                    &context.queue,
+                    (width as f32, height as f32),
+                    &Fade::default(),
+                    0.,
+                    height as f32,
+                );
                 context.bindings = Bindings::default();
             }
         }
+        // Store the complete scene for the next comparison. When the base
+        // image stays put, the GPU only needs instances crossing the band.
+        let scene = canvas;
+        #[cfg(target_arch = "wasm32")]
+        let canvas = match (area, texture.is_none()) {
+            (Some(rows), true) => rows.visible(canvas, size.1, self.canvas_css.1),
+            _ => canvas,
+        };
         // Only dirty regions need source quads and two blur instances.
         // Keep the comparison data until the swapchain image is acquired.
+        let dirty = &context.blur_cache.dirty;
+        let partial = dirty.len() < regions.len();
         let dirty_count = dirty.len() as u32;
-        for &i in dirty {
-            upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
+        let mut upload = std::mem::take(&mut context.upload);
+        upload.clear();
+        let tiles = (tiled && blurring).then(|| glow::pack(&mut upload, jobs, regions, dirty));
+        let canvas_at = upload.len() as u64;
+        let jobs_at = canvas_at + std::mem::size_of_val(canvas) as u64;
+        if blurring {
+            upload.extend_from_slice(as_bytes(canvas));
+        }
+        if tiles.is_none() {
+            for &i in dirty {
+                upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
+            }
         }
         let regions_at = upload.len() as u64;
-        let job_count = ((regions_at - jobs_at) / QUAD_BYTES) as u32;
+        let job_count = if blurring { ((regions_at - jobs_at) / QUAD_BYTES) as u32 } else { 0 };
         let regions_bytes = dirty_count as u64 * REGION_BYTES;
-        for direction in [[1.0, 0.0], [0.0, 1.0]] {
-            for &i in dirty {
-                let mut region = regions[i].region;
-                region.params[1] = direction[0];
-                region.params[2] = direction[1];
-                upload.extend_from_slice(as_bytes(&[region]));
+        if tiles.is_none() {
+            for direction in [[1.0, 0.0], [0.0, 1.0]] {
+                for &i in dirty {
+                    let mut region = regions[i].region;
+                    // The first pass samples only along rows. Its target is
+                    // cleared, so the blank padding above and below the ink
+                    // is already the correct input for the vertical pass.
+                    if direction[0] == 1. {
+                        let pad = (3. * region.params[0]).floor();
+                        region.rect[1] += pad;
+                        region.rect[3] -= 2. * pad;
+                    }
+                    region.params[1] = direction[0];
+                    region.params[2] = direction[1];
+                    upload.extend_from_slice(as_bytes(&[region]));
+                }
             }
         }
         if blurring {
             context.blur_cache.remember(regions, jobs);
         }
-        if !upload.is_empty() {
-            context.instances.write(&context.device, &context.queue, &upload);
+        if blurring || !canvas.is_empty() {
+            let data = if blurring { &upload[..] } else { as_bytes(canvas) };
+            #[cfg(target_arch = "wasm32")]
+            if context.submit_batch(
+                texture.as_ref(),
+                overlay.as_ref(),
+                commands::Draw {
+                    canvas,
+                    upload: data,
+                    tiles,
+                    sources: job_count,
+                    dirty: if blurring { dirty_count } else { 0 },
+                    partial,
+                },
+            ) {
+                context.present_surfaces(texture, overlay);
+                self.remember_frame(upload, scene, atlas_size);
+                return;
+            }
+            context.instances.write(&context.device, &context.queue, data);
         }
         context.bind();
+        if tiles.is_some() {
+            context.bind_glow();
+        }
         if let Some(timer) = context.timer.as_mut() {
             timer.begin();
         }
@@ -1614,15 +1924,16 @@ impl Gpu {
         #[cfg(target_arch = "wasm32")]
         let hdr = context.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
         #[cfg(target_arch = "wasm32")]
-        let view = texture.texture.create_view(&Default::default());
+        let view = texture.as_ref().map(|tex| tex.texture.create_view(&Default::default()));
         #[cfg(not(target_arch = "wasm32"))]
-        let (view, hdr) = (context.output.as_ref().unwrap().create_view(&Default::default()), context.config.hdr);
+        let (view, hdr) = (Some(context.output.as_ref().unwrap().create_view(&Default::default())), context.config.hdr);
         {
             let Context {
                 atlas,
                 bindings,
                 quad_to_atlas,
                 quad_to_canvas,
+                text_to_canvas,
                 blur,
                 clear_blur,
                 instances,
@@ -1630,9 +1941,24 @@ impl Gpu {
                 pages,
                 ..
             } = &*context;
+            // Keep the canvas in one ordered draw. Most frames only need the
+            // red mask and the finished blur atlas, even as exact weights change.
+            let canvas_pipeline =
+                if !hdr && canvas.iter().all(Quad::text_or_blur) { text_to_canvas } else { quad_to_canvas };
             let writes = |pass| timer.as_ref().and_then(|t| t.writes(pass));
             let transparent = Some(wgpu::Color::TRANSPARENT);
-            if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
+            if let Some((x, y)) = tiles {
+                let timestamp_writes = writes(false).map(|w| wgpu::ComputePassTimestampWrites {
+                    query_set: w.query_set,
+                    beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                    end_of_pass_write_index: w.end_of_pass_write_index,
+                });
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
+                pass.set_pipeline(context.glow.as_ref().unwrap());
+                pass.set_bind_group(0, &bindings.glow.as_ref().unwrap().1, &[]);
+                pass.dispatch_workgroups(x, y, dirty_count);
+            } else if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
                 (blurring, atlas.as_ref(), bindings.jobs.as_ref(), bindings.blur.as_ref())
             {
                 let clear = if partial { None } else { transparent };
@@ -1640,7 +1966,11 @@ impl Gpu {
                 if partial {
                     pass.set_pipeline(clear_blur);
                     pass.set_bind_group(0, &blur_binds[1], &[]);
-                    pass.set_vertex_buffer(0, instances.buffer.slice(regions_at..regions_at + regions_bytes));
+                    // Clear the whole region. Only the horizontal pass skips its blank rows.
+                    pass.set_vertex_buffer(
+                        0,
+                        instances.buffer.slice(regions_at + regions_bytes..regions_at + 2 * regions_bytes),
+                    );
                     pass.draw(0..4, 0..dirty_count);
                 }
                 pass.set_pipeline(quad_to_atlas);
@@ -1660,25 +1990,61 @@ impl Gpu {
                     pass.draw(0..4, 0..dirty_count);
                 }
             }
-            let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
-            if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
-                pass.set_pipeline(if hdr { quad_to_atlas } else { quad_to_canvas });
-                pass.set_bind_group(0, bind, &[]);
-                pass.set_vertex_buffer(0, instances.buffer.slice(..jobs_at));
-                pass.draw(0..4, 0..canvas.len() as u32);
+            #[cfg(target_arch = "wasm32")]
+            let last = overlay.is_none();
+            #[cfg(not(target_arch = "wasm32"))]
+            let last = true;
+            if let Some(view) = &view {
+                let mut pass = render_pass(&mut encoder, view, transparent, writes(last));
+                if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
+                    pass.set_pipeline(if hdr { quad_to_atlas } else { canvas_pipeline });
+                    pass.set_bind_group(0, bind, &[]);
+                    pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(rows) = area {
+                        // On entry paint the static rows once. Keep the rest
+                        // transparent so the smaller canvas never double-blends.
+                        for (y, h) in [(0, rows.top), (rows.bottom, size.1 - rows.bottom)] {
+                            if h != 0 {
+                                pass.set_scissor_rect(0, y, size.0, h);
+                                pass.draw(0..4, 0..canvas.len() as u32);
+                            }
+                        }
+                    }
+                    if last {
+                        pass.draw(0..4, 0..canvas.len() as u32);
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(texture) = &overlay {
+                let view = texture.texture.create_view(&Default::default());
+                let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
+                if !canvas.is_empty() {
+                    pass.set_pipeline(canvas_pipeline);
+                    pass.set_bind_group(0, bindings.band.as_ref().unwrap(), &[]);
+                    pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
+                    pass.draw(0..4, 0..canvas.len() as u32);
+                }
             }
         }
         let timed = context.timer.as_mut().and_then(|t| t.end(&mut encoder));
         context.queue.submit([encoder.finish()]);
         #[cfg(target_arch = "wasm32")]
-        context.queue.present(texture);
-        self.changed = false;
-        self.drawn += 1;
+        context.present_surfaces(texture, overlay);
         if let (Some(timer), Some(timed)) = (context.timer.as_ref(), timed) {
             timer.read(timed);
         }
-        upload.truncate(jobs_at as usize);
-        context.upload = std::mem::replace(&mut context.shown, upload);
+        self.remember_frame(upload, scene, atlas_size);
+    }
+
+    fn remember_frame(&mut self, upload: Vec<u8>, scene: &[Quad], atlas_size: Option<(u32, u32)>) {
+        self.changed = false;
+        self.drawn += 1;
+        let context = self.context.as_mut().unwrap();
+        context.upload = upload;
+        context.shown.clear();
+        context.shown.extend_from_slice(scene);
         context.shown_atlas = atlas_size;
     }
 }
@@ -1686,6 +2052,141 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_upload_clears_both_margins_even_with_overlapping_row_copies() {
+        let mut pixels = (1..=36).collect::<Vec<u8>>();
+        pad_rows(&mut pixels, (3, 3), (4, 4), 4);
+        for (i, row) in pixels.chunks(16).enumerate() {
+            if i == 3 {
+                assert_eq!(row, [0; 16]);
+            } else {
+                assert_eq!(&row[..12], &(1..=36).skip(i * 12).take(12).collect::<Vec<_>>());
+                assert_eq!(&row[12..], &[0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_upload_keeps_red_and_clears_padding() {
+        let mut pixels = (1..=24).collect::<Vec<u8>>();
+        pad_rows(&mut pixels, (3, 2), (4, 3), 1);
+        assert_eq!(pixels, [1, 5, 9, 0, 13, 17, 21, 0, 0, 0, 0, 0]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn direct_mask_filter_matches_interpolated_mips() {
+        let mut gpu = pollster::block_on(Gpu::offscreen()).unwrap();
+        gpu.resize(56., 40., 1.);
+        // Irregular coverage and a fractional origin exercise both the box
+        // averages and interpolation between adjacent mip texels.
+        let pixels = (0..80 * 56).flat_map(|i| [(i * 79 + i / 80 * 43) as u8, 0, 0, 255]).collect();
+        let mask = gpu.upload_line(Pixels::Rgba(pixels, 80, 56)).unwrap();
+        let regions = [BlurInput {
+            upload: mask.upload,
+            quads: 0..1,
+            region: BlurRegion { rect: [0., 0., 56., 40.], params: [1.75, 0., 0., 0.] },
+        }];
+        let canvas = [Quad {
+            rect: [0., 0., 56., 40.],
+            uv: [1., 1., 55., 39.],
+            wave: [0., 0., Quad::BLURRED, 0.],
+            ..Quad::default()
+        }];
+        for (level, width) in [(1, 2.), (2, 4.)] {
+            let mut jobs = [Quad {
+                rect: [7.25, 5.625, 78.5 / width, 54.5 / width],
+                uv: [0.75, 0.75, 79.25, 55.25],
+                lit: [1.; 4],
+                ramp: [0., 0., 1., 0.],
+                wave: [0., 0., Quad::TEXT, -width],
+                ..Quad::default()
+            }];
+            mask.place(&mut jobs);
+            gpu.draw(&canvas, &jobs, &regions, (56, 40), false);
+            let direct = gpu.readback().unwrap();
+            assert!(direct.iter().any(|&v| v > 64));
+
+            gpu.require_mip(mask.upload, level);
+            jobs[0].wave[3] = level as f32;
+            gpu.draw(&canvas, &jobs, &regions, (56, 40), false);
+            let reference = gpu.readback().unwrap();
+            let delta = reference.iter().zip(&direct).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(delta <= 2, "mip level {level} differed by {delta}");
+        }
+    }
+
+    #[test]
+    fn mip_updates_cover_partial_blocks_and_levels_skipped_since_the_last_change() {
+        let mut line = LineMips {
+            upload: 0,
+            layer: 1,
+            at: (32, 48),
+            held: (144, 80),
+            ready: 3,
+            wanted: 3,
+            patch_through: 0,
+            patch: [0; 4],
+        };
+        line.update(1, (7, 9), (10, 11));
+        assert_eq!(line.scissor(1), [19, 28, 6, 6]);
+        assert_eq!(line.scissor(3), [4, 7, 3, 2]);
+        // A second patch before drawing includes both dirty rectangles.
+        line.update(2, (65, 3), (7, 14));
+        assert_eq!(line.scissor(1), [19, 25, 33, 9]);
+        assert_eq!(line.scissor(3), [4, 6, 9, 3]);
+        // Only level 1 was generated before another, unrelated word changed.
+        line.ready = 1;
+        line.update(3, (64, 8), (8, 8));
+        assert_eq!(line.scissor(1), [48, 28, 4, 4]);
+        assert_eq!(line.scissor(2), [8, 12, 36, 20]);
+    }
+
+    #[test]
+    fn blur_cache_tolerates_only_small_changes_from_the_last_rendered_atlas() {
+        let mut cache = BlurCache::default();
+        let region = BlurRegion { rect: [0., 0., 20., 30.], params: [1.5, 0., 0., 0.] };
+        let mut inputs = [
+            BlurInput { upload: 1, quads: 0..1, region },
+            BlurInput { upload: 2, quads: 1..2, region: BlurRegion { rect: [20., 0., 20., 30.], ..region } },
+        ];
+        let mut quads = [Quad {
+            rect: [6., 6., 8., 18.],
+            wave: [0., 0., 5., 0.],
+            lit: [0.2; 4],
+            unlit: [0.2; 4],
+            ..Default::default()
+        }; 2];
+        cache.remember(&inputs, &quads);
+
+        // The same small change twice must still be measured against the
+        // original image. A second dirty job also forces both to be updated.
+        inputs[0].region.params[0] += 0.005;
+        quads[0].rect[1] += 0.02;
+        quads[0].lit = [0.2003; 4];
+        quads[0].unlit = quads[0].lit;
+        cache.compare(&inputs, &quads, false);
+        assert!(cache.dirty.is_empty());
+        quads[0].rect[1] += 0.02;
+        cache.compare(&inputs, &quads, false);
+        assert_eq!(cache.dirty, [0]);
+        quads[0].rect[1] -= 0.02;
+        inputs[1].upload += 1;
+        cache.compare(&inputs, &quads, false);
+        assert_eq!(cache.dirty, [0, 1]);
+
+        // HDR colours and kernel tap count changes require an exact match.
+        inputs[0].region.params[0] = 2.;
+        quads[1].lit[0] = 1.2;
+        quads[1].unlit = quads[1].lit;
+        cache.remember(&inputs, &quads);
+        inputs[0].region.params[0] += 0.001;
+        quads[1].rect[1] += 0.001;
+        assert!(!cache.near(0, &inputs[0], &quads));
+        assert!(!cache.near(1, &inputs[1], &quads));
+    }
 
     #[test]
     fn blur_cache_needs_matching_upload_geometry_kernel_and_atlas() {

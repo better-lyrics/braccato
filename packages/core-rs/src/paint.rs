@@ -401,6 +401,32 @@ struct WordLook {
 
 const ALL_LIT: f32 = 1e6;
 
+fn swept(part: &Part) -> bool {
+    !part.line_synced && part.duration_s > 0.
+}
+
+fn swipe_time(t: f32, d: f32, theme: &Theme) -> f32 {
+    let lead = theme.settings.swipe_lead_ratio * d;
+    let span = (theme.settings.swipe_duration_ratio * d).max(1e-4);
+    (t + lead) / span
+}
+
+fn glow_span(part: &Part, theme: &Theme) -> f32 {
+    if swept(part) {
+        (part.duration_s * theme.glow_duration_ratio).max(theme.glow_min_s)
+    } else {
+        theme.glow_min_s
+    }
+}
+
+fn rise_span(part: &Part, theme: &Theme) -> f32 {
+    (part.duration_s + theme.word_rise_extra_s).max(1e-3)
+}
+
+fn wobble_span(duration: f32, theme: &Theme) -> f32 {
+    theme.wobble_s + theme.wobble_duration_ratio * duration.max(0.)
+}
+
 fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_color: Rgba) -> WordLook {
     let none = WordLook { lit: 0.0, edge: ALL_LIT, glow: 0.0, glow_alpha: 0.0 };
     if moment.sync == SyncType::None {
@@ -424,7 +450,7 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             if t < 0.0 {
                 return none;
             }
-            let swept = !part.line_synced && part.duration_s > 0.0;
+            let swept = swept(part);
             let lit = if swept {
                 1.0
             } else if theme.animate_fade {
@@ -433,20 +459,13 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
                 1.0
             };
             let edge = if swept && theme.animate_swipe {
-                let d = part.duration_s;
-                let lead = theme.settings.swipe_lead_ratio * d;
-                let swipe = (theme.settings.swipe_duration_ratio * d).max(1e-4);
-                let progress = theme.swipe_easing.at((t + lead) / swipe);
+                let progress = theme.swipe_easing.at(swipe_time(t, part.duration_s, theme));
                 theme.swipe_start_from + (theme.swipe_start_to - theme.swipe_start_from) * progress
             } else {
                 ALL_LIT
             };
             // The glow: one drop shadow on the lit word, shrinking from its full radius.
-            let span = if swept {
-                (part.duration_s * theme.glow_duration_ratio).max(theme.glow_min_s)
-            } else {
-                theme.glow_min_s
-            };
+            let span = glow_span(part, theme);
             let (glow, glow_alpha) =
                 if theme.animate_glow && glow_color[3] > 0.0 && (t < span || !theme.glow_rests_invisible) {
                     let shrink = theme.glow_easing.at(t / span);
@@ -483,7 +502,7 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
     if t < 0.0 {
         return Motion::IDENTITY;
     }
-    let length = theme.wobble_s + theme.wobble_duration_ratio * duration_s.max(0.0);
+    let length = wobble_span(duration_s, theme);
     let progress = theme.wobble_easing.at(t / length);
     let settle = theme.wobble_settle_offset.max(theme.wobble_peak_offset);
     keyframes(
@@ -516,7 +535,7 @@ fn highlight_window(theme: &Theme, d: f32, index: u16, count: u16) -> (f32, f32)
 
 /// Whether a part is timed word by word, which the rest pose and the past opacity need.
 fn word_timed(part: &Part, moment: Moment) -> bool {
-    moment.sync == SyncType::Richsync && !part.line_synced && part.duration_s > 0.0
+    moment.sync == SyncType::Richsync && swept(part)
 }
 
 /// How far a word has risen out of its rest pose at lyric time `lyric`, in its line being sung.
@@ -525,7 +544,7 @@ fn rise(part: &Part, lyric: f32, theme: &Theme) -> f32 {
     if t < 0.0 {
         return 0.0;
     }
-    theme.word_rise_easing.at(t / (part.duration_s + theme.word_rise_extra_s).max(1e-3))
+    theme.word_rise_easing.at(t / rise_span(part, theme))
 }
 
 /// The word's rest pose (`--blyrics-word-rest-transform`), as far as it holds this moment: whole
@@ -681,6 +700,117 @@ fn sweep_ramp(slot: &Slot, glyph: &Glyph, edge: f32, fade: f32, dpr: f32) -> [f3
 pub struct Blur {
     pub quads: Vec<Quad>,
     pub sigma: f32,
+}
+
+impl Blur {
+    /// Some themes use nearly transparent glows on short words. Even if
+    /// every letter overlaps, a sum below a quarter of one 8-bit step
+    /// cannot light a pixel. A normalized blur only averages that source.
+    /// Check the final premultiplied colours, including per-letter gains.
+    fn visible(&self, hdr: bool) -> bool {
+        if hdr {
+            return true;
+        }
+        let mut budget = 1. / 1024.;
+        for quad in &self.quads {
+            if quad.lit[3] > budget || quad.wave[2] != Quad::TEXT || quad.unlit != [0.; 4] {
+                return true;
+            }
+            let mut peak = 0f32;
+            for value in quad.lit {
+                if !(0.0..=budget).contains(&value) {
+                    return true;
+                }
+                peak = peak.max(value);
+            }
+            budget -= peak;
+        }
+        false
+    }
+}
+
+/// A lyric can hold its first or last pose for several seconds between phrases.
+/// Check the same part and letter clocks as paint_line. An early letter
+/// timeline can start moving while the line itself is still in lookahead.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, last_lyric: f32) -> bool {
+    let tracks = &theme.animations;
+    if line.instrumental
+        || !layout.flow.is_empty()
+        || !tracks.line.is_empty()
+        || !tracks.word.is_empty()
+        || !tracks.syllable.is_empty()
+        || (!tracks.letter.is_empty() && layout.timings.is_empty())
+        || theme.pulse.width != 0.
+        || theme.pulse.weight != 0.
+        || line.parts.len() != layout.parts.len()
+    {
+        return false;
+    }
+    let sung = lyric >= line.start_s;
+    let text = &theme.typography;
+    let fading_shadow = !theme.reduced_motion
+        && (!text.active_shadows.is_empty() || !text.hot_shadows.is_empty())
+        && lyric - line.start_s < theme.shadow_duration;
+    if sung && (lyric - line.start_s < theme.scale_duration_s.max(0.001) || fading_shadow) {
+        return false;
+    }
+    for (part, style) in line.parts.iter().zip(&layout.parts) {
+        let t = lyric - part.start_s;
+        let started = t >= 0.;
+        if part.expression.is_some()
+            || !part.duration_s.is_finite()
+            || part.duration_s < 0.
+            || !t.is_finite()
+            || (started && !sung)
+            // A seek or clock correction can cross an entire word between two gaps.
+            || started != (last_lyric >= part.start_s)
+        {
+            return false;
+        }
+        if started {
+            let d = part.duration_s;
+            if t < d
+                || (theme.animate_wobble && t < wobble_span(d, theme))
+                || (theme.animate_glow && t < glow_span(part, theme))
+            {
+                return false;
+            }
+            if swept(part) {
+                if (theme.animate_swipe && swipe_time(t, d, theme) < 1.)
+                    || (style.rest != Motion::IDENTITY && t < rise_span(part, theme))
+                    || (style.past_opacity != theme.typography.active_opacity
+                        && (t <= d || (theme.animate_fade && t - d < theme.fade_out_s)))
+                {
+                    return false;
+                }
+            } else if theme.animate_fade && t < theme.fade_in_s {
+                return false;
+            }
+        }
+        if !tracks.letter.is_empty() {
+            let Some(times) = layout.timings.get(style.timing_base..style.timing_base + style.letters as usize) else {
+                return false;
+            };
+            if !times.iter().all(|clock| clock.held(t * 1000., started)) {
+                return false;
+            }
+        }
+    }
+    // A joined word can wobble for longer than any of its parts.
+    if sung && theme.animate_wobble && theme.wobble_duration_ratio != 0. {
+        for group in &line.groups {
+            if let (Some(&first), Some(&last)) = (group.parts.first(), group.parts.last()) {
+                let start = line.parts[first].start_s;
+                let duration = line.parts[last].end_s() - start;
+                if lyric >= start && lyric - start < wobble_span(duration, theme) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Evaluate the motions once. Direct rendering resolves weights before
@@ -1236,6 +1366,7 @@ pub(crate) fn paint_line(
             }
         }
     }
+    blurs.retain(|blur| blur.visible(placement.hdr));
 }
 
 /// A single procedural quad follows the actual instrumental interval, even
@@ -1732,6 +1863,23 @@ mod tests {
         assert_eq!(shadow_weights(1., 1., true), [0., 1.]);
         assert_eq!(shadow_weights(0.5, 0., true), [0.5, 0.]);
         assert_eq!(shadow_weights(1., 0.5, true), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn only_skip_text_glows_that_stay_below_an_sdr_step_even_in_overlap() {
+        let faint = Quad { lit: [0.0001; 4], wave: [0., 0., Quad::TEXT, 0.], ..Default::default() };
+        let mut glow = Blur { quads: vec![faint; 8], sigma: 4. };
+        assert!(!glow.visible(false));
+        assert!(glow.visible(true));
+        glow.quads.extend([faint; 2]);
+        assert!(glow.visible(false));
+        glow.quads.truncate(1);
+        glow.quads[0].lit[1] = 0.01;
+        assert!(glow.visible(false));
+        glow.quads[0] = Quad { unlit: [1.; 4], ..faint };
+        assert!(glow.visible(false));
+        glow.quads[0] = Quad { wave: [0., 0., -2., 0.], ..faint };
+        assert!(glow.visible(false));
     }
 
     fn placement(saturate: f32, brightness: f32) -> Placement {

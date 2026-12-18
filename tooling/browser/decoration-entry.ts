@@ -6,10 +6,16 @@ runCheck(async check => {
   await check.evaluate(`(async () => {
     const core = await import("/js/renderer.js");
     const mount = document.getElementById("mount");
-    mount.style.cssText = "--blyrics-font-size:30px; --blyrics-translated-color:rgb(255,0,0);" +
-      "--blyrics-lyric-inactive-color:rgb(0,255,0)";
-    mount.style.setProperty("--blyrics-romanized-color","blue");
     const view = core.createLyricsRenderer({ document, window, mount });
+    view.setTheme("", {
+      rules: [{ conditions: [], values: {
+        "--blyrics-font-size": "30px",
+        "--blyrics-translated-color": "rgb(255,0,0)",
+        "--blyrics-lyric-inactive-color": "rgb(0,255,0)",
+        "--blyrics-romanized-color": "blue",
+      }}],
+      playing: false, sync: "synced", host: { mode: "scroll", root: 16 },
+    });
     view.setLyrics([{ words: "A line in green", startTimeMs: 0, durationMs: 3000 }]);
     const line = view.lines[0];
     window.checkTimed = async () => {

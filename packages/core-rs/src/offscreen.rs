@@ -136,6 +136,7 @@ impl Renderer {
         gpu.set_fade(theme.fade_top, theme.fade_bottom, theme.mask);
         let stage = host.mode.stage();
         let mut measured = typesetter.measure(w as f32, stage, song, theme).ok_or("Cannot shape lyrics")?;
+        gpu.set_sampled_masks(crate::layout::native::sampled_masks(song, theme));
         let top = host.top(&measured, theme, h as f32);
         for g in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
             g.top += top
@@ -372,16 +373,13 @@ impl Renderer {
                 snap: false,
             };
             let pose = (!credits).then(|| Frame::new(line, layout, phase, moment, theme));
-            if pose.as_ref().is_some_and(|p| p.update_exact(layout, &placement)) {
-                if let Some(texture) = &mut self.textures[i] {
-                    if !self.raster.patch_line(layout, 1., &mut self.gpu, texture) {
-                        self.gpu.release(self.textures[i].take().unwrap());
-                    }
-                }
-            }
+            let changed = pose.as_ref().is_some_and(|p| p.update_exact(layout, &placement));
             if self.textures[i].is_none() {
                 let pixels = self.raster.draw_line(layout, 1., &self.gpu).ok_or("Could not rasterize line")?;
                 self.textures[i] = self.gpu.upload_line(pixels);
+            } else if changed {
+                let texture = self.textures[i].take().unwrap();
+                self.textures[i] = self.raster.refresh_line(layout, 1., &mut self.gpu, texture);
             }
             if self.gpu.needs_page_reset() {
                 return Ok(());
@@ -569,6 +567,33 @@ mod tests {
         renderer.resize((517, 335)).unwrap();
         renderer.render(0.5).unwrap();
         assert_eq!(renderer.readback().unwrap().len(), 517 * 335 * 4);
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn switching_mask_formats_rebuilds_resident_lines() {
+        let lyrics: Vec<Lyric> =
+            serde_json::from_str(r#"[{"words":"a little light","startTimeMs":0,"durationMs":2300}]"#).unwrap();
+        let mut theme = ThemeProgram::default().theme(10.);
+        theme.pulse.weight = 120.;
+        theme.weight_stages = crate::weights::Stages::Sampled(3);
+        let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Default::default());
+        let mut r = pollster::block_on(Renderer::new(song, theme, Typesetter::bundled(), (341, 219), 10.)).unwrap();
+        r.render(0.5).unwrap();
+        let first = r.readback().unwrap();
+        assert!(first.iter().any(|&b| b != 0));
+        let sampled = r.gpu.page_bytes();
+        assert!(sampled > 0);
+        r.theme.weight_stages = crate::weights::Stages::Exact;
+        r.resize((341, 220)).unwrap();
+        r.render(0.5).unwrap();
+        assert_eq!(r.gpu.page_bytes(), sampled / 4);
+        assert!(r.readback().unwrap().iter().any(|&b| b != 0));
+        r.theme.weight_stages = crate::weights::Stages::Sampled(3);
+        r.resize((341, 219)).unwrap();
+        r.render(0.5).unwrap();
+        assert_eq!(r.gpu.page_bytes(), sampled);
+        assert_eq!(r.readback().unwrap(), first);
     }
 
     #[test]
