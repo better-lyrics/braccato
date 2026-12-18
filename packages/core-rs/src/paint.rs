@@ -66,13 +66,14 @@ pub struct Placement {
     /// The inactive colour the pointer draws the line's words toward, and how far, 0 to 1.
     pub hover_color: Option<(Rgba, f32)>,
     /// How far the line has eased to its hover look, 0 to 1.
-    pub plate_scale: f32,
+    pub plate_progress: f32,
     pub hovered: f32,
     pub shadow_hover: f32,
     pub hide_shadow: bool,
     pub browsing_sung: bool,
     pub held_pulse: Option<f32>,
     /// The line's `saturate()` and `brightness()`, 1 for none.
+    pub tint: Option<Tint>,
     pub saturate: f32,
     pub brightness: f32,
     pub hdr: bool,
@@ -240,7 +241,7 @@ fn push_line_box(
     placement: &Placement,
     theme: &Theme,
     active: f32,
-    instrumental: bool,
+    line: &Line,
 ) {
     let mut line_box = layout.line_box;
     if let (true, Some(border)) = (placement.browsing_sung, theme.browsing_active_border) {
@@ -267,7 +268,7 @@ fn push_line_box(
         let own = premultiply(filtered(own, placement), 1.0);
         toward(toward(own, sung, active), hover, placement.hovered)
     };
-    let show_hover = !(theme.hover_plate_lyrics_only && instrumental);
+    let show_hover = !(theme.hover_plate_lyrics_only && line.instrumental);
     let fill = color(line_box.fill, line_box.active_fill, hover.bg.filter(|_| show_hover));
     let border = color(line_box.border, line_box.active_border, hover.border);
     if fill[3] <= 0.0 && border[3] <= 0.0 {
@@ -280,15 +281,73 @@ fn push_line_box(
     let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
     let border_px = if border[3] > 0.0 { line_box.border_px } else { 0.0 };
     let affine = if show_hover
-        && placement.plate_scale != 1.
+        && placement.plate_progress != 1.
         && line_box.fill[3] == 0.
         && line_box.active_fill.is_none()
         && line_box.border[3] == 0.
     {
-        affine.then(Affine::scale_about((rect.w / 2., rect.h / 2.), placement.plate_scale.max(0.001)))
+        let pivot = theme
+            .typography
+            .singer(line.agent.as_deref())
+            .and_then(|s| s.plate_origin)
+            .or(theme.hover_origin)
+            .unwrap_or(if theme.hover_clip.is_none() {
+                0.5
+            } else if line.rtl {
+                1.
+            } else {
+                0.
+            });
+        let t = placement.plate_progress;
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let start = [theme.hover_plate_scale, theme.hover_plate_scale_y];
+        let [sx, sy] = if let Some([at, x, y]) = theme.hover_keyframe.filter(|v| v[0] > 0. && v[0] < 1.) {
+            let ease = theme.hover_plate_easing;
+            if t < at {
+                let u = ease.at(t / at);
+                [lerp(start[0], x, u), lerp(start[1], y, u)]
+            } else {
+                let u = ease.at((t - at) / (1. - at));
+                [lerp(x, 1., u), lerp(y, 1., u)]
+            }
+        } else {
+            start.map(|v| lerp(v, 1., t))
+        };
+        affine.then(Affine::about((rect.w * pivot, rect.h / 2.), Motion { sx, sy, ..Motion::IDENTITY }, 0.))
     } else {
         affine
     };
+    if let Some(clip) = theme.hover_clip.filter(|_| show_hover && placement.hovered > 0. && rect.w > 0.) {
+        let alpha = placement.hovered * placement.opacity;
+        let tint = |color| premultiply(filtered(color, placement), alpha);
+        let bands = theme.hover_bands.unwrap_or([1., 0., 0., 0.]);
+        let slope = bands[1] * rect.h / rect.w;
+        let em = layout.geometry.font_px / rect.w;
+        let tail = theme.hover_tail.map_or(fill, tint);
+        let accent = theme.hover_accent.map_or(fill, tint);
+        let mut last = [0., 0.];
+        let point = |a: usize, b: usize, t: f32| clip[a] + (clip[b] - clip[a]) * t;
+        for (bound, delta, ink) in
+            [(bands[2] * em, slope, accent), (bands[0], slope, fill), (1. - bands[3] * em, 0., tail), (1., 0., accent)]
+        {
+            let [a, b] = last;
+            let c = (bound + delta * 0.5).clamp(a, 1.);
+            let d = (bound - delta * 0.5).clamp(b, 1.);
+            if c == a && d == b {
+                continue;
+            }
+            under.push(Quad {
+                rect: to_canvas(affine.rect(rect), placement),
+                unlit: ink,
+                lit: ink,
+                ramp: [point(0, 2, a), point(1, 3, a), point(0, 2, c), point(1, 3, c)],
+                uv: [point(6, 4, d), point(7, 5, d), point(6, 4, b), point(7, 5, b)],
+                wave: [0., 0., Quad::PLATE, 0.],
+            });
+            last = [c, d];
+        }
+        return;
+    }
     let mut quad = rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px);
     quad.wave[0] = if line_box.squircle { 1. } else { 0. };
     under.push(quad);
@@ -525,20 +584,49 @@ fn exit_fade(since_ms: f64, moment: Moment, theme: &Theme) -> f32 {
     }
 }
 
-/// `color` through the line's `saturate()` and `brightness()`, as CSS filters apply them.
+/// Trigonometry is shared across every run, glyph and shadow on the line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tint {
+    sepia: f32,
+    sin: f32,
+    cos: f32,
+}
+impl Tint {
+    pub fn new(sepia: f32, degrees: f32) -> Option<Self> {
+        if sepia == 0. && degrees == 0. {
+            return None;
+        }
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Some(Self { sepia, sin, cos })
+    }
+}
+
 fn filtered(color: Rgba, placement: &Placement) -> Rgba {
     let (s, b) = (placement.saturate, placement.brightness);
-    if s == 1.0 && b == 1.0 {
+    if s == 1.0 && b == 1.0 && placement.tint.is_none() {
         return color;
     }
-    let [r, g, bl, a] = color;
-    let channel = |v: f32| (v * b).clamp(0.0, 1.0);
-    [
-        channel((0.213 + 0.787 * s) * r + (0.715 - 0.715 * s) * g + (0.072 - 0.072 * s) * bl),
-        channel((0.213 - 0.213 * s) * r + (0.715 + 0.285 * s) * g + (0.072 - 0.072 * s) * bl),
-        channel((0.213 - 0.213 * s) * r + (0.715 - 0.715 * s) * g + (0.072 + 0.928 * s) * bl),
-        a,
-    ]
+    let [mut r, mut g, mut blue, a] = color;
+    if let Some(t) = placement.tint {
+        let tone = |old: f32, v: f32| (old + (v - old) * t.sepia).clamp(0., 1.);
+        [r, g, blue] = [
+            tone(r, 0.393 * r + 0.769 * g + 0.189 * blue),
+            tone(g, 0.349 * r + 0.686 * g + 0.168 * blue),
+            tone(blue, 0.272 * r + 0.534 * g + 0.131 * blue),
+        ];
+    }
+    let luma = |r: f32, g: f32, b: f32| 0.213 * r + 0.715 * g + 0.072 * b;
+    if s != 1. {
+        let y = luma(r, g, blue);
+        [r, g, blue] = [r, g, blue].map(|v| (y + (v - y) * s).clamp(0., 1.));
+    }
+    if let Some(t) = placement.tint {
+        let y = luma(r, g, blue);
+        let rotate = |v: f32, offset: f32| y + (v - y) * t.cos + offset * t.sin;
+        [r, g, blue] = [rotate(r, blue - y), rotate(g, 0.143 * r + 0.140 * g - 0.283 * blue), rotate(blue, y - r)];
+    }
+    let [r, g, blue] = [r, g, blue].map(|v| (v * b).clamp(0., 1.));
+    [r, g, blue, a]
 }
 
 /// Apply a linear-light multiplier to the straight colour before premultiplication.
@@ -775,7 +863,20 @@ pub(crate) fn paint_line(
         || layout.static_active.is_some()
         || layout.romanization_active.is_some();
     let active = if sung_looks { active_share(line, phase, moment, theme) } else { 0.0 };
-    push_line_box(under, layout, line_affine, &placement, theme, active, line.instrumental);
+    let singing = phase == Phase::Live && moment.lyric >= line.start_s && moment.lyric < line.end_s();
+    let keep_sweep = singing && moment.sync == SyncType::Richsync && theme.word_unsung.is_some();
+    let word_color = if moment.sync != SyncType::Richsync {
+        None
+    } else if moment.lyric < line.start_s {
+        theme.word_upcoming
+    } else if moment.lyric >= line.end_s() {
+        theme.word_past
+    } else if phase == Phase::Live {
+        theme.word_unsung
+    } else {
+        theme.word_upcoming
+    };
+    push_line_box(under, layout, line_affine, &placement, theme, active, line);
     if active > 0. && !theme.typography.active_backdrop.is_empty() {
         let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
         crate::backdrop::paint(
@@ -918,10 +1019,17 @@ pub(crate) fn paint_line(
                                 theme.backing_active.or(backing).unwrap_or(style.active),
                             )
                         } else {
-                            (resting, style.active)
+                            let base =
+                                if group.kind == RowKind::Main { word_color.unwrap_or(resting) } else { resting };
+                            (base, style.active)
                         };
                         let inactive = match placement.hover_color {
-                            Some((color, share)) if share > 0.0 => mix(resting, color, share),
+                            Some((color, share))
+                                if share > 0.0
+                                    && !(keep_sweep && group.kind == RowKind::Main && word_timed(part, moment)) =>
+                            {
+                                mix(resting, color, share)
+                            }
                             _ => resting,
                         };
                         let (inactive, active) =
@@ -1667,8 +1775,9 @@ mod tests {
             shadow_hover: 0.,
             hide_shadow: false,
             browsing_sung: false,
-            plate_scale: 1.,
+            plate_progress: 1.,
             hovered: 0.0,
+            tint: None,
             saturate,
             brightness,
             hdr: false,
@@ -1698,6 +1807,18 @@ mod tests {
         for (actual, expected) in boosted.into_iter().zip([1.353256, 0.685836, 0.02, 0.25]) {
             assert!((actual - expected).abs() < 0.00001);
         }
+    }
+
+    #[test]
+    fn tint_respects_filter_order_and_alpha() {
+        let mut p = placement(1., 1.);
+        assert_eq!(Tint::new(0., 0.), None);
+        p.tint = Tint::new(1., 0.);
+        assert_eq!(filtered([1., 0., 0., 0.4], &p), [0.393, 0.349, 0.272, 0.4]);
+        p.tint = Tint::new(0., 90.);
+        let rotated = filtered([1., 0., 0., 0.4], &p);
+        assert!((rotated[1] - 0.356).abs() < 1e-5);
+        assert_eq!(rotated[3], 0.4);
     }
 
     #[test]

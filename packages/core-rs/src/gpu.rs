@@ -37,6 +37,7 @@ impl Quad {
     pub const BOX: f32 = 0.0;
     /// Procedural arc. UVs are centred in a 24-unit square.
     pub const GRADIENT: f32 = -4.;
+    pub const PLATE: f32 = -6.;
     pub const RADIAL: f32 = -5.;
     pub const RING: f32 = -3.0;
 }

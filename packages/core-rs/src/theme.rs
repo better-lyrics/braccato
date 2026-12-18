@@ -329,6 +329,17 @@ pub struct Theme {
     pub shadow_duration: f32,
     pub shadow_ease: Easing,
     pub hide_shadow_browsing: bool,
+    pub word_unsung: Option<Rgba>,
+    pub word_upcoming: Option<Rgba>,
+    pub word_past: Option<Rgba>,
+    pub preplay_upcoming: bool,
+    pub hover_clip: Option<[f32; 8]>,
+    pub hover_bands: Option<[f32; 4]>,
+    pub hover_tail: Option<Rgba>,
+    pub hover_accent: Option<Rgba>,
+    pub hover_origin: Option<f32>,
+    pub hover_keyframe: Option<[f32; 3]>,
+    pub hover_plate_scale_y: f32,
     pub hover_plate_scale: f32,
     pub hover_plate_duration: f32,
     pub hover_plate_easing: Easing,
@@ -412,6 +423,15 @@ pub struct Theme {
     /// (`--blyrics-no-lyrics-text`), and text drawn above it (`--blyrics-no-lyrics-icon`).
     pub no_lyrics_text: Option<String>,
     pub no_lyrics_icon: Option<String>,
+}
+
+pub(crate) fn plate_origin(v: &str) -> Option<f32> {
+    match v {
+        "left" => Some(0.),
+        "center" => Some(0.5),
+        "right" => Some(1.),
+        _ => None,
+    }
 }
 
 impl Theme {
@@ -621,6 +641,8 @@ pub struct LineEffects {
     pub opacity: Effect,
     /// Standard deviation, CSS pixels.
     pub blur: Effect,
+    pub sepia: Effect,
+    pub hue: Effect,
     pub saturate: Effect,
     pub brightness: Effect,
     /// The line's scale where it is not being sung, in place of `--blyrics-scale`.
@@ -752,12 +774,15 @@ pub struct LineLook {
     pub opacity: f32,
     /// Blur standard deviation, CSS pixels.
     pub blur: f32,
+    pub sepia: f32,
+    pub hue: f32,
     pub saturate: f32,
     pub brightness: f32,
 }
 
 impl LineLook {
-    pub const PLAIN: LineLook = LineLook { opacity: 1.0, blur: 0.0, saturate: 1.0, brightness: 1.0 };
+    pub const PLAIN: LineLook =
+        LineLook { opacity: 1.0, blur: 0.0, sepia: 0., hue: 0., saturate: 1.0, brightness: 1.0 };
 
     /// `self` eased toward plain by `1 - strength`.
     pub fn scaled(self, strength: f32) -> LineLook {
@@ -765,6 +790,8 @@ impl LineLook {
         LineLook {
             opacity: toward(1.0, self.opacity),
             blur: toward(0.0, self.blur),
+            sepia: self.sepia * strength,
+            hue: self.hue * strength,
             saturate: toward(1.0, self.saturate),
             brightness: toward(1.0, self.brightness),
         }
@@ -773,17 +800,37 @@ impl LineLook {
 
 impl LineEffects {
     pub fn uses_cues(&self) -> bool {
-        [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale, &self.scale_x, &self.weight]
-            .iter()
-            .any(|effect| {
-                [&effect.before, &effect.after].iter().any(|list| list.program.as_ref().is_some_and(|p| p.uses_cues))
-            })
+        [
+            &self.opacity,
+            &self.blur,
+            &self.sepia,
+            &self.hue,
+            &self.saturate,
+            &self.brightness,
+            &self.scale,
+            &self.scale_x,
+            &self.weight,
+        ]
+        .iter()
+        .any(|effect| {
+            [&effect.before, &effect.after].iter().any(|list| list.program.as_ref().is_some_and(|p| p.uses_cues))
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        [&self.opacity, &self.blur, &self.saturate, &self.brightness, &self.scale, &self.scale_x, &self.weight]
-            .iter()
-            .all(|e| e.is_empty())
+        [
+            &self.opacity,
+            &self.blur,
+            &self.sepia,
+            &self.hue,
+            &self.saturate,
+            &self.brightness,
+            &self.scale,
+            &self.scale_x,
+            &self.weight,
+        ]
+        .iter()
+        .all(|e| e.is_empty())
     }
 
     /// The look at `distance`.
@@ -791,6 +838,8 @@ impl LineEffects {
         LineLook {
             opacity: self.opacity.at(distance).unwrap_or(1.0),
             blur: self.blur.at(distance).unwrap_or(0.0),
+            sepia: self.sepia.at(distance).unwrap_or(0.).clamp(0., 1.),
+            hue: self.hue.at(distance).unwrap_or(0.),
             saturate: self.saturate.at(distance).unwrap_or(1.0),
             brightness: self.brightness.at(distance).unwrap_or(1.0),
         }
@@ -1212,6 +1261,8 @@ impl Theme {
                 LineEffects {
                     opacity: effect("opacity"),
                     blur: effect("blur"),
+                    sepia: effect("sepia"),
+                    hue: effect("hue-rotate"),
                     saturate: effect("saturate"),
                     brightness: effect("brightness"),
                     scale: effect("scale"),
@@ -1222,6 +1273,18 @@ impl Theme {
             shadow_duration: secs("--blyrics-line-shadow-duration", 0.),
             shadow_ease: ease("--blyrics-line-shadow-easing", Easing::EASE),
             hide_shadow_browsing: raw("--blyrics-line-hide-shadow-browsing") == "true",
+            word_unsung: read_color(&raw("--blyrics-word-unsung-color")),
+            word_upcoming: read_color(&raw("--blyrics-word-upcoming-color")),
+            word_past: read_color(&raw("--blyrics-word-past-color")),
+            preplay_upcoming: raw("--blyrics-line-preplay") == "upcoming",
+            hover_clip: parse_list(&raw("--blyrics-line-hover-plate-clip"), root_font_px).try_into().ok(),
+            hover_bands: parse_list(&raw("--blyrics-line-hover-plate-bands"), root_font_px).try_into().ok(),
+            hover_tail: read_color(&raw("--blyrics-line-hover-plate-tail-color")),
+            hover_accent: read_color(&raw("--blyrics-line-hover-plate-accent-color")),
+            hover_origin: plate_origin(&raw("--blyrics-line-hover-plate-origin")),
+            hover_keyframe: parse_list(&raw("--blyrics-line-hover-plate-keyframe"), root_font_px).try_into().ok(),
+            hover_plate_scale_y: num("--blyrics-line-hover-plate-scale-y", num("--blyrics-line-hover-plate-scale", 1.))
+                .clamp(0., 4.),
             hover_plate_scale: num("--blyrics-line-hover-plate-scale", 1.).clamp(0., 4.),
             hover_plate_duration: secs("--blyrics-line-hover-plate-duration", 0.2),
             hover_plate_easing: ease("--blyrics-line-hover-plate-easing", Easing::EASE),

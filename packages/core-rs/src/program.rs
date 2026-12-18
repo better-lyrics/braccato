@@ -171,6 +171,7 @@ impl Host {
             let value = resolve(&program.values, key);
             let singer = theme.typography.singers.entry(id.to_owned()).or_default();
             match field {
+                "plate-origin" => singer.plate_origin = crate::theme::plate_origin(&value),
                 "icon-origin" => singer.icon_origin = value.parse::<f32>().ok().filter(|n| (-4.0..=4.).contains(n)),
                 "icon-margin-right" => {
                     singer.icon_margin_right = distance(&value, theme.typography.instrumental_size, root, viewport)
@@ -194,6 +195,7 @@ impl Host {
                     s.align = s.align.or(defaults.align);
                     s.active = s.active.or(defaults.active);
                     s.inactive = s.inactive.or(defaults.inactive);
+                    s.plate_origin = s.plate_origin.or(defaults.plate_origin);
                     s.icon_origin = s.icon_origin.or(defaults.icon_origin);
                     s.icon_margin_right = s.icon_margin_right.or(defaults.icon_margin_right);
                     s.glow = s.glow.or(defaults.glow);
@@ -234,6 +236,24 @@ pub struct ThemeSource {
 }
 impl ThemeSource {
     pub fn select(&self, sync: crate::model::SyncType, playing: bool, fullscreen: bool) -> ThemeProgram {
+        self.select_matching(sync, playing, fullscreen, |_| false)
+    }
+    pub fn select_at(
+        &self,
+        sync: crate::model::SyncType,
+        playing: bool,
+        fullscreen: bool,
+        size: (f32, f32),
+    ) -> ThemeProgram {
+        self.select_matching(sync, playing, fullscreen, |term| viewport_matches(term, size))
+    }
+    pub(crate) fn select_matching(
+        &self,
+        sync: crate::model::SyncType,
+        playing: bool,
+        fullscreen: bool,
+        matches: impl Fn(&str) -> bool,
+    ) -> ThemeProgram {
         let mut program = self.base.clone();
         let state = [
             sync.as_str(),
@@ -241,7 +261,7 @@ impl ThemeSource {
             if fullscreen { "fullscreen" } else { "windowed" },
         ];
         for rule in &self.rules {
-            if rule.conditions.iter().all(|term| state.contains(&term.as_str())) {
+            if rule.conditions.iter().all(|term| state.contains(&term.as_str()) || matches(term)) {
                 program.values.extend(rule.values.clone());
                 program.keyframes.extend(rule.keyframes.clone());
                 for (k, v) in &rule.settings {
@@ -253,6 +273,17 @@ impl ThemeSource {
     }
 }
 
+fn viewport_matches(term: &str, (width, height): (f32, f32)) -> bool {
+    let Some((kind, limit)) = term.strip_suffix("px)").and_then(|s| s.split_once('(')) else { return false };
+    let Ok(limit) = limit.parse::<f32>() else { return false };
+    match kind {
+        "min-width" => width >= limit,
+        "min-height" => height >= limit,
+        "max-width" => width <= limit,
+        "max-height" => height <= limit,
+        _ => false,
+    }
+}
 pub type Properties = BTreeMap<String, String>;
 pub type Keyframes = BTreeMap<String, Vec<Keyframe>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,14 +344,23 @@ fn blocks(mut css: &str) -> impl Iterator<Item = (&str, &str)> {
 
 impl ThemeProgram {
     pub fn from_stylesheet(css: &str) -> Self {
-        Self::import(css, None)
+        Self::import(css, None, None)
     }
 
     pub fn from_stylesheet_for(css: &str, sync: crate::model::SyncType, playing: bool, fullscreen: bool) -> Self {
-        Self::import(css, Some((sync.as_str(), playing, fullscreen)))
+        Self::import(css, Some((sync.as_str(), playing, fullscreen)), None)
     }
 
-    fn import(css: &str, state: Option<(&str, bool, bool)>) -> Self {
+    pub fn from_stylesheet_at(
+        css: &str,
+        sync: crate::model::SyncType,
+        playing: bool,
+        fullscreen: bool,
+        size: (f32, f32),
+    ) -> Self {
+        Self::import(css, Some((sync.as_str(), playing, fullscreen)), Some(size))
+    }
+    fn import(css: &str, state: Option<(&str, bool, bool)>, size: Option<(f32, f32)>) -> Self {
         let matches = |filter: &str| {
             state.is_some_and(|(sync, playing, full)| {
                 filter.split_whitespace().all(|term| match term {
@@ -328,7 +368,7 @@ impl ThemeProgram {
                     "paused" => !playing,
                     "fullscreen" => full,
                     "windowed" => !full,
-                    other => other == sync,
+                    other => other == sync || size.is_some_and(|s| viewport_matches(other, s)),
                 })
             })
         };
@@ -339,6 +379,15 @@ impl ThemeProgram {
                 return false;
             };
             while !scope.is_empty() {
+                if let Some((term, next)) =
+                    scope.strip_prefix(r#"[data-lyrics-viewport~=""#).and_then(|s| s.split_once(r#""]"#))
+                {
+                    if !matches(term) {
+                        return false;
+                    }
+                    scope = next;
+                    continue;
+                }
                 let Some((token, next)) = [
                     (r#"[data-lyrics-source-sync="richsync"]"#, "richsync"),
                     (r#"[data-lyrics-source-sync="synced"]"#, "synced"),
@@ -605,6 +654,7 @@ pub struct Singer {
     pub align: Option<Align>,
     pub active: Option<Rgba>,
     pub inactive: Option<Rgba>,
+    pub plate_origin: Option<f32>,
     pub icon_origin: Option<f32>,
     pub icon_margin_right: Option<f32>,
     pub glow: Option<Rgba>,
@@ -942,6 +992,29 @@ mod tests {
     use super::*;
     use crate::{model::SyncType, scroll::Side};
 
+    #[test]
+    fn viewport_rules_match_on_both_axes_in_native_and_web_programs() {
+        let source = ThemeSource {
+            rules: vec![Rule {
+                conditions: vec!["richsync".into(), "min-width(900px)".into(), "max-height(550px)".into()],
+                values: [("--blyrics-word-unsung-color".into(), "red".into())].into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let select = |size| source.select_at(SyncType::Richsync, true, false, size);
+        assert!(select((899., 550.)).values.is_empty());
+        assert!(select((900., 551.)).values.is_empty());
+        let selected = select((900., 550.));
+        let theme = Host::default().resolve(&selected, (400., 500.));
+        assert_eq!(theme.word_unsung, Some([1., 0., 0., 1.]));
+        let css = r#":where(.brs-host[data-lyrics-source-sync="richsync"][data-lyrics-viewport~="min-width(900px)"][data-lyrics-viewport~="max-height(550px)"]) > .blyrics-container {--blyrics-word-unsung-color:red;}"#;
+        assert_eq!(
+            ThemeProgram::from_stylesheet_at(css, SyncType::Richsync, true, false, (900., 550.)).values,
+            selected.values
+        );
+        assert!(ThemeProgram::from_stylesheet_at(css, SyncType::Richsync, true, false, (900., 551.)).values.is_empty());
+    }
     #[test]
     fn relative_palette_uses_unclipped_channels_and_host_seed() {
         let mut values = Properties::default();

@@ -61,7 +61,13 @@ struct Varyings {
 fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
     var out: Varyings;
-    let pos = instance.rect.xy + corner * instance.rect.zw;
+    var local = corner;
+    if instance.wave.z == -6.0 {
+        let top = select(instance.ramp.xy, instance.ramp.zw, corner.x > 0.5);
+        let bottom = select(instance.uv.zw, instance.uv.xy, corner.x > 0.5);
+        local = select(top, bottom, corner.y > 0.5);
+    }
+    let pos = instance.rect.xy + local * instance.rect.zw;
     out.texel = mix(instance.uv.xy, instance.uv.zw, corner);
     out.unlit = instance.unlit;
     out.lit = instance.lit;
@@ -139,6 +145,7 @@ fn ring(in: Varyings) -> vec4<f32> {
 }
 
 fn shade(in: Varyings) -> vec4<f32> {
+    if in.wave.z == -6.0 { return in.unlit; }
     if in.wave.z == -4.0 { return mix(in.unlit, in.lit, dot(in.texel, in.ramp.xy)); }
     if in.wave.z == -5.0 {
         let r = length(in.texel);

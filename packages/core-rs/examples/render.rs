@@ -52,12 +52,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Invalid page width, root size or stage scale".into());
     }
     let sync = braccato_core_rs::model::detect_sync_type(&lyrics, false);
-    let program = if args[1].ends_with(".json") {
-        serde_json::from_str::<ThemeSource>(&source)?.select(sync, host.playing, host.fullscreen)
-    } else {
-        ThemeProgram::from_stylesheet_for(&source, sync, host.playing, host.fullscreen)
-    };
     let (width, height): (u32, u32) = (args[3].parse()?, args[4].parse()?);
+    let size = (host.page_width.unwrap_or(width as f32), height as f32);
+    let program = if args[1].ends_with(".json") {
+        serde_json::from_str::<ThemeSource>(&source)?.select_at(sync, host.playing, host.fullscreen, size)
+    } else {
+        ThemeProgram::from_stylesheet_at(&source, sync, host.playing, host.fullscreen, size)
+    };
 
     host.stage_scale = scale.unwrap_or_else(|| {
         let (w, h) = (width as f32, height as f32);

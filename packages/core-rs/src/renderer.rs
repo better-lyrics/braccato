@@ -364,6 +364,7 @@ pub struct View {
     pub hidden: bool,
     /// Where the pointer is over the lines, in client coordinates. The line under it is found each
     /// frame (`pointed_line`): lines glide and scroll beneath a pointer that rests.
+    pub(crate) keyboard_focus: Option<usize>,
     pointer: Option<(f32, f32)>,
     /// The time of the frame on the canvas, which a click is judged by.
     drawn_ms: f64,
@@ -500,6 +501,7 @@ impl View {
             manual_event_ms: -1.0,
             tick_options: TickOptions { rate: 1.0, smooth_scroll: true, ..Default::default() },
             hidden: false,
+            keyboard_focus: None,
             pointer: None,
             drawn_ms: 0.0,
             on_page: true,
@@ -1004,6 +1006,7 @@ impl View {
         }
         self.on_page = on_page;
         if !on_page {
+            self.keyboard_focus = None;
             self.pointer = None;
         }
     }
@@ -1188,7 +1191,7 @@ impl View {
         if self.stage || song.no_lyrics || !self.tracks_hover() {
             return None;
         }
-        self.line_at(self.pointer?, now_ms)
+        self.keyboard_focus.or_else(|| self.line_at(self.pointer?, now_ms))
     }
 
     /// The line drawn at `client`. Not the element there: while a glide runs the lines are drawn
@@ -1290,6 +1293,7 @@ impl View {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if !keep_host {
             // Another song: its lines may be put where no `pointerleave` was sent from.
+            self.keyboard_focus = None;
             self.pointer = None;
         }
         self.scroll_changed();
@@ -2167,7 +2171,8 @@ impl View {
             let now = self.effect_strength(now_ms);
             self.effects = (now, wanted, now_ms);
         }
-        let effects_on = !self.stage && animating && !self.theme.line_effects.is_empty();
+        let preplay = !self.started && self.theme.preplay_upcoming && !song.no_lyrics && song.sync != SyncType::None;
+        let effects_on = !self.stage && (animating || preplay) && !self.theme.line_effects.is_empty();
         let (first, last) = self.focus.at(now_ms);
         let line_cues = self.theme.expression_strength > 0. && self.theme.line_effects.uses_cues();
         if effects_on && (self.focus.moving(now_ms) || now_ms < self.effects.2 + EFFECTS_FADE_MS) {
@@ -2227,7 +2232,13 @@ impl View {
         let mut last_line_offset = 0.0;
         let pointed = self.pointed_line(song, now_ms);
         let tracks_hover = self.tracks_hover();
-        let strength = if effects_on { self.effect_strength(now_ms) } else { 0. };
+        let strength = if preplay {
+            1.
+        } else if effects_on {
+            self.effect_strength(now_ms)
+        } else {
+            0.
+        };
         for (index, line) in song.lines.iter().enumerate() {
             let Some(measured) = &self.measured else { return false };
             let layout = &measured.lines[index];
@@ -2275,12 +2286,25 @@ impl View {
                 } else {
                     hovered.clamp(0., 1.)
                 };
-            let plate_scale = if tracks_hover && self.theme.hover_plate_scale != 1. && !self.stage && !song.no_lyrics {
-                let (duration, easing) = (self.theme.hover_plate_duration, self.theme.hover_plate_easing);
+            let plate_progress = if tracks_hover
+                && !self.theme.reduced_motion
+                && (self.theme.hover_plate_scale != 1.
+                    || self.theme.hover_plate_scale_y != 1.
+                    || self.theme.hover_keyframe.is_some())
+                && !self.stage
+                && !song.no_lyrics
+            {
+                let (duration, easing) = (
+                    self.theme.hover_plate_duration,
+                    if self.theme.hover_keyframe.is_some() {
+                        crate::easing::Easing::Linear
+                    } else {
+                        self.theme.hover_plate_easing
+                    },
+                );
                 state.hover_plate.aim(target, now_ms, duration, easing);
                 moving |= state.hover_plate.moving(now_ms, duration);
-                let t = state.hover_plate.at(now_ms, duration, easing);
-                self.theme.hover_plate_scale + (1. - self.theme.hover_plate_scale) * t
+                state.hover_plate.at(now_ms, duration, easing)
             } else {
                 1.
             };
@@ -2318,6 +2342,8 @@ impl View {
             let at = index as f32;
             let focus_lines = if self.stage {
                 0.
+            } else if preplay {
+                at + 1.
             } else if at < first {
                 at - first
             } else if at > last {
@@ -2450,9 +2476,14 @@ impl View {
                 shadow_hover,
                 hide_shadow: browsing && self.theme.hide_shadow_browsing,
                 browsing_sung: browsing && state.sung,
-                plate_scale,
+                plate_progress,
                 hovered: hovered.clamp(0.0, 1.0),
-                saturate: look.saturate,
+                tint: paint::Tint::new(look.sepia * (1. - hovered), look.hue * (1. - hovered)),
+                saturate: if look.sepia != 0. || look.hue != 0. {
+                    look.saturate + (1. - look.saturate) * hovered
+                } else {
+                    look.saturate
+                },
                 brightness: look.brightness,
                 hdr: self.gpu.hdr(),
                 rest_scale,
@@ -2565,8 +2596,9 @@ impl View {
                         shadow_hover: 0.,
                         hide_shadow: false,
                         browsing_sung: false,
-                        plate_scale: 1.,
+                        plate_progress: 1.,
                         hovered: 0.0,
+                        tint: None,
                         saturate: 1.0,
                         brightness: 1.0,
                         hdr: false,

@@ -280,6 +280,18 @@ impl Renderer {
                 shared.request_frame();
             }
         }));
+        for name in ["focusin", "focusout"] {
+            listeners.push(listen(&shared, &container, name, false, move |shared, event| {
+                let index = event
+                    .target()
+                    .and_then(|t| t.dyn_into::<Element>().ok())
+                    .filter(|el| name == "focusin" && el.matches(":focus-visible").unwrap_or(false))
+                    .and_then(|el| el.closest("[data-line-number]").ok().flatten())
+                    .and_then(|el| el.get_attribute("data-line-number")?.parse().ok());
+                shared.view.borrow_mut().keyboard_focus = index;
+                shared.request_frame();
+            }));
+        }
         listeners.push(listen(&shared, &container, "pointerleave", false, |shared, _| {
             if shared.view.borrow_mut().set_pointer(None) {
                 shared.request_frame();
@@ -400,6 +412,8 @@ impl Renderer {
         #[derive(serde::Deserialize)]
         struct Input {
             rules: Vec<crate::program::Rule>,
+            #[serde(default)]
+            viewport: Vec<String>,
             host: crate::program::Host,
             sync: String,
             playing: bool,
@@ -413,7 +427,9 @@ impl Renderer {
             _ => crate::model::SyncType::None,
         };
         let source = crate::program::ThemeSource { rules: input.rules, ..Default::default() };
-        let mut program = source.select(sync, input.playing, input.host.fullscreen);
+        let mut program = source.select_matching(sync, input.playing, input.host.fullscreen, |term| {
+            input.viewport.iter().any(|v| v == term)
+        });
         program.values.extend(input.values);
         self.shared.view.borrow_mut().set_program(css, program, input.host);
         self.shared.request_frame();

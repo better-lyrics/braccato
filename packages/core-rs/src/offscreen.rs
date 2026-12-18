@@ -307,7 +307,13 @@ impl Renderer {
                 Phase::Idle
             };
             let plain = self.timeline.is_some() || sync == SyncType::None;
-            let distance = if live || plain { 0. } else { i as f32 - focus as f32 };
+            let distance = if !plain && theme.preplay_upcoming && !self.playing && time == 0. {
+                i as f32 + 1.
+            } else if live || plain {
+                0.
+            } else {
+                i as f32 - focus as f32
+            };
             let moment = Moment {
                 empty_elapsed: (song.no_lyrics && !theme.reduced_motion && !theme.animations.empty.is_empty())
                     .then_some(time),
@@ -351,8 +357,9 @@ impl Renderer {
                 shadow_hover: 0.,
                 hide_shadow: false,
                 browsing_sung: false,
-                plate_scale: 1.,
+                plate_progress: 1.,
                 hovered: 0.,
+                tint: paint::Tint::new(look.sepia, look.hue),
                 saturate: look.saturate,
                 brightness: look.brightness,
                 hdr: self.hdr,
