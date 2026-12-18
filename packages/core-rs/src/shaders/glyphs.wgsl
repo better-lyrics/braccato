@@ -31,6 +31,16 @@ fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Ve
     return out;
 }
 
+fn contribution(edge: vec4<f32>, x: f32) -> f32 {
+    let l = edge.x - x;
+    let r = edge.y - x;
+    // The signed height times the average width of the trapezoid
+    // inside the pixel, corrected for its left and right overhang.
+    let mid = 1. - 0.5 * (clamp(l, 0., 1.) + clamp(r, 0., 1.));
+    let overhang = max(-l, 0.) * (1. - mid) - max(r - 1., 0.) * mid;
+    return edge.z * mid + edge.w * overhang;
+}
+
 @fragment
 fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
     // Record zero holds the page dimensions, never an outline. A zero
@@ -43,15 +53,16 @@ fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
     let channel = in.edges.y;
     let x = floor(in.local.x) + in.origin.x;
     var area = 0.;
-    for (var i = first; i < first + band.y; i++) {
-        let edge = record(i);
-        let l = edge.x - x;
-        let r = edge.y - x;
-        // The signed height times the average width of the trapezoid
-        // inside the pixel, corrected for its left and right overhang.
-        let mid = 1. - 0.5 * (clamp(l, 0., 1.) + clamp(r, 0., 1.));
-        let overhang = max(-l, 0.) * (1. - mid) - max(r - 1., 0.) * mid;
-        area += edge.z * mid + edge.w * overhang;
+    // Load two edges at a time but accumulate in contour order. A row can
+    // have an odd number of edges at a join or a horizontal tangent.
+    let end = first + band.y;
+    var i = first;
+    for (; i + 1u < end; i += 2u) {
+        area += contribution(record(i), x);
+        area += contribution(record(i + 1u), x);
+    }
+    if i < end {
+        area += contribution(record(i), x);
     }
     let coverage = abs(area);
     // The destination factor is src-alpha. An alpha of zero replaces old coverage.
