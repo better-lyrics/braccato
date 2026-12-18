@@ -357,11 +357,7 @@ impl Masks {
                     return None;
                 }
                 if !overwrite {
-                    let (ox, oy, width, height) = super::mask_bounds(bounds, slot.margin, dpr);
-                    if width > w as f32 || height > h as f32 {
-                        return None;
-                    }
-                    p.origin = (ox, oy);
+                    p.origin = patch_origin(bounds, slot.margin, dpr, (w, h))?;
                 }
                 let (x, y) = (p.tex.0 as u32, p.tex.1 as u32);
                 // Adjacent cells on a shelf can share an edit when they
@@ -380,6 +376,32 @@ impl Masks {
         }
         Some(stamps)
     }
+}
+
+/// The crop includes a transparent texel around the ink. Keep the same
+/// origin as a full upload, but allow the trailing margin to shrink to one
+/// device pixel before repacking every glyph in the line.
+fn patch_origin(crop: Rect, margin: f32, dpr: f32, (w, h): (u32, u32)) -> Option<(f32, f32)> {
+    let (ox, oy, width, height) = super::mask_bounds(crop, margin, dpr);
+    // Crop edges come from integer texel positions divided by the DPR.
+    // Round back to that grid when checking the remaining padding.
+    if (width > w as f32 && (crop.right() * dpr).round() >= ox + w as f32)
+        || (height > h as f32 && (crop.bottom() * dpr).round() >= oy + h as f32)
+    {
+        return None;
+    }
+    Some((ox, oy))
+}
+
+#[test]
+fn fractional_scale_preserves_a_clear_texel_after_the_crop() {
+    let dpr = 4. / 3.;
+    let crop = Rect { x: -3. / dpr, y: 2. / dpr, w: 19. / dpr, h: 23. / dpr };
+    assert_eq!(super::mask_bounds(crop, 1., dpr), (-5., 0., 23., 27.));
+    assert_eq!(patch_origin(crop, 1., dpr, (23, 27)), Some((-5., 0.)));
+    assert_eq!(patch_origin(crop, 1., dpr, (22, 26)), Some((-5., 0.)));
+    assert_eq!(patch_origin(crop, 1., dpr, (21, 27)), None);
+    assert_eq!(patch_origin(crop, 1., dpr, (23, 25)), None);
 }
 
 enum Glyph {
