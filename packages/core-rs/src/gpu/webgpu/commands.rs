@@ -14,7 +14,7 @@ extern "C" {
         text: &str,
         stride: u32,
         memory: &JsValue,
-        text_only: bool,
+        kind: &str,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = textBindings)]
     fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
@@ -86,10 +86,10 @@ extern "C" {
 // bindings together when a panel, coloured glyph or HDR mode comes and goes.
 #[derive(Default)]
 pub(super) struct Targets<T> {
-    text: T,
-    quads: T,
-    hdr: T,
-    hdr_text: T,
+    // One of each per surface format, SDR then HDR.
+    text: [T; 2],
+    panels: [T; 2],
+    quads: [T; 2],
 }
 
 #[derive(Default)]
@@ -150,12 +150,14 @@ impl Context {
         let commands = &mut self.commands;
         let targets = &mut self.bindings.commands;
         let hdr = self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
-        let text_only = draw.canvas.iter().all(Quad::text_or_blur);
-        let (programs_for_target, groups) = match (hdr, text_only) {
-            (false, true) => (&mut commands.text, &mut targets.text),
-            (false, false) => (&mut commands.quads, &mut targets.quads),
-            (true, true) => (&mut commands.hdr_text, &mut targets.hdr_text),
-            (true, false) => (&mut commands.hdr, &mut targets.hdr),
+        let index = usize::from(hdr);
+        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur());
+        let (programs_for_target, groups, kind) = match other.next() {
+            None => (&mut commands.text[index], &mut targets.text[index], "text"),
+            Some(q) if q.wave[2] == Quad::BOX && other.all(|q| q.wave[2] == Quad::BOX) => {
+                (&mut commands.panels[index], &mut targets.panels[index], "panels")
+            }
+            _ => (&mut commands.quads[index], &mut targets.quads[index], "quads"),
         };
         if matches!(programs_for_target, Commands::Disabled) {
             return false;
@@ -205,7 +207,7 @@ impl Context {
                         QUAD_SHADER,
                         QUAD_BYTES as u32,
                         &wasm_bindgen::memory(),
-                        text_only,
+                        kind,
                     )
                     .ok()?,
                 );

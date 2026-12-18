@@ -21,10 +21,12 @@ function pipeline(device, label, module, format, stride, blend, vertex = "vs_mai
 // Pass byte offsets and lengths directly to writeBuffer to avoid making a
 // typed array for each upload. Read memory.buffer at the call site because
 // growing Wasm memory replaces the buffer. Each write copies synchronously.
-export function textPipelines(device, format, source, stride, memory, textOnly = true) {
+export function textPipelines(device, format, source, stride, memory, kind = "text") {
 	const module = device.createShaderModule({ code: source });
 	let text;
-	if (!textOnly) {
+	if (kind === "panels") {
+		text = pipeline(device, "batched panels", module, format, stride, over, "vs_main", "fs_panels");
+	} else if (kind === "quads") {
 		text = pipeline(device, "batched quads", module, format, stride, over);
 	} else if (format === "rgba16float") {
 		text = pipeline(device, "batched text", module, format, stride, over, "vs_main", "fs_hdr_text");

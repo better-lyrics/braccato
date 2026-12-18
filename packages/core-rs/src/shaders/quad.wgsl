@@ -155,15 +155,45 @@ fn fs_text(in: TextVaryings) -> @location(0) vec4<f32> {
 
 // HDR also accepts a plain mask or finished blur, but interpolate in
 // texel space to keep the float output identical to the full shader.
-@fragment
-fn fs_hdr_text(in: Varyings) -> @location(0) vec4<f32> {
+fn plain_text(in: Varyings) -> vec4<f32> {
     if in.wave.z == 3.0 {
-        return blurred(in) * fade(in.fade);
+        return blurred(in);
     }
     let size = vec2<f32>(textureDimensions(line_pages).xy);
     let layer = i32(in.wave.z * 0.25);
     let coverage = textureSampleLevel(line_pages, line_sampler, in.texel / size, layer, 0.0).r;
-    return tint(in, coverage) * fade(in.fade);
+    return tint(in, coverage);
+}
+
+@fragment
+fn fs_hdr_text(in: Varyings) -> @location(0) vec4<f32> {
+    return plain_text(in) * fade(in.fade);
+}
+
+fn panel(in: Varyings) -> vec4<f32> {
+    let half = in.ramp.xy;
+    let radius = in.ramp.z;
+    let q = abs(in.texel - half) - half + vec2<f32>(radius);
+    // Inside the inset rectangle both corner shapes have zero corner
+    // distance. A full pixel inside the border, only the fill contributes.
+    if max(q.x, q.y) <= min(radius - max(in.ramp.w, 0.0) - 1.0, 0.0) {
+        return in.unlit;
+    }
+    let outside = max(q, vec2<f32>(0.0));
+    var corner = length(outside);
+    if in.wave.x > 0.5 { corner = sqrt(length(outside * outside)); }
+    let distance = corner + min(max(q.x, q.y), 0.0) - radius;
+    let inside = clamp(0.5 - distance, 0.0, 1.0);
+    let within_border = clamp(0.5 - distance - in.ramp.w, 0.0, 1.0);
+    // `lit` is the border already over the fill.
+    return mix(in.lit, in.unlit, within_border) * inside;
+}
+
+// A line background and its text stay in paint order in a single draw.
+@fragment
+fn fs_panels(in: Varyings) -> @location(0) vec4<f32> {
+    if in.wave.z == 0.0 { return panel(in) * fade(in.fade); }
+    return plain_text(in) * fade(in.fade);
 }
 
 @fragment
@@ -266,19 +296,8 @@ fn shade(in: Varyings) -> vec4<f32> {
         return mix(in.unlit, in.lit, (r - in.ramp.x) * in.ramp.z);
     }
     if in.wave.z == -3.0 { return ring(in); }
-    if in.wave.z == 0.0 {
-        let half = in.ramp.xy;
-        let radius = in.ramp.z;
-        let q = abs(in.texel - half) - half + vec2<f32>(radius);
-        let outside = max(q, vec2<f32>(0.0));
-        var corner = length(outside);
-        if in.wave.x > 0.5 { corner = sqrt(length(outside * outside)); }
-        let distance = corner + min(max(q.x, q.y), 0.0) - radius;
-        let inside = clamp(0.5 - distance, 0.0, 1.0);
-        let within_border = clamp(0.5 - distance - in.ramp.w, 0.0, 1.0);
-        // `lit` is the border already over the fill.
-        return mix(in.lit, in.unlit, within_border) * inside;
-    }
+    if in.wave.z == 0.0 { return panel(in); }
+
     let texel = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
 
     var ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;

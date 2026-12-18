@@ -3,9 +3,11 @@
 import { runCheck } from "./harness";
 
 runCheck(async check => {
-  for (const mode of ["text only", "compact glow", "blur atlas", "exact weights", "line background"]) {
+  for (const mode of ["text only", "compact glow", "blur atlas", "exact weights", "line background", "gradient"]) {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const panel = ${mode === "line background"};
+    const gradient = ${mode === "gradient"};
+    const panel = ${mode === "line background"} || gradient;
+    const batch = gradient ? "batched quads" : panel ? "batched panels" : "batched text";
     const exact = ${mode === "exact weights"};
     const atlas = ${mode === "blur atlas" || mode === "exact weights"};
     const plain = ${mode === "text only"};
@@ -30,7 +32,7 @@ runCheck(async check => {
     proto.setPipeline = function(pipeline) {
       if (pipeline.label === "glyph masks") masks++;
       if (pipeline.label === "clear blur regions") clears++;
-      if (pipeline.label === (panel ? "batched quads" : "batched text")) {
+      if (pipeline.label === batch) {
         batched++;
         if (failNext) {
           failNext = false;
@@ -56,8 +58,12 @@ runCheck(async check => {
           "--blyrics-word-pulse-scope: letter; --blyrics-word-pulse-settle: 1s; " +
           "--blyrics-word-pulse-width: 0.125; --blyrics-word-pulse-attack: .3s;"
         : "";
-      const background = panel ? "--blyrics-line-bg-color: #314155; --blyrics-line-border-radius: 8px;" : "";
-      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + background + " }");
+      const background = panel
+        ? "--blyrics-line-bg-color: rgba(49,65,85,.58); --blyrics-line-border-radius: 8.25px; " +
+          "--blyrics-line-border-color: #ffcc77; --blyrics-line-border-width: 2.25px;"
+        : "";
+      const backdrop = gradient ? "--blyrics-backdrop: linear-gradient(180deg, #213344 0%, #161115 100%);" : "";
+      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + background + backdrop + " }");
       view.setLyrics(Array.from({ length: atlas ? 4 : 1 }, (_, i) => {
         const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: atlas ? 1700 : 5000 };
         return { ...part, durationMs: 5000, parts: [part] };

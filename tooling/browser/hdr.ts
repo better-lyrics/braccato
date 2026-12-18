@@ -14,7 +14,7 @@ runCheck(async check => {
     const pipeline = GPURenderPassEncoder.prototype.setPipeline;
     let text = 0, panels = 0;
     GPURenderPassEncoder.prototype.setPipeline = function(next) {
-      if (next.label === "batched quads") panels++;
+      if (next.label === "batched panels") panels++;
       if (next.label === "batched text") text++;
       return pipeline.call(this, next);
     };
@@ -86,7 +86,7 @@ runCheck(async check => {
       view.snapshot();
       view.setTime(2.7, false);
       view.snapshot();
-      results["HDR backgrounds use the quad batch"] = panels > 0 && view.stats().hdr;
+      results["HDR backgrounds use the panel batch"] = panels > 0 && view.stats().hdr;
       theme(1);
       view.snapshot();
       results["neutral theme opts out"] = sdr();
