@@ -2019,7 +2019,7 @@ impl Gpu {
                 if !hdr && canvas.iter().all(Quad::text_or_blur) { text_to_canvas } else { quad_to_canvas };
             let writes = |pass| timer.as_ref().and_then(|t| t.writes(pass));
             let transparent = Some(wgpu::Color::TRANSPARENT);
-            if let Some((x, y)) = tiles {
+            if let Some(count) = tiles {
                 let timestamp_writes = writes(false).map(|w| wgpu::ComputePassTimestampWrites {
                     query_set: w.query_set,
                     beginning_of_pass_write_index: w.beginning_of_pass_write_index,
@@ -2029,7 +2029,7 @@ impl Gpu {
                     encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
                 pass.set_pipeline(context.glow.as_ref().unwrap());
                 pass.set_bind_group(0, &bindings.glow.as_ref().unwrap().1, &[]);
-                pass.dispatch_workgroups(x, y, dirty_count);
+                pass.dispatch_workgroups(count, 1, 1);
             } else if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
                 (blurring, atlas.as_ref(), bindings.jobs.as_ref(), bindings.blur.as_ref())
             {

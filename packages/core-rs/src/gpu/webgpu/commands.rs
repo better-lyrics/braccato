@@ -44,9 +44,7 @@ extern "C" {
         globals: &JsValue,
         pointer: u32,
         length: u32,
-        x: u32,
-        y: u32,
-        depth: u32,
+        tiles: u32,
         count: u32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = maskBindings)]
@@ -59,6 +57,9 @@ extern "C" {
         scratch: &JsValue,
         viewport: &JsValue,
         empty: &JsValue,
+        layers: &js_sys::Array,
+        texture: &JsValue,
+        pages_code: &str,
         glyphs: &str,
         blur: &str,
         region: u32,
@@ -68,13 +69,15 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        layer: Option<&JsValue>,
         pointer: u32,
         length: u32,
         edges_ptr: u32,
         edges_length: u32,
         offset: u32,
         ranges: &[u32],
+        line_count: u32,
+        glow: Option<&JsValue>,
+        tiles: u32,
         count: u32,
         sources: u32,
         dirty: u32,
@@ -114,16 +117,45 @@ pub(super) struct Groups {
 pub(super) struct Draw<'a> {
     pub canvas: &'a [Quad],
     pub upload: &'a [u8],
-    pub tiles: Option<(u32, u32)>,
+    pub tiles: Option<u32>,
     pub sources: u32,
     /// Number of blur regions to rebuild. Zero draws from resident textures.
     pub dirty: u32,
     pub partial: bool,
 }
 
-// Keep the common case on the stack. Larger batches and draws spanning
-// several page layers go through the general encoder.
+// A mask update uses one triple and a mip rectangle uses two. Bound
+// the stack scratch space and leave larger batches to the wgpu encoder.
 const MAX_LINES: usize = 16;
+type Ranges = [[u32; 3]; 3 * MAX_LINES];
+
+fn pack_ranges<'a>(ranges: &'a mut Ranges, lines: &[MaskLine], mips: &[LineMips]) -> Option<&'a [u32]> {
+    if lines.len() > MAX_LINES {
+        return None;
+    }
+    let mut used = lines.len();
+    for (item, range) in lines.iter().zip(ranges.iter_mut()) {
+        *range = [item.layer, item.instances.start, item.instances.end - item.instances.start];
+    }
+    // Layers are independent. Preserve the order of edits within a layer
+    // while keeping interleaved updates to it in a single render pass.
+    if used > 2 {
+        ranges[..used].sort_by_key(|range| range[0]);
+    }
+    if !mips.is_empty() {
+        // All finer levels must be written before their descendants sample
+        // them. Don't advance ready until the entire submission succeeds.
+        for level in 1..PAGE_LEVELS {
+            for line in mips.iter().filter(|line| line.ready < level && level <= line.wanted) {
+                let [x, y, width, height] = line.scissor(level);
+                *ranges.get_mut(used)? = [level, line.layer, x];
+                *ranges.get_mut(used + 1)? = [y, width, height];
+                used += 2;
+            }
+        }
+    }
+    Some(ranges[..used].as_flattened())
+}
 
 impl Context {
     pub(super) fn submit_batch(
@@ -140,11 +172,7 @@ impl Context {
         };
         let Some(pages) = &self.pages else { return false };
         let stream = &self.instances;
-        if self.timer.is_some()
-            || draw.upload.len() as u64 > stream.capacity
-            || pages.mips.iter().any(|line| line.ready < line.wanted)
-            || draw.canvas.is_empty()
-        {
+        if self.timer.is_some() || draw.upload.len() as u64 > stream.capacity || draw.canvas.is_empty() {
             return false;
         }
         let commands = &mut self.commands;
@@ -163,33 +191,24 @@ impl Context {
             return false;
         }
 
-        let mut ranges = [[0; 2]; MAX_LINES];
-        let masks = if draw.dirty == 0 || draw.tiles.is_some() {
-            if !self.lines.is_empty() {
-                return false;
-            }
+        let need_mips = pages.mips.iter().any(|line| line.ready < line.wanted);
+        let mut ranges = [[0; 3]; 3 * MAX_LINES];
+        let masks = if self.lines.is_empty() && !need_mips && (draw.dirty == 0 || self.tiled) {
             None
         } else {
-            let (Some((edges, _)), Some(atlas)) = (&self.glyph_data, &self.atlas) else {
+            let Some((edges, _)) = &self.glyph_data else {
                 return false;
             };
             let records: &[u8] = as_bytes(&self.geometry.pending);
             if pages.pipelines.format != wgpu::TextureFormat::R8Unorm
                 || self.atlas_format != wgpu::TextureFormat::Rgba16Float
-                || self.lines.len() > MAX_LINES
                 || self.geometry.offset() + records.len() as u64 > edges.size()
             {
                 return false;
             }
-            let layer = self.lines.first().map(|line| line.layer);
-            let ranges = &mut ranges[..self.lines.len()];
-            for (item, pair) in self.lines.iter().zip(ranges.iter_mut()) {
-                if Some(item.layer) != layer {
-                    return false;
-                }
-                *pair = [item.instances.start, item.instances.end - item.instances.start];
-            }
-            Some((layer, edges, atlas, records, ranges.as_flattened()))
+            let mips = if need_mips { &pages.mips[..] } else { &[] };
+            let Some(work) = pack_ranges(&mut ranges, &self.lines, mips) else { return false };
+            Some((edges, records, work))
         };
 
         let mut encode = || {
@@ -219,17 +238,43 @@ impl Context {
             let texture = texture.texture.as_webgpu()?;
             let globals = globals.buffer.as_webgpu()?;
             let count = draw.canvas.len() as u32;
-            if let Some((layer, edges, atlas, records, ranges)) = masks {
+            if self.tiled && (masks.is_some() || draw.dirty != 0) && groups.glow.is_none() {
+                groups.glow = Some(
+                    glow_bindings(
+                        program,
+                        pages.view.as_webgpu()?.as_ref(),
+                        self.glow_view.as_ref()?.as_webgpu()?.as_ref(),
+                        stream.buffer.as_webgpu()?.as_ref(),
+                        glow::SHADER,
+                        glow::MAX_BYTES as u32,
+                    )
+                    .ok()?,
+                );
+            }
+            if let Some((edges, records, ranges)) = masks {
                 if groups.masks.as_ref().is_none_or(|(size, _)| *size != edges.size()) {
+                    // Growing the line pages invalidates these views and their bind groups together.
+                    let layers = js_sys::Array::new();
+                    for targets in &pages.targets {
+                        let levels = js_sys::Array::new();
+                        for target in targets {
+                            levels.push(target.as_webgpu()?.as_ref());
+                        }
+                        layers.push(&levels);
+                    }
+                    let atlas = |index: usize| self.atlas.as_ref().map_or(&self.empty, |a| &a.views[index]);
                     let group = mask_bindings(
                         program,
                         pages.view.as_webgpu()?.as_ref(),
                         stream.buffer.as_webgpu()?.as_ref(),
                         edges.as_webgpu()?.as_ref(),
-                        atlas.views[0].as_webgpu()?.as_ref(),
-                        atlas.views[1].as_webgpu()?.as_ref(),
+                        atlas(0).as_webgpu()?.as_ref(),
+                        atlas(1).as_webgpu()?.as_ref(),
                         self.atlas_globals.buffer.as_webgpu()?.as_ref(),
                         self.empty.as_webgpu()?.as_ref(),
+                        &layers,
+                        pages.texture.as_webgpu()?.as_ref(),
+                        PAGES_SHADER,
                         GLYPH_SHADER,
                         BLUR_SHADER,
                         REGION_BYTES as u32,
@@ -241,16 +286,15 @@ impl Context {
                     &groups.masks.as_ref()?.1,
                     texture.as_ref(),
                     globals.as_ref(),
-                    match layer {
-                        Some(index) => Some(pages.targets[index as usize][0].as_webgpu()?.as_ref()),
-                        None => None,
-                    },
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     records.as_ptr() as u32,
                     records.len() as u32,
                     self.geometry.offset() as u32,
                     ranges,
+                    self.lines.len() as u32,
+                    if self.tiled { groups.glow.as_ref() } else { None },
+                    draw.tiles.unwrap_or(0),
                     count,
                     draw.sources,
                     draw.dirty,
@@ -285,29 +329,13 @@ impl Context {
                 )
                 .ok()
             } else {
-                let (x, y) = draw.tiles?;
-                if groups.glow.is_none() {
-                    groups.glow = Some(
-                        glow_bindings(
-                            program,
-                            pages.view.as_webgpu()?.as_ref(),
-                            self.glow_view.as_ref()?.as_webgpu()?.as_ref(),
-                            stream.buffer.as_webgpu()?.as_ref(),
-                            glow::SHADER,
-                            glow::MAX_BYTES as u32,
-                        )
-                        .ok()?,
-                    );
-                }
                 submit_glow(
                     groups.glow.as_ref()?,
                     texture.as_ref(),
                     globals.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
-                    x,
-                    y,
-                    draw.dirty,
+                    draw.tiles?,
                     count,
                 )
                 .ok()
@@ -319,6 +347,11 @@ impl Context {
             *programs_for_target = Commands::Disabled;
             *groups = Groups::default();
             return false;
+        }
+        if need_mips {
+            for line in &mut self.pages.as_mut().unwrap().mips {
+                line.ready = line.ready.max(line.wanted);
+            }
         }
         if !self.lines.is_empty() {
             self.geometry.submitted();

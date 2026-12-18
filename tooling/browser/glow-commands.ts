@@ -3,12 +3,23 @@
 import { runCheck } from "./harness";
 
 runCheck(async check => {
-  for (const mode of ["text only", "compact glow", "blur atlas", "exact weights", "line background", "gradient"]) {
+  for (const mode of [
+    "text only",
+    "compact glow",
+    "blur atlas",
+    "exact weights",
+    "weighted glow",
+    "weights only",
+    "line background",
+    "gradient",
+  ]) {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
     const gradient = ${mode === "gradient"};
     const panel = ${mode === "line background"} || gradient;
     const batch = gradient ? "batched quads" : panel ? "batched panels" : "batched text";
-    const exact = ${mode === "exact weights"};
+    const weightedGlow = ${mode === "weighted glow"};
+    const masksOnly = ${mode === "weights only"};
+    const exact = ${mode === "exact weights"} || weightedGlow || masksOnly;
     const atlas = ${mode === "blur atlas" || mode === "exact weights"};
     const plain = ${mode === "text only"};
     const core = await import("/pkg/braccato_core_rs.js");
@@ -16,6 +27,8 @@ runCheck(async check => {
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;
     const original = proto.setPipeline;
+    const compute = GPUComputePassEncoder.prototype;
+    const dispatch = compute.setPipeline;
     const encoder = GPUCommandEncoder.prototype;
     const begin = encoder.beginRenderPass;
     let rejected = 0;
@@ -28,9 +41,15 @@ runCheck(async check => {
         return begin.call(this, descriptor);
       };
     }
+    let glow = 0, mips = 0;
+    compute.setPipeline = function(pipeline) {
+      if (pipeline.label === "batched glow") glow++;
+      return dispatch.call(this, pipeline);
+    };
     let batched = 0, general = 0, masks = 0, clears = 0, failNext = false;
     proto.setPipeline = function(pipeline) {
       if (pipeline.label === "glyph masks") masks++;
+      if (pipeline.label === "batched line mips") mips++;
       if (pipeline.label === "clear blur regions") clears++;
       if (pipeline.label === batch) {
         batched++;
@@ -48,7 +67,7 @@ runCheck(async check => {
       return copy.getContext("2d").getImageData(0, 0, copy.width, copy.height).data;
     };
     try {
-      const settings = plain
+      const settings = plain || masksOnly
         ? "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 0px;"
         : atlas
           ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px;"
@@ -65,7 +84,7 @@ runCheck(async check => {
       const backdrop = gradient ? "--blyrics-backdrop: linear-gradient(180deg, #213344 0%, #161115 100%);" : "";
       view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + background + backdrop + " }");
       view.setLyrics(Array.from({ length: atlas ? 4 : 1 }, (_, i) => {
-        const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: atlas ? 1700 : 5000 };
+        const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: atlas || exact ? 1700 : 5000 };
         return { ...part, durationMs: 5000, parts: [part] };
       }), {});
       view.setTime(.1, false);
@@ -73,18 +92,21 @@ runCheck(async check => {
       freeze();
       passUndrawn(2000);
       pixels(.15);
-      masks = clears = batched = 0;
+      glow = mips = masks = clears = batched = 0;
       const expected = pixels(.35);
       // Existing command groups must upload from the new Wasm buffer.
       memory.grow(1);
       const other = pixels(.65);
       const fast = batched;
       const prepared = masks === (exact ? 2 : 0) && clears === (atlas ? 2 : 0);
+      const filtered = {glow, mips, masks, clears, fast};
       general = 0;
       failNext = true;
       const retry = pixels(.35);
       const next = pixels(.65);
       return {
+        ...weightedGlow ? { "weighted glow rebuilds mip levels before computing": filtered.glow === 2 && filtered.mips >= 2 } : {},
+        ...masksOnly ? { "unblurred weights require only the glyph masks": !filtered.glow && !filtered.mips && !filtered.clears } : {},
         ...plain ? { "an older browser needs only one retry with a view": rejected === 1 } : {},
         "playback uses the expected batch": prepared && fast === 2 && expected.some((x,i) => x !== other[i]),
         "a rejected batch falls back for this frame and the next": !failNext && batched === fast + 1 && general === 2,
@@ -95,6 +117,7 @@ runCheck(async check => {
     } finally {
       thaw();
       proto.setPipeline = original;
+      compute.setPipeline = dispatch;
       if (plain) encoder.beginRenderPass = begin;
       view.destroy();
       view.free();

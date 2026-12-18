@@ -35,12 +35,12 @@ fn ink(p: vec2<f32>, offset: u32, inside: u32, inv: vec2<f32>, alpha: f32) -> f3
 
 @compute @workgroup_size(128)
 fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    // A BlurRegion per dirty job, followed by their contiguous Quad lists.
-    let region = data[group.z * 2u];
-    let params = data[group.z * 2u + 1u];
-    let start = group.xy * vec2(16u, 24u);
+    // pack() emits one header per occupied tile, followed by shared glyph lists.
+    let region = data[group.x * 2u];
+    let params = data[group.x * 2u + 1u];
+    let tile = u32(params.w);
+    let start = vec2(tile & 15u, tile >> 4u) * vec2(16u, 24u);
     let size = vec2<u32>(region.zw);
-    if any(start >= size) { return; }
     let block = min(size - start, vec2(16u, 24u));
     let sigma = max(params.x, 0.01);
     let offset = u32(params.y);

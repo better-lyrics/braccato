@@ -110,18 +110,26 @@ export function glowBindings(programs, pages, atlas, buffer, code, size) {
 	return { programs, pages, atlas, buffer, source, targets: new Map() };
 }
 
-export function submitGlow(groups, texture, globals, pointer, length, x, y, depth, count) {
-	const { programs, buffer, source } = groups;
-	const { device, glow, stride } = programs;
+function dispatchGlow(groups, encoder, tiles) {
+	const {
+		programs: { glow },
+		source,
+	} = groups;
+	const compute = encoder.beginComputePass();
+	compute.setPipeline(glow);
+	compute.setBindGroup(0, source);
+	compute.dispatchWorkgroups(tiles);
+	compute.end();
+}
+
+export function submitGlow(groups, texture, globals, pointer, length, tiles, count) {
+	const { programs, buffer } = groups;
+	const { device, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
-	const compute = encoder.beginComputePass();
-	compute.setPipeline(glow);
-	compute.setBindGroup(0, source);
-	compute.dispatchWorkgroups(x, y, depth);
-	compute.end();
+	dispatchGlow(groups, encoder, tiles);
 	present(groups, encoder, texture, globals, length - count * stride, count);
 }
 
@@ -157,6 +165,9 @@ export function maskBindings(
 	scratch,
 	globals,
 	empty,
+	layers,
+	pageTexture,
+	pageCode,
 	glyphCode,
 	blurCode,
 	region,
@@ -170,20 +181,79 @@ export function maskBindings(
 	const wipe = bind(device, clear, viewport);
 	const across = bind(device, filter, viewport, atlas, blur);
 	const down = bind(device, filter, viewport, scratch, blur);
-	return { programs, pages, buffer, edges, atlas, scratch, coverage, jobs, wipe, across, down, targets: new Map() };
+	return {
+		programs,
+		pages,
+		buffer,
+		edges,
+		atlas,
+		scratch,
+		coverage,
+		jobs,
+		wipe,
+		across,
+		down,
+		layers,
+		pageTexture,
+		pageCode,
+		finer: [],
+		targets: new Map(),
+	};
+}
+
+// After the layer/start/count triples, each mip update carries its
+// level, layer and scissor rectangle. Adjacent draws share one pass.
+function downsample(groups, encoder, ranges, start) {
+	let i = start;
+	const { programs, layers, pageTexture, pageCode, finer } = groups;
+	const { device } = programs;
+	if (!programs.reducer) {
+		const module = device.createShaderModule({ code: pageCode });
+		programs.reducer = device.createRenderPipeline({
+			label: "batched line mips",
+			layout: "auto",
+			vertex: { module, entryPoint: "vs_main" },
+			fragment: { module, entryPoint: "fs_downsample", targets: [{ format: "r8unorm" }] },
+		});
+	}
+	const pipeline = programs.reducer;
+	while (i < ranges.length) {
+		const level = ranges[i];
+		const layer = ranges[i + 1];
+		finer[level] ??= bind(
+			device,
+			pipeline,
+			pageTexture.createView({
+				dimension: "2d-array",
+				baseMipLevel: level - 1,
+				mipLevelCount: 1,
+			}),
+		);
+		const pass = begin(encoder, layers[layer][level], true);
+		pass.setPipeline(pipeline);
+		pass.setBindGroup(0, finer[level]);
+		do {
+			pass.setScissorRect(ranges[i + 2], ranges[i + 3], ranges[i + 4], ranges[i + 5]);
+			pass.draw(3, 1, 0, layer);
+			i += 6;
+		} while (i < ranges.length && ranges[i] === level && ranges[i + 1] === layer);
+		pass.end();
+	}
 }
 
 export function submitMasks(
 	groups,
 	texture,
 	globals,
-	layer,
 	pointer,
 	length,
 	edgesPtr,
 	edgesLength,
 	offset,
 	ranges,
+	lineCount,
+	glow,
+	tiles,
 	count,
 	sources,
 	dirty,
@@ -193,16 +263,31 @@ export function submitMasks(
 	const { device, stride, effects } = programs;
 	const { masks, compose, clear, filter, region } = effects;
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
-	if (layer) device.queue.writeBuffer(edges, offset, programs.memory.buffer, edgesPtr, edgesLength);
+	if (lineCount) device.queue.writeBuffer(edges, offset, programs.memory.buffer, edgesPtr, edgesLength);
 	const encoder = device.createCommandEncoder();
-	if (layer) {
-		const page = begin(encoder, layer, true);
+	// Preserve draw order when updates cross page boundaries.
+	for (let i = 0; i < lineCount * 3; ) {
+		const layer = ranges[i];
+		const page = begin(encoder, groups.layers[layer][0], true);
 		page.setPipeline(masks);
 		page.setBindGroup(0, coverage);
-		for (let i = 0; i < ranges.length; i += 2) page.draw(4, ranges[i + 1], 0, ranges[i]);
+		do {
+			page.draw(4, ranges[i + 2], 0, ranges[i + 1]);
+			i += 3;
+		} while (i < lineCount * 3 && ranges[i] === layer);
 		page.end();
 	}
 
+	if (ranges.length > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
+	if (glow) {
+		if (tiles) dispatchGlow(glow, encoder, tiles);
+		present(glow, encoder, texture, globals, length - count * stride, count);
+		return;
+	}
+	if (!dirty) {
+		present(groups, encoder, texture, globals, 0, count);
+		return;
+	}
 	// The upload packs text, blur sources, horizontal and vertical regions
 	// in order. Partial redraws retain the other regions on both writes.
 	const horizontal = (count + sources) * stride;

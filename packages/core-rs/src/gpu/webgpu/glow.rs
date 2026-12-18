@@ -4,7 +4,12 @@ use super::*;
 
 const MAX_JOBS: usize = 4;
 const MAX_GLYPHS: usize = 16;
-pub(super) const MAX_BYTES: u64 = MAX_JOBS as u64 * (REGION_BYTES + MAX_GLYPHS as u64 * QUAD_BYTES);
+const MAX_WIDTH: u32 = 224;
+const MAX_HEIGHT: u32 = 88;
+const TILE_WIDTH: u32 = 16;
+const TILE_HEIGHT: u32 = 24;
+const MAX_TILES: u32 = MAX_WIDTH.div_ceil(TILE_WIDTH) * MAX_HEIGHT.div_ceil(TILE_HEIGHT);
+pub(super) const MAX_BYTES: u64 = MAX_JOBS as u64 * (MAX_TILES as u64 * REGION_BYTES + MAX_GLYPHS as u64 * QUAD_BYTES);
 
 pub(super) const SIZE: wgpu::Extent3d = wgpu::Extent3d { width: 512, height: 256, depth_or_array_layers: 1 };
 
@@ -30,7 +35,7 @@ pub(super) fn fits(regions: &[BlurInput], used: (u32, u32)) -> bool {
         && used.1 <= SIZE.height
         && regions.iter().all(|r| {
             let region = r.region;
-            region.params[0] <= 2. && region.rect[2] <= 224. && region.rect[3] <= 88.
+            region.params[0] <= 2. && region.rect[2] <= MAX_WIDTH as f32 && region.rect[3] <= MAX_HEIGHT as f32
         })
 }
 
@@ -104,27 +109,43 @@ impl Context {
     }
 }
 
-/// Each z slice of the dispatch filters one dirty region. Other regions
-/// keep their contents, including the transparent border at each edge.
-pub(super) fn pack(upload: &mut Vec<u8>, jobs: &[Quad], regions: &[BlurInput], dirty: &[usize]) -> (u32, u32) {
-    let (mut x, mut y) = (0, 0);
-    // Offsets count vec4 records in the shader's storage buffer.
-    let mut offset = dirty.len() as u64 * REGION_BYTES / 16;
+/// Give each workgroup a tile to filter. A long job and a tall job no
+/// longer make each other dispatch empty rows and columns. The glyph list
+/// is shared by every tile of a job. Offsets count vec4s in glow.wgsl.
+pub(super) fn pack(upload: &mut Vec<u8>, jobs: &[Quad], regions: &[BlurInput], dirty: &[usize]) -> u32 {
+    let grid = |i: usize| {
+        let [_, _, w, h] = regions[i].region.rect;
+        ((w as u32).div_ceil(TILE_WIDTH), (h as u32).div_ceil(TILE_HEIGHT))
+    };
+    let tiles: u32 = dirty
+        .iter()
+        .map(|&i| {
+            let (cols, rows) = grid(i);
+            cols * rows
+        })
+        .sum();
+    let mut offset = tiles * (REGION_BYTES as u32 / 16);
     for &i in dirty {
-        let mut region = regions[i].region;
-        let n = regions[i].quads.len();
-        region.params[1] = offset as f32;
-        region.params[2] = n as f32;
-        offset += n as u64 * QUAD_BYTES / 16;
-        x = x.max((region.rect[2] as u32).div_ceil(16));
-        y = y.max((region.rect[3] as u32).div_ceil(24));
-        upload.extend_from_slice(as_bytes(&[region]));
+        let (cols, rows) = grid(i);
+        debug_assert!(cols <= 16);
+        let job = &regions[i];
+        let mut header = job.region;
+        let count = job.quads.len() as u32;
+        header.params[1] = offset as f32;
+        header.params[2] = count as f32;
+        for y in 0..rows {
+            for x in 0..cols {
+                header.params[3] = (x | (y << 4)) as f32;
+                upload.extend_from_slice(as_bytes(&[header]));
+            }
+        }
+        offset += count * (QUAD_BYTES as u32 / 16);
     }
     for &i in dirty {
         upload.extend_from_slice(as_bytes(&jobs[regions[i].quads.clone()]));
     }
     debug_assert!(upload.len() as u64 <= MAX_BYTES);
-    (x, y)
+    tiles
 }
 
 #[cfg(test)]
@@ -140,6 +161,29 @@ mod tests {
             ramp: [0.03, 0., -0.1, 0.],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dissimilar_glows_share_sources_without_dispatching_the_bounding_grid() {
+        let job = |rect, quads| BlurInput { upload: 1, quads, region: BlurRegion { rect, params: [1., 0., 0., 0.] } };
+        let regions = [
+            job([0., 0., 65., 22.], 0..2),
+            job([70., 0., MAX_WIDTH as f32, MAX_HEIGHT as f32], 2..3),
+            job([300., 0., 14., 49.], 3..4),
+        ];
+        let mut jobs = [glyph(); 4];
+        jobs[3].rect[0] = 300.;
+        let mut data = Vec::new();
+        assert_eq!(pack(&mut data, &jobs, &regions, &[0, 2]), 8);
+        let mut want = Vec::<u8>::new();
+        for tile in [0., 1., 2., 3., 4.] {
+            want.extend_from_slice(as_bytes(&[BlurRegion { params: [1., 16., 2., tile], ..regions[0].region }]));
+        }
+        for tile in [0., 16., 32.] {
+            want.extend_from_slice(as_bytes(&[BlurRegion { params: [1., 28., 1., tile], ..regions[2].region }]));
+        }
+        want.extend_from_slice(as_bytes(&[jobs[0], jobs[1], jobs[3]]));
+        assert_eq!(data, want);
     }
 
     #[test]
