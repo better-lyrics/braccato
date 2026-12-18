@@ -49,8 +49,6 @@ use rows::{Candidate, Patch, Rows};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
@@ -256,6 +254,8 @@ pub struct Gpu {
     context: Option<Context>,
     #[cfg(target_arch = "wasm32")]
     connecting: Option<Connection>,
+    #[cfg(target_arch = "wasm32")]
+    preference: wgpu::PowerPreference,
     /// Asks the view for a frame: when a device arrives or is lost.
     #[cfg(target_arch = "wasm32")]
     wake: Option<Rc<dyn Fn()>>,
@@ -500,9 +500,8 @@ struct Context {
     can_hdr: bool,
     /// Whether the surface holds `config`.
     configured: bool,
-    /// Set by the device-lost callback.
     #[cfg(target_arch = "wasm32")]
-    lost: Arc<AtomicBool>,
+    fault: Rc<Cell<Option<DeviceFault>>>,
 
     quad_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
@@ -563,14 +562,68 @@ struct Connected {
     surface: wgpu::Surface<'static>,
 }
 
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceFault {
+    Lost,
+    CanvasImport,
+}
+
+// On hybrid systems Dawn can fail to import the browser compositor's image.
+// Depending on the two Vulkan drivers, this can be a validation error on a
+// live device or a device loss. Some versions only print the Vulkan result.
+#[cfg(any(target_arch = "wasm32", test))]
+fn canvas_import_failed(message: &str) -> bool {
+    (message.contains("Requested allocation size") && message.contains("smaller than the image requires"))
+        || message.contains("VK_ERROR_INVALID_EXTERNAL_HANDLE")
+        || message.contains("Unknown VkResult: -1000072003")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn watch_device(device: &wgpu::Device, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<DeviceFault>>> {
+    let fault = Rc::new(Cell::new(None));
+    let flag = fault.clone();
+    let report = Arc::new(SendWrapper::new(move |why| {
+        let first = flag.get().is_none();
+        // One bad canvas can trigger both callbacks. Preserve the cause
+        // regardless of their order, and request only one recovery frame.
+        if first || why == DeviceFault::CanvasImport {
+            flag.set(Some(why));
+        }
+        if first {
+            wake();
+        }
+    }));
+    let on_error = report.clone();
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        let message = error.to_string();
+        if canvas_import_failed(&message) {
+            on_error(DeviceFault::CanvasImport);
+        }
+        web_sys::console::error_1(&format!("[braccato] GPU error: {message}").into());
+    }));
+    device.set_device_lost_callback(move |reason, message| {
+        if reason == wgpu::DeviceLostReason::Destroyed {
+            return;
+        }
+        web_sys::console::warn_1(&format!("[braccato] GPU device lost: {message}").into());
+        report(if canvas_import_failed(&message) { DeviceFault::CanvasImport } else { DeviceFault::Lost });
+    });
+    fault
+}
+
 /// Creates a WebGPU device and surface.
 #[cfg(target_arch = "wasm32")]
-async fn connect(canvas: HtmlCanvasElement, wake: Rc<dyn Fn()>) -> Result<Context, String> {
+async fn connect(
+    canvas: HtmlCanvasElement,
+    wake: Rc<dyn Fn()>,
+    preference: wgpu::PowerPreference,
+) -> Result<Context, String> {
     // An adapter can expire before its device is made, as Chrome's does when it starts its GPU
     // client over; the answer to a failed request is a fresh adapter, so there is a second try.
     let mut webgpu = String::new();
     for _ in 0..2 {
-        match request_device(&canvas).await {
+        match request_device(&canvas, preference).await {
             Ok(connected) => return Context::new(connected, wake),
             Err(error) => webgpu = error,
         }
@@ -579,7 +632,7 @@ async fn connect(canvas: HtmlCanvasElement, wake: Rc<dyn Fn()>) -> Result<Contex
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn request_device(canvas: &HtmlCanvasElement) -> Result<Connected, String> {
+async fn request_device(canvas: &HtmlCanvasElement, preference: wgpu::PowerPreference) -> Result<Connected, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::BROWSER_WEBGPU,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -589,7 +642,7 @@ async fn request_device(canvas: &HtmlCanvasElement) -> Result<Connected, String>
     };
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: preference,
             force_fallback_adapter: false,
             compatible_surface: None,
             ..Default::default()
@@ -624,23 +677,8 @@ impl Context {
         #[cfg(not(target_arch = "wasm32"))]
         let format = wgpu::TextureFormat::Rgba8Unorm;
         #[cfg(target_arch = "wasm32")]
-        let (lost, caps, format, config) = {
-            // wgpu's default panics, which would take the page's renderer down with a stray error.
-            device.on_uncaptured_error(Arc::new(|error| {
-                web_sys::console::error_1(&format!("[braccato] GPU error: {error}").into());
-            }));
-            let lost = Arc::new(AtomicBool::new(false));
-            let flag = lost.clone();
-            let wake = SendWrapper::new(wake);
-            device.set_device_lost_callback(move |reason, message| {
-                if reason == wgpu::DeviceLostReason::Destroyed {
-                    return;
-                }
-                web_sys::console::warn_1(&format!("[braccato] GPU device lost, making another: {message}").into());
-                flag.store(true, Ordering::Relaxed);
-                wake();
-            });
-
+        let (fault, caps, format, config) = {
+            let fault = watch_device(&device, wake);
             let caps = surface.get_capabilities(&adapter);
             // The shaders blend in the colours' own values, as the page does, not in linear light. The
             // browser's preferred format comes first: on Chrome with Vulkan, where that is RGBA, a BGRA
@@ -662,7 +700,7 @@ impl Context {
             config.alpha_mode = alpha_mode;
             config.present_mode = wgpu::PresentMode::Fifo;
             config.view_formats = Vec::new();
-            (lost, caps, format, config)
+            (fault, caps, format, config)
         };
 
         let half = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
@@ -942,7 +980,7 @@ impl Context {
                     .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB),
             configured: false,
             #[cfg(target_arch = "wasm32")]
-            lost,
+            fault,
             quad_layout,
             blur_layout,
             quad_to_canvas,
@@ -1376,6 +1414,8 @@ impl Gpu {
             #[cfg(target_arch = "wasm32")]
             connecting: None,
             #[cfg(target_arch = "wasm32")]
+            preference: wgpu::PowerPreference::LowPower,
+            #[cfg(target_arch = "wasm32")]
             wake: None,
             canvas_px: (1, 1),
             canvas_css: (1.0, 1.0),
@@ -1407,8 +1447,9 @@ impl Gpu {
         let slot: Connection = Rc::default();
         self.connecting = Some(slot.clone());
         let canvas = self.canvas.clone();
+        let preference = self.preference;
         wasm_bindgen_futures::spawn_local(async move {
-            let result = connect(canvas, wake.clone()).await;
+            let result = connect(canvas, wake.clone(), preference).await;
             *slot.borrow_mut() = Some(result);
             wake();
         });
@@ -1418,9 +1459,18 @@ impl Gpu {
     /// is no device to be had.
     #[cfg(target_arch = "wasm32")]
     pub fn poll(&mut self) -> Option<String> {
-        if self.context.as_ref().is_some_and(|c| c.lost.load(Ordering::Relaxed)) {
+        if let Some(fault) = self.context.as_ref().and_then(|c| c.fault.get()) {
             self.context = None;
             self.reset_wanted = true;
+            // Recreating the same device cannot fix incompatible external
+            // images. A preference is only a hint, so bound the retry even
+            // if the browser returns the same adapter both times.
+            if fault == DeviceFault::CanvasImport {
+                if self.preference == wgpu::PowerPreference::HighPerformance {
+                    return Some("WebGPU could not import the canvas with either GPU preference".to_string());
+                }
+                self.preference = wgpu::PowerPreference::HighPerformance;
+            }
             self.connect();
         }
         let arrived = self.connecting.as_ref().and_then(|slot| slot.borrow_mut().take())?;
@@ -2052,6 +2102,17 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_canvas_interop_failures_switch_gpu_preference() {
+        assert!(canvas_import_failed(
+            "Requested allocation size (3194880) is smaller than the image requires (3383296)."
+        ));
+        assert!(canvas_import_failed("vkAllocateMemory failed with <Unknown VkResult: -1000072003>"));
+        assert!(canvas_import_failed("vkAllocateMemory failed with VK_ERROR_INVALID_EXTERNAL_HANDLE"));
+        assert!(!canvas_import_failed("vkAllocateMemory failed with VK_ERROR_OUT_OF_DEVICE_MEMORY"));
+        assert!(!canvas_import_failed("Invalid TextureView"));
+    }
 
     #[test]
     fn padded_upload_clears_both_margins_even_with_overlapping_row_copies() {
