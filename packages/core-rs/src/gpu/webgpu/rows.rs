@@ -87,7 +87,7 @@ impl Rows {
         dirty: &[usize],
     ) -> Option<Self> {
         let unchanged = |(a, b): &(&Quad, &Quad)| {
-            if bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b) {
+            if a.rect[1].to_bits() != b.rect[1].to_bits() || bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b) {
                 return false;
             }
             if a.wave[2] == Quad::BLURRED {
@@ -103,9 +103,24 @@ impl Rows {
         let start = before.iter().zip(after).take_while(unchanged).count();
         let (old, new) = (&before[start..], &after[start..]);
         let end = old.iter().rev().zip(new.iter().rev()).take_while(unchanged).count();
+        let old = &old[..old.len() - end];
+        let new = &new[..new.len() - end];
+        // A glide can move hundreds of glyphs. If the two ends alone
+        // exceed the largest strip, there is no reason to visit the middle.
+        let wide = |quads: &[Quad]| {
+            if quads.len() < 8 {
+                return false;
+            }
+            let a = quads[0].rect[1];
+            let b = quads[quads.len() - 1].rect[1];
+            a.max(b).min(css_height) - a.min(b).max(0.) > css_height * 0.5
+        };
+        if wide(old) || wide(new) {
+            return Some(Self { top: 0, bottom: height });
+        }
         let mut first = css_height;
         let mut last = 0f32;
-        for q in old[..old.len() - end].iter().chain(&new[..new.len() - end]) {
+        for q in old.iter().chain(new) {
             let (top, bottom) = span(q);
             first = first.min(top);
             last = last.max(bottom);
@@ -161,6 +176,19 @@ impl Candidate {
 mod tests {
     use super::*;
     use crate::gpu::BlurRegion;
+
+    #[test]
+    fn a_glide_too_tall_for_any_band_marks_the_whole_surface() {
+        let mut glyphs = [Quad::default(); 9];
+        glyphs[0].rect = [1., 95., 20., -6.];
+        glyphs[8].rect = [4., 20., 18., 10.];
+        let change = |quads: &[Quad]| Rows::changed(&[], quads, 200, 100., &[], &[], &[]);
+        assert_eq!(change(&glyphs), Some(Rows { top: 0, bottom: 200 }));
+        for (i, glyph) in glyphs.iter_mut().enumerate() {
+            glyph.rect = [i as f32, 53., 6., -7.];
+        }
+        assert_eq!(change(&glyphs), Some(Rows { top: 91, bottom: 107 }));
+    }
 
     #[test]
     fn stage_surface_grows_before_ink_would_clip_and_holds_near_a_boundary() {
