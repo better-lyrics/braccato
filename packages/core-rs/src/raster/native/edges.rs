@@ -28,7 +28,7 @@ const MAX_SIDE: usize = 1024;
 pub(super) struct Path {
     pub(super) stamp: u64,
     edges: Vec<Edge>,
-    pub(super) reused: Cell<bool>,
+    pub(super) last_used: Cell<u32>,
     resident: Cell<(u64, u32)>,
     min: Point,
     max: Point,
@@ -63,7 +63,7 @@ impl Path {
         let stamp = NEXT_STAMP.fetch_add(4, Ordering::Relaxed);
         Some(Self {
             stamp,
-            reused: Cell::default(),
+            last_used: Cell::default(),
             resident: Cell::default(),
             edges: bands(&pen.edges, top, height as usize)?,
             min,
@@ -327,6 +327,9 @@ const SHARDS: usize = 8;
 pub(super) struct Paths {
     shards: [PathShard; SHARDS],
     expanded: bool,
+    // Count new entries across the shards. Cache hits, including those from
+    // the exact sample table, refresh a timestamp without a linked list.
+    pub(super) clock: u32,
 }
 
 // A simple glyph in one face has fixed contour endpoints and point flags.
@@ -372,7 +375,7 @@ impl Paths {
         if self.expanded {
             self.expanded = false;
             for shard in &mut self.shards {
-                shard.trim(PathShard::BYTES);
+                shard.trim(PathShard::BYTES, self.clock);
             }
         }
     }
@@ -387,36 +390,42 @@ impl Paths {
 
     fn scaled(&mut self, key: &Key, points: &[u8], build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
         let hash = foldhash::fast::FixedState::default().hash_one(points);
+        let now = self.clock;
         let limit = self.limit();
         let shard = &mut self.shards[hash as usize % SHARDS];
         let (font, glyph) = (key.font, key.glyph);
         let search = OutlineKey::Scaled { font, glyph, hash, points: Cow::Borrowed(points) };
         if let Some(hit) = shard.entries.get(&search) {
-            hit.reused.set(true);
+            hit.last_used.set(now);
             return Some(hit.clone());
         }
         let path = Rc::new(build()?);
         let id = OutlineKey::Scaled { font, glyph, hash, points: Cow::Owned(points.to_vec()) };
         shard.entries.insert(id, path.clone());
         shard.bytes += points.len();
-        shard.account(&path, limit);
+        let next = now.wrapping_add(1);
+        shard.account(&path, limit, next);
+        self.clock = next;
         Some(path)
     }
 
     fn get_or_draw(&mut self, key: &Key, build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
+        let now = self.clock;
         let limit = self.limit();
         let shard = self.shard(key);
         let entry = match shard.entries.entry(OutlineKey::Raw(key.clone())) {
             std::collections::hash_map::Entry::Occupied(hit) => {
                 let path = hit.get();
-                path.reused.set(true);
+                path.last_used.set(now);
                 return Some(path.clone());
             }
             std::collections::hash_map::Entry::Vacant(entry) => entry,
         };
         let path = Rc::new(build()?);
         entry.insert(path.clone());
-        shard.account(&path, limit);
+        let next = now.wrapping_add(1);
+        shard.account(&path, limit, next);
+        self.clock = next;
         Some(path)
     }
 
@@ -435,29 +444,31 @@ impl PathShard {
     const EXPANDED: usize = 14 * 1024 * 1024 / SHARDS;
     const ENTRIES: usize = 8192 / SHARDS;
 
-    fn account(&mut self, path: &Path, limit: usize) {
+    fn account(&mut self, path: &Path, limit: usize, now: u32) {
+        path.last_used.set(now);
         self.bytes += path.edges.capacity() * size_of::<Edge>();
-        self.trim(limit);
+        self.trim(limit, now);
     }
 
-    fn trim(&mut self, limit: usize) {
+    fn trim(&mut self, limit: usize, now: u32) {
         if self.bytes < limit && self.entries.len() < Self::ENTRIES {
             return;
         }
 
-        // Give reused outlines another pass. Always leave a quarter of the
-        // space free so a hot working set cannot trigger a sweep every miss.
+        // Keep roughly the newest five eighths of a cache's worth of paths.
+        // A busy line can touch most of them before it repeats a weight.
+        // Always free space even when all samples were touched recently.
+        let window = (self.entries.len() * SHARDS * 5 / 8) as u32;
         let mut bytes = 0;
         let mut count = 0;
         self.entries.retain(|id, path| {
-            if !path.reused.get() || count >= Self::ENTRIES * 3 / 4 {
+            if now.wrapping_sub(path.last_used.get()) >= window || count >= Self::ENTRIES * 3 / 4 {
                 return false;
             }
             let size = id.bytes() + path.edges.capacity() * size_of::<Edge>();
-            if bytes + size > limit * 3 / 4 {
+            if bytes + size > limit * 15 / 16 {
                 return false;
             }
-            path.reused.set(false);
             bytes += size;
             count += 1;
             true
@@ -669,11 +680,11 @@ mod tests {
             coord: 3000,
             base: Some(0),
         };
-        assert!(samples.get(key).is_none());
+        assert!(samples.get(key, 37).is_none());
         assert!(samples.0.is_empty());
         let path = Rc::new(Path::new(&Pen::default()).unwrap());
         samples.insert(key, 0.25, &path);
-        assert!(!path.reused.get());
+        assert_eq!(path.last_used.get(), 0);
         let collision = SampleKey { font: [3, 1], ..key };
         for other in [
             collision,
@@ -685,18 +696,18 @@ mod tests {
             SampleKey { coord: -3000, ..key },
             SampleKey { glyph: 23, ..key },
         ] {
-            assert!(samples.get(other).is_none());
+            assert!(samples.get(other, 37).is_none());
         }
-        let (delta, same) = samples.get(key).unwrap();
+        let (delta, same) = samples.get(key, 37).unwrap();
         assert_eq!(delta, 0.25);
         assert!(Rc::ptr_eq(&path, &same));
-        assert!(path.reused.get());
+        assert_eq!(path.last_used.get(), 37);
         assert_eq!(collision.index(), key.index());
         samples.insert(collision, -0.25, &path);
-        assert!(samples.get(key).is_none());
-        assert_eq!(samples.get(collision).unwrap().0, -0.25);
+        assert!(samples.get(key, 37).is_none());
+        assert_eq!(samples.get(collision, 37).unwrap().0, -0.25);
         drop((path, same));
-        assert!(samples.get(collision).is_none());
+        assert!(samples.get(collision, 37).is_none());
     }
 
     #[test]
@@ -738,14 +749,14 @@ mod tests {
     }
 
     #[test]
-    fn outline_sweeps_keep_hits_for_one_more_pass_and_leave_queued_paths_valid() {
+    fn outline_sweeps_keep_recent_hits_across_wrap_and_leave_queued_paths_valid() {
         let mut paths = Paths::default();
         let block = PathShard::BYTES / 4;
         let draw = || {
             Some(Path {
                 stamp: 4,
                 edges: vec![[1.; 4]; block / size_of::<Edge>()],
-                reused: Cell::default(),
+                last_used: Cell::default(),
                 resident: Cell::default(),
                 min: Point::default(),
                 max: Point::default(),
@@ -753,25 +764,29 @@ mod tests {
         };
         // The same glyph in different faces lands in one shard, but each
         // face needs a distinct outline. Touch only the first one again.
+        paths.clock = u32::MAX - 16;
         let hot = paths.get_or_draw(&cache_key(0), draw).unwrap();
         let queued = paths.get_or_draw(&cache_key(1), draw).unwrap();
+        paths.get_or_draw(&cache_key(2), draw).unwrap();
+
+        // Let other shards age these entries past the sweep boundary.
+        paths.clock = paths.clock.wrapping_add(40);
         let hit = paths.get_or_draw(&cache_key(0), || panic!("redrew a hit")).unwrap();
         assert!(Rc::ptr_eq(&hot, &hit));
         assert!(!Rc::ptr_eq(&hot, &queued));
-        for face in 2..4 {
-            paths.get_or_draw(&cache_key(face), draw).unwrap();
-        }
-        let shard = paths.shard(&cache_key(0));
-        assert_eq!((shard.entries.len(), shard.bytes), (1, block));
-        assert!(Rc::ptr_eq(&hot, &shard.entries[&OutlineKey::Raw(cache_key(0))]));
+        paths.get_or_draw(&cache_key(3), draw).unwrap();
 
-        // Without another hit the once-hot entry expires at the next sweep.
-        for face in 4..7 {
-            paths.get_or_draw(&cache_key(face), draw).unwrap();
-        }
         let shard = paths.shard(&cache_key(0));
-        assert!(shard.entries.is_empty());
-        assert_eq!(shard.bytes, 0);
+        assert_eq!((shard.entries.len(), shard.bytes), (2, 2 * block));
+        assert!(Rc::ptr_eq(&hot, &shard.entries[&OutlineKey::Raw(cache_key(0))]));
+        assert!(shard.entries.contains_key(&OutlineKey::Raw(cache_key(3))));
+        assert!(!shard.entries.contains_key(&OutlineKey::Raw(cache_key(1))));
+        paths.clock += 40;
+        paths.get_or_draw(&cache_key(4), draw).unwrap();
+        paths.get_or_draw(&cache_key(5), draw).unwrap();
+        let shard = paths.shard(&cache_key(0));
+        assert_eq!((shard.entries.len(), shard.bytes), (2, 2 * block));
+        assert!(!shard.entries.contains_key(&OutlineKey::Raw(cache_key(0))));
         assert_eq!(queued.edges[0], [1.; 4]);
     }
 
@@ -797,7 +812,7 @@ mod tests {
         let path = Rc::new(Path {
             stamp: 4,
             edges: vec![[7.; 4]; 3],
-            reused: Cell::default(),
+            last_used: Cell::default(),
             resident: Cell::default(),
             min: Point::default(),
             max: Point::default(),
@@ -940,7 +955,7 @@ mod tests {
             let path = Rc::new(Path {
                 stamp: 4,
                 edges,
-                reused: Cell::default(),
+                last_used: Cell::default(),
                 resident: Cell::default(),
                 min: Point::default(),
                 max: Point::new(8., 8.),

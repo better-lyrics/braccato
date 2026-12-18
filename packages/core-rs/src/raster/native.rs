@@ -63,13 +63,13 @@ struct Samples(Vec<Option<Sample>>);
 impl Samples {
     const COUNT: usize = 16_384;
 
-    fn get(&self, key: SampleKey) -> Option<(f32, Rc<edges::Path>)> {
+    fn get(&self, key: SampleKey, now: u32) -> Option<(f32, Rc<edges::Path>)> {
         let sample = self.0.get(key.index())?.as_ref()?;
         if sample.key != key {
             return None;
         }
         let path = sample.path.upgrade()?;
-        path.reused.set(true);
+        path.last_used.set(now);
         Some((sample.delta, path))
     }
 
@@ -273,7 +273,7 @@ impl Masks {
                             coord,
                             glyph,
                         });
-                        let hit = sample_key.and_then(|key| self.samples.get(key));
+                        let hit = sample_key.and_then(|key| self.samples.get(key, self.paths.clock));
                         let delta = if let Some((delta, _)) = &hit {
                             *delta
                         } else if weight != shape.weight {
