@@ -168,7 +168,19 @@ impl AutoScroll {
     /// Skip building a song's worth of geometry between scroll targets. A pinned
     /// line can release at its end or at the overlap threshold, even mid-glide.
     pub fn needs_tick(&self, jumped: bool, reached_new: bool, credits_focused: bool) -> bool {
-        self.pinned.is_some() || self.retarget(jumped, reached_new, credits_focused)
+        self.needs_plan(jumped, reached_new, credits_focused, |_| false)
+    }
+
+    /// A pinned line can stop being sung without another one starting.
+    /// A caller with its timing can rule that out before collecting song geometry.
+    pub(crate) fn needs_plan(
+        &self,
+        jumped: bool,
+        reached_new: bool,
+        credits_focused: bool,
+        still_sung: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        self.retarget(jumped, reached_new, credits_focused) || self.pinned.is_some_and(|p| !still_sung(p))
     }
 
     fn retarget(&self, jumped: bool, reached_new: bool, credits_focused: bool) -> bool {
@@ -369,6 +381,22 @@ pub fn start_glides(
     now_ms: f64,
     timings: &LineScrollTimings,
 ) {
+    for (index, mut curve) in glides(tops.iter().copied(), plan, from, view_height, now_ms, timings) {
+        curve.from += shifts.get(index).copied().unwrap_or(0.0);
+        curves[index].push(curve);
+    }
+}
+
+/// Yield only lines crossing the viewport. Callers add the pixel snap
+/// correction where needed, including when stacking a new glide on a live one.
+pub(crate) fn glides<'a>(
+    tops: impl Iterator<Item = (f32, f32)> + Clone + 'a,
+    plan: &'a Plan,
+    from: f32,
+    view_height: f32,
+    now_ms: f64,
+    timings: &'a LineScrollTimings,
+) -> impl Iterator<Item = (usize, Curve)> + 'a {
     let delta = plan.to - from;
     let band_top = from.min(plan.to);
     let band_bottom = from.max(plan.to) + view_height;
@@ -377,26 +405,25 @@ pub fn start_glides(
     let squeeze = if plan.continues {
         1.0
     } else {
-        let lead_top = tops.get(plan.lead).map(|t| t.0).unwrap_or(0.0);
+        let (lead_top, lead_height) = tops.clone().nth(plan.lead).unwrap_or((0., 1.));
         let neighbours = [plan.lead.checked_sub(1), Some(plan.lead + 1)];
         let step = neighbours
             .iter()
             .flatten()
-            .filter_map(|&i| tops.get(i))
+            .filter_map(|&i| tops.clone().nth(i))
             .map(|t| (t.0 - lead_top).abs())
             .fold(f32::INFINITY, f32::min);
-        let step = if step.is_finite() { step } else { tops.get(plan.lead).map(|t| t.1).unwrap_or(1.0) };
+        let step = if step.is_finite() { step } else { lead_height };
         (step / delta.abs().max(1e-3)).min(1.0) as f64
     };
-    for (index, (top, height)) in tops.iter().enumerate() {
-        if top + height < band_top || *top > band_bottom {
-            continue;
+    tops.enumerate().filter_map(move |(index, (top, height))| {
+        if top + height < band_top || top > band_bottom {
+            return None;
         }
         let (own, easing) = timings.at(Side::of(index, plan.lead, delta), index.abs_diff(plan.lead));
         let duration = active + (own - active) * squeeze;
-        let from = delta + shifts.get(index).copied().unwrap_or(0.0);
-        curves[index].push(Curve { reveal_ratio: 0., from, start_ms: now_ms, duration_ms: duration.max(1.0), easing });
-    }
+        Some((index, Curve { reveal_ratio: 0., from: delta, start_ms: now_ms, duration_ms: duration.max(1.0), easing }))
+    })
 }
 
 #[cfg(test)]
@@ -438,6 +465,20 @@ mod tests {
     }
 
     #[test]
+    fn glides_include_both_edges_in_either_direction() {
+        let lines = [(20., 20.), (30., 30.), (180., 15.)];
+        let credits = Some((181., 40.));
+        let timings = LineScrollTimings::defaults(Easing::EASE, true);
+        for (from, to) in [(60., 100.), (100., 60.)] {
+            let plan = Plan { to, lead: 1, continues: false };
+            let tops = lines.iter().chain(&credits).copied();
+            let moving: Vec<_> =
+                glides(tops, &plan, from, 80., 0., &timings).map(|(i, curve)| (i, curve.from)).collect();
+            assert_eq!(moving, [(1, to - from), (2, to - from)]);
+        }
+    }
+
+    #[test]
     fn durations_match_the_dom_renderer() {
         let timings = LineScrollTimings::defaults(Easing::EASE, true);
         let ms = |index: usize, lead: usize| timings.at(Side::of(index, lead, 100.0), index.abs_diff(lead)).0;
@@ -472,6 +513,15 @@ mod tests {
         let first = scroll.tick(&lines, None, 0., &params, view, 0., true).unwrap();
         assert!(scroll.follows(0) && scroll.follows(1));
         assert!(scroll.needs_tick(false, false, false));
+        let held = |i| i == 0;
+        assert!(!scroll.needs_plan(false, false, false, held));
+        assert!(scroll.needs_plan(false, false, false, |_| false));
+        assert!(scroll.needs_plan(true, false, false, held));
+        assert!(scroll.needs_plan(false, true, false, held));
+        assert!(scroll.needs_plan(false, false, true, held));
+        scroll.force = true;
+        assert!(scroll.needs_plan(false, false, false, held));
+        scroll.force = false;
         let second = scroll.tick(&lines, None, 1.6, &params, view, first.to, false).unwrap();
         assert!(second.to > first.to);
         assert!(!scroll.needs_tick(false, false, false));

@@ -2192,7 +2192,17 @@ impl View {
             && following
             && !self.stage
             && (self.started || self.autoscroll.force || first)
-            && self.autoscroll.needs_tick(jumped || first, reached_new, credits_due)
+            && self.autoscroll.needs_plan(jumped || first, reached_new, credits_due, |i| {
+                song.lines.get(i).is_some_and(|line| {
+                    // Before both cutoffs tick() must keep this line, even if
+                    // it no longer leads a duet. Read the live timing after edits.
+                    let settings = &self.theme.settings;
+                    let end = line.end_s();
+                    scroll_time >= line.start_s - settings.early_scroll_consider_s
+                        && scroll_time < end
+                        && scroll_time < end - settings.lyric_ending_threshold_s
+                })
+            })
         {
             if let Some(measured) = &self.measured {
                 let (lines, credits, params) = scroll::metrics(song, measured, &self.theme, self.host_top_in_scroll);
@@ -2214,32 +2224,23 @@ impl View {
                     if !first && self.tick_options.smooth_scroll && self.theme.animate_scroll {
                         let (before, after) = (self.canvas_top_at(scroll_top), self.canvas_top_at(landed));
                         let dpr = self.dpr;
-                        let shifts: Vec<f32> = lines
-                            .iter()
-                            .map(|l| l.top - self.host_top_in_scroll)
-                            .map(|top| scroll::pixel_shift(top - before, dpr) - scroll::pixel_shift(top - after, dpr))
-                            .collect();
-                        let tops: Vec<(f32, f32)> = lines
-                            .iter()
-                            .map(|l| (l.top, l.height))
-                            .chain(credits.iter().map(|c| (c.top, c.height)))
-                            .collect();
-                        let mut curves: Vec<Vec<Curve>> =
-                            self.lines.iter_mut().map(|s| std::mem::take(&mut s.curves)).collect();
-                        curves.push(std::mem::take(&mut self.credits_curves));
-                        scroll::start_glides(
-                            &mut curves,
-                            &tops,
-                            &shifts,
+                        let tops = lines.iter().chain(credits.iter()).map(|l| (l.top, l.height));
+                        for (index, mut curve) in scroll::glides(
+                            tops,
                             &plan,
                             scroll_top,
                             self.viewport.height,
                             now_ms,
                             &self.theme.line_scroll,
-                        );
-                        self.credits_curves = curves.pop().unwrap_or_default();
-                        for (state, line_curves) in self.lines.iter_mut().zip(curves) {
-                            state.curves = line_curves;
+                        ) {
+                            if let Some(line) = lines.get(index) {
+                                let top = line.top - self.host_top_in_scroll;
+                                curve.from +=
+                                    scroll::pixel_shift(top - before, dpr) - scroll::pixel_shift(top - after, dpr);
+                                self.lines[index].curves.push(curve);
+                            } else {
+                                self.credits_curves.push(curve);
+                            }
                         }
                     }
                 }
