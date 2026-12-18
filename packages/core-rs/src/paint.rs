@@ -662,7 +662,7 @@ impl Blur {
 /// timeline can start moving while the line itself is still in lookahead.
 #[cfg(target_arch = "wasm32")]
 #[inline(never)]
-pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32) -> bool {
+pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, last_lyric: f32) -> bool {
     let tracks = &theme.animations;
     if line.instrumental
         || !layout.flow.is_empty()
@@ -686,15 +686,18 @@ pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32) 
     }
     for (part, style) in line.parts.iter().zip(&layout.parts) {
         let t = lyric - part.start_s;
+        let started = t >= 0.;
         if part.expression.is_some()
             || !part.duration_s.is_finite()
             || part.duration_s < 0.
             || !t.is_finite()
-            || (t >= 0.) != sung
+            || (started && !sung)
+            // A seek or clock correction can cross an entire word between two gaps.
+            || started != (last_lyric >= part.start_s)
         {
             return false;
         }
-        if sung {
+        if started {
             let d = part.duration_s;
             if t < d
                 || (theme.animate_wobble && t < wobble_span(d, theme))
@@ -718,7 +721,7 @@ pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32) 
             let Some(times) = layout.timings.get(style.timing_base..style.timing_base + style.letters as usize) else {
                 return false;
             };
-            if !times.iter().all(|clock| clock.held(t * 1000., sung)) {
+            if !times.iter().all(|clock| clock.held(t * 1000., started)) {
                 return false;
             }
         }
@@ -729,7 +732,7 @@ pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32) 
             if let (Some(&first), Some(&last)) = (group.parts.first(), group.parts.last()) {
                 let start = line.parts[first].start_s;
                 let duration = line.parts[last].end_s() - start;
-                if lyric - start < wobble_span(duration, theme) {
+                if lyric >= start && lyric - start < wobble_span(duration, theme) {
                     return false;
                 }
             }

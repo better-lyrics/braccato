@@ -2038,7 +2038,7 @@ impl View {
         let lyric = (reading.time_s + self.lyric_shift(song.sync)) as f32;
         let scroll_time = lyric + self.theme.scroll_offset_s;
         let jumped = reading.jumped || (lyric - self.last_lyric).abs() > 0.5 && !playing;
-        self.last_lyric = lyric;
+        let last_lyric = std::mem::replace(&mut self.last_lyric, lyric);
         let wave = playing && self.theme.animate_instrumental && !self.theme.reduced_motion;
         self.ring_motion.aim(if wave { 1. } else { 0. }, now_ms, 0.4, Easing::EASE_OUT);
         let empty = &self.theme.animations.empty;
@@ -2101,10 +2101,8 @@ impl View {
             if jumped || !sung {
                 state.held_pulse = None;
             }
-            // If the final part is still ahead we can bypass all the pose
-            // checks below. Out-of-order and overlapping parts need the full
-            // check once that part finishes.
-            if sung && line.parts.last().is_some_and(|part| lyric < part.end_s()) {
+            // Only a silent gap needs the more detailed check for lingering effects.
+            if sung && between_phrases && line.parts.iter().any(|part| lyric >= part.start_s && lyric < part.end_s()) {
                 between_phrases = false;
             }
             if sung && line.instrumental && self.theme.instrumental_icon == crate::theme::InstrumentalIcon::Ring {
@@ -2345,7 +2343,7 @@ impl View {
                         && state
                             .ink
                             .as_ref()
-                            .is_some_and(|layout| paint::held(&song.lines[i], layout, &self.theme, lyric)))
+                            .is_some_and(|layout| paint::held(&song.lines[i], layout, &self.theme, lyric, last_lyric)))
             });
         if held && unchanged && previous.as_ref().is_some_and(|w| w.still) && self.gpu.can_hold() {
             self.windows.paint = previous;

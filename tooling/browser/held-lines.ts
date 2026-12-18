@@ -15,7 +15,7 @@ runCheck(async check => {
         words: "Hold still " + i, startTimeMs: i * 8000, durationMs: 8000,
         parts: ${words} ? [
           { words: "Hold ", startTimeMs: i * 8000, durationMs: 1200 },
-          { words: "still " + i, startTimeMs: i * 8000 + 1200, durationMs: 700 }
+          { words: "still " + i, startTimeMs: i * 8000 + (i === 1 ? 6000 : 1200), durationMs: 700 }
         ] : undefined
       })), {});
       view.setTime(3, false);
@@ -66,7 +66,16 @@ runCheck(async check => {
       const trailingGlow = painted();
       for (let i = 0; i < 14; i++) await tick(3.05 + i * .017);
       const activeOpacityFading = painted();
-      return { ...report, secondWord, trailingGlow, activeOpacityFading };
+      await tick(12.1);
+      frozenAt += 2500;
+      for (let i = 0; i < 20; i++) await tick(12.3 + i * .017);
+      const heldInGap = !painted();
+      const beforeNext = view.stats().drawnFrames;
+      for (let i = 0; i < 16; i++) await tick(13.9 + i * .017);
+      const resumed = painted() && view.stats().drawnFrames > beforeNext;
+      await tick(12.4);
+      const backIntoGap = painted();
+      return { ...report, secondWord, trailingGlow, activeOpacityFading, heldInGap, resumed, backIntoGap };
     } finally {
       performance.now = read;
       thaw();
