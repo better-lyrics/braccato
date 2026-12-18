@@ -3,8 +3,9 @@
 import { runCheck } from "./harness";
 
 runCheck(async check => {
-  for (const mode of ["text only", "compact glow", "blur atlas", "exact weights"]) {
+  for (const mode of ["text only", "compact glow", "blur atlas", "exact weights", "line background"]) {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
+    const panel = ${mode === "line background"};
     const exact = ${mode === "exact weights"};
     const atlas = ${mode === "blur atlas" || mode === "exact weights"};
     const plain = ${mode === "text only"};
@@ -29,14 +30,14 @@ runCheck(async check => {
     proto.setPipeline = function(pipeline) {
       if (pipeline.label === "glyph masks") masks++;
       if (pipeline.label === "clear blur regions") clears++;
-      if (pipeline.label === "batched text") {
+      if (pipeline.label === (panel ? "batched quads" : "batched text")) {
         batched++;
         if (failNext) {
           failNext = false;
           throw new Error("reject this command batch");
         }
       }
-      if (pipeline.label === "text onto the canvas") general++;
+      if (pipeline.label === (panel ? "quads onto the canvas" : "text onto the canvas")) general++;
       return original.call(this, pipeline);
     };
     const pixels = time => {
@@ -55,7 +56,8 @@ runCheck(async check => {
           "--blyrics-word-pulse-scope: letter; --blyrics-word-pulse-settle: 1s; " +
           "--blyrics-word-pulse-width: 0.125; --blyrics-word-pulse-attack: .3s;"
         : "";
-      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + " }");
+      const background = panel ? "--blyrics-line-bg-color: #314155; --blyrics-line-border-radius: 8px;" : "";
+      view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + background + " }");
       view.setLyrics(Array.from({ length: atlas ? 4 : 1 }, (_, i) => {
         const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: atlas ? 1700 : 5000 };
         return { ...part, durationMs: 5000, parts: [part] };

@@ -11,6 +11,13 @@ runCheck(async check => {
     window.matchMedia = q => q === "(dynamic-range: high)" ? high : media.call(window, q);
     const proto = GPUCanvasContext.prototype;
     const configure = proto.configure;
+    const pipeline = GPURenderPassEncoder.prototype.setPipeline;
+    let text = 0, panels = 0;
+    GPURenderPassEncoder.prototype.setPipeline = function(next) {
+      if (next.label === "batched quads") panels++;
+      if (next.label === "batched text") text++;
+      return pipeline.call(this, next);
+    };
     let device, canvas, ignore = false;
     proto.configure = function(config) {
       if (!(this.canvas instanceof HTMLCanvasElement)) return configure.call(this,config);
@@ -23,9 +30,10 @@ runCheck(async check => {
     };
     const view = new module.Renderer(document.getElementById("mount"));
     const wait = () => new Promise(requestAnimationFrame);
-    const theme = gain => view.setProgram(".blyrics-container { --blyrics-active-hdr-gain: 1 !important; }", {
+    const theme = (gain, panel = false) => view.setProgram(".blyrics-container { --blyrics-active-hdr-gain: 1 !important; }", {
       sync:"richsync",playing:false,host:{root:10,mode:"scroll",fullscreen:true},
       rules:[{conditions:["paused","fullscreen","richsync"],values:{
+        "--blyrics-line-bg-color":panel ? "#282749" : "transparent",
         "--blyrics-font-size":"48px","--blyrics-lyric-active-color":"white",
         "--blyrics-animate-highlight-glow":"0","--blyrics-active-hdr-gain":String(gain)
       }}]
@@ -45,7 +53,11 @@ runCheck(async check => {
       view.setTime(2.5, false);
       for (let i=0;i<120 && !view.stats().drawnFrames;i++) await wait();
       results["SDR display keeps the preferred format"] = sdr();
+      text = 0;
       await display(true);
+      view.setTime(2.6, false);
+      view.snapshot();
+      results["HDR playback uses the text batch"] = text > 0;
       results["HDR display uses extended tone mapping"] = view.stats().hdr &&
         canvas.getConfiguration().toneMapping?.mode === "extended";
       const texture = canvas.getCurrentTexture();
@@ -69,6 +81,12 @@ runCheck(async check => {
         buffer.unmap();
         buffer.destroy();
       }
+      panels = 0;
+      theme(2, true);
+      view.snapshot();
+      view.setTime(2.7, false);
+      view.snapshot();
+      results["HDR backgrounds use the quad batch"] = panels > 0 && view.stats().hdr;
       theme(1);
       view.snapshot();
       results["neutral theme opts out"] = sdr();
@@ -83,6 +101,7 @@ runCheck(async check => {
     } finally {
       view.destroy();
       view.free();
+      GPURenderPassEncoder.prototype.setPipeline = pipeline;
       proto.configure = configure;
       window.matchMedia = media;
     }

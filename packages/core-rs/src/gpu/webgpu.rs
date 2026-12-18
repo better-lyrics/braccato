@@ -229,7 +229,7 @@ impl Stream {
 #[derive(Default)]
 struct Bindings {
     #[cfg(target_arch = "wasm32")]
-    commands: commands::Groups,
+    commands: commands::Targets<commands::Groups>,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
     band: Option<wgpu::BindGroup>,
@@ -534,7 +534,7 @@ struct Context {
     #[cfg(target_arch = "wasm32")]
     band: Option<Band>,
     #[cfg(target_arch = "wasm32")]
-    commands: commands::Commands,
+    commands: commands::Targets<commands::Commands>,
     shown_atlas: Option<(u32, u32)>,
     canvas_globals: Globals,
     atlas_globals: Globals,
@@ -936,7 +936,7 @@ impl Context {
             #[cfg(target_arch = "wasm32")]
             band: None,
             #[cfg(target_arch = "wasm32")]
-            commands: commands::Commands::default(),
+            commands: commands::Targets::default(),
             shown_atlas: None,
             canvas_globals: Globals::new(&device, "canvas globals"),
             atlas_globals: Globals::new(&device, "atlas globals"),

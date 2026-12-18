@@ -8,7 +8,14 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(raw_module = "../js/commands.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = textPipelines)]
-    fn programs(device: &JsValue, format: &str, text: &str, stride: u32, memory: &JsValue) -> Result<JsValue, JsValue>;
+    fn programs(
+        device: &JsValue,
+        format: &str,
+        text: &str,
+        stride: u32,
+        memory: &JsValue,
+        text_only: bool,
+    ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = textBindings)]
     fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
         -> Result<JsValue, JsValue>;
@@ -75,6 +82,16 @@ extern "C" {
     ) -> Result<(), JsValue>;
 }
 
+// Auto layouts belong to their pipelines. Keep a target's pipelines and
+// bindings together when a panel, coloured glyph or HDR mode comes and goes.
+#[derive(Default)]
+pub(super) struct Targets<T> {
+    text: T,
+    quads: T,
+    hdr: T,
+    hdr_text: T,
+}
+
 #[derive(Default)]
 pub(super) enum Commands {
     #[default]
@@ -123,15 +140,24 @@ impl Context {
         };
         let Some(pages) = &self.pages else { return false };
         let stream = &self.instances;
-        if matches!(self.commands, Commands::Disabled)
-            || self.timer.is_some()
-            || self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb
-            || self.config.format != self.sdr_format
+        if self.timer.is_some()
             || draw.upload.len() as u64 > stream.capacity
             || pages.mips.iter().any(|line| line.ready < line.wanted)
             || draw.canvas.is_empty()
-            || !draw.canvas.iter().all(Quad::text_or_blur)
         {
+            return false;
+        }
+        let commands = &mut self.commands;
+        let targets = &mut self.bindings.commands;
+        let hdr = self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
+        let text_only = draw.canvas.iter().all(Quad::text_or_blur);
+        let (programs_for_target, groups) = match (hdr, text_only) {
+            (false, true) => (&mut commands.text, &mut targets.text),
+            (false, false) => (&mut commands.quads, &mut targets.quads),
+            (true, true) => (&mut commands.hdr_text, &mut targets.hdr_text),
+            (true, false) => (&mut commands.hdr, &mut targets.hdr),
+        };
+        if matches!(programs_for_target, Commands::Disabled) {
             return false;
         }
 
@@ -165,25 +191,26 @@ impl Context {
         };
 
         let mut encode = || {
-            if matches!(self.commands, Commands::New) {
-                let format = match self.sdr_format {
+            if matches!(programs_for_target, Commands::New) {
+                let format = match self.config.format {
+                    wgpu::TextureFormat::Rgba16Float => "rgba16float",
                     wgpu::TextureFormat::Rgba8Unorm => "rgba8unorm",
                     wgpu::TextureFormat::Bgra8Unorm => "bgra8unorm",
                     _ => return None,
                 };
-                self.commands = Commands::Ready(
+                *programs_for_target = Commands::Ready(
                     programs(
                         self.device.as_webgpu()?.as_ref(),
                         format,
                         QUAD_SHADER,
                         QUAD_BYTES as u32,
                         &wasm_bindgen::memory(),
+                        text_only,
                     )
                     .ok()?,
                 );
             }
-            let Commands::Ready(program) = &self.commands else { return None };
-            let groups = &mut self.bindings.commands;
+            let Commands::Ready(program) = &*programs_for_target else { return None };
             if groups.capacity != stream.capacity {
                 *groups = Groups { capacity: stream.capacity, ..Groups::default() };
             }
@@ -287,8 +314,8 @@ impl Context {
         if encode().is_none() {
             // No commands were submitted. Retry this frame on the regular
             // encoder and keep using it until a new device is created.
-            self.commands = Commands::Disabled;
-            self.bindings.commands = Groups::default();
+            *programs_for_target = Commands::Disabled;
+            *groups = Groups::default();
             return false;
         }
         if !self.lines.is_empty() {
