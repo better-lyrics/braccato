@@ -47,6 +47,50 @@ impl SampleKey {
     }
 }
 
+/// A new exact weight needs a fresh outline, but the advance used
+/// to centre it belongs to the original shaped glyph.
+#[derive(Default)]
+struct Advances(Vec<Option<(SampleKey, f32)>>);
+
+impl Advances {
+    const COUNT: usize = 128;
+
+    fn get_or_insert(&mut self, sample: Option<SampleKey>, measure: impl FnOnce() -> f32) -> f32 {
+        let Some(mut key) = sample else { return measure() };
+        key.coord = 0;
+        if self.0.is_empty() {
+            self.0.resize(Self::COUNT, None);
+        }
+        let cell = &mut self.0[key.glyph as usize % Self::COUNT];
+        if let Some((last, width)) = *cell {
+            if last == key {
+                return width;
+            }
+        }
+        let width = measure();
+        *cell = Some((key, width));
+        width
+    }
+}
+
+#[test]
+fn base_advance_is_shared_only_across_samples_of_the_same_glyph() {
+    let mut widths = Advances::default();
+    let key = SampleKey { font: [13, 0], device_size: 60, layout_size: 30, base: Some(120), coord: 900, glyph: 4 };
+    for other in [
+        SampleKey { base: Some(24), ..key },
+        SampleKey { base: None, ..key },
+        SampleKey { glyph: key.glyph + Advances::COUNT as u16, ..key },
+        SampleKey { font: [13, 1], ..key },
+        SampleKey { layout_size: 40, ..key },
+    ] {
+        assert_eq!(widths.get_or_insert(Some(key), || 7.), 7.);
+        assert_eq!(widths.get_or_insert(Some(SampleKey { coord: 500, ..key }), || panic!()), 7.);
+        assert_eq!(widths.get_or_insert(Some(other), || 8.), 8.);
+    }
+    assert_eq!(widths.get_or_insert(None, || 5.), 5.);
+}
+
 #[derive(Clone)]
 struct Sample {
     key: SampleKey,
@@ -96,6 +140,7 @@ struct Face {
 pub struct Masks {
     face: Option<Face>,
     samples: Samples,
+    base_advances: Advances,
     scale: ScaleContext,
     outline: Outline,
     scratch: Scratch,
@@ -251,11 +296,17 @@ impl Masks {
                 for (channel, &weight) in weights.iter().take(if sampled { 3 } else { 1 }).enumerate() {
                     key.font = id;
                     key.size = (shape.size * dpr).clamp(1., 512.).to_bits();
-                    key.coords.clear();
-                    key.coords.extend_from_slice(&shape.coords);
-                    if let Some(axis) = &axis {
-                        key.coords.resize(axes, 0);
-                        key.coords[axis.index()] = coord.unwrap_or_else(|| axis.normalize(weight));
+                    // A single weight axis replaces the entire coordinate vector.
+                    if let (1, Some(axis)) = (axes, &axis) {
+                        key.coords.resize(1, 0);
+                        key.coords[0] = coord.unwrap_or_else(|| axis.normalize(weight));
+                    } else {
+                        key.coords.clear();
+                        key.coords.extend_from_slice(&shape.coords);
+                        if let Some(axis) = &axis {
+                            key.coords.resize(axes, 0);
+                            key.coords[axis.index()] = coord.unwrap_or_else(|| axis.normalize(weight));
+                        }
                     }
                     // Keep each alternate outline centred on its original advance.
                     // In particular, heavy variable glyphs often grow on the right.
@@ -277,19 +328,22 @@ impl Masks {
                         let delta = if let Some((delta, _)) = &hit {
                             *delta
                         } else if weight != shape.weight {
-                            let base = match rest {
-                                Some((size, coords, base)) if size == shape.size && coords == &shape.coords => base,
-                                _ => {
-                                    let base =
-                                        metrics.materialize_glyph_metrics(&font, &shape.coords).scale(shape.size);
-                                    rest = Some((shape.size, &shape.coords, base));
-                                    base
-                                }
-                            };
+                            let width = self.base_advances.get_or_insert(sample_key, || {
+                                let base = match rest {
+                                    Some((size, coords, base)) if size == shape.size && coords == &shape.coords => base,
+                                    _ => {
+                                        let base =
+                                            metrics.materialize_glyph_metrics(&font, &shape.coords).scale(shape.size);
+                                        rest = Some((shape.size, &shape.coords, base));
+                                        base
+                                    }
+                                };
+                                base.advance_width(glyph)
+                            });
                             let sample = advances.get_or_insert_with(|| {
                                 metrics.materialize_glyph_metrics(&font, &key.coords).scale(shape.size)
                             });
-                            (base.advance_width(glyph) - sample.advance_width(glyph)) * 0.5
+                            (width - sample.advance_width(glyph)) * 0.5
                         } else {
                             0.
                         };
