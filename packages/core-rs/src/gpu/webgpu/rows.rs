@@ -51,6 +51,24 @@ impl Patch {
     }
 }
 
+/// Prefix and suffix counts let a run at the end keep its place when
+/// the lyric in the middle grows or shrinks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Ends {
+    prefix: usize,
+    suffix: usize,
+}
+
+impl Ends {
+    pub fn retain(&mut self, matched: Self) {
+        self.prefix = self.prefix.min(matched.prefix);
+        self.suffix = self.suffix.min(matched.suffix);
+    }
+    pub fn middle(self, quads: &[Quad]) -> &[Quad] {
+        &quads[self.prefix..quads.len() - self.suffix]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Rows {
     pub top: u32,
@@ -60,7 +78,7 @@ pub(super) struct Rows {
 impl Rows {
     /// Paint order groups the text by lyric. Keep a contiguous slice so
     /// the common case needs neither an allocation nor a second upload.
-    pub fn visible(self, canvas: &[Quad], height: u32, css_height: f32) -> &[Quad] {
+    pub fn hidden(self, canvas: &[Quad], height: u32, css_height: f32) -> Ends {
         let scale = css_height / height as f32;
         let top = (self.top as f32 - 1.) * scale;
         let bottom = (self.bottom as f32 + 1.) * scale;
@@ -69,10 +87,10 @@ impl Rows {
             start < bottom && end > top
         };
         let Some(first) = canvas.iter().position(visible) else {
-            return &[];
+            return Ends { prefix: canvas.len(), suffix: 0 };
         };
         let end = canvas.iter().rposition(visible).unwrap() + 1;
-        &canvas[first..end]
+        Ends { prefix: first, suffix: canvas.len() - end }
     }
 
     /// Preserve drawing order. Only matching runs at the two ends of the
@@ -85,7 +103,7 @@ impl Rows {
         patches: &[Patch],
         regions: &[BlurInput],
         dirty: &[usize],
-    ) -> Option<Self> {
+    ) -> (Option<Self>, Ends) {
         let unchanged = |(a, b): &(&Quad, &Quad)| {
             if a.rect[1].to_bits() != b.rect[1].to_bits() || bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b) {
                 return false;
@@ -116,19 +134,23 @@ impl Rows {
             a.max(b).min(css_height) - a.min(b).max(0.) > css_height * 0.5
         };
         if wide(old) || wide(new) {
-            return Some(Self { top: 0, bottom: height });
+            return (Some(Self { top: 0, bottom: height }), Ends::default());
         }
         let mut first = css_height;
         let mut last = 0f32;
         for q in old.iter().chain(new) {
             let (top, bottom) = span(q);
-            first = first.min(top);
-            last = last.max(bottom);
+            if top < first {
+                first = top;
+            }
+            if bottom > last {
+                last = bottom;
+            }
         }
         let scale = height as f32 / css_height;
         let top = (first * scale - 1.).floor() as u32;
         let bottom = ((last * scale + 1.).ceil() as u32).min(height);
-        (top < bottom).then_some(Self { top, bottom })
+        ((top < bottom).then_some(Self { top, bottom }), Ends { prefix: start, suffix: end })
     }
 }
 
@@ -172,17 +194,113 @@ impl Candidate {
     }
 }
 
+/// The overlay only needs the columns touched by the visible slice.
+/// The main canvas still owns every row outside it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Columns {
+    pub start: u32,
+    pub end: u32,
+    left: f32,
+    right: f32,
+}
+
+impl Columns {
+    /// Keep both insets on integral CSS and bitmap pixels. When rounding
+    /// the original width affected the scale, retain the full width.
+    pub fn step(width: u32, css: f32, dpr: f32) -> u32 {
+        if css.fract() != 0. || css * dpr != width as f32 {
+            return width;
+        }
+        let (mut a, mut b) = (width, css as u32);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        width / a
+    }
+
+    pub fn fit(quads: &[Quad], width: u32, css: f32, step: u32) -> Option<Self> {
+        // Allow room for a lift or scale before reverting to the complete canvas.
+        const MARGIN: f32 = 50.;
+        let (mut first, mut last) = (css, 0f32);
+        for q in quads {
+            let [x, _, w, _] = q.rect;
+            first = first.min(x.min(x + w));
+            last = last.max(x.max(x + w));
+        }
+        if last <= first {
+            return None;
+        }
+        let scale = width as f32 / css;
+        let start = ((first * scale - MARGIN) as u32).min(width) / step * step;
+        let end = ((last * scale + MARGIN).ceil() as u32).min(width).next_multiple_of(step);
+        // Only change the width if at least a third of it would be empty.
+        // Leave two texels clear before a quad reaches a cropped edge.
+        (end > start && end - start < width * 2 / 3).then_some(Self {
+            start,
+            end,
+            left: if start == 0 { f32::NEG_INFINITY } else { (start + 2) as f32 / scale },
+            right: if end == width { f32::INFINITY } else { end.saturating_sub(2) as f32 / scale },
+        })
+    }
+
+    pub fn fits(self, quads: &[Quad]) -> bool {
+        quads.iter().all(|q| {
+            let [x, _, w, _] = q.rect;
+            if w < 0. {
+                x + w >= self.left && x <= self.right
+            } else {
+                x >= self.left && x + w <= self.right
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::BlurRegion;
 
     #[test]
+    fn cropped_columns_follow_the_css_grid_and_grow_before_clipping() {
+        let quad = |x, w| Quad { rect: [x, 1., w, 9.], ..Quad::default() };
+        let step = Columns::step(960, 720., 4. / 3.);
+        assert_eq!(step, 4);
+        assert_eq!(Columns::step(960, 720., 1.333), 960);
+        assert_eq!(Columns::step(960, 720.25, 4. / 3.), 960);
+        let glyphs = [quad(295., -34.), quad(300., 15.)];
+        let cols = Columns::fit(&glyphs, 960, 720., step).unwrap();
+        assert_eq!((cols.start % step, cols.end % step), (0, 0));
+        assert!(cols.fits(&glyphs));
+        assert!(cols.fits(&[quad(288., 38.)]));
+        assert!(!cols.fits(&[quad(291., -80.)]));
+        assert!(!cols.fits(&[quad(320., 50.)]));
+        assert!(Columns::fit(&[], 960, 720., step).is_none());
+        assert!(Columns::fit(&[quad(550., -466.)], 960, 720., step).is_none());
+        assert!(Columns::fit(&[quad(-30., 60.)], 960, 720., step).unwrap().fits(&[quad(-55., 50.)]));
+    }
+
+    #[test]
+    fn unchanged_ends_stay_hidden_across_insertions_and_removals() {
+        let band = Rows { top: 40, bottom: 80 };
+        let before = [line(1.), line(48.), line(120.), line(150.)];
+        let after = [before[0], line(51.), line(60.), before[2], before[3]];
+        let mut hidden = band.hidden(&before, 200, 200.);
+        let matches = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 200, 200., &[], &[], &[]).1;
+        hidden.retain(matches(&before, &after));
+        assert_eq!(hidden.middle(&after).len(), 2);
+        hidden.retain(matches(&after, &before));
+        assert_eq!(hidden.middle(&before).len(), 1);
+        let entering = [before[0], before[1], line(62.), before[3]];
+        hidden.retain(matches(&before, &entering));
+        assert_eq!(hidden.middle(&entering).len(), 2);
+    }
+
+    #[test]
     fn a_glide_too_tall_for_any_band_marks_the_whole_surface() {
         let mut glyphs = [Quad::default(); 9];
         glyphs[0].rect = [1., 95., 20., -6.];
         glyphs[8].rect = [4., 20., 18., 10.];
-        let change = |quads: &[Quad]| Rows::changed(&[], quads, 200, 100., &[], &[], &[]);
+        let change = |quads: &[Quad]| Rows::changed(&[], quads, 200, 100., &[], &[], &[]).0;
         assert_eq!(change(&glyphs), Some(Rows { top: 0, bottom: 200 }));
         for (i, glyph) in glyphs.iter_mut().enumerate() {
             glyph.rect = [i as f32, 53., 6., -7.];
@@ -209,16 +327,16 @@ mod tests {
     fn empty_rows_clear_and_crossing_quads_stay_in_draw_order() {
         let quads = [line(20.), line(95.), line(0.), line(108.), line(115.)];
         let band = Rows { top: 200, bottom: 220 };
-        let visible = band.visible(&quads, 800, 400.);
+        let visible = band.hidden(&quads, 800, 400.).middle(&quads);
         assert_eq!(visible.len(), 3);
         assert_eq!(visible[0].rect, quads[1].rect);
         assert_eq!(visible[2].rect, quads[3].rect);
-        assert!(band.visible(&quads[..1], 800, 400.).is_empty());
+        assert!(band.hidden(&quads[..1], 800, 400.).middle(&quads[..1]).is_empty());
     }
 
     #[test]
     fn damage_includes_old_and_new_pixels_and_preserves_the_matching_suffix() {
-        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 800, 400., &[], &[], &[]);
+        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 800, 400., &[], &[], &[]).0;
         let still = [line(10.), line(320.)];
         let longer = [still[0], line(100.2), still[1]];
         let moved = [still[0], line(140.), still[1]];
@@ -241,7 +359,7 @@ mod tests {
             quads: 0..1,
         }];
         let damage =
-            |patches: &[Patch], dirty: &[usize]| Rows::changed(&quads, &quads, 400, 400., patches, &regions, dirty);
+            |patches: &[Patch], dirty: &[usize]| Rows::changed(&quads, &quads, 400, 400., patches, &regions, dirty).0;
         let patch = |layer, x| Patch { layer, rect: [x, 30, 20, 10] };
         assert_eq!(damage(&[patch(0, 25), patch(1, 60)], &[]), None);
         assert_eq!(damage(&[patch(1, 25)], &[]), Some(Rows { top: 49, bottom: 61 }));
@@ -255,8 +373,8 @@ mod tests {
         let quads = [line(20.), inverted, line(120.)];
         let band = Rows { top: 61, bottom: 66 };
         assert_eq!(span(&inverted), (60., 80.));
-        assert_eq!(band.visible(&quads, 200, 200.).len(), 1);
-        assert_eq!(Rows::changed(&[], &[inverted], 200, 200., &[], &[], &[]), Some(Rows { top: 59, bottom: 81 }));
+        assert_eq!(band.hidden(&quads, 200, 200.).middle(&quads).len(), 1);
+        assert_eq!(Rows::changed(&[], &[inverted], 200, 200., &[], &[], &[]).0, Some(Rows { top: 59, bottom: 81 }));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Web presentation only. The compositor and native output always use full viewport coordinates.
-use super::rows::stage_skip;
+use super::rows::{stage_skip, Columns, Ends};
 use super::*;
 
 // Both cropped surfaces use padding to position their bitmap inside the
@@ -20,6 +20,15 @@ fn can_inset(style: &web_sys::CssStyleDeclaration) -> bool {
         && style.get_property_value("object-fit").is_ok_and(|value| value == "fill")
 }
 
+/// The full canvas and the pixel grid shared by its presentation surfaces.
+#[derive(Clone, Copy)]
+pub(super) struct Viewport<'a> {
+    pub source: &'a HtmlCanvasElement,
+    pub css: (f32, f32),
+    pub fade: &'a Fade,
+    pub step: u32,
+}
+
 /// A second presentation surface for a run of small updates. Its sticky
 /// CSS box matches the first canvas, with only the changing rows backed by
 /// pixels. Keep the device resources across glides, but detach the canvas.
@@ -28,6 +37,10 @@ pub(super) struct Band {
     canvas: HtmlCanvasElement,
     pub(super) globals: Globals,
     area: Option<Rows>,
+    // Quads wholly outside the strip on the frame that attached it,
+    // retained only while the matching runs still cover them.
+    hidden: Ends,
+    columns: Option<Columns>,
 }
 
 impl Drop for Band {
@@ -43,7 +56,14 @@ impl Band {
         let surface = ctx._instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).ok()?;
         canvas.set_class_name("brs-canvas");
         canvas.set_attribute("aria-hidden", "true").ok()?;
-        Some(Self { surface, canvas, globals: Globals::new(&ctx.device, "moving rows"), area: None })
+        Some(Self {
+            surface,
+            canvas,
+            globals: Globals::new(&ctx.device, "moving rows"),
+            area: None,
+            hidden: Default::default(),
+            columns: None,
+        })
     }
 
     fn detach(&mut self) {
@@ -52,17 +72,11 @@ impl Band {
         }
     }
 
-    fn attach(
-        &self,
-        context: &Context,
-        source: &HtmlCanvasElement,
-        css: (f32, f32),
-        fade: &Fade,
-        area: Rows,
-    ) -> Option<()> {
+    fn attach(&self, context: &Context, view: Viewport<'_>, area: Rows, columns: Option<Columns>) -> Option<()> {
         use crate::dom::{computed, set_style};
         // A page can style the canvas itself. Filters and transforms need
         // to operate on one image, including across the edge of the strip.
+        let Viewport { source, css, fade, .. } = view;
         let style = computed(source);
         for property in ["transform", "filter", "translate", "rotate", "scale", "animation-name", "mask-image"] {
             if style.get_property_value(property).ok()? != "none" {
@@ -88,8 +102,18 @@ impl Band {
         set_style(&self.canvas, "box-sizing", "border-box");
         set_style(&self.canvas, "padding-top", &format!("{top}px"));
         set_style(&self.canvas, "padding-bottom", &format!("{bottom}px"));
+        let (mut left, mut w) = (0., css.0);
+        if let Some(c) = columns {
+            let unit = css.0 / config.width as f32;
+            left = unit * c.start as f32;
+            let right = unit * (config.width - c.end) as f32;
+            config.width = c.end - c.start;
+            w = unit * config.width as f32;
+            set_style(&self.canvas, "padding-left", &format!("{left}px"));
+            set_style(&self.canvas, "padding-right", &format!("{right}px"));
+        }
         self.surface.configure(&context.device, &config);
-        self.globals.write(&context.queue, css, fade, top, config.height as f32 * scale);
+        self.globals.write_inset(&context.queue, (w, css.1), fade, top, config.height as f32 * scale, left);
         source.parent_node()?.insert_before(&self.canvas, source.next_sibling().as_ref()).ok()?;
         Some(())
     }
@@ -132,10 +156,12 @@ impl Gpu {
         if self.canvas.width() != width {
             self.canvas.set_width(width);
         }
+        let step = Columns::step(width, css_width, dpr);
         let css = (css_width.max(1.0), css_height.max(1.0));
         if (width, height) == self.canvas_px
             && css == self.canvas_css
             && stage == self.stage
+            && self.column_step == step
             && self.canvas.height() == height - self.skip
         {
             // An unchanged size can still have a new left margin.
@@ -147,6 +173,7 @@ impl Gpu {
         self.canvas_px = (width, height);
         self.canvas_css = css;
         self.stage = stage;
+        self.column_step = step;
         self.set_skip(0);
     }
 
@@ -184,35 +211,36 @@ impl Gpu {
     }
 }
 
-type Surfaces = (Option<wgpu::SurfaceTexture>, Option<wgpu::SurfaceTexture>, Option<Rows>);
+type Surfaces = (Option<wgpu::SurfaceTexture>, Option<wgpu::SurfaceTexture>, Option<(Rows, Ends)>);
 
 impl Context {
     pub(super) fn acquire_surfaces(
         &mut self,
-        canvas_node: &HtmlCanvasElement,
-        css: (f32, f32),
-        fade: &Fade,
+        view: Viewport<'_>,
         canvas: &[Quad],
         regions: &[BlurInput],
         comparable: bool,
     ) -> Option<Surfaces> {
-        let damage =
+        let (damage, matched) =
             if comparable && !canvas.is_empty() && self.pages.is_some() && self.config.format == self.sdr_format {
                 Rows::changed(
                     &self.shown,
                     canvas,
                     self.config.height,
-                    css.1,
+                    view.css.1,
                     &self.patches,
                     regions,
                     &self.blur_cache.dirty,
                 )
             } else {
-                None
+                (None, Ends::default())
             };
         let active = self.band.as_ref().and_then(|b| b.area);
-        let overlay = self.moving_rows(canvas_node, css, fade, damage);
-        let area = overlay.as_ref().and_then(|_| self.band.as_ref()?.area);
+        let overlay = self.moving_rows(view, damage, matched, canvas);
+        let area = overlay.as_ref().and_then(|_| {
+            let band = self.band.as_ref()?;
+            Some((band.area?, band.hidden))
+        });
         let texture = if overlay.is_none() || active.is_none() {
             let Some(texture) = acquire(&self.surface) else {
                 if active.is_none() {
@@ -248,20 +276,38 @@ impl Context {
 
     fn moving_rows(
         &mut self,
-        source: &HtmlCanvasElement,
-        css: (f32, f32),
-        fade: &Fade,
+        view: Viewport<'_>,
         damage: Option<Rows>,
+        matched: Ends,
+        canvas: &[Quad],
     ) -> Option<wgpu::SurfaceTexture> {
         let active = self.band.as_ref().and_then(|b| b.area);
         let rows = self.candidate.next(active, damage, self.config.height)?;
         if self.band.is_none() {
-            self.band = Band::new(self, source);
+            self.band = Band::new(self, view.source);
         }
-        let band = self.band.as_ref()?;
         if active.is_none() {
-            band.attach(self, source, css, fade, rows)?;
-            self.band.as_mut()?.area = Some(rows);
+            let hidden = rows.hidden(canvas, self.config.height, view.css.1);
+            let columns = if view.step >= self.config.width {
+                None
+            } else {
+                Columns::fit(hidden.middle(canvas), self.config.width, view.css.0, view.step)
+            };
+            self.band.as_ref()?.attach(self, view, rows, columns)?;
+            let band = self.band.as_mut()?;
+            band.area = Some(rows);
+            band.hidden = hidden;
+            band.columns = columns;
+        } else {
+            // Skip only quads already outside the band that still match,
+            // counting from each end so inserted and removed glyphs work.
+            let band = self.band.as_mut()?;
+            if let Some(columns) = band.columns {
+                if !columns.fits(matched.middle(canvas)) {
+                    return None;
+                }
+            }
+            band.hidden.retain(matched);
         }
         acquire(&self.band.as_ref()?.surface)
     }

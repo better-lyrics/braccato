@@ -177,11 +177,15 @@ impl Globals {
 
     /// Writes the target size and edge fade.
     fn write(&self, queue: &wgpu::Queue, size: (f32, f32), fade: &Fade, top_skip: f32, height: f32) {
+        self.write_inset(queue, size, fade, top_skip, height, 0.);
+    }
+
+    fn write_inset(&self, queue: &wgpu::Queue, size: (f32, f32), fade: &Fade, top_skip: f32, height: f32, left: f32) {
         let [top, bottom] = fade.edges.map(|(px, fraction)| (px + fraction * size.1).max(0.));
-        let viewport = [size.0, size.1, top, bottom, top_skip, height];
+        let viewport = [size.0, size.1, top, bottom, top_skip, height, left];
         if let Some(stops) = &fade.mask {
             let mut data = [0.; 28];
-            data[..6].copy_from_slice(&viewport);
+            data[..7].copy_from_slice(&viewport);
             data[2] = -1.;
             data[8..].copy_from_slice(stops);
             queue.write_buffer(&self.buffer, 0, as_bytes(&data));
@@ -263,6 +267,8 @@ pub struct Gpu {
     canvas_px: (u32, u32),
     canvas_css: (f32, f32),
     skip: u32,
+    #[cfg(target_arch = "wasm32")]
+    column_step: u32,
     #[cfg(target_arch = "wasm32")]
     stage: bool,
     #[cfg(target_arch = "wasm32")]
@@ -1421,6 +1427,8 @@ impl Gpu {
             canvas_css: (1.0, 1.0),
             skip: 0,
             #[cfg(target_arch = "wasm32")]
+            column_step: 0,
+            #[cfg(target_arch = "wasm32")]
             stage: false,
             #[cfg(target_arch = "wasm32")]
             single_canvas: false,
@@ -1852,9 +1860,12 @@ impl Gpu {
         }
         #[cfg(target_arch = "wasm32")]
         let Some((texture, overlay, area)) = context.acquire_surfaces(
-            &self.canvas,
-            self.canvas_css,
-            &self.fade,
+            presentation::Viewport {
+                source: &self.canvas,
+                css: self.canvas_css,
+                fade: &self.fade,
+                step: self.column_step,
+            },
             canvas,
             regions,
             comparable && !self.single_canvas && !self.stage,
@@ -1890,7 +1901,7 @@ impl Gpu {
         let scene = canvas;
         #[cfg(target_arch = "wasm32")]
         let canvas = match (area, texture.is_none()) {
-            (Some(rows), true) => rows.visible(canvas, size.1, self.canvas_css.1),
+            (Some((_, hidden)), true) => hidden.middle(canvas),
             _ => canvas,
         };
         // Only dirty regions need source quads and two blur instances.
@@ -2051,7 +2062,7 @@ impl Gpu {
                     pass.set_bind_group(0, bind, &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     #[cfg(target_arch = "wasm32")]
-                    if let Some(rows) = area {
+                    if let Some((rows, _)) = area {
                         // On entry paint the static rows once. Keep the rest
                         // transparent so the smaller canvas never double-blends.
                         for (y, h) in [(0, rows.top), (rows.bottom, size.1 - rows.bottom)] {

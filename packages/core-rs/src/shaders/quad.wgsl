@@ -18,6 +18,7 @@ struct Globals {
     fade: vec2<f32>,
     top: f32,
     height: f32,
+    left: f32,
     // With a negative top fade, two (position, opacity) pairs per vector.
     stops: array<vec4<f32>,5>,
 }
@@ -81,7 +82,7 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
         out.fade.y = 1.0;
     }
     // y down to clip space, y up.
-    let clip = vec2<f32>(pos.x / globals.viewport.x, (pos.y - globals.top) / globals.height) * 2.0 - 1.0;
+    let clip = vec2<f32>((pos.x - globals.left) / globals.viewport.x, (pos.y - globals.top) / globals.height) * 2.0 - 1.0;
     out.position = vec4<f32>(clip.x, -clip.y, 0.0, 1.0);
     return out;
 }
