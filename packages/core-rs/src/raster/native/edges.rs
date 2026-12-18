@@ -441,7 +441,7 @@ impl Paths {
 
 impl PathShard {
     const BYTES: usize = 8 * 1024 * 1024 / SHARDS;
-    const EXPANDED: usize = 14 * 1024 * 1024 / SHARDS;
+    const EXPANDED: usize = 16 * 1024 * 1024 / SHARDS;
     const ENTRIES: usize = 8192 / SHARDS;
 
     fn account(&mut self, path: &Path, limit: usize, now: u32) {
