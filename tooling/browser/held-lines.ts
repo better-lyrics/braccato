@@ -75,7 +75,32 @@ runCheck(async check => {
       const resumed = painted() && view.stats().drawnFrames > beforeNext;
       await tick(12.4);
       const backIntoGap = painted();
-      return { ...report, secondWord, trailingGlow, activeOpacityFading, heldInGap, resumed, backIntoGap };
+
+      // Measure the new transcript without the old scrolling overlay.
+      view.setProfiling(false);
+      await tick(.2);
+      frozenAt += 3000;
+      for (let i = 0; i < 12; i++) await tick(.25 + i * .017);
+      const host = document.getElementById("mount");
+      const canvases = () => host.querySelectorAll("canvas").length;
+      const hasOverlay = canvases() === 2;
+      const readRect = host.getBoundingClientRect;
+      let measured = 0;
+      host.getBoundingClientRect = function() {
+        measured = Math.max(measured, canvases());
+        return readRect.call(this);
+      };
+      try {
+        view.setTheme(".blyrics-container { --blyrics-font-size: 38px; }");
+        await tick(.47);
+      } finally {
+        delete host.getBoundingClientRect;
+      }
+      const measuredWithoutOverlay = measured === 1;
+      return {
+        ...report, secondWord, trailingGlow, activeOpacityFading, heldInGap, resumed, backIntoGap,
+        hasOverlay, measuredWithoutOverlay,
+      };
     } finally {
       performance.now = read;
       thaw();

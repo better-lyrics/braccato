@@ -129,7 +129,7 @@ fn acquire(surface: &wgpu::Surface<'_>) -> Option<wgpu::SurfaceTexture> {
 }
 
 impl Gpu {
-    pub fn move_host(&mut self) {
+    pub fn reset_presentation(&mut self) {
         if let Some(band) = self.context.as_mut().and_then(|c| c.band.as_mut()) {
             band.detach();
         }

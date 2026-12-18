@@ -966,7 +966,7 @@ impl View {
             self.host = host;
         }
         if !self.host.is_same_node(self.canvas.parent_node().as_ref()) {
-            self.gpu.move_host();
+            self.gpu.reset_presentation();
             let _ = self.host.append_child(&self.canvas);
         }
         if !self.host.is_same_node(self.container.parent_node().as_ref()) {
@@ -1399,6 +1399,10 @@ impl View {
         }
         self.apply_time_overrides(&mut song);
         self.release_textures();
+        // A second sticky canvas can preserve a fractional scroll offset while
+        // the transcript is empty. Measure with the main canvas alone so the
+        // first frame of the next glide starts at the right device pixel.
+        self.gpu.reset_presentation();
         let old_dom = self.dom.take().filter(|_| keep_host);
         let mut host_in_credits = Vec::new();
         if let Some(old) = &old_dom {
