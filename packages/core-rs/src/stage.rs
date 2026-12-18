@@ -206,7 +206,10 @@ pub(crate) fn metrics(song: &crate::song::Song, measured: &crate::layout::Measur
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct Timeline(Vec<Vec<(f32, Motion)>>);
+pub(crate) struct Timeline {
+    tracks: Vec<Vec<(f32, Motion)>>,
+    entrances: Vec<(f32, usize)>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Timeline {
@@ -220,8 +223,9 @@ impl Timeline {
     ) -> Self {
         let (items, heights, gap) = metrics(song, measured);
         let mut tracks = vec![Vec::new(); items.len()];
+        let mut entrances = Vec::with_capacity(items.len());
         if song.sync == crate::model::SyncType::None {
-            return Self(tracks);
+            return Self { tracks, entrances };
         }
         let mut events = Vec::with_capacity(items.len() * 2);
         for i in 0..items.len() {
@@ -259,16 +263,30 @@ impl Timeline {
                     }
                 }
                 change(i, true, Some(y));
+                entrances.push((time, i));
                 current = Some(i);
             } else if previous == Some(i) {
                 change(i, false, None);
                 previous = None;
             }
         }
-        Self(tracks)
+        Self { tracks, entrances }
     }
+    /// The newest entrance and the preceding line can still be active.
+    /// Look back by a whole exit fade to include lines they displaced,
+    /// including several in quick succession.
+    pub fn visible(&self, time: f32) -> std::ops::Range<usize> {
+        let n = self.entrances.partition_point(|&(at, _)| at <= time);
+        let past = &self.entrances[..n];
+        let Some(&(_, last)) = past.last() else { return 0..0 };
+        let now = time as f64 * 1000.;
+        let settled = past.partition_point(|&(at, _)| now - at as f64 * 1000. >= HIDE_MS);
+        let lead = past[settled.saturating_sub(1)].1;
+        lead.saturating_sub(1)..last + 1
+    }
+
     pub fn sample(&self, index: usize, time: f32) -> (f32, f32) {
-        let track = &self.0[index];
+        let track = &self.tracks[index];
         let Some(i) = track.partition_point(|t| t.0 <= time).checked_sub(1) else { return (0., 0.) };
         let m = &track[i].1;
         (m.y(time as f64 * 1000.), m.opacity(time as f64 * 1000.))

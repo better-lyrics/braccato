@@ -4,7 +4,7 @@ use crate::{
     compositor::Compositor,
     formula::{FrameInputs, Inputs},
     gpu::{Gpu, LineTexture},
-    layout::{native::Typesetter, LineLayout, Measured},
+    layout::{native::Typesetter, LineGeometry, LineLayout, Measured},
     model::SyncType,
     paint::{self, Frame, Moment, Phase, Placement},
     raster::Rasterizer,
@@ -13,11 +13,23 @@ use crate::{
     theme::{LineDistance, Theme},
 };
 
+/// Paint stays in the line's own coordinates, so a scroll only moves
+/// the finished layers in the compositor. Drop them with their atlas slot.
+#[derive(Default)]
+struct Resident {
+    texture: Option<LineTexture>,
+    idle: Option<Placement>,
+    under: Vec<crate::gpu::Quad>,
+    quads: Vec<crate::gpu::Quad>,
+    blurs: Vec<paint::Blur>,
+}
+
 struct Scroll {
     lines: Vec<scroll::ScrollLine>,
     credits: Option<scroll::ScrollLine>,
     params: scroll::ScrollParams,
     view: scroll::Viewport,
+    bounds: Option<(f32, f32)>,
 }
 impl Scroll {
     fn new(song: &Song, measured: &Measured, theme: &Theme, host: &crate::program::Host, height: f32) -> Self {
@@ -27,6 +39,12 @@ impl Scroll {
             lines,
             credits,
             params,
+            bounds: measured.lines.is_sorted_by(|a, b| a.top <= b.top).then(|| {
+                measured
+                    .lines
+                    .iter()
+                    .fold((0.0_f32, 0.0_f32), |(h, margin), g| (h.max(g.height), margin.max(g.font_px)))
+            }),
             view: scroll::Viewport {
                 height,
                 inset_top,
@@ -34,6 +52,28 @@ impl Scroll {
                 max_scroll: (measured.content_height - height).max(0.),
             },
         }
+    }
+
+    /// All rows past the last timing entry on either side of the focus
+    /// follow the same curve on that side. Search those two sorted tails
+    /// using the largest line and margin. Keep the middle for per-row easing.
+    fn visible(
+        &self,
+        lines: &[LineGeometry],
+        offset: f32,
+        focus: usize,
+        moving: bool,
+        glide: impl Fn(usize) -> f32,
+    ) -> std::ops::Range<usize> {
+        let n = lines.len();
+        let Some((tallest, margin)) = self.bounds else { return 0..n };
+        let left = if moving { focus.saturating_sub(scroll::TIMED_DISTANCE) } else { n };
+        let right = if moving { (focus + scroll::TIMED_DISTANCE).min(n) } else { 0 };
+        let top = glide(0);
+        let bottom = glide(right);
+        let start = lines[..left].partition_point(|g| g.top - offset + top + tallest + margin < 0.);
+        let end = right + lines[right..].partition_point(|g| g.top - offset + bottom - margin <= self.view.height);
+        start..end
     }
 
     fn target(&self, seconds: f32) -> f32 {
@@ -52,12 +92,13 @@ pub struct Renderer {
     theme: Theme,
     scroll: Scroll,
     timeline: Option<crate::stage::Timeline>,
+    visible: std::ops::Range<usize>,
     source: Option<(crate::program::ThemeProgram, crate::program::Host)>,
     hdr: bool,
     playing: bool,
     measured: Measured,
     layouts: Vec<Option<LineLayout>>,
-    textures: Vec<Option<LineTexture>>,
+    resident: Vec<Option<Box<Resident>>>,
     size: (u32, u32),
     root: f32,
 }
@@ -107,6 +148,7 @@ impl Renderer {
             song,
             theme,
             timeline,
+            visible: 0..0,
             source: None,
             hdr,
             playing: host.playing,
@@ -116,7 +158,7 @@ impl Renderer {
             raster: Rasterizer::default(),
             compositor: Compositor::default(),
             layouts: (0..n).map(|_| None).collect(),
-            textures: (0..n).map(|_| None).collect(),
+            resident: (0..n).map(|_| None).collect(),
         })
     }
     fn layout(
@@ -162,8 +204,9 @@ impl Renderer {
             .stage()
             .then(|| crate::stage::Timeline::new(&self.song, &self.measured, size.1 as f32, &self.theme));
         self.size = size;
+        self.visible = 0..0;
         self.layouts.fill_with(|| None);
-        for texture in self.textures.iter_mut().filter_map(Option::take) {
+        for texture in self.resident.iter_mut().filter_map(|line| line.take()?.texture) {
             self.gpu.release(texture);
         }
         Ok(())
@@ -197,7 +240,7 @@ impl Renderer {
         }
         for _ in 0..4 {
             if self.gpu.needs_page_reset() {
-                self.textures.fill_with(|| None);
+                self.resident.fill_with(|| None);
                 self.gpu.reset_pages();
             }
             self.draw(time)?;
@@ -260,22 +303,33 @@ impl Renderer {
             (progress(elapsed + 0.5) - progress(elapsed - 0.5)) * delta * 1000.
         };
         let frame = FrameInputs { time, rate: 1., viewport: (width, height), velocity };
-        let (mut under, mut quads, mut blurs) = (vec![], vec![], vec![]);
-        for i in 0..self.layouts.len() {
+        let moving = delta != 0. && !theme.reduced_motion;
+        let glide = |i: usize| {
+            if !moving {
+                return 0.;
+            }
+            let (duration, ease) = theme.line_scroll.at(Side::of(i, focus, delta), i.abs_diff(focus));
+            delta * (1. - ease.at((elapsed / duration.max(1.) as f32).clamp(0., 1.)))
+        };
+        let next = match &self.timeline {
+            Some(timeline) => timeline.visible(lyric),
+            None => self.scroll.visible(&self.measured.lines, offset, focus, moving, glide),
+        };
+        let credits = (self.timeline.is_none() && self.measured.credits.is_some()).then_some(song.lines.len());
+        // Visit the previous window too, so lines that just left release
+        // their texture in the same order as a full traversal.
+        let prior = std::mem::replace(&mut self.visible, next.clone());
+        let before = prior.start..prior.end.min(next.start);
+        let after = prior.start.max(next.end)..prior.end;
+        for i in before.chain(next).chain(after).chain(credits) {
             let credits = i == song.lines.len();
             let g = if credits { self.measured.credits.as_ref().unwrap().geometry } else { self.measured.lines[i] };
-            let (duration, ease) = theme.line_scroll.at(Side::of(i, focus, delta), i.abs_diff(focus));
-            let progress = if theme.reduced_motion || delta == 0. {
-                1.
-            } else {
-                ease.at((elapsed / duration.max(1.) as f32).clamp(0., 1.))
+            let (y, visibility) = match &self.timeline {
+                Some(timeline) => timeline.sample(i, lyric),
+                None => (g.top - offset + glide(i), 1.),
             };
-            let (y, visibility) = self
-                .timeline
-                .as_ref()
-                .map_or_else(|| (g.top - offset + delta * (1. - progress), 1.), |timeline| timeline.sample(i, lyric));
             if visibility <= 0.001 || y + g.height + g.font_px < 0. || y - g.font_px > height {
-                if let Some(texture) = self.textures[i].take() {
+                if let Some(texture) = self.resident[i].take().and_then(|line| line.texture) {
                     self.gpu.release(texture);
                 }
                 continue;
@@ -372,40 +426,51 @@ impl Renderer {
                 },
                 snap: false,
             };
+            let Resident { texture, idle, under, quads, blurs } =
+                self.resident[i].get_or_insert_with(Box::default).as_mut();
+            // The first raster determines which slots have a variable weight
+            // axis. Give update_exact a chance to use that information first.
+            let reusable = phase == Phase::Idle
+                && !credits
+                && !song.no_lyrics
+                && !line.instrumental
+                && !line.blank
+                && texture.is_some();
+            if reusable && *idle == Some(placement) {
+                if let Some(tex) = texture.as_ref() {
+                    self.compositor.line(tex.upload, y, look.blur, 1., (under, quads, blurs));
+                    continue;
+                }
+            }
+            *idle = None;
             let pose = (!credits).then(|| Frame::new(line, layout, phase, moment, theme));
             let changed = pose.as_ref().is_some_and(|p| p.update_exact(layout, &placement));
-            if self.textures[i].is_none() {
+            if texture.is_none() {
                 let pixels = self.raster.draw_line(layout, 1., &self.gpu).ok_or("Could not rasterize line")?;
-                self.textures[i] = self.gpu.upload_line(pixels);
+                *texture = self.gpu.upload_line(pixels);
             } else if changed {
-                let texture = self.textures[i].take().unwrap();
-                self.textures[i] = self.raster.refresh_line(layout, 1., &mut self.gpu, texture);
+                let old = texture.take().unwrap();
+                *texture = self.raster.refresh_line(layout, 1., &mut self.gpu, old);
             }
             if self.gpu.needs_page_reset() {
                 return Ok(());
             }
-            let texture = self.textures[i].as_ref().ok_or("Could not upload line")?;
+            let texture = texture.as_ref().ok_or("Could not upload line")?;
             quads.clear();
             under.clear();
             blurs.clear();
             if let Some(pose) = pose {
-                paint::paint_line(&mut quads, &mut under, &mut blurs, layout, placement, pose);
+                paint::paint_line(quads, under, blurs, layout, placement, pose);
             } else {
-                paint::paint_static(
-                    &mut quads,
-                    layout,
-                    layout.static_color,
-                    placement,
-                    theme.rest_scale,
-                    &theme.typography,
-                );
+                paint::paint_static(quads, layout, layout.static_color, placement, theme.rest_scale, &theme.typography);
             }
-            texture.place(&mut quads);
-            texture.place(&mut under);
-            for blur in &mut blurs {
+            texture.place(quads);
+            texture.place(under);
+            for blur in blurs.iter_mut() {
                 texture.place(&mut blur.quads);
             }
-            self.compositor.line(texture.upload, y, look.blur, 1., (&under, &quads, &blurs));
+            *idle = reusable.then_some(placement);
+            self.compositor.line(texture.upload, y, look.blur, 1., (under, quads, blurs));
         }
         self.compositor.submit(&mut self.gpu, 1.);
         Ok(())
@@ -420,6 +485,118 @@ mod tests {
         program::ThemeProgram,
         song::{build_song, Decorations},
     };
+
+    #[test]
+    fn scroll_window_includes_both_tails_during_a_glide() {
+        let theme = ThemeProgram::default().theme(10.);
+        let lyrics: Vec<_> = (0..128)
+            .map(|i| Lyric {
+                words: "Cue".into(),
+                start_time_ms: f64::from(i) * 1000.,
+                duration_ms: 900.,
+                ..Default::default()
+            })
+            .collect();
+        let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Default::default());
+        let mut measured = Typesetter::bundled()
+            .measure(Viewport { width: 480., left: 0., top: 0., stage: false }, &song, &theme, 10.)
+            .unwrap();
+        let height = 250.;
+        let scroll = Scroll::new(&song, &measured, &theme, &Default::default(), height);
+        let lines = &measured.lines;
+        let focus = lines.len() / 2;
+        let offset = lines[focus].top;
+        let glide = |i: usize| {
+            if i < focus {
+                offset - lines[8].top
+            } else {
+                offset - lines[lines.len() - 8].top
+            }
+        };
+        let window = scroll.visible(lines, offset, focus, true, glide);
+        assert!(window.contains(&8));
+        assert!(window.contains(&(lines.len() - 8)));
+        assert!(scroll.visible(lines, offset, focus, false, |_| 0.).len() < focus);
+        measured.lines.swap(1, 2);
+        let scroll = Scroll::new(&song, &measured, &theme, &Default::default(), height);
+        assert_eq!(scroll.visible(&measured.lines, offset, focus, true, |_| 0.), 0..measured.lines.len());
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn idle_layers_follow_the_texture_across_seeks_and_resizes() {
+        let lyrics: Vec<_> = (0..96)
+            .map(|i| Lyric {
+                words: format!("Line {i}"),
+                start_time_ms: f64::from(i) * 4000.,
+                duration_ms: 3200.,
+                ..Default::default()
+            })
+            .collect();
+        let mut theme = ThemeProgram::default().theme(10.);
+        theme.weight_stages = crate::weights::Stages::Exact;
+        theme.pulse.weight = 120.;
+        let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Default::default());
+        let mut r = pollster::block_on(Renderer::new(song, theme, Typesetter::bundled(), (375, 340), 10.)).unwrap();
+        r.render(0.5).unwrap();
+        assert!(r.resident.iter().flatten().all(|line| line.idle.is_none()));
+        r.render(0.5).unwrap();
+        let start = r.readback().unwrap();
+        let idle = r.resident.iter().position(|line| line.as_ref().is_some_and(|r| r.idle.is_some())).unwrap();
+        r.render(0.5).unwrap();
+        assert!(r.readback().unwrap() == start);
+        r.render(350.).unwrap();
+        assert!(r.resident[idle].is_none());
+        r.render(0.5).unwrap();
+        r.render(0.5).unwrap();
+        assert!(r.readback().unwrap() == start);
+        r.set_hdr(true).unwrap();
+        r.render(0.5).unwrap();
+        assert!(r.resident[idle].as_ref().unwrap().idle.unwrap().hdr);
+        r.resize((400, 300)).unwrap();
+        assert!(r.resident.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn stage_window_covers_overlaps_and_unfinished_exits_on_seeks() {
+        let theme = ThemeProgram::default().theme(10.);
+        let lyrics = [
+            (1000., 3000.),
+            (3100., 900.),
+            (3160., 2500.),
+            (3220., 2400.),
+            (3280., 1300.),
+            (7600., 1500.),
+            (7450., 1500.),
+        ]
+        .map(|(start_time_ms, duration_ms)| Lyric {
+            start_time_ms,
+            duration_ms,
+            words: "Cue".into(),
+            ..Default::default()
+        });
+        let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Decorations::default());
+        let measured = Typesetter::bundled()
+            .measure(Viewport { width: 480., left: 0., top: 0., stage: true }, &song, &theme, 10.)
+            .unwrap();
+        let timeline = crate::stage::Timeline::new(&song, &measured, 300., &theme);
+        assert!(timeline.visible(0.).is_empty());
+        let mut peak = 0;
+        for tick in (0..1000).rev() {
+            let time = tick as f32 * 0.01;
+            let visible = timeline.visible(time);
+            let mut active = 0;
+            for i in 0..song.lines.len() {
+                if timeline.sample(i, time).1 > 0.001 {
+                    assert!(visible.contains(&i), "missing cue {i} at {time}s");
+                    active += 1;
+                }
+            }
+            peak = peak.max(active);
+        }
+        assert!(peak > 2);
+        assert!(timeline.visible(10.).start > 0);
+    }
 
     #[test]
     #[ignore = "requires a native wgpu adapter"]
