@@ -2223,7 +2223,11 @@ struct OutputSize {
 #[cfg(not(target_arch = "wasm32"))]
 impl Gpu {
     pub async fn offscreen() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // Keep device and queue ownership local, but enter the native driver loader only once.
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        let instance = INSTANCE
+            .get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
+            .clone();
         let adapter =
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.map_err(|e| e.to_string())?;
         let (device, queue) = adapter
