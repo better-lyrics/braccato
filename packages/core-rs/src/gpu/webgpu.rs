@@ -56,7 +56,7 @@ const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
 /// `Globals` in the shaders: the target's size, padded to 16 bytes.
 const GLOBALS_BYTES: u64 = 96;
 
-/// The line pages hold coverage, and emoji in their colours, in 8 bits a channel.
+/// The line pages hold coverage in 8 bits a channel.
 const PAGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Levels of a resident line built so far and requested by blur jobs.
@@ -389,7 +389,6 @@ struct Context {
 
     quad_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
-    downsample_layout: wgpu::BindGroupLayout,
     quad_to_canvas: wgpu::RenderPipeline,
     quad_to_atlas: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
@@ -547,17 +546,16 @@ impl Context {
                     .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE | wgpu::TextureFormatFeatureFlags::BLENDABLE);
         let atlas_format = if half_float { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
 
-        let texture_entry =
-            |binding: u32, dimension: wgpu::TextureViewDimension, filterable: bool| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable },
-                    view_dimension: dimension,
-                    multisampled: false,
-                },
-                count: None,
-            };
+        let texture_entry = |binding: u32, dimension: wgpu::TextureViewDimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
         let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -578,21 +576,16 @@ impl Context {
             label: Some("quad"),
             entries: &[
                 globals_entry,
-                texture_entry(1, wgpu::TextureViewDimension::D2Array, true),
+                texture_entry(1, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(2),
-                texture_entry(3, wgpu::TextureViewDimension::D2, true),
+                texture_entry(3, wgpu::TextureViewDimension::D2),
                 sampler_entry(4),
             ],
         });
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur"),
-            entries: &[globals_entry, texture_entry(1, wgpu::TextureViewDimension::D2, true), sampler_entry(2)],
+            entries: &[globals_entry, texture_entry(1, wgpu::TextureViewDimension::D2), sampler_entry(2)],
         });
-        let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("downsample"),
-            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2Array, false)],
-        });
-
         let module = |label: &'static str, source: &'static str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -602,19 +595,15 @@ impl Context {
         let quad_module = module("quad", QUAD_SHADER);
         let blur_module = module("blur", BLUR_SHADER);
         let pages_module = module("pages", PAGES_SHADER);
-        let layout = |label: &'static str, groups: &[&wgpu::BindGroupLayout]| {
-            let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(|g| Some(*g)).collect();
+        let layout = |label: &'static str, group: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &groups,
+                bind_group_layouts: &[Some(group)],
                 immediate_size: 0,
             })
         };
-        let quad_pipeline_layout = layout("quad", &[&quad_layout]);
-        let blur_pipeline_layout = layout("blur", &[&blur_layout]);
-        let downsample_pipeline_layout = layout("downsample", &[&downsample_layout]);
-        let clear_pipeline_layout = layout("clear", &[]);
-
+        let quad_pipeline_layout = layout("quad", &quad_layout);
+        let blur_pipeline_layout = layout("blur", &blur_layout);
         const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
             1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
         ];
@@ -629,7 +618,7 @@ impl Context {
 
         struct Spec<'a> {
             label: &'static str,
-            layout: &'a wgpu::PipelineLayout,
+            layout: Option<&'a wgpu::PipelineLayout>,
             module: &'a wgpu::ShaderModule,
             fragment: &'static str,
             buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
@@ -640,7 +629,7 @@ impl Context {
         let pipeline = |spec: Spec| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(spec.label),
-                layout: Some(spec.layout),
+                layout: spec.layout,
                 vertex: wgpu::VertexState {
                     module: spec.module,
                     entry_point: Some("vs_main"),
@@ -673,30 +662,24 @@ impl Context {
         };
         // Colours are premultiplied throughout.
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let quad_to_canvas = pipeline(Spec {
-            label: "quads onto the canvas",
-            layout: &quad_pipeline_layout,
-            module: &quad_module,
-            fragment: "fs_main",
-            buffers: &quad_buffers,
-            strip: true,
-            format,
-            blend: over,
-        });
-        let quad_to_atlas = pipeline(Spec {
-            label: "quads into the atlas",
-            layout: &quad_pipeline_layout,
-            module: &quad_module,
-            fragment: "fs_main",
-            buffers: &quad_buffers,
-            strip: true,
-            format: atlas_format,
-            blend: over,
-        });
+        let quad_pipeline = |label, format| {
+            pipeline(Spec {
+                label,
+                layout: Some(&quad_pipeline_layout),
+                module: &quad_module,
+                fragment: "fs_main",
+                buffers: &quad_buffers,
+                strip: true,
+                format,
+                blend: over,
+            })
+        };
+        let quad_to_canvas = quad_pipeline("quads onto the canvas", format);
+        let quad_to_atlas = quad_pipeline("quads into the atlas", atlas_format);
         let blur_pipeline = |label, fragment| {
             pipeline(Spec {
                 label,
-                layout: &blur_pipeline_layout,
+                layout: Some(&blur_pipeline_layout),
                 module: &blur_module,
                 fragment,
                 buffers: &region_buffers,
@@ -728,7 +711,7 @@ impl Context {
             };
             pipeline(Spec {
                 label: "glyph masks",
-                layout: &layout("glyphs", &[&inputs]),
+                layout: Some(&layout("glyphs", &inputs)),
                 module: &module("glyphs", include_str!("../shaders/glyphs.wgsl")),
                 fragment: "fs_main",
                 buffers: &[],
@@ -739,7 +722,7 @@ impl Context {
         };
         let clear_page = pipeline(Spec {
             label: "clear a line's space",
-            layout: &clear_pipeline_layout,
+            layout: None,
             module: &pages_module,
             fragment: "fs_clear",
             buffers: &[],
@@ -749,7 +732,7 @@ impl Context {
         });
         let downsample = pipeline(Spec {
             label: "a line's mip levels",
-            layout: &downsample_pipeline_layout,
+            layout: None,
             module: &pages_module,
             fragment: "fs_downsample",
             buffers: &[],
@@ -816,7 +799,6 @@ impl Context {
             lost,
             quad_layout,
             blur_layout,
-            downsample_layout,
             quad_to_canvas,
             quad_to_atlas,
             blur,
@@ -891,7 +873,7 @@ impl Context {
                 });
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("line pages level"),
-                    layout: &self.downsample_layout,
+                    layout: &self.downsample.get_bind_group_layout(0),
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(&view),
@@ -1283,10 +1265,6 @@ impl Gpu {
     /// "webgpu", once there is a device.
     pub fn backend(&self) -> Option<&'static str> {
         self.is_ready().then_some("webgpu")
-    }
-
-    pub fn supports_glyphs(&self) -> bool {
-        self.context.is_some()
     }
 
     #[cfg(target_arch = "wasm32")]

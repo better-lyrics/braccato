@@ -725,10 +725,6 @@ pub struct Typography {
     pub credit_color: Rgba,
     pub translation: DecorationStyle,
     pub romanization: DecorationStyle,
-    pub translated: Rgba,
-    pub romanized: Rgba,
-    pub translated_active: Option<Rgba>,
-    pub romanized_active: Option<Rgba>,
     pub pill: Rgba,
     pub pill_solid: bool,
     pub message_size: f32,
@@ -756,7 +752,8 @@ pub struct DecorationStyle {
     pub spacing: f32,
     pub align: Option<Align>,
     pub visible: bool,
-    pub opacity: f32,
+    pub color: Rgba,
+    pub active: Option<Rgba>,
     pub margin: [f32; 4],
     pub padding: [f32; 4],
 }
@@ -830,6 +827,11 @@ impl Typography {
             if family.is_empty() || family == "inherit" {
                 family = prop("font-family");
             }
+            let opacity = fraction(&prop(&field("opacity"))).unwrap_or(1.).clamp(0., 1.);
+            let fade = |mut c: Rgba| {
+                c[3] *= opacity;
+                c
+            };
             DecorationStyle {
                 family,
                 leading: num(&field("line-height"), 1.3).clamp(0.5, 5.),
@@ -838,7 +840,8 @@ impl Typography {
                 spacing: len(&field("letter-spacing"), em, spacing),
                 align: align(&prop(&field("text-align"))),
                 visible: prop(&field("display")) != "none",
-                opacity: fraction(&prop(&field("opacity"))).unwrap_or(1.).clamp(0., 1.),
+                color: fade(if roman { color("romanized-color").unwrap_or(translated) } else { translated }),
+                active: color(&field("active-color")).or_else(|| color("translated-active-color")).map(fade),
                 margin: edges("margin", [0., 0.2 * em, 0., 0.]),
                 padding: edges(
                     "padding",
@@ -960,10 +963,6 @@ impl Typography {
             },
             translation: decoration("translated", false),
             romanization: decoration("romanized", true),
-            translated,
-            romanized: color("romanized-color").unwrap_or(translated),
-            translated_active: color("translated-active-color"),
-            romanized_active: color("romanized-active-color"),
             pill: pill.unwrap_or([1., 1., 1., 0.05]),
             pill_solid: pill.is_some(),
             message_size,

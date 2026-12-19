@@ -55,7 +55,7 @@ impl Rasterizer {
         let native_only =
             layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Pill { .. }));
         if let Some(stamps) =
-            (native_only && gpu.supports_glyphs()).then(|| self.masks.prepare(layout, dpr, true, None)).flatten()
+            (native_only && gpu.is_ready()).then(|| self.masks.prepare(layout, dpr, true, None)).flatten()
         {
             let (w, h) = pack(layout, dpr, page_width, true);
             if let Some(data) = native::edges::batch(layout, stamps) {
@@ -65,10 +65,6 @@ impl Rasterizer {
         let masks = self.masks.prepare(layout, dpr, false, None)?;
         let (width, height) = pack(layout, dpr, page_width, false);
         let (w, h) = (width as u32, height as u32);
-        if native_only {
-            return Some(Pixels::Rgba(native::draw(layout, &masks, w, h)?, w, h));
-        }
-
         let mut pixels = native::draw(layout, &masks, w, h)?;
         for slot in &layout.slots {
             if !matches!(slot.ink, Ink::Note | Ink::Dots { .. }) {

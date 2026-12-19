@@ -310,7 +310,6 @@ pub struct Theme {
     pub richsync_offset_s: f32,
     pub line_offset_s: f32,
     pub scroll_offset_s: f32,
-    pub scroll_easing: Easing,
     /// How long each line's autoscroll glide takes, and its easing.
     pub line_scroll: LineScrollTimings,
     /// What the stylesheet paints behind romanizations.
@@ -799,7 +798,7 @@ impl LineLook {
 }
 
 impl LineEffects {
-    pub fn uses_cues(&self) -> bool {
+    fn channels(&self) -> [&Effect; 9] {
         [
             &self.opacity,
             &self.blur,
@@ -811,26 +810,16 @@ impl LineEffects {
             &self.scale_x,
             &self.weight,
         ]
-        .iter()
-        .any(|effect| {
+    }
+
+    pub fn uses_cues(&self) -> bool {
+        self.channels().into_iter().any(|effect| {
             [&effect.before, &effect.after].iter().any(|list| list.program.as_ref().is_some_and(|p| p.uses_cues))
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        [
-            &self.opacity,
-            &self.blur,
-            &self.sepia,
-            &self.hue,
-            &self.saturate,
-            &self.brightness,
-            &self.scale,
-            &self.scale_x,
-            &self.weight,
-        ]
-        .iter()
-        .all(|e| e.is_empty())
+        self.channels().into_iter().all(Effect::is_empty)
     }
 
     /// The look at `distance`.
@@ -885,13 +874,6 @@ pub struct TextShadow {
     pub x: f32,
     pub y: f32,
     pub blur: f32,
-}
-
-impl TextShadow {
-    /// How far past the text the shadow can reach, CSS pixels.
-    pub fn reach(&self) -> f32 {
-        self.x.abs().max(self.y.abs()) + 1.5 * self.blur
-    }
 }
 
 /// A `text-shadow` value: comma-separated shadows of an optional colour and two or three lengths in
@@ -1206,7 +1188,6 @@ impl Theme {
             richsync_offset_s: parse_seconds(&raw("--blyrics-richsync-timing-offset")).unwrap_or(0.150),
             line_offset_s: parse_seconds(&raw("--blyrics-timing-offset")).unwrap_or(0.115),
             scroll_offset_s: parse_seconds(&raw("--blyrics-scroll-timing-offset")).unwrap_or(0.5),
-            scroll_easing,
             line_scroll: if settings.line_scroll.is_empty()
                 && LINE_SCROLL_SETTINGS
                     .iter()

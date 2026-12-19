@@ -229,21 +229,25 @@ pub struct Stamp {
     variable: bool,
 }
 
+impl Stamp {
+    fn position(&self, layout: &LineLayout) -> (f32, f32) {
+        let p = &layout.slots[self.index].placement;
+        (p.tex.0 + self.left - p.origin.0, p.tex.1 + self.top - p.origin.1 + self.strip as f32 * p.weight_stride)
+    }
+}
+
 pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec<u8>> {
     let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|n| *n <= 64 * 1024 * 1024)?;
     let mut rgba = vec![0u8; len as usize];
     for stamp in stamps {
-        let placement = layout.slots[stamp.index].placement;
-        let x = (placement.tex.0 + stamp.left - placement.origin.0) as usize;
-        let y =
-            (placement.tex.1 + stamp.top - placement.origin.1 + stamp.strip as f32 * placement.weight_stride) as usize;
+        let (x, y) = stamp.position(layout);
         let Glyph::Mask(image) = &stamp.glyph else {
             return None;
         };
         let width = image.placement.width as usize;
         let channel = stamp.channel;
         for (row, source) in image.data.chunks_exact(width).enumerate() {
-            let start = ((y + row) * w as usize + x) * 4;
+            let start = ((y as usize + row) * w as usize + x as usize) * 4;
             let dest = rgba.get_mut(start..start + width * 4)?;
             for (pixel, a) in dest.as_chunks_mut::<4>().0.iter_mut().zip(source) {
                 pixel[channel] = pixel[channel].saturating_add(*a);

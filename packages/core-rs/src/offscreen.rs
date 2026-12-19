@@ -4,10 +4,7 @@ use crate::{
     compositor::Compositor,
     formula::{FrameInputs, Inputs},
     gpu::{Gpu, LineTexture},
-    layout::{
-        native::{Typesetter, Viewport},
-        LineLayout, Measured,
-    },
+    layout::{native::Typesetter, LineLayout, Measured},
     model::SyncType,
     paint::{self, Frame, Moment, Phase, Placement},
     raster::Rasterizer,
@@ -138,9 +135,7 @@ impl Renderer {
         gpu.resize(w as f32, h as f32, 1.);
         gpu.set_fade(theme.fade_top, theme.fade_bottom, theme.mask);
         let stage = host.mode.stage();
-        let mut measured = typesetter
-            .measure(Viewport { width: w as f32, left: 0., top: 0., stage }, song, theme, root)
-            .ok_or("Cannot shape lyrics")?;
+        let mut measured = typesetter.measure(w as f32, stage, song, theme).ok_or("Cannot shape lyrics")?;
         let top = host.top(&measured, theme, h as f32);
         for g in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
             g.top += top

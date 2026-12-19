@@ -180,11 +180,9 @@ pub(crate) fn batch(layout: &LineLayout, stamps: Vec<Stamp>) -> Option<Batch> {
     let mut max_records = 1 + stamps.len() * 2;
     let mut glyphs = Vec::with_capacity(stamps.len());
     for stamp in stamps {
+        let (x, y) = stamp.position(layout);
         let Glyph::Edges(path, phase) = stamp.glyph else { return None };
         max_records += path.edges.len();
-        let placement = layout.slots[stamp.index].placement;
-        let x = placement.tex.0 + stamp.left - placement.origin.0;
-        let y = placement.tex.1 + stamp.top - placement.origin.1 + stamp.strip as f32 * placement.weight_stride;
         let p = path.placement(phase);
         let channel = if stamp.variable { stamp.channel } else { 3 };
         glyphs.push(Instance {

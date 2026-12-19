@@ -1,7 +1,7 @@
 // The shader the renderer draws with: an instanced quad cut out of a texture.
 //
 // A quad reads a line in the line pages, an array texture whose red channel holds the text's
-// coverage (see raster.rs) and whose colour glyphs (emoji) are drawn in their own colours, or the
+// coverage (see raster.rs), or the
 // blur atlas, which holds glows and blurred lines already in colour (see gpu.rs). What a quad shows
 // is decided per fragment from four numbers: the colour where it is unlit, the colour where it is
 // lit, a ramp across the texture that says how lit each texel is, and which kind of texel it reads.
@@ -36,9 +36,6 @@ struct Instance {
     @location(4) lit: vec4<f32>,
     // lit = clamp(u * ramp.x + v * ramp.y + ramp.z + ramp.w * sin(u * wave.x + wave.y), 0, 1)
     @location(5) ramp: vec4<f32>,
-    // wave.z: what to read, layer * 4 + kind, where kind is 1 for page coverage to tint, 2 for page
-    // texels in their own colours, and 3 for the blur atlas; 0 reads nothing and draws a rounded
-    // box (uv: the box in pixels; ramp: half width, half height, radius, border width).
     // wave.w: the mip level to read, 0 on the canvas, coarser when drawn into the blur atlas at a
     // fraction of the size.
     @location(6) wave: vec4<f32>,
@@ -182,10 +179,6 @@ fn shade(in: Varyings) -> vec4<f32> {
     }
     let lit = clamp(ramp, 0.0, 1.0);
 
-    // Its own colours (an emoji), faded with the line.
-    if kind > 1.5 {
-        return texel * mix(in.unlit.a, in.lit.a, lit);
-    }
     // Variable text uses the otherwise idle wave frequency as a signed weight mix.
     var coverage = texel.r;
     if in.ramp.w == 0.0 && in.wave.x != 0.0 {

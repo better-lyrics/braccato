@@ -18,7 +18,7 @@ pub struct Quad {
     /// for texel (u, v). Text only uses the first and third terms; the instrumental note's rising
     /// wave uses the rest.
     pub ramp: [f32; 4],
-    /// `wave[0..2]` as above. `wave[2]` says what the texel is: `TEXT` or `COLOR` while painted,
+    /// `wave[0..2]` as above. `wave[2]` says what the texel is: `TEXT` while painted,
     /// then a code for the page layer and kind (see `LineTexture::place`), or `BLURRED`. `wave[3]` is
     /// the mip level read: 0 on the canvas.
     pub wave: [f32; 4],
@@ -27,8 +27,6 @@ pub struct Quad {
 impl Quad {
     /// Coverage, tinted by the quad's colours.
     pub const TEXT: f32 = -1.0;
-    /// Texels in their own colours (emoji), scaled by the colours' alpha.
-    pub const COLOR: f32 = -2.0;
     /// Reads the blur atlas, in its own colours.
     pub const BLURRED: f32 = 3.0;
     /// No texture: a rounded box filled with `unlit` and bordered inside its edge with `lit`, the
@@ -114,8 +112,7 @@ impl LineTexture {
             // The ramp and the wave are in the line's texels; they move with it.
             q.ramp[2] -= x * q.ramp[0] + y * q.ramp[1];
             q.wave[1] -= x * q.wave[0];
-            let kind = if q.wave[2] == Quad::COLOR { 2.0 } else { 1.0 };
-            q.wave[2] = layer * 4.0 + kind;
+            q.wave[2] = layer * 4.0 + 1.0;
         }
     }
 }

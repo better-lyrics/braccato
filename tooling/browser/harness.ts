@@ -6,7 +6,7 @@
 // only argument.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -247,6 +247,30 @@ async function openBrowser() {
   }
   await close();
   throw new Error("Chrome did not start");
+}
+
+export function testFont() {
+  const path = process.env.BRACCATO_TEST_FONT;
+  if (!path) throw new Error("Set BRACCATO_TEST_FONT to a Latin variable WOFF2");
+  return readFileSync(path).toString("base64");
+}
+
+export function runReport(body: string) {
+  return runCheck(async check => {
+    const report = await check.evaluate<Record<string, boolean>>(`(async () => {
+      const { Renderer, decodeWebFont } = await import("/pkg/braccato_core_rs.js");
+      const mount = document.getElementById("mount");
+      const wait = async (count = 1) => {
+        for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);
+      };
+      const pixels = view => {
+        const canvas = view.snapshot();
+        return canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      };
+      ${body}
+    })()`);
+    for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
+  });
 }
 
 /** The checks' hands on the page. */

@@ -1,15 +1,9 @@
 // BRACCATO_TEST_FONT=Latin.woff2 pnpm exec tsx tooling/browser/theme-fonts.ts
-import { readFileSync } from "node:fs";
-import { runCheck } from "./harness";
+import { runReport, testFont } from "./harness";
 
-const file = process.env.BRACCATO_TEST_FONT;
-if (!file) throw new Error("Set BRACCATO_TEST_FONT to a variable Latin WOFF2 path");
-const font = readFileSync(file).toString("base64");
-
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
+runReport(`
     const core = await import("/js/renderer.js");
-    const bytes = Uint8Array.from(atob("${font}"), c => c.charCodeAt(0));
+    const bytes = Uint8Array.from(atob("${testFont()}"), c => c.charCodeAt(0));
     const cdn = "https://fonts.example.invalid";
     const styles = "https://styles.example.invalid";
     const family = '.blyrics-container { --blyrics-font-family: "Wave", sans-serif; --blyrics-font-weight: 500; }';
@@ -36,16 +30,13 @@ runCheck(async check => {
     const setup = themeFonts => core.load(undefined,{
       fonts: [{ url: "test:default" }], themeFonts, onError: e => errors.push(e)
     });
-    const make = () => core.createLyricsRenderer({ document, window, mount: document.getElementById("mount") });
+    const make = () => core.createLyricsRenderer({ document, window, mount });
     const song = [{ words: "office", startTimeMs: 0, durationMs: 3000 }];
-    const wait = async () => {
-      for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame);
-    };
     await setup();
     const first = make();
     first.setTheme(face("disabled") + family);
     first.setLyrics(song);
-    await wait();
+    await wait(8);
     const checks = { optIn: first.renderer.fontCount===1 && !requests.length };
     first.destroy();
     await setup({fontOrigins:[cdn], stylesheetOrigins:[styles]});
@@ -65,22 +56,22 @@ runCheck(async check => {
     checks.lazy = !requests.length;
     view.setLyrics(song);
     view.tick(1, { isPlaying: false });
-    await wait();
+    await wait(8);
     checks.subsets = requests.join() === cdn + "/slow" && !remote() && ink();
     view.setTheme(face("other", "", cdn + ".invalid") + family);
     release();
-    await wait();
+    await wait(8);
     checks.stale = !remote() && requests.length === 1;
     view.setTheme(direct);
-    await wait();
+    await wait(8);
     checks.cached = remote() && ink() && requests.length === 1;
     const imported = '@import url("' + styles + '/family");' + family;
     view.setTheme(imported);
-    await wait();
+    await wait(8);
     checks.imported = remote() && requests.slice(1).join() === [styles + "/family", cdn + "/static"].join();
     for (const path of ["missing", "huge", "broken"]) {
       view.setTheme(face(path) + family);
-      await wait();
+      await wait(8);
       checks[path] = !remote() && ink() && requests.at(-1) === cdn + "/" + path;
     }
     checks.guards = anonymous && errors.length === 3;
@@ -88,11 +79,9 @@ runCheck(async check => {
     const next = make();
     next.setTheme(imported);
     next.setLyrics(song);
-    await wait();
+    await wait(8);
     checks.shared = next.renderer.fontCount===2 && requests.length === 6;
     next.destroy();
     window.fetch = request;
     return checks;
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);

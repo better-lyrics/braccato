@@ -1,12 +1,9 @@
 // A shrinking glow used to move every blurred line below it in the atlas.
 // Count the regions in both passes and check the cached pixels after a seek.
-import { runCheck } from "./harness";
+import { runReport } from "./harness";
 
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const core = await import("/pkg/braccato_core_rs.js");
-    await core.default();
-    const view = new core.Renderer(document.getElementById("mount"));
+runReport(`
+    const view = new Renderer(mount);
     const proto = GPURenderPassEncoder.prototype;
     const {setPipeline, draw} = proto;
     const pipelines = new WeakMap();
@@ -19,12 +16,10 @@ runCheck(async check => {
       if (pipelines.get(this) === "blur") regions.push(args[1]);
       return draw.apply(this, args);
     };
-    const wait = () => new Promise(requestAnimationFrame);
     const sample = async time => {
       view.setTime(time, false);
       await wait();
-      const canvas = view.snapshot();
-      return canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      return pixels(view);
     };
     try {
       view.setTheme(".blyrics-container { --blyrics-line-blur: 0 1.125px 2px 4px 8px; " +
@@ -54,6 +49,4 @@ runCheck(async check => {
       view.destroy();
       view.free();
     }
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);

@@ -1,11 +1,8 @@
 // Exercise the real WebGPU surface on an SDR host. Only display detection
 // is emulated. Read the float texture before the browser composites it.
-import { runCheck } from "./harness";
+import { runReport } from "./harness";
 
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const module = await import("/pkg/braccato_core_rs.js");
-    await module.default();
+runReport(`
     const media = window.matchMedia;
     const high = Object.assign(new EventTarget(), { matches: false });
     window.matchMedia = q => q === "(dynamic-range: high)" ? high : media.call(window, q);
@@ -21,8 +18,7 @@ runCheck(async check => {
         toneMapping: ignore ? undefined : config.toneMapping,
       });
     };
-    const view = new module.Renderer(document.getElementById("mount"));
-    const wait = () => new Promise(requestAnimationFrame);
+    const view = new Renderer(mount);
     const theme = gain => view.setProgram(".blyrics-container { --blyrics-active-hdr-gain: 1 !important; }", {
       sync:"richsync",playing:false,host:{root:10,mode:"scroll",fullscreen:true},
       rules:[{conditions:["paused","fullscreen","richsync"],values:{
@@ -87,6 +83,4 @@ runCheck(async check => {
       window.matchMedia = media;
     }
     return results;
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);

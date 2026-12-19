@@ -1,18 +1,10 @@
 // BRACCATO_TEST_FONT=/path/to/variable.woff2 pnpm exec tsx tooling/browser/pulse.ts
-import { readFileSync } from "node:fs";
-import { runCheck } from "./harness";
+import { runReport, testFont } from "./harness";
 
-const file = process.env.BRACCATO_TEST_FONT;
-if (!file) throw new Error("Set BRACCATO_TEST_FONT to a Latin variable WOFF2");
-const font = readFileSync(file).toString("base64");
-
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const { Renderer,decodeWebFont } = await import("/pkg/braccato_core_rs.js");
-    const mount = document.getElementById("mount");
+runReport(`
     const results = {};
     const view = new Renderer(mount);
-    view.setFonts([decodeWebFont(Uint8Array.from(atob("${font}"),c=>c.charCodeAt(0)))]);
+    view.setFonts([decodeWebFont(Uint8Array.from(atob("${testFont()}"),c=>c.charCodeAt(0)))]);
     const theme = \`    .blyrics-container {
       --blyrics-font-family: TestFace;
       --blyrics-font-size: 64px;
@@ -31,9 +23,8 @@ runCheck(async check => {
     view.setTheme(theme);
     const frame = async time => {
       view.setTime(time, false);
-      for (let i=0; i<10; i++) await new Promise(requestAnimationFrame);
-      const c = view.snapshot();
-      const data = c.getContext("2d").getImageData(0,0,c.width,c.height).data;
+      await wait(10);
+      const data = pixels(view);
       let red=0, blue=0, alpha=0;
       for (let i=0;i<data.length;i+=4) {
         const a = data[i+3] / 255;
@@ -127,6 +118,4 @@ runCheck(async check => {
     view.destroy();
     view.free();
     return results;
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);

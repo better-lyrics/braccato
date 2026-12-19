@@ -1,28 +1,21 @@
-import { runCheck } from "./harness";
+import { runReport } from "./harness";
 
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const { Renderer } = await import("/pkg/braccato_core_rs.js");
-    const mount = document.getElementById("mount");
+runReport(`
     const renderer = new Renderer(mount);
-    const settle = async () => {
-      for (let i=0; i<6; i++) await new Promise(resolve => requestAnimationFrame(resolve));
-    };
     const text = "office";
     const lyrics = (words, expression) => [{ startTimeMs: 0, durationMs: 4000, words, parts: [
       { startTimeMs: 0, durationMs: 4000, words, expression },
     ] }];
     const frame = async time => {
       renderer.setTime(time, false);
-      await settle();
-      const copy = renderer.snapshot();
-      const pixels = copy.getContext("2d").getImageData(0,0,copy.width,copy.height).data;
+      await wait(6);
+      const data = pixels(renderer);
       let sum=0;
-      for (let i=3;i<pixels.length;i+=4) sum+=pixels[i];
+      for (let i=3;i<data.length;i+=4) sum+=data[i];
       return sum;
     };
     renderer.setLyrics(lyrics(text), {});
-    await settle();
+    await wait(6);
     const plain = await frame(1);
     renderer.setTheme(".blyrics-container { --blyrics-syllable-animation: dim; } @keyframes dim { from, to { opacity: 0.3; } }");
     const dim = await frame(1);
@@ -40,6 +33,4 @@ runCheck(async check => {
     renderer.destroy();
     renderer.free();
     return checks;
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);

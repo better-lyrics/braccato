@@ -26,7 +26,7 @@ pub struct Typesetter {
     cache: Vec<CachedParagraph>,
     cursor: usize,
     text_bytes: usize,
-    decorations: Option<Decorations>,
+    decorations: bool,
     no_lyrics: bool,
 }
 
@@ -69,51 +69,6 @@ struct PendingRow {
     x: f32,
     y: f32,
     em: f32,
-}
-
-// Decoration metrics for the current song.
-struct Decorations {
-    translation: Decoration,
-    romanization: Decoration,
-    fill: Rgba,
-}
-
-struct Decoration {
-    size: f32,
-    color: Rgba,
-    active: Option<Rgba>,
-}
-
-impl Decorations {
-    fn read(style: &Typography) -> Self {
-        let read = |roman: bool| {
-            let spec = if roman { &style.romanization } else { &style.translation };
-            let fade = |mut c: Rgba| {
-                c[3] *= spec.opacity;
-                c
-            };
-            Decoration {
-                size: spec.size,
-                color: fade(if roman { style.romanized } else { style.translated }),
-                active: if roman {
-                    style.romanized_active.or(style.translated_active)
-                } else {
-                    style.translated_active
-                }
-                .map(fade),
-            }
-        };
-        Self { translation: read(false), romanization: read(true), fill: style.pill }
-    }
-}
-
-use crate::program::Typography;
-#[derive(Clone, Copy, Debug)]
-pub struct Viewport {
-    pub width: f32,
-    pub left: f32,
-    pub top: f32,
-    pub stage: bool,
 }
 
 struct RowMetrics {
@@ -383,27 +338,21 @@ impl Typesetter {
         result
     }
 
-    pub fn measure(&mut self, viewport: Viewport, song: &Song, theme: &Theme, root_px: f32) -> Option<Measured> {
-        let Viewport { width, left, top, stage } = viewport;
+    pub fn measure(&mut self, width: f32, stage: bool, song: &Song, theme: &Theme) -> Option<Measured> {
         let text = &theme.typography;
-        let inset_left = text.content_left.min(width * 0.45);
-        let left = left + inset_left;
-        let width = width - inset_left - text.content_right.min(width * 0.45);
-        let mut y = top;
+        let left = text.content_left.min(width * 0.45);
+        let width = width - left - text.content_right.min(width * 0.45);
+        let mut y = 0.;
         let mut lines = Vec::with_capacity(song.lines.len());
         self.lines.clear();
         self.cursor = 0;
         self.text_bytes = 0;
         self.no_lyrics = song.no_lyrics;
-        let decorations = song
-            .lines
-            .iter()
-            .any(|l| {
-                l.romanization.is_some()
-                    || l.translation.is_some()
-                    || l.rows.iter().any(|r| r.kind == RowKind::Romanization)
-            })
-            .then(|| Decorations::read(&theme.typography));
+        self.decorations = song.lines.iter().any(|l| {
+            l.romanization.is_some()
+                || l.translation.is_some()
+                || l.rows.iter().any(|r| r.kind == RowKind::Romanization)
+        });
         let second = |line: &Line| matches!(line.agent.as_deref(), Some("v2" | "v3"));
         let singers = || song.lines.iter().filter(|l| l.has_text() && l.agent.as_deref() != Some("v1000"));
         let duet = stage && singers().any(second) && singers().any(|l| !second(l));
@@ -426,7 +375,6 @@ impl Typesetter {
             y += pending.geometry.height;
             self.lines.push(Some(pending));
         }
-        self.decorations = decorations;
         let credits = if let Some(names) = &song.credits {
             let style = &theme.typography;
             let line = Line {
@@ -471,7 +419,7 @@ impl Typesetter {
             None
         };
         self.cache.truncate(self.cursor);
-        Some(Measured { lines, credits, content_height: y, root_px })
+        Some(Measured { lines, credits, content_height: y })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -573,7 +521,6 @@ impl Typesetter {
                 halo: true,
                 glyphs: vec![Glyph { rect, letter: None, sweep: Default::default() }],
                 placement: Default::default(),
-                color: false,
             });
             y += size * leading.max(1.);
         }
@@ -697,7 +644,6 @@ impl Typesetter {
                         halo: false,
                         glyphs: vec![Glyph { rect, letter: None, sweep: SweepMap::default() }],
                         placement: Placement::default(),
-                        color: false,
                     });
                 }
             }
@@ -735,7 +681,7 @@ impl Typesetter {
         };
         let glow = singer.and_then(|s| s.glow).unwrap_or(style.glow);
         let (past_opacity, rest) = (style.past_opacity, style.rest);
-        let dec = self.decorations.as_ref();
+        let paired = line.romanization.is_some();
         let mut layout = LineLayout {
             stages: theme.weight_stages,
             exact_weights: Vec::new(),
@@ -765,30 +711,26 @@ impl Typesetter {
             active,
             static_color: if self.no_lyrics {
                 style.icon_color.unwrap_or(active)
+            } else if !self.decorations {
+                active
+            } else if paired {
+                style.paired_color.unwrap_or(style.translation.color)
             } else {
-                dec.map_or(active, |d| {
-                    if line.romanization.is_some() {
-                        style.paired_color.unwrap_or(d.translation.color)
-                    } else {
-                        d.translation.color
-                    }
-                })
+                style.translation.color
             },
-            romanization_color: dec.map_or(active, |d| d.romanization.color),
-            static_active: dec.and_then(|d| d.translation.active),
-            romanization_active: dec.and_then(|d| d.romanization.active),
-            pill_color: dec.map_or([0.; 4], |d| d.fill),
-            static_em: dec.map_or(size, |d| {
-                if line.translation.is_some() {
-                    if line.romanization.is_some() {
-                        style.paired_size.unwrap_or(d.translation.size)
-                    } else {
-                        d.translation.size
-                    }
-                } else {
-                    d.romanization.size
-                }
-            }),
+            romanization_color: if self.decorations { style.romanization.color } else { active },
+            static_active: style.translation.active.filter(|_| self.decorations),
+            romanization_active: style.romanization.active.filter(|_| self.decorations),
+            pill_color: if self.decorations { style.pill } else { [0.; 4] },
+            static_em: if !self.decorations {
+                size
+            } else if line.translation.is_none() {
+                style.romanization.size
+            } else if paired {
+                style.paired_size.unwrap_or(style.translation.size)
+            } else {
+                style.translation.size
+            },
             line_box: if line.instrumental || line.blank {
                 style.line_box
             } else {
@@ -904,7 +846,6 @@ impl Typesetter {
                         halo: theme.animate_glow,
                         glyphs: vec![Glyph { rect: glyph_rect, letter, sweep }],
                         placement: Default::default(),
-                        color: false,
                     };
                     if letter.is_some() || !layout.slots.last_mut().is_some_and(|prev| join(prev, &mut slot)) {
                         layout.slots.push(slot);

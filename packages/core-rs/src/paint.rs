@@ -1024,7 +1024,7 @@ pub(crate) fn paint_line(
                 };
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
-                let glowing = slot.halo && !slot.color && look.glow_alpha > 0.0 && look.glow > 0.0;
+                let glowing = slot.halo && look.glow_alpha > 0.0 && look.glow > 0.0;
                 // Cluster slots in one timed span share a blur pass.
                 if glowing && glow_part != Some(index) {
                     glow_part = Some(index);
@@ -1064,9 +1064,9 @@ pub(crate) fn paint_line(
                         unlit: fade_letter(unlit),
                         lit: fade_letter(lit),
                         ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
-                        wave: [weight, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
+                        wave: [weight, 0.0, Quad::TEXT, 0.0],
                     };
-                    if shadow_mix > 0. && !slot.color && group.kind == RowKind::Main {
+                    if shadow_mix > 0. && group.kind == RowKind::Main {
                         let mut i = accent_start;
                         for (layers, alpha) in accent_layers {
                             if alpha <= 0. {
@@ -1082,7 +1082,7 @@ pub(crate) fn paint_line(
                             }
                         }
                     }
-                    if !shadows.is_empty() && !slot.color {
+                    if !shadows.is_empty() {
                         for (i, &(color, x, y, _)) in shadows.iter().rev().enumerate() {
                             let mut rect = quad.rect;
                             rect[0] += x;
@@ -1229,7 +1229,7 @@ pub(crate) fn paint_line(
                         unlit: flat,
                         lit: flat,
                         ramp: [0.0, 0.0, 1.0, 0.0],
-                        wave: [0.0, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
+                        wave: [0.0, 0.0, Quad::TEXT, 0.0],
                     };
                     out.push(quad);
                 }

@@ -1457,10 +1457,8 @@ impl View {
         self.measure_viewport();
         self.read_theme();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
-        let root = self.environment.root;
         let width = self.container.client_width();
-        let viewport = layout::native::Viewport { width: width.max(1) as f32, left: 0., top: 0., stage: self.stage };
-        let Some(mut measured) = self.typesetter.measure(viewport, song, &self.theme, root) else {
+        let Some(mut measured) = self.typesetter.measure(width.max(1) as f32, self.stage, song, &self.theme) else {
             return;
         };
         for (shell, line) in dom_.lines.iter().zip(&measured.lines) {

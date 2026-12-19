@@ -133,8 +133,6 @@ pub struct Slot {
     pub halo: bool,
     pub glyphs: Vec<Glyph>,
     pub placement: Placement,
-    /// Drawn in its own colours (emoji), sampled as colour rather than as coverage to tint.
-    pub color: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,7 +237,6 @@ impl Slot {
             && self.rect == other.rect
             && self.margin == other.margin
             && self.halo == other.halo
-            && self.color == other.color
     }
 }
 
@@ -284,5 +281,4 @@ pub struct Measured {
     pub lines: Vec<LineGeometry>,
     pub credits: Option<LineLayout>,
     pub content_height: f32,
-    pub root_px: f32,
 }

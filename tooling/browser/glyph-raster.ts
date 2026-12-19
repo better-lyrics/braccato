@@ -1,9 +1,6 @@
-import { runCheck } from "./harness";
+import { runReport } from "./harness";
 
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const { Renderer } = await import("/pkg/braccato_core_rs.js");
-    const mount = document.getElementById("mount");
+runReport(`
     const results = {};
     const view = new Renderer(mount);
 
@@ -13,11 +10,6 @@ runCheck(async check => {
       if (next.label === "blur") blurs++;
       return pipeline.call(this, next);
     };
-    const pixels = () => {
-      const copy = view.snapshot();
-      return copy.getContext("2d").getImageData(0,0,copy.width,copy.height).data;
-    };
-    const wait = async n => { for (let i=0;i<n;i++) await new Promise(requestAnimationFrame); };
     try {
       for (const stages of ["9", "exact"]) {
         view.setTheme(".blyrics-container { --blyrics-font-size: 48px; --blyrics-font-weight: 450; " +
@@ -34,7 +26,7 @@ runCheck(async check => {
         for (const time of [.25, .95, .25]) {
           view.setTime(time,false);
           await wait(10);
-          const data = pixels();
+          const data = pixels(view);
           if (previousUploads !== undefined) {
             const key = stages + " refreshes masks only for exact weights";
             results[key] = results[key] !== false && ((view.stats().gpuGlyphs > previousUploads) === (stages === "exact"));
@@ -70,10 +62,10 @@ runCheck(async check => {
       await wait(10);
       const delta = view.stats().lineUploads - before;
       results["only the singing line is uploaded"] = delta === 1;
-      const frame = pixels();
+      const frame = pixels(view);
       const passes = blurs;
       const drawn = view.stats().drawnFrames;
-      const repeat = pixels();
+      const repeat = pixels(view);
       results["forced redraw reuses the blurred line"] = passes > 0 && passes === blurs &&
         view.stats().drawnFrames > drawn && frame.some((v,i) => i%4===3 && v>100) &&
         frame.length === repeat.length && frame.every((v,i) => repeat[i] === v);
@@ -84,6 +76,4 @@ runCheck(async check => {
       view.free();
     }
     return results;
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);
