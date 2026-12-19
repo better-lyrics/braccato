@@ -8,7 +8,7 @@ runCheck(async check => {
     const mount = document.getElementById("mount");
     mount.style.cssText = "--blyrics-font-size:30px; --blyrics-translated-color:rgb(255,0,0);" +
       "--blyrics-lyric-inactive-color:rgb(0,255,0)";
-    document.getElementById("theme").textContent = ".blyrics--romanized{color:rgb(0,0,255)}";
+    mount.style.setProperty("--blyrics-romanized-color","blue");
     const view = core.createLyricsRenderer({ document, window, mount });
     view.setLyrics([{ words: "A line in green", startTimeMs: 0, durationMs: 3000 }]);
     const line = view.lines[0];
@@ -22,8 +22,8 @@ runCheck(async check => {
       const matches = (n, text) => {
         const current = view.lines[0];
         return current.parts.length === n && current.parts[0].lyricElement === word &&
-          current.parts[1].time === 0.5 && el.querySelectorAll(".blyrics--romanized").length === Number(!!text) &&
-          (el.querySelector(".blyrics--romanized")?.textContent ?? "") === text;
+          current.parts[1].time === 0.5 && el.textContent.trim() === (text ? "One two\\n"+text : "One two") &&
+          !el.querySelector(".blyrics--word");
       };
       core.injectRomanization(document, el, main, "ichi ni", [part("ichi ", 0), part("ni", 500)]);
       await frame();

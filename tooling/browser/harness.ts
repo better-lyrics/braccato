@@ -6,13 +6,14 @@
 // only argument.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { headlessFlags } from "./headless";
 
 /** How far apart the lines start, and how long each is, in seconds. */
 export const STEP_S = 1.6;
@@ -74,6 +75,15 @@ window.start = ({ hostFirst = false, playing = true, synced = true, words = fals
   const step = synced ? ${STEP_S * 1000} : 0;
   view.setLyrics(Array.from({ length: lines }, (_, i) => {
     const line = { startTimeMs: i * step, durationMs: step, words: "line number " + i + " of the song" };
+    if(window.identifyRows){
+      const row=n=>"I".repeat(n);
+      if(!words)return {...line,words:row(10+i%8)};
+      const first=row(40)+" ",second=row(36);
+      return {...line,words:first+second,parts:[
+        {words:first,startTimeMs:line.startTimeMs,durationMs:step/2},
+        {words:second,startTimeMs:line.startTimeMs+step/2,durationMs:step/2}
+      ]};
+    }
     if (!words) return line;
     const first = "the first of the two rows that line " + i + " has ";
     const second = "and the second row of it that follows below";
@@ -124,7 +134,12 @@ window.snapshot = () => view.renderer.snapshot();
 window.switchSong = async ({ playOn = 30, ...options }) => {
   const tickAt = loadNextSong(options);
   let furthest = 0, recording = true;
-  const record = () => { furthest = Math.max(furthest, scroller.scrollTop); if (recording) requestAnimationFrame(record) };
+  const record = () => {
+    // A pending callback can run after the jump to playOn on slow adapters.
+    if (!recording) return;
+    furthest = Math.max(furthest, scroller.scrollTop);
+    requestAnimationFrame(record);
+  };
   requestAnimationFrame(record);
   const wait = ms => new Promise(done => setTimeout(done, ms));
   ticker = setInterval(() => tickAt(0, false), 20);
@@ -210,8 +225,7 @@ async function openBrowser() {
     findChrome(),
     [
       `--user-data-dir=${profile}`,
-      "--headless=new",
-      "--enable-unsafe-swiftshader",
+      ...headlessFlags,
       "--remote-debugging-port=0",
       "--force-device-scale-factor=1.333",
       "--no-first-run",
@@ -233,6 +247,30 @@ async function openBrowser() {
   }
   await close();
   throw new Error("Chrome did not start");
+}
+
+export function testFont() {
+  const path = process.env.BRACCATO_TEST_FONT;
+  if (!path) throw new Error("Set BRACCATO_TEST_FONT to a Latin variable WOFF2");
+  return readFileSync(path).toString("base64");
+}
+
+export function runReport(body: string) {
+  return runCheck(async check => {
+    const report = await check.evaluate<Record<string, boolean>>(`(async () => {
+      const { Renderer, decodeWebFont } = await import("/pkg/braccato_core_rs.js");
+      const mount = document.getElementById("mount");
+      const wait = async (count = 1) => {
+        for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);
+      };
+      const pixels = view => {
+        const canvas = view.snapshot();
+        return canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      };
+      ${body}
+    })()`);
+    for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
+  });
 }
 
 /** The checks' hands on the page. */

@@ -9,9 +9,13 @@
 //! draws its glow: a drop shadow of the lit text whose radius shrinks to nothing, as the DOM renderer
 //! drew it before the halos were split out.
 
+pub(crate) mod flow;
+
+use crate::animation::{Clock, Pose, Timing};
 use crate::easing::Easing;
+use crate::formula::{Inputs, LetterInputs};
 use crate::gpu::Quad;
-use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, ShadowStates, Slot};
+use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, Slot};
 use crate::model::SyncType;
 use crate::song::{Line, Part, RowKind};
 use crate::theme::{Motion, Theme};
@@ -31,11 +35,16 @@ pub enum Phase {
 /// The moment being drawn.
 #[derive(Clone, Copy, Debug)]
 pub struct Moment {
+    pub empty_elapsed: Option<f32>,
+    pub frame: crate::formula::FrameInputs,
+    pub distance: f32,
     /// Lyric time, seconds.
     pub lyric: f32,
     /// Wall clock, milliseconds.
     pub now_ms: f64,
     pub sync: SyncType,
+    /// Wall-clock fade of the travelling wave on pause and resume.
+    pub ring_motion: f32,
 }
 
 /// Where a line sits on the canvas this frame.
@@ -57,25 +66,66 @@ pub struct Placement {
     /// The inactive colour the pointer draws the line's words toward, and how far, 0 to 1.
     pub hover_color: Option<(Rgba, f32)>,
     /// How far the line has eased to its hover look, 0 to 1.
+    pub plate_progress: f32,
     pub hovered: f32,
+    pub shadow_hover: f32,
+    pub hide_shadow: bool,
+    pub browsing_sung: bool,
+    pub held_pulse: Option<f32>,
     /// The line's `saturate()` and `brightness()`, 1 for none.
+    pub tint: Option<Tint>,
     pub saturate: f32,
     pub brightness: f32,
+    pub hdr: bool,
     /// The scale the line rests at when it is not being sung: the theme's `--blyrics-scale`, or what
     /// its `--blyrics-line-scale` lists give the line this frame.
     pub rest_scale: f32,
+    pub scale_x: f32,
+    /// Distance-driven font weight and how strongly to apply it.
+    pub weight: Option<(f32, f32)>,
     /// Whether a line at its rest scale is rounded to whole device pixels here. Scrolled lines are
     /// not: the view keeps their rest positions on whole pixels and moves them from one to another,
     /// so they never jump to the grid as a glide starts or ends.
     pub snap: bool,
 }
 
-const DECORATION_EASE: Easing = Easing::Bezier(0.25, 1.0, 0.5, 1.0);
-
 /// How long the exit takes, after which the line is idle again.
 pub fn exit_ms(theme: &Theme) -> f64 {
     let fade = if theme.animate_fade { theme.fade_out_s } else { 0.001 };
     (fade.max(theme.scale_duration_s) * 1000.0) as f64
+}
+
+fn icon_share(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
+    if theme.reduced_motion {
+        return f32::from(phase == Phase::Live && moment.lyric >= line.start_s);
+    }
+    let Some(duration) = theme.icon_fade else { return active_share(line, phase, moment, theme) };
+    let enter = |t: f32| {
+        theme.icon_ease.at(((t - line.start_s - theme.icon_enter_delay) / duration).clamp(0., 1.)).clamp(0., 1.)
+    };
+    match phase {
+        Phase::Idle => 0.,
+        Phase::Live => enter(moment.lyric),
+        Phase::Exiting { since_ms, lyric_s } => {
+            let t = ((moment.now_ms - since_ms) * 0.001) as f32 - theme.icon_exit_delay;
+            enter(lyric_s) * (1. - theme.icon_ease.at((t / duration).clamp(0., 1.)).clamp(0., 1.))
+        }
+    }
+}
+
+pub fn line_exit_ms(theme: &Theme, line: &Line) -> f64 {
+    let mut normal = exit_ms(theme);
+    if !theme.reduced_motion
+        && (!theme.typography.active_shadows.is_empty() || !theme.typography.hot_shadows.is_empty())
+    {
+        normal = normal.max(f64::from(theme.shadow_duration) * 1000.);
+    }
+    if (line.instrumental || line.blank) && !theme.reduced_motion {
+        if let Some(duration) = theme.icon_fade {
+            return normal.max(f64::from(duration + theme.icon_exit_delay) * 1000.);
+        }
+    }
+    normal
 }
 
 fn premultiply(color: Rgba, alpha: f32) -> [f32; 4] {
@@ -191,8 +241,13 @@ fn push_line_box(
     placement: &Placement,
     theme: &Theme,
     active: f32,
+    line: &Line,
 ) {
-    let line_box = layout.line_box;
+    let mut line_box = layout.line_box;
+    if let (true, Some(border)) = (placement.browsing_sung, theme.browsing_active_border) {
+        line_box.border = border;
+        line_box.active_border = None;
+    }
     let hover = &theme.line_hover;
     if line_box.fill[3] <= 0.0
         && line_box.border[3] <= 0.0
@@ -213,7 +268,8 @@ fn push_line_box(
         let own = premultiply(filtered(own, placement), 1.0);
         toward(toward(own, sung, active), hover, placement.hovered)
     };
-    let fill = color(line_box.fill, line_box.active_fill, hover.bg);
+    let show_hover = !(theme.hover_plate_lyrics_only && line.instrumental);
+    let fill = color(line_box.fill, line_box.active_fill, hover.bg.filter(|_| show_hover));
     let border = color(line_box.border, line_box.active_border, hover.border);
     if fill[3] <= 0.0 && border[3] <= 0.0 {
         return;
@@ -222,18 +278,113 @@ fn push_line_box(
     // then the whole box faded with the line.
     let edge = [0, 1, 2, 3].map(|i| (border[i] + fill[i] * (1.0 - border[3])) * placement.opacity);
     let fill = fill.map(|c| c * placement.opacity);
-    let dpr = placement.dpr;
     let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
+    let border_px = if border[3] > 0.0 { line_box.border_px } else { 0.0 };
+    let affine = if show_hover
+        && placement.plate_progress != 1.
+        && line_box.fill[3] == 0.
+        && line_box.active_fill.is_none()
+        && line_box.border[3] == 0.
+    {
+        let pivot = theme
+            .typography
+            .singer(line.agent.as_deref())
+            .and_then(|s| s.plate_origin)
+            .or(theme.hover_origin)
+            .unwrap_or(if theme.hover_clip.is_none() {
+                0.5
+            } else if line.rtl {
+                1.
+            } else {
+                0.
+            });
+        let t = placement.plate_progress;
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let start = [theme.hover_plate_scale, theme.hover_plate_scale_y];
+        let [sx, sy] = if let Some([at, x, y]) = theme.hover_keyframe.filter(|v| v[0] > 0. && v[0] < 1.) {
+            let ease = theme.hover_plate_easing;
+            if t < at {
+                let u = ease.at(t / at);
+                [lerp(start[0], x, u), lerp(start[1], y, u)]
+            } else {
+                let u = ease.at((t - at) / (1. - at));
+                [lerp(x, 1., u), lerp(y, 1., u)]
+            }
+        } else {
+            start.map(|v| lerp(v, 1., t))
+        };
+        affine.then(Affine::about((rect.w * pivot, rect.h / 2.), Motion { sx, sy, ..Motion::IDENTITY }, 0.))
+    } else {
+        affine
+    };
+    if let Some(clip) = theme.hover_clip.filter(|_| show_hover && placement.hovered > 0. && rect.w > 0.) {
+        let alpha = placement.hovered * placement.opacity;
+        let tint = |color| premultiply(filtered(color, placement), alpha);
+        let bands = theme.hover_bands.unwrap_or([1., 0., 0., 0.]);
+        let slope = bands[1] * rect.h / rect.w;
+        let em = layout.geometry.font_px / rect.w;
+        let tail = theme.hover_tail.map_or(fill, tint);
+        let accent = theme.hover_accent.map_or(fill, tint);
+        let mut last = [0., 0.];
+        let point = |a: usize, b: usize, t: f32| clip[a] + (clip[b] - clip[a]) * t;
+        for (bound, delta, ink) in
+            [(bands[2] * em, slope, accent), (bands[0], slope, fill), (1. - bands[3] * em, 0., tail), (1., 0., accent)]
+        {
+            let [a, b] = last;
+            let c = (bound + delta * 0.5).clamp(a, 1.);
+            let d = (bound - delta * 0.5).clamp(b, 1.);
+            if c == a && d == b {
+                continue;
+            }
+            under.push(Quad {
+                rect: to_canvas(affine.rect(rect), placement),
+                unlit: ink,
+                lit: ink,
+                ramp: [point(0, 2, a), point(1, 3, a), point(0, 2, c), point(1, 3, c)],
+                uv: [point(6, 4, d), point(7, 5, d), point(6, 4, b), point(7, 5, b)],
+                wave: [0., 0., Quad::PLATE, 0.],
+            });
+            last = [c, d];
+        }
+        return;
+    }
+    let mut quad = rounded_box(rect, affine, placement, fill, edge, line_box.radius, border_px);
+    quad.wave[0] = if line_box.squircle { 1. } else { 0. };
+    under.push(quad);
+}
+
+/// Draw backgrounds directly, keeping decorated native lines on the same
+/// mask upload path as plain text. Colours are already premultiplied.
+fn panel_quad(out: &mut Vec<Quad>, rect: Rect, affine: Affine, placement: &Placement, panel: crate::layout::LineBox) {
+    if panel.fill[3] <= 0. && panel.border[3] <= 0. {
+        return;
+    }
+    let base = premultiply(filtered(panel.fill, placement), 1.);
+    let border = premultiply(filtered(panel.border, placement), 1.);
+    let edge = [0, 1, 2, 3].map(|i| (border[i] + base[i] * (1. - border[3])) * placement.opacity);
+    let fill = base.map(|v| v * placement.opacity);
+    out.push(rounded_box(rect, affine, placement, fill, edge, panel.radius, panel.border_px));
+}
+
+fn rounded_box(
+    rect: Rect,
+    affine: Affine,
+    placement: &Placement,
+    fill: Rgba,
+    edge: Rgba,
+    radius: f32,
+    border: f32,
+) -> Quad {
+    let dpr = placement.dpr;
     let (half_w, half_h) = (rect.w * dpr / 2.0, rect.h * dpr / 2.0);
-    let border_px = if border[3] > 0.0 { line_box.border_px * dpr } else { 0.0 };
-    under.push(Quad {
+    Quad {
         rect: to_canvas(affine.rect(rect), placement),
         uv: [0.0, 0.0, rect.w * dpr, rect.h * dpr],
         unlit: fill,
         lit: edge,
-        ramp: [half_w, half_h, (line_box.radius * dpr).clamp(0.0, half_w.min(half_h)), border_px],
+        ramp: [half_w, half_h, (radius * dpr).clamp(0.0, half_w.min(half_h)), border * dpr],
         wave: [0.0, 0.0, Quad::BOX, 0.0],
-    });
+    }
 }
 
 /// How a word looks this moment, before geometry.
@@ -346,72 +497,21 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
     )
 }
 
-/// The letter wave on letter `index` of `count`: each letter rises to its crest as the sweep
-/// finishes lighting it, then settles a little below. `outward` is where the letter sits from the
-/// word's centre, -1 for its leftmost letter to 1 for its rightmost, which the spread moves it along. Also
-/// returns how near its crest the letter is, 0 to 1, which its glow peak follows.
-fn letter_wave(
-    part: &Part,
-    index: u16,
-    count: u16,
-    outward: f32,
-    phase: Phase,
-    moment: Moment,
-    theme: &Theme,
-) -> (Motion, f32) {
-    if !theme.animate_wobble || !part.lettered || phase != Phase::Live || moment.sync == SyncType::None {
-        return (Motion::IDENTITY, 0.0);
+/// Nominal sweep window for a logical cluster, relative to the timed part in ms.
+/// The two gradient edges cross opposite sides of the cluster.
+fn highlight_window(theme: &Theme, d: f32, index: u16, count: u16) -> (f32, f32) {
+    if d <= 0. {
+        return (0., 0.);
     }
-    let wave_ms = theme.wave_s * 1000.0;
-    let rise_ms = 0.4 * wave_ms;
-    let (delay_ms, duration_ms) = if part.line_synced || part.duration_s <= 0.0 {
-        (0.0, wave_ms)
-    } else {
-        let d = part.duration_s * 1000.0;
-        let n = count.max(1) as f32;
-        let i = index as f32;
-        let swipe = theme.settings.swipe_duration_ratio * d;
-        let lead = theme.settings.swipe_lead_ratio * d;
-        let end_span = (theme.swipe_end_to - theme.swipe_end_from).max(1e-6);
-        let start_span = (theme.swipe_start_to - theme.swipe_start_from).max(1e-6);
-        let begin = (swipe * ((i / n) - theme.swipe_end_from) / end_span).clamp(0.0, swipe);
-        let finish = (swipe * (((i + 1.0) / n) - theme.swipe_start_from) / start_span).clamp(0.0, swipe);
-        let touched = begin - lead;
-        let lighting = (finish - begin).max(1.0);
-        if lighting > rise_ms {
-            (touched, lighting / 0.4)
-        } else {
-            (touched + lighting - rise_ms, wave_ms)
-        }
-    };
-    let local = (moment.lyric - part.start_s) * 1000.0 - delay_ms;
-    if local < 0.0 {
-        return (Motion::IDENTITY, 0.0);
-    }
-    // Only held words swell at the crest, whatever scale the crest transform has.
-    let emphasis = if part.long_word { theme.wave_emphasis_scale } else { 1.0 };
-    let mut crest = Motion { sx: emphasis, sy: emphasis, ..theme.wave_crest };
-    if part.long_word {
-        crest.tx_em += theme.wave_spread.tx_em * outward;
-        crest.tx_px += theme.wave_spread.tx_px * outward;
-    }
-    let progress = local / duration_ms;
-    let motion = keyframes(
-        &[
-            (0.0, Motion::IDENTITY, theme.wave_rise_easing),
-            (0.4, crest, theme.wave_fall_easing),
-            (1.0, theme.wave_settle, Easing::Linear),
-        ],
-        progress,
-    );
-    let near = if !part.long_word || theme.wave_glow == 0.0 {
-        0.0
-    } else if progress < 0.4 {
-        theme.wave_rise_easing.at(progress / 0.4)
-    } else {
-        1.0 - theme.wave_fall_easing.at((progress - 0.4) / 0.6)
-    };
-    (motion, near)
+    let n = count.max(1) as f32;
+    let i = index as f32;
+    let swipe = theme.settings.swipe_duration_ratio * d;
+    let lead = theme.settings.swipe_lead_ratio * d;
+    let end_span = (theme.swipe_end_to - theme.swipe_end_from).max(1e-6);
+    let start_span = (theme.swipe_start_to - theme.swipe_start_from).max(1e-6);
+    let begin = (swipe * ((i / n) - theme.swipe_end_from) / end_span).clamp(0.0, swipe);
+    let finish = (swipe * (((i + 1.0) / n) - theme.swipe_start_from) / start_span).clamp(0.0, swipe);
+    (begin - lead, (finish - begin).max(1.))
 }
 
 /// Whether a part is timed word by word, which the rest pose and the past opacity need.
@@ -455,18 +555,24 @@ fn past(part: &Part, lyric: f32, theme: &Theme) -> f32 {
     }
 }
 
-/// The opacity a word is drawn at for having been sung (`--blyrics-word-past-opacity`): 1 until
-/// its time is over, easing to the past opacity, and back to 1 as the line ends.
-fn past_opacity(part: &Part, style: &PartStyle, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    if style.past_opacity == 1.0 || !word_timed(part, moment) {
-        return 1.0;
+/// Word-state opacity on the active line. Idle rows use their line opacity.
+fn word_opacity(part: &Part, style: &PartStyle, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
+    let text = &theme.typography;
+    if (style.past_opacity == 1. && text.upcoming_opacity == 1. && text.active_opacity == 1.)
+        || !word_timed(part, moment)
+    {
+        return 1.;
+    }
+    if phase == Phase::Live && moment.lyric < part.start_s {
+        return text.upcoming_opacity;
     }
     let faded = match phase {
         Phase::Idle => 0.0,
         Phase::Live => past(part, moment.lyric, theme),
         Phase::Exiting { since_ms, lyric_s } => past(part, lyric_s, theme) * (1.0 - exit_fade(since_ms, moment, theme)),
     };
-    1.0 + (style.past_opacity - 1.0) * faded
+    let active = if phase == Phase::Live { text.active_opacity } else { 1. };
+    active + (style.past_opacity - active) * faded
 }
 
 /// How far a line's exit fade has run.
@@ -478,36 +584,68 @@ fn exit_fade(since_ms: f64, moment: Moment, theme: &Theme) -> f32 {
     }
 }
 
-/// `color` through the line's `saturate()` and `brightness()`, as CSS filters apply them.
-fn filtered(color: Rgba, placement: &Placement) -> Rgba {
-    let (s, b) = (placement.saturate, placement.brightness);
-    if s == 1.0 && b == 1.0 {
-        return color;
+/// Trigonometry is shared across every run, glyph and shadow on the line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tint {
+    sepia: f32,
+    sin: f32,
+    cos: f32,
+}
+impl Tint {
+    pub fn new(sepia: f32, degrees: f32) -> Option<Self> {
+        if sepia == 0. && degrees == 0. {
+            return None;
+        }
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Some(Self { sepia, sin, cos })
     }
-    let [r, g, bl, a] = color;
-    let channel = |v: f32| (v * b).clamp(0.0, 1.0);
-    [
-        channel((0.213 + 0.787 * s) * r + (0.715 - 0.715 * s) * g + (0.072 - 0.072 * s) * bl),
-        channel((0.213 - 0.213 * s) * r + (0.715 + 0.285 * s) * g + (0.072 - 0.072 * s) * bl),
-        channel((0.213 - 0.213 * s) * r + (0.715 - 0.715 * s) * g + (0.072 + 0.928 * s) * bl),
-        a,
-    ]
 }
 
-/// The shadows of a text slot, in their own colours, under where its text is drawn.
-fn push_shadow(under: &mut Vec<Quad>, slot: &Slot, affine: Affine, alpha: f32, placement: &Placement) {
-    if alpha <= 0.0 {
-        return;
+fn filtered(color: Rgba, placement: &Placement) -> Rgba {
+    let (s, b) = (placement.saturate, placement.brightness);
+    if s == 1.0 && b == 1.0 && placement.tint.is_none() {
+        return color;
     }
-    let outer = slot.rect.expand(slot.margin, slot.margin);
-    under.push(Quad {
-        rect: to_canvas(affine.rect(outer), placement),
-        uv: uv_of(slot, outer, placement.dpr),
-        unlit: [0.0, 0.0, 0.0, alpha],
-        lit: [0.0, 0.0, 0.0, alpha],
-        ramp: [0.0, 0.0, 1.0, 0.0],
-        wave: [0.0, 0.0, Quad::COLOR, 0.0],
-    });
+    let [mut r, mut g, mut blue, a] = color;
+    if let Some(t) = placement.tint {
+        let tone = |old: f32, v: f32| (old + (v - old) * t.sepia).clamp(0., 1.);
+        [r, g, blue] = [
+            tone(r, 0.393 * r + 0.769 * g + 0.189 * blue),
+            tone(g, 0.349 * r + 0.686 * g + 0.168 * blue),
+            tone(blue, 0.272 * r + 0.534 * g + 0.131 * blue),
+        ];
+    }
+    let luma = |r: f32, g: f32, b: f32| 0.213 * r + 0.715 * g + 0.072 * b;
+    if s != 1. {
+        let y = luma(r, g, blue);
+        [r, g, blue] = [r, g, blue].map(|v| (y + (v - y) * s).clamp(0., 1.));
+    }
+    if let Some(t) = placement.tint {
+        let y = luma(r, g, blue);
+        let rotate = |v: f32, offset: f32| y + (v - y) * t.cos + offset * t.sin;
+        [r, g, blue] = [rotate(r, blue - y), rotate(g, 0.143 * r + 0.140 * g - 0.283 * blue), rotate(blue, y - r)];
+    }
+    let [r, g, blue] = [r, g, blue].map(|v| (v * b).clamp(0., 1.));
+    [r, g, blue, a]
+}
+
+/// Apply a linear-light multiplier to the straight colour before premultiplication.
+/// WebGPU's extended sRGB canvas expects the encoded result, including above 1.
+fn highlight(color: Rgba, placement: &Placement, gain: f32) -> Rgba {
+    let mut color = filtered(color, placement);
+    if placement.hdr && gain > 1. {
+        for c in &mut color[..3] {
+            let linear = if *c <= 0.04045 { *c / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) };
+            let value = linear * gain;
+            *c = if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1. / 2.4) - 0.055 };
+        }
+    }
+    color
+}
+
+fn reveal_rect(mut rect: Rect, bottom: f32) -> Option<Rect> {
+    rect.h = rect.h.min(bottom - rect.y);
+    (rect.h > 0.).then_some(rect)
 }
 
 fn uv_of(slot: &Slot, rect: Rect, dpr: f32) -> [f32; 4] {
@@ -545,52 +683,264 @@ pub struct Blur {
     pub sigma: f32,
 }
 
-/// Draws one line into `out`, its text-shadows into `under` (drawn before its glows), and what of
+/// Evaluate the motions once. Direct rendering resolves weights before
+/// rasterization, since changing the outline can change its atlas bounds.
+pub(crate) struct Frame<'a> {
+    line: &'a Line,
+    theme: &'a Theme,
+    phase: Phase,
+    moment: Moment,
+    poses: Vec<(Pose, Pose, f32)>,
+    line_pose: Pose,
+    changes: Vec<flow::Change>,
+    live: bool,
+    weight: f32,
+}
+
+impl<'a> Frame<'a> {
+    pub fn new(line: &'a Line, layout: &LineLayout, phase: Phase, moment: Moment, theme: &'a Theme) -> Self {
+        let live = phase == Phase::Live && moment.sync != SyncType::None;
+        let tracks = &theme.animations;
+        let weight = layout.parts.first().map_or(400., |part| part.weight);
+        let poses = if live
+            && ((!theme.pulse.letter && theme.pulse.width != 0.)
+                || !tracks.word.is_empty()
+                || !tracks.syllable.is_empty()
+                || line.parts.iter().any(|p| p.expression.is_some()))
+        {
+            part_poses(line, layout, theme, moment, weight)
+        } else {
+            Vec::new()
+        };
+        let line_pose = if let Some(elapsed) = moment.empty_elapsed {
+            tracks.empty.empty_pose(elapsed, weight)
+        } else if live && !tracks.line.is_empty() {
+            tracks.line.sample(Clock {
+                weight,
+                elapsed: moment.lyric - line.start_s,
+                duration: line.duration_s,
+                index: 0,
+                expression: None,
+                inputs: Inputs::for_line(
+                    line,
+                    moment.lyric,
+                    moment.distance,
+                    theme.expression_strength > 0. && tracks.line.uses_cues(),
+                    moment.frame,
+                ),
+            })
+        } else {
+            Pose::REST
+        };
+        let changes = if !layout.flow.is_empty() && moment.sync != SyncType::None {
+            flow::sample(line, layout, theme, phase, moment)
+        } else {
+            Vec::new()
+        };
+        Self { line, theme, phase, moment, poses, line_pose, changes, live, weight }
+    }
+
+    fn letter(&self, index: usize, glyph: &Glyph, style: &PartStyle, group: Rect, timings: &[Timing]) -> Pose {
+        let clips = &self.theme.animations.letter;
+        let Some(i) = glyph.letter.filter(|_| self.live && !clips.is_empty()) else {
+            return Pose::REST;
+        };
+        if let Some(timing) = timings.get(style.timing_base + i as usize) {
+            let elapsed = (self.moment.lyric - self.line.parts[index].start_s) * 1000.;
+            return clips.sample_prepared(*timing, elapsed, self.weight);
+        }
+        let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
+        clock.inputs.letter = letter_inputs(self.theme, &clock.inputs, i, glyph.rect, style, group);
+        clock.index = i as usize;
+        clips.sample(clock)
+    }
+
+    fn pulse(&self, index: usize) -> f32 {
+        if !self.theme.pulse.letter && self.theme.pulse.weight != 0. {
+            let group = &self.line.groups[self.line.parts[index].group];
+            word_pulse(self.line, group, self.phase, self.moment, self.theme)
+        } else {
+            0.
+        }
+    }
+
+    fn target(&self, index: usize, style: &PartStyle, placement: &Placement, custom: Pose, pulse: f32) -> f32 {
+        let base = style.weight;
+        let rest = placement.weight.map_or(base, |(w, s)| base + (w - base) * s);
+        let part = self.poses.get(index).and_then(|(pose, word, _)| pose.weight.or(word.weight));
+        let weight = custom.weight.or(part).or(self.line_pose.weight).unwrap_or(rest);
+        (weight + pulse * self.theme.pulse.weight).clamp(100., 900.)
+    }
+
+    /// Keep the previous upload across pauses, seeks to the same pose and
+    /// colour-only animation. Slots and graphemes stay in logical draw order.
+    pub fn update_exact(&self, layout: &mut LineLayout, placement: &Placement) -> bool {
+        if layout.stages != crate::weights::Stages::Exact {
+            return false;
+        }
+        let letter_weight = self.live && self.theme.animations.letter.animates_weight();
+        let mut changes = self.changes.iter();
+        let mut dirty = false;
+        let mut i = 0;
+        for slot in &layout.slots {
+            let Owner::Part(index) = slot.owner else { continue };
+            let style = &layout.parts[index];
+            for glyph in &slot.glyphs {
+                let change = changes.next();
+                if !slot.weighted() {
+                    continue;
+                }
+                let pulse = change.map_or_else(|| self.pulse(index), |change| change.share);
+                let custom = if letter_weight {
+                    let group = layout.groups.get(self.line.parts[index].group).copied().unwrap_or(slot.rect);
+                    self.letter(index, glyph, style, group, &layout.timings)
+                } else {
+                    Pose::REST
+                };
+                let target = self.target(index, style, placement, custom, pulse);
+                if i == layout.exact_weights.len() {
+                    layout.exact_weights.push(style.weight);
+                }
+                dirty |= layout.exact_weights[i] != target;
+                layout.exact_weights[i] = target;
+                i += 1;
+            }
+        }
+        dirty
+    }
+}
+
+fn shadow_weights(active: f32, hover: f32, has_hover: bool) -> [f32; 2] {
+    let hover = if has_hover { hover } else { 0. };
+    [active * (1. - hover), active * hover]
+}
+
+/// Draws one line into `out`, its background into `under` (drawn before its glows), and what of
 /// it glows into `blurs`.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_line(
+pub(crate) fn paint_line(
     out: &mut Vec<Quad>,
     under: &mut Vec<Quad>,
     blurs: &mut Vec<Blur>,
-    line: &Line,
     layout: &LineLayout,
-    phase: Phase,
-    moment: Moment,
     placement: Placement,
-    theme: &Theme,
+    frame: Frame<'_>,
 ) {
+    let Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;
-    let line_affine = Affine::scale_about((layout.geometry.origin_x, layout.geometry.height / 2.0), scale);
+    let pivot = (layout.geometry.origin_x, layout.geometry.height / 2.0);
+    let line_affine =
+        Affine::scale_about(pivot, scale).then(Affine::about(pivot, line_pose.motion, layout.geometry.font_px));
     let dpr = placement.dpr;
     // Lines at rest are drawn on whole device pixels, so their texels land one to one.
     let mut placement = placement;
+    placement.opacity *= line_pose.alpha;
     if placement.snap && (scale - 1.0).abs() < 1e-4 {
         placement.x = (placement.x * dpr).round() / dpr;
         placement.y = (placement.y * dpr).round() / dpr;
     }
     let fade = theme.swipe_fade();
     let line_box = layout.line_box;
-    let sung_looks = layout.state_shadows
+    let sung_looks = !theme.typography.active_backdrop.is_empty()
         || line_box.active_fill.is_some()
         || line_box.active_border.is_some()
         || layout.static_active.is_some()
         || layout.romanization_active.is_some();
     let active = if sung_looks { active_share(line, phase, moment, theme) } else { 0.0 };
-    push_line_box(under, layout, line_affine, &placement, theme, active);
+    let singing = phase == Phase::Live && moment.lyric >= line.start_s && moment.lyric < line.end_s();
+    let keep_sweep = singing && moment.sync == SyncType::Richsync && theme.word_unsung.is_some();
+    let word_color = if moment.sync != SyncType::Richsync {
+        None
+    } else if moment.lyric < line.start_s {
+        theme.word_upcoming
+    } else if moment.lyric >= line.end_s() {
+        theme.word_past
+    } else if phase == Phase::Live {
+        theme.word_unsung
+    } else {
+        theme.word_upcoming
+    };
+    push_line_box(under, layout, line_affine, &placement, theme, active, line);
+    if active > 0. && !theme.typography.active_backdrop.is_empty() {
+        let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
+        crate::backdrop::paint(
+            under,
+            &theme.typography.active_backdrop,
+            to_canvas(line_affine.rect(rect), &placement),
+            placement.opacity * active * theme.typography.backdrop_opacity,
+        );
+    }
+    // Keep the background and pointer hit box stable as the lettering narrows.
+    let line_affine =
+        line_affine.then(Affine { sx: placement.scale_x, sy: 1., tx: pivot.0 * (1. - placement.scale_x), ty: 0. });
     // What goes under the line's text but over its box.
     let floor = under.len();
 
-    let entry_slide = |entry: f32| Affine { sx: 1.0, sy: 1.0, tx: 0.0, ty: -0.4 * layout.static_em * (1.0 - entry) };
-    let romanization = DECORATION_EASE.at(placement.romanization_entry);
-    for slot in &layout.slots {
-        let (shadow, shadow_share) = match slot.ink {
-            Ink::Shadow(_, _, states) if states == ShadowStates::ALL => (true, 1.0),
-            Ink::Shadow(_, _, states) => (true, states.share(active, placement.hovered)),
-            _ => (false, 1.0),
+    let entry_slide = |entry: f32| {
+        let from = theme.decoration_offset;
+        let (x, y) = from.offset_px(layout.static_em);
+        let k = 1. - entry;
+        Affine { sx: 1. + (from.sx - 1.) * k, sy: 1. + (from.sy - 1.) * k, tx: x * k, ty: y * k }
+    };
+    let mut tops = [f32::INFINITY; 2];
+    if (theme.decoration_top || theme.decoration_reveal > 0.)
+        && (placement.romanization_entry < 1. || placement.translation_entry < 1.)
+    {
+        for slot in &layout.slots {
+            let index = match slot.owner {
+                Owner::Romanization | Owner::Pill => 0,
+                Owner::Translation => 1,
+                _ => continue,
+            };
+            tops[index] = tops[index].min(slot.rect.y);
+        }
+    }
+    let romanization = theme.decoration_easing.at(placement.romanization_entry);
+    // Native clusters in a timed part share the same word transform, sweep
+    // and colours. Keep one entry on the stack, including for its shadows.
+    let mut changes = changes.iter();
+    let typ = &theme.typography;
+    let shadow_mix = if placement.hide_shadow || (typ.active_shadows.is_empty() && typ.hot_shadows.is_empty()) {
+        0.
+    } else if theme.reduced_motion {
+        f32::from(phase == Phase::Live)
+    } else {
+        let progress = match phase {
+            Phase::Idle => 0.,
+            Phase::Live => theme.shadow_ease.at(((moment.lyric - line.start_s) / theme.shadow_duration).clamp(0., 1.)),
+            Phase::Exiting { since_ms, .. } => {
+                1. - theme
+                    .shadow_ease
+                    .at((((moment.now_ms - since_ms) as f32 * 0.001) / theme.shadow_duration).clamp(0., 1.))
+            }
         };
-        if shadow && shadow_share <= 0.0 {
+        progress.clamp(0., 1.)
+    };
+    let [active_alpha, hover_alpha] = shadow_weights(shadow_mix, placement.shadow_hover, !typ.hot_shadows.is_empty());
+    let accent_layers = [(&typ.active_shadows, active_alpha), (&typ.hot_shadows, hover_alpha)];
+    let accent_start = blurs.len();
+    if shadow_mix > 0. {
+        for (layers, alpha) in accent_layers {
+            if alpha > 0. {
+                for &(_, _, _, sigma) in layers.iter().rev() {
+                    blurs.push(Blur { quads: Vec::new(), sigma });
+                }
+            }
+        }
+    }
+    let shadow_start = blurs.len();
+    let shadows = &theme.typography.shadows;
+    for &(_, _, _, sigma) in shadows.iter().rev() {
+        blurs.push(Blur { quads: Vec::new(), sigma });
+    }
+    let mut glow_part = None;
+    let mut previous = None;
+    for slot in &layout.slots {
+        if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
+            if matches!(slot.owner, Owner::Part(_)) {
+                changes.by_ref().take(slot.glyphs.len()).for_each(drop);
+            }
             continue;
         }
         match slot.owner {
@@ -599,102 +949,237 @@ pub fn paint_line(
                 let style = &layout.parts[index];
                 let group = &line.groups[part.group];
                 let group_rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-                let (wobble, wobble_centre) = if theme.wobble_per_syllable {
-                    (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(&slot.rect))
-                } else {
-                    let first = &line.parts[group.parts[0]];
-                    let last = &line.parts[group.parts[group.parts.len() - 1]];
-                    let duration = last.end_s() - first.start_s;
-                    (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
-                };
-                let rest = rest_pose(part, style, phase, moment, theme);
-                // The timed words enter with their pill, including their shadows and glows.
-                let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
-                    (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
-                } else {
-                    (line_affine, placement.opacity)
-                };
-                let word_affine = line_affine.then(Affine::about(wobble_centre, wobble, style.em)).then(Affine::about(
-                    centre(&group_rect),
-                    rest,
-                    style.em,
-                ));
-                let opacity = alpha * past_opacity(part, style, phase, moment, theme);
-                if shadow {
-                    push_shadow(under, slot, word_affine, opacity * shadow_share, &placement);
-                    continue;
-                }
-                let look = word_look(part, phase, moment, theme, style.glow);
+                let bounds = style.bounds.as_ref().unwrap_or(&slot.rect);
+                let (pose, word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
+                let (word_affine, opacity, look, unlit, lit, glow_color, pulse) = match previous {
+                    Some((i, result)) if i == index && style.bounds.is_some() && part.group < layout.groups.len() => {
+                        result
+                    }
+                    _ => {
+                        let (wobble, wobble_centre) = if theme.wobble_per_syllable && !group.joining {
+                            (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(bounds))
+                        } else {
+                            let first = &line.parts[group.parts[0]];
+                            let last = &line.parts[group.parts[group.parts.len() - 1]];
+                            let duration = last.end_s() - first.start_s;
+                            (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
+                        };
+                        let rest = rest_pose(part, style, phase, moment, theme);
+                        // The timed words enter with their pill, including their shadows and glows.
+                        let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
+                            (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
+                        } else {
+                            (line_affine, placement.opacity)
+                        };
+                        let word_affine = line_affine
+                            .then(Affine { sx: 1., sy: 1., tx: shift, ty: 0. })
+                            .then(Affine::about(centre(&group_rect), word.motion, style.em))
+                            .then(Affine::about(centre(bounds), pose.motion, style.em))
+                            .then(Affine::about(wobble_centre, wobble, style.em))
+                            .then(Affine::about(centre(&group_rect), rest, style.em));
+                        let opacity = alpha
+                            * word.alpha
+                            * pose.alpha
+                            * word_opacity(part, style, phase, moment, theme)
+                            * if part.background { theme.typography.backing_opacity } else { 1. };
+                        let look = word_look(part, phase, moment, theme, style.glow);
 
-                // Each letter's wave, which the glyphs and the glow under them both follow.
-                let letters: Vec<(Motion, f32)> = slot
-                    .glyphs
-                    .iter()
-                    .map(|glyph| {
-                        // From the word's centre to where the outermost letter's centre would be.
-                        let reach = ((group_rect.w - glyph.rect.w) / 2.0).max(1e-3);
-                        let outward = ((centre(&glyph.rect).0 - centre(&group_rect).0) / reach).clamp(-1.0, 1.0);
-                        glyph
-                            .letter
-                            .map(|i| letter_wave(part, i, style.letters, outward, phase, moment, theme))
-                            .unwrap_or((Motion::IDENTITY, 0.0))
-                    })
-                    .collect();
-                let inactive = match placement.hover_color {
-                    Some((color, share)) if share > 0.0 => mix(style.inactive, color, share),
-                    _ => style.inactive,
+                        let pulse = frame.pulse(index);
+                        let backing = theme.backing_color.filter(|_| part.background);
+                        let resting = backing.map_or(style.inactive, |mut color| {
+                            color[3] *= style.inactive[3];
+                            color
+                        });
+                        let (resting, sung) = if part.background {
+                            (
+                                theme.backing_inactive.unwrap_or(resting),
+                                theme.backing_active.or(backing).unwrap_or(style.active),
+                            )
+                        } else {
+                            let base =
+                                if group.kind == RowKind::Main { word_color.unwrap_or(resting) } else { resting };
+                            (base, style.active)
+                        };
+                        let inactive = match placement.hover_color {
+                            Some((color, share))
+                                if share > 0.0
+                                    && !(keep_sweep && group.kind == RowKind::Main && word_timed(part, moment)) =>
+                            {
+                                mix(resting, color, share)
+                            }
+                            _ => resting,
+                        };
+                        let (inactive, active) =
+                            (filtered(inactive, &placement), highlight(sung, &placement, theme.active_gain));
+                        let unlit = premultiply(inactive, opacity);
+                        let lit = premultiply(mix(inactive, active, look.lit), opacity);
+                        let glow_color = premultiply(
+                            highlight(style.glow, &placement, theme.glow_gain),
+                            look.glow_alpha / style.glow[3].max(1e-6) * opacity,
+                        );
+                        let result = (word_affine, opacity, look, unlit, lit, glow_color, pulse);
+                        previous = Some((index, result));
+                        result
+                    }
                 };
-                let (inactive, active) = (filtered(inactive, &placement), filtered(style.active, &placement));
-                let unlit = premultiply(inactive, opacity);
-                let lit = premultiply(mix(inactive, active, look.lit), opacity);
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
-                let glowing = slot.halo && !slot.color && look.glow_alpha > 0.0 && look.glow > 0.0;
-                let mut glow = Blur { quads: Vec::new(), sigma: theme.glow_radius_px * look.glow };
-                let glow_color =
-                    premultiply(filtered(style.glow, &placement), look.glow_alpha / style.glow[3].max(1e-6) * opacity);
-                let peak = if part.long_word { theme.wave_glow } else { 0.0 };
-                for (glyph, (letter, near)) in slot.glyphs.iter().zip(&letters) {
-                    let affine = word_affine.then(Affine::about(centre(&glyph.rect), *letter, style.em));
-                    let quad = Quad {
-                        rect: to_canvas(affine.rect(glyph.rect), &placement),
-                        uv: uv_of(slot, glyph.rect, dpr),
-                        unlit,
-                        lit,
-                        ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
-                        wave: [0.0, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
+                let glowing = slot.halo && look.glow_alpha > 0.0 && look.glow > 0.0;
+                // Cluster slots in one timed span share a blur pass.
+                if glowing && glow_part != Some(index) {
+                    glow_part = Some(index);
+                    blurs.push(Blur {
+                        quads: Vec::new(),
+                        sigma: pose.glow_radius.or(word.glow_radius).unwrap_or(theme.glow_radius_px)
+                            * look.glow
+                            * pose.glow
+                            * word.glow
+                            * line_pose.glow,
+                    });
+                }
+                for glyph in &slot.glyphs {
+                    let custom = frame.letter(index, glyph, style, group_rect, &layout.timings);
+                    let (affine, pulse) = if let Some(change) = changes.next() {
+                        (word_affine.then(change.transform()), change.share)
+                    } else {
+                        (word_affine, pulse)
                     };
+                    let affine = affine.then(Affine::about(centre(&glyph.rect), custom.motion, style.em));
+                    let fade_letter =
+                        |color: [f32; 4]| if custom.alpha == 1. { color } else { color.map(|v| v * custom.alpha) };
+                    let (strip, weight) = if slot.weighted() && layout.stages != crate::weights::Stages::Exact {
+                        let target = frame.target(index, style, &placement, custom, pulse);
+                        layout.stages.select(style.weight.clamp(100., 900.), target)
+                    } else {
+                        (0, 0.)
+                    };
+                    let rect = glyph.visible_rect(slot);
+                    let mut uv = uv_of(slot, rect, dpr);
+                    let offset = strip as f32 * slot.placement.weight_stride;
+                    uv[1] += offset;
+                    uv[3] += offset;
+                    let quad = Quad {
+                        rect: to_canvas(affine.rect(rect), &placement),
+                        uv,
+                        unlit: fade_letter(unlit),
+                        lit: fade_letter(lit),
+                        ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
+                        wave: [weight, 0.0, Quad::TEXT, 0.0],
+                    };
+                    if shadow_mix > 0. && group.kind == RowKind::Main {
+                        let mut i = accent_start;
+                        for (layers, alpha) in accent_layers {
+                            if alpha <= 0. {
+                                continue;
+                            }
+                            for &(color, x, y, _) in layers.iter().rev() {
+                                let mut rect = quad.rect;
+                                rect[0] += x;
+                                rect[1] += y;
+                                let shadow = fade_letter(premultiply(color, opacity * alpha));
+                                blurs[i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                                i += 1;
+                            }
+                        }
+                    }
+                    if !shadows.is_empty() {
+                        for (i, &(color, x, y, _)) in shadows.iter().rev().enumerate() {
+                            let mut rect = quad.rect;
+                            rect[0] += x;
+                            rect[1] += y;
+                            let shadow = fade_letter(premultiply(color, opacity));
+                            blurs[shadow_start + i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                        }
+                    }
                     if glowing {
-                        let boost = (1.0 + peak * near).min(1.0 / glow_color[3].max(1e-6));
-                        let lit = glow_color.map(|c| c * boost);
-                        glow.quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
+                        let lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                        blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
                     }
                     out.push(quad);
                 }
-                if glowing {
-                    blurs.push(glow);
-                }
             }
             Owner::Note => {
-                let swell = swell(line, phase, moment, theme);
+                let swell =
+                    swell(line, phase, Moment { lyric: placement.held_pulse.unwrap_or(moment.lyric), ..moment }, theme);
+                let mut pivot = centre(&slot.rect);
+                if line.instrumental {
+                    let x = theme
+                        .typography
+                        .singer(line.agent.as_deref())
+                        .and_then(|s| s.icon_origin)
+                        .unwrap_or(theme.icon_origin);
+                    pivot.0 = slot.rect.x + x * slot.rect.w;
+                }
+                if theme.instrumental_pulse_bottom {
+                    pivot.1 = slot.rect.y + slot.rect.h;
+                }
+                let start_scale = if phase == Phase::Live
+                    && !theme.reduced_motion
+                    && theme.animate_instrumental
+                    && moment.lyric >= line.start_s + theme.pulse_delay
+                {
+                    theme.pulse_from_scale
+                } else {
+                    1.
+                };
                 let pulse =
-                    Affine::scale_about(centre(&slot.rect), 1.0 + (theme.instrumental_pulse_scale - 1.0) * swell);
+                    Affine::scale_about(pivot, start_scale + (theme.instrumental_pulse_scale - start_scale) * swell);
                 let affine = line_affine.then(pulse);
                 let idle = theme.instrumental_idle_opacity;
-                let shown =
-                    if idle < 1.0 { idle + (1.0 - idle) * active_share(line, phase, moment, theme) } else { 1.0 };
+                let shown = if placement.held_pulse.is_some() && theme.icon_browsing_opacity.is_some() {
+                    theme.icon_browsing_opacity.unwrap_or(idle)
+                } else if idle < 1. {
+                    idle + (1. - idle) * icon_share(line, phase, moment, theme)
+                } else {
+                    1.
+                };
+                let from = if phase == Phase::Live
+                    && !theme.reduced_motion
+                    && theme.animate_instrumental
+                    && moment.lyric >= line.start_s + theme.pulse_delay
+                {
+                    theme.instrumental_pulse_from
+                } else {
+                    1.
+                };
                 let placement = Placement {
-                    opacity: placement.opacity * shown * (1.0 + (theme.instrumental_pulse_opacity - 1.0) * swell),
+                    opacity: placement.opacity * shown * (from + (theme.instrumental_pulse_opacity - from) * swell),
                     ..placement
                 };
-                if slot.ink == Ink::Dots {
+                if line.instrumental {
+                    let pad = typ.icon_padding + typ.icon_box.border_px;
+                    panel_quad(under, slot.rect.expand(pad, pad), affine, &placement, typ.icon_box);
+                }
+                if matches!(slot.ink, Ink::Native(..)) && theme.instrumental_pulse_glow.is_some() {
+                    let share = active_share(line, phase, moment, theme);
+                    let c = mix(layout.inactive, layout.active, share);
+                    let ink = premultiply(filtered(c, &placement), placement.opacity);
+                    let q = Quad {
+                        rect: to_canvas(affine.rect(slot.rect), &placement),
+                        uv: uv_of(slot, slot.rect, dpr),
+                        unlit: ink,
+                        lit: ink,
+                        wave: [0., 0., Quad::TEXT, 0.],
+                        ..Default::default()
+                    };
+                    if let Some(color) =
+                        theme.instrumental_pulse_glow.filter(|_| swell > 0. && theme.instrumental_pulse_radius > 0.)
+                    {
+                        let glow = premultiply(filtered(color, &placement), placement.opacity * swell);
+                        blurs.push(Blur {
+                            quads: vec![Quad { unlit: glow, lit: glow, ..q }],
+                            sigma: theme.instrumental_pulse_radius * 0.5,
+                        });
+                    }
+                    out.push(q);
+                } else if slot.ink == Ink::Ring {
+                    push_ring(out, affine.rect(slot.rect), layout, line, phase, moment, &placement, theme);
+                } else if matches!(slot.ink, Ink::Dots { .. }) {
                     push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme);
                 } else {
                     push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme);
                 }
             }
-            // Drawn by `push_note`, with the note it fills.
-            Owner::NoteImage => {}
             Owner::Pill | Owner::Translation | Owner::Romanization | Owner::Credits | Owner::Icon => {
                 let sung = |rest: Rgba, to: Option<Rgba>| match to {
                     Some(to) if active > 0.0 => mix(rest, to, active),
@@ -708,40 +1193,91 @@ pub fn paint_line(
                 };
                 // Decorations fade in and settle from 0.4em above when they first appear.
                 let entry = match slot.owner {
-                    Owner::Translation => DECORATION_EASE.at(placement.translation_entry),
+                    Owner::Translation => theme.decoration_easing.at(placement.translation_entry),
                     Owner::Pill | Owner::Romanization => romanization,
                     _ => 1.0,
                 };
                 let mut slide = entry_slide(entry);
+                let top = tops[usize::from(slot.owner == Owner::Translation)];
+                let entering = entry < 1. && top.is_finite();
+                if entering && theme.decoration_top {
+                    slide.ty += top * (1. - slide.sy);
+                }
                 if slot.owner == Owner::Translation {
                     slide.ty += placement.translation_dy;
                 }
-                if shadow {
-                    let alpha = placement.opacity * entry * shadow_share;
-                    push_shadow(under, slot, line_affine.then(slide), alpha, &placement);
+                let flat = premultiply(filtered(color, &placement), placement.opacity * entry);
+                if let Ink::Pill { radius, solid } = slot.ink {
+                    // The default 5% white fill has a 10% border over it (14.5% total).
+                    let fill = if solid { flat } else { flat.map(|v| v * (0.05 / 0.145)) };
+                    let border = if solid { 0. } else { 1. };
+                    under.insert(
+                        floor,
+                        rounded_box(slot.rect, line_affine.then(slide), &placement, fill, flat, radius, border),
+                    );
                     continue;
                 }
-                let flat = premultiply(filtered(color, &placement), placement.opacity * entry);
                 for glyph in &slot.glyphs {
+                    let mut rect = glyph.visible_rect(slot);
+                    if entering && theme.decoration_reveal > 0. {
+                        let Some(crop) = reveal_rect(rect, top + theme.decoration_reveal * entry) else { continue };
+                        rect = crop;
+                    }
                     let quad = Quad {
-                        rect: to_canvas(line_affine.then(slide).rect(glyph.rect), &placement),
-                        uv: uv_of(slot, glyph.rect, dpr),
+                        rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
+                        uv: uv_of(slot, rect, dpr),
                         unlit: flat,
                         lit: flat,
                         ramp: [0.0, 0.0, 1.0, 0.0],
-                        wave: [0.0, 0.0, if slot.color { Quad::COLOR } else { Quad::TEXT }, 0.0],
+                        wave: [0.0, 0.0, Quad::TEXT, 0.0],
                     };
-                    // The romanization's box goes under everything but the line's own box, the
-                    // shadows of its text included, whether that text was laid out before it
-                    // (timed) or after.
-                    if slot.owner == Owner::Pill {
-                        under.insert(floor, quad);
-                    } else {
-                        out.push(quad);
-                    }
+                    out.push(quad);
                 }
             }
         }
+    }
+}
+
+/// A single procedural quad follows the actual instrumental interval, even
+/// when motion is disabled or the listener seeks into the middle of a break.
+#[allow(clippy::too_many_arguments)]
+fn push_ring(
+    out: &mut Vec<Quad>,
+    rect: Rect,
+    layout: &LineLayout,
+    line: &Line,
+    phase: Phase,
+    moment: Moment,
+    placement: &Placement,
+    theme: &Theme,
+) {
+    let duration =
+        (line.duration_s * theme.ring_scale - theme.ring_trim).max(if theme.ring_trim > 0. { 0.2 } else { 0.001 });
+    let progress = match phase {
+        Phase::Idle => 0.,
+        Phase::Live => ((moment.lyric - line.start_s - theme.ring_delay) / duration).clamp(0., 1.),
+        Phase::Exiting { .. } => 1.,
+    };
+    let remaining = (1. - progress) * duration;
+    let settle = Easing::EASE_IN_OUT.at(remaining / (0.4 * duration).clamp(0.001, 0.8));
+    let amplitude = theme.ring_amplitude * settle * moment.ring_motion;
+    let angle = ((moment.lyric - line.start_s) / theme.ring_wave_s).rem_euclid(1.) * std::f32::consts::TAU;
+    let rect = to_canvas(rect, placement);
+    if placement.opacity > 0. && rect[2] > 0. {
+        out.push(Quad {
+            rect,
+            uv: [-12., -12., 12., 12.],
+            unlit: premultiply(
+                filtered(theme.ring_track_color.unwrap_or(layout.inactive), placement),
+                placement.opacity,
+            ),
+            lit: premultiply(
+                highlight(theme.ring_arc_color.unwrap_or(layout.active), placement, theme.active_gain),
+                placement.opacity,
+            ),
+            ramp: [progress, if theme.ring_reverse { -angle } else { angle }, amplitude, theme.ring_lobes],
+            wave: [24. / (rect[2] * placement.dpr), theme.ring_gap, Quad::RING, theme.ring_stroke * 0.5],
+        });
     }
 }
 
@@ -825,27 +1361,13 @@ fn push_note(
     // The fill's surface is antialiased over one device pixel.
     let (ramp, wave) = surface_ramp(slot, texels_per_unit, 0.0);
 
-    // With image highlights the fill is the image, glow and all, in its own colours.
-    if let Some(image) = layout.slots.iter().find(|s| s.owner == Owner::NoteImage) {
-        let (ramp, wave) = surface_ramp(image, texels_per_unit, 0.0);
-        let outer = image.rect.expand(image.margin, image.margin);
-        out.push(Quad {
-            rect: to_canvas(affine.rect(outer), placement),
-            uv: uv_of(image, outer, dpr),
-            unlit: [0.0; 4],
-            lit: [0.0, 0.0, 0.0, opacity * placement.opacity],
-            ramp,
-            wave: [wave[0], wave[1], Quad::COLOR, 0.0],
-        });
-        return;
-    }
-    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
+    let lit = premultiply(highlight(layout.active, placement, theme.active_gain), opacity * placement.opacity);
     let fill = Quad { rect: canvas_rect, uv, unlit: [0.0; 4], lit, ramp, wave: [wave[0], wave[1], Quad::TEXT, 0.0] };
     // Its glow is the filled part blurred by 5 units, as the DOM renderer's SVG blur was. Until the
     // surface has reached the note there is nothing filled, and nothing glows.
     let lowest_surface = level - amplitude.abs();
     if lowest_surface < NOTE_BOTTOM_UNITS {
-        let glow = premultiply(filtered(layout.active, placement), 0.6 * opacity * placement.opacity);
+        let glow = premultiply(highlight(layout.active, placement, theme.glow_gain), 0.6 * opacity * placement.opacity);
         blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit });
     }
     out.push(fill);
@@ -856,12 +1378,16 @@ fn push_note(
 /// The icon's scale goes toward `--blyrics-instrumental-pulse-scale` and its opacity toward
 /// `--blyrics-instrumental-pulse-opacity` with it.
 fn swell(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    let still = theme.instrumental_pulse_scale == 1.0 && theme.instrumental_pulse_opacity == 1.0;
+    let still = theme.instrumental_pulse_glow.is_none()
+        && theme.pulse_from_scale == 1.
+        && theme.instrumental_pulse_from == 1.
+        && theme.instrumental_pulse_scale == 1.0
+        && theme.instrumental_pulse_opacity == 1.0;
     if still || theme.reduced_motion || !theme.animate_instrumental {
         return 0.0;
     }
     let at = |lyric: f32| {
-        let t = lyric - line.start_s;
+        let t = lyric - line.start_s - theme.pulse_delay;
         if t < 0.0 {
             return 0.0;
         }
@@ -919,17 +1445,32 @@ fn push_dots(
         return;
     }
     // How lit a texel is, as a ramp in the line's texels: 1 behind the edge, 0 a dot past it.
-    let soft = rect.h.max(1e-3);
-    let to_x = (slot.placement.tex.0 - slot.placement.origin.0) / dpr;
-    let ramp = if line.rtl {
-        let edge = rect.right() - progress * (rect.w + soft);
-        [1.0 / (dpr * soft), 0.0, (-edge - to_x) / soft, 0.0]
+    let unit = rect.w * dpr / 24.;
+    let soft = (rect.w * dpr * theme.dot_feather).max(1.);
+    let edge = (theme.dot_start + (theme.dot_end - theme.dot_start) * progress) * unit + soft * progress;
+    let range = if theme.dot_up {
+        [uv[3], uv[1]]
+    } else if line.rtl {
+        [uv[2], uv[0]]
     } else {
-        let edge = rect.x + progress * (rect.w + soft);
-        [-1.0 / (dpr * soft), 0.0, (edge + to_x) / soft, 0.0]
+        [uv[0], uv[2]]
     };
-    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
-    out.push(Quad { unlit: [0.0; 4], lit, ramp, ..quad });
+    let sign = (range[1] - range[0]).signum();
+    let slope = -sign / soft;
+    let mut ramp = [0., 0., (edge + sign * range[0]) / soft, 0.];
+    ramp[usize::from(theme.dot_up)] = slope;
+    let mut wave = [0., 0., Quad::TEXT, 0.];
+    if theme.dot_wave > 0. && !theme.reduced_motion {
+        let cycle = ((moment.lyric - line.start_s) / theme.instrumental_oscillation_s).rem_euclid(1.);
+        let swing = 2. * (2. * Easing::EASE_IN_OUT.at(cycle) - 1.).abs() - 1.;
+        ramp[3] = theme.dot_wave * unit * swing / soft;
+        if ramp[3] != 0. {
+            wave[0] = std::f32::consts::TAU / (theme.dot_wavelength * unit);
+            wave[1] = (if theme.dot_up { 4. * unit - uv[0] } else { 10. * unit - uv[1] }) * wave[0];
+        }
+    }
+    let lit = premultiply(highlight(layout.active, placement, theme.active_gain), opacity * placement.opacity);
+    out.push(Quad { unlit: [0.0; 4], lit, ramp, wave, ..quad });
 }
 
 /// The note's lowest point in its 24-unit view box, which the fill rises from.
@@ -937,9 +1478,261 @@ const NOTE_BOTTOM_UNITS: f32 = 21.0;
 /// The fill's glow in the DOM renderer was an SVG blur with a standard deviation of 5 view-box units.
 const NOTE_GLOW_UNITS: f32 = 5.0;
 
+fn word_pulse(line: &Line, group: &crate::song::Group, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
+    let (time, fade) = match phase {
+        Phase::Live => (moment.lyric, 1.),
+        Phase::Exiting { lyric_s, since_ms } => (lyric_s, 1. - exit_fade(since_ms, moment, theme)),
+        Phase::Idle => return 0.,
+    };
+    let first = &line.parts[group.parts[0]];
+    let last = &line.parts[*group.parts.last().unwrap()];
+    theme.pulse.share(time - first.start_s, last.end_s() - first.start_s) * fade
+}
+
+fn letter_inputs(
+    theme: &Theme,
+    inputs: &Inputs,
+    index: u16,
+    rect: Rect,
+    style: &PartStyle,
+    group: Rect,
+) -> LetterInputs {
+    let count = style.letters;
+    let reach = ((group.w - rect.w) / 2.).max(1e-3);
+    let position = ((centre(&rect).0 - centre(&group).0) / reach).clamp(-1., 1.);
+    let (start, duration) = highlight_window(theme, inputs.part_ms, index, count);
+    let elapsed = inputs.part_elapsed - start;
+    let progress = if duration > 0. { (elapsed / duration).clamp(0., 1.) } else { u8::from(elapsed >= 0.) as f32 };
+    LetterInputs {
+        index,
+        count,
+        cluster: style.cluster_start + u32::from(index),
+        clusters: style.cluster_count,
+        position,
+        start,
+        duration,
+        progress,
+    }
+}
+
+/// Shaping fixes cluster indices, positions and sweep windows. Keep their timing
+/// with the layout, independent of texture eviction and the order of seeks.
+pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Theme) -> Option<Vec<Timing>> {
+    let schedule = theme.animations.letter.schedule()?;
+    let mut len = 0;
+    for style in &mut layout.parts {
+        style.timing_base = len;
+        len += style.letters as usize;
+    }
+    let mut timings = vec![Timing::default(); len];
+    for slot in &layout.slots {
+        let Owner::Part(index) = slot.owner else {
+            continue;
+        };
+        let style = &layout.parts[index];
+        let group = layout.groups.get(line.parts[index].group).copied().unwrap_or(slot.rect);
+        let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
+        part_durations(line, index, &mut inputs);
+        for glyph in &slot.glyphs {
+            let Some(i) = glyph.letter else {
+                continue;
+            };
+            if i >= style.letters {
+                return None;
+            }
+            inputs.letter = letter_inputs(theme, &inputs, i, glyph.rect, style, group);
+            timings[style.timing_base + i as usize] = schedule.prepare(&inputs)?;
+        }
+    }
+    Some(timings)
+}
+
+fn part_durations(line: &Line, index: usize, inputs: &mut Inputs) -> (f32, f32) {
+    let part = &line.parts[index];
+    let group = &line.groups[part.group];
+    let first = &line.parts[group.parts[0]];
+    let last = &line.parts[*group.parts.last().unwrap()];
+    let span = last.end_s() - first.start_s;
+    inputs.part_ms = if part.line_synced { 0. } else { part.duration_s * 1000. };
+    inputs.word_ms = span.max(0.) * 1000.;
+    (first.start_s, span)
+}
+
+fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, moment: Moment, weight: f32) -> Clock<'a> {
+    let lyric = moment.lyric;
+    let part = &line.parts[index];
+    let group = &line.groups[part.group];
+    let duration = if part.duration_s > 0. { part.duration_s } else { line.duration_s };
+    let mut inputs = Inputs::for_line(line, lyric, moment.distance, false, moment.frame);
+    let (start, span) = part_durations(line, index, &mut inputs);
+    let word_duration = if span > 0. { span } else { line.duration_s };
+    inputs.part_elapsed = (lyric - part.start_s) * 1000.;
+    inputs.word_elapsed = (lyric - start) * 1000.;
+    inputs.part = ((lyric - part.start_s) / duration.max(0.001)).clamp(0., 1.);
+    inputs.word = ((lyric - start) / word_duration.max(0.001)).clamp(0., 1.);
+    Clock {
+        weight,
+        inputs,
+        elapsed: lyric - part.start_s,
+        duration,
+        index: index - group.parts[0],
+        expression: part.expression.as_ref().filter(|_| theme.expression_strength > 0.),
+    }
+}
+
+/// Evaluate once per timed part, independent of the number of glyphs, masks
+/// and shadows it owns. Width changes propagate in visual order on each row.
+fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, weight: f32) -> Vec<(Pose, Pose, f32)> {
+    let lyric = moment.lyric;
+    let mut poses = Vec::with_capacity(line.parts.len());
+    for (index, part) in line.parts.iter().enumerate() {
+        let group = &line.groups[part.group];
+        let clock = part_clock(line, index, theme, moment, weight);
+        let mut pose;
+        let mut word = Pose::REST;
+        let tracks = &theme.animations;
+        {
+            if !tracks.word.is_empty() {
+                let first = &line.parts[group.parts[0]];
+                let last = &line.parts[*group.parts.last().unwrap()];
+                let duration = last.end_s() - first.start_s;
+                word = tracks.word.sample(Clock {
+                    elapsed: lyric - first.start_s,
+                    duration: if duration > 0. { duration } else { line.duration_s },
+                    index: part.group,
+                    ..clock
+                });
+            }
+            pose = tracks.syllable.sample(clock);
+            // Preserve cursive connections across timed spans. A joined
+            // word moves as one, while colour still follows each cue.
+            if group.joining {
+                pose.motion = Motion::IDENTITY;
+            }
+            if let Some(e) = clock.expression {
+                let t = clock.elapsed / clock.duration.max(0.001);
+                if (0.0..=1.0).contains(&t) {
+                    let value = |key| e.value(key, t).unwrap_or(0.).clamp(0., 1.) * theme.expression_strength;
+                    let strength = value("intensity");
+                    if !group.joining {
+                        pose.motion.sx *= 1. + value("stretch") * 0.25;
+                        pose.motion.ty_em -= value("emphasis") * 0.1
+                            + e.value("pitch", t).unwrap_or(0.).clamp(-24., 24.) * 0.0125 * theme.expression_strength;
+                    }
+                    pose.glow *= 1. + strength;
+                    if pose.weight.is_none() && strength > 0. {
+                        pose.weight = Some(clock.weight + (900. - clock.weight) * strength.min(1.));
+                    }
+                }
+            }
+        }
+
+        if !theme.pulse.letter && theme.pulse.width != 0. && !group.joining {
+            let first = &line.parts[group.parts[0]];
+            let last = &line.parts[*group.parts.last().unwrap()];
+            pose.motion.sx *=
+                1. + theme.pulse.width * theme.pulse.share(lyric - first.start_s, last.end_s() - first.start_s);
+        }
+        poses.push((pose, word, 0.));
+    }
+    // A letter, shadow and glow inherit the same offset. Never change line breaks
+    // during playback or displace the next row when a word wraps.
+    for i in 0..poses.len() {
+        let Some(rect) = layout.parts[i].bounds else { continue };
+        let extra = rect.w * (poses[i].0.motion.sx - 1.);
+        if extra.abs() < 0.001 || rect.h > layout.parts[i].em * 1.6 {
+            continue;
+        }
+        let origin = if layout.geometry.origin_x == 0. {
+            0.
+        } else if layout.geometry.origin_x == layout.geometry.width {
+            1.
+        } else {
+            0.5
+        };
+        for (j, (_, _, shift)) in poses.iter_mut().enumerate() {
+            let Some(other) = layout.parts[j].bounds else { continue };
+            if line.parts[i].row != line.parts[j].row || (other.y - rect.y).abs() > 0.5 {
+                continue;
+            }
+            let side = if i == j {
+                0.5
+            } else if other.x < rect.x {
+                0.
+            } else {
+                1.
+            };
+            *shift += (side - origin) * extra;
+        }
+    }
+    poses
+}
+
+/// Credits: static text at the resting line scale.
+pub(crate) fn paint_static(
+    out: &mut Vec<Quad>,
+    layout: &LineLayout,
+    color: crate::layout::Rgba,
+    placement: Placement,
+    scale: f32,
+    typography: &crate::program::Typography,
+) {
+    let alpha = color[3] * placement.opacity;
+    let flat = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
+    let panel = typography.credit_box;
+    if panel.fill[3] > 0. || panel.border[3] > 0. {
+        let mut rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
+        let pad = typography.credit_padding[2].max(0.).min(rect.w * 4.5);
+        if typography.credit_fit {
+            let mut left = rect.w;
+            let mut right = 0_f32;
+            for slot in &layout.slots {
+                left = left.min(slot.rect.x);
+                right = right.max(slot.rect.right());
+            }
+            if right > left {
+                rect.x = left;
+                rect.w = right - left;
+            }
+        }
+        let affine = Affine::scale_about((0., rect.h / 2.), scale);
+        panel_quad(out, rect.expand(pad, 0.), affine, &placement, panel);
+    }
+    let cy = layout.geometry.height / 2.0;
+    for slot in &layout.slots {
+        for glyph in &slot.glyphs {
+            let r = glyph.rect;
+            let x = r.x * scale;
+            let y = cy + (r.y - cy) * scale;
+            let p = slot.placement;
+            out.push(Quad {
+                rect: [x + placement.x, y + placement.y, r.w * scale, r.h * scale],
+                uv: [
+                    r.x * placement.dpr - p.origin.0 + p.tex.0,
+                    r.y * placement.dpr - p.origin.1 + p.tex.1,
+                    r.right() * placement.dpr - p.origin.0 + p.tex.0,
+                    r.bottom() * placement.dpr - p.origin.1 + p.tex.1,
+                ],
+                unlit: flat,
+                lit: flat,
+                ramp: [0.0, 0.0, 1.0, 0.0],
+                wave: [0.0, 0.0, Quad::TEXT, 0.0],
+            });
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_replaces_active_shadows_only_when_configured() {
+        assert_eq!(shadow_weights(0., 1., true), [0., 0.]);
+        assert_eq!(shadow_weights(1., 1., false), [1., 0.]);
+        assert_eq!(shadow_weights(1., 1., true), [0., 1.]);
+        assert_eq!(shadow_weights(0.5, 0., true), [0.5, 0.]);
+        assert_eq!(shadow_weights(1., 0.5, true), [0.5, 0.5]);
+    }
 
     fn placement(saturate: f32, brightness: f32) -> Placement {
         Placement {
@@ -952,12 +1745,54 @@ mod tests {
             translation_dy: 0.0,
             hover_scale: (1.0, 0.0),
             hover_color: None,
+            held_pulse: None,
+            shadow_hover: 0.,
+            hide_shadow: false,
+            browsing_sung: false,
+            plate_progress: 1.,
             hovered: 0.0,
+            tint: None,
             saturate,
             brightness,
+            hdr: false,
             rest_scale: 1.0,
+            scale_x: 1.,
+            weight: None,
             snap: true,
         }
+    }
+
+    #[test]
+    fn secondary_reveal_clips_glyphs_at_the_moving_edge() {
+        let rect = Rect { x: 4., y: 12., w: 10., h: 8. };
+        assert!(reveal_rect(rect, 11.).is_none());
+        assert_eq!(reveal_rect(rect, 16.).unwrap().h, 4.);
+        assert_eq!(reveal_rect(rect, 21.).unwrap().h, 8.);
+    }
+
+    #[test]
+    fn gain_is_linear_light_and_only_affects_hdr_rgb() {
+        let mut at = placement(1., 1.);
+        let color = [1., 0.5, 0.01, 0.25];
+        assert_eq!(highlight(color, &at, 2.), color);
+        at.hdr = true;
+        assert_eq!(highlight(color, &at, 1.), color);
+        let boosted = highlight(color, &at, 2.);
+        for (actual, expected) in boosted.into_iter().zip([1.353256, 0.685836, 0.02, 0.25]) {
+            assert!((actual - expected).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn tint_respects_filter_order_and_alpha() {
+        let mut p = placement(1., 1.);
+        assert_eq!(Tint::new(0., 0.), None);
+        p.tint = Tint::new(1., 0.);
+        assert_eq!(filtered([1., 0., 0., 0.4], &p), [0.393, 0.349, 0.272, 0.4]);
+        p.tint = Tint::new(0., 90.);
+        let rotated = filtered([1., 0., 0., 0.4], &p);
+        assert!((rotated[1] - 0.356).abs() < 1e-5);
+        assert_eq!(rotated[3], 0.4);
     }
 
     #[test]

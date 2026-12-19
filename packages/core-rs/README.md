@@ -1,17 +1,59 @@
 # @braccato/core 2
 
-The braccato lyrics renderer rewritten in Rust and drawn with WebGL2. From 2.0, this is
-`@braccato/core`, in beta under the npm `beta` tag (`npm i @braccato/core@beta`) while `latest` stays
-on 1.x. It shows the same lyrics the same way as the 1.x DOM renderer ([`packages/core`](../core),
-kept in this repo as the private `@braccato/core-dom`): the same layout and wrapping, syllable sweep, glow, word
-wobble, letter wave, line scale, autoscroll glide, background vocals, timed romanizations,
-translations, instrumental note, credits and stage layout. It does all of that from one canvas, so a
-playing song costs no style, layout or paint work per frame.
+Braccato shapes and animates lyrics in Rust. The web package uses WebGPU.
+Native applications can render a frame to a GPU texture without opening a window.
 
-The glow is the one from 1.16.11, restored in PR #112: a single drop shadow of the lit word whose
-radius shrinks from `--blyrics-highlight-glow-radius-from` to nothing.
+## Render a PNG without a browser
+
+From this directory, with a Rust toolchain and a wgpu adapter, run
+
+```sh
+echo '[{"words":"First light","startTimeMs":0,"durationMs":2000}]' > /tmp/lines.json
+echo '{"values":{"--blyrics-font-size":"42px"}}' > /tmp/look.json
+cargo run --release --example render -- /tmp/lines.json /tmp/look.json 0.75 640 360 /tmp/frame.png
+```
+
+The arguments are a Braccato lyric array, a theme, playback seconds, pixel width and height,
+output path and optional font paths in fallback order. Supply TTF, OTF or WOFF2 files for the
+scripts and variable axes you need. With no files the renderer uses the included Noto Sans Latin.
+The CLI accepts a compiled theme program in JSON. Use the Better Lyrics theme compiler's
+`--program` output to include every scope, or supply a single `ThemeProgram` with `values`,
+`keyframes` and `settings`. The renderer can also import a stylesheet string. No HTML, browser
+or display server is required. The host supplies font bytes and any palette overrides.
+
+- `--mode scroll|stage|pip|pip-stage` selects scrolling lyrics, overlapping subtitles, compact
+  scrolling lyrics or compact subtitles. The default is `scroll`.
+- `--paused` and `--fullscreen` select theme conditions. The song supplies the sync state.
+  `--reduced-motion` disables expressive motion. `--root` sets pixels per rem and defaults to 10.
+- `--stage-scale` sets the PiP subtitle multiplier. Without an explicit value the CLI estimates
+  it for a 1920 × 1080 screen with 16∶9 video. Web hosts supply the actual scale.
+- `--hdr` requires an `.rgba16f` output file and a GPU supporting a blendable, filterable float
+  target. Each row contains width × 8 bytes with no padding. Each pixel contains four little-endian
+  half floats in RGBA order, premultiplied, in extended sRGB. Values above 1 are preserved.
+  SDR output is a straight-alpha PNG.
+
+```sh
+cargo run --release --example render -- /tmp/lines.json /tmp/look.json 0.75 640 360 /tmp/stage.rgba16f --mode stage --hdr
+```
+
+Use `offscreen::Renderer::from_program` to retain the program across resizes. Reuse the renderer
+and call `render(seconds)` in any order. Stage transitions follow the song timeline. Access
+`texture()` and `device_queue()` to composite on the GPU, or call `readback()` for tightly
+packed premultiplied pixels. After changing `set_hdr`, render once before reading the new target.
+Interactive browsing, pointer hover and accessibility belong to the host.
+
+In a web view, pass `setTheme(pageCss, {rules, sync, playing, host})`. Each rule contains
+conditions, values, settings and keyframe tracks. The host provides the mode, root size,
+fullscreen state and optional stage scale. The renderer reads these inputs directly. Page
+stylesheets can style the host, and font declarations can provide assets to the loader.
+Calling `setTheme(css)` explicitly imports rules from that string. It does not consult the
+document cascade.
 
 ## Use
+
+Use a secure context with WebGPU available. Adapter and device requests run asynchronously.
+Listen on the mount for `braccato:error` with `event.detail.phase === "gpu"` to show a message
+if the browser cannot provide a device. The renderer retries after device loss.
 
 ### As 1.x's renderer
 
@@ -39,7 +81,7 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
   as smooth as ticking every frame.
 - `lines` are records over the Rust song rather than core's render state: `lyricElement`, `parts`,
   and `time` and `duration` in seconds, where writing `time` moves the line or word. The elements are
-  the invisible layout DOM's (below), so their `dataset` is the host's to use.
+  the transcript’s, so their `dataset` is the host's to use.
 - Decorations are hung on a line with this module's `inject*`, not written into the element, and
   are applied together on the next frame, sliding the lines they move.
 - `setTheme` always returns false: the renderer keeps the lyrics and rebuilds them itself.
@@ -48,7 +90,7 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
   holds still and the others slide. A line keeps what was hung on it only while it is the same lyric:
   one retimed keeps it, one whose words or own decorations changed starts bare.
 - A view can live in another window (Document Picture-in-Picture): it draws on that window's frames
-  and resolves fonts against its document.
+  and uses the configured font catalog.
 
 ### As a custom element
 
@@ -101,25 +143,15 @@ that long first.
 
 Anything the host puts in the container stays ordinary, visible DOM (a footer, buttons), and so does
 anything it puts in the credits (a source card), which moves with the credits on the stage. The
-lines' text is transparent rather than hidden, so it can be selected and copied.
+accessible transcript carries line text, timing targets and language metadata. Focus a synced
+line and press Enter or Space to seek. The canvas has no native text selection.
+
+See [Expressive lyrics](EXPRESSIVE.md) for playback keyframes, TTML cues, fonts and variable weights.
 
 ## Theming
 
-The browser wraps and measures each lyric line in a transparent copy of the 1.x markup.
-WebGL draws the visible text on a canvas. Keep selectors that set fonts, spacing or theme
-variables on those elements. For example, this rule limits the glow to held words.
-
-```css
-.blyrics-word-highlight:not([data-long-word]) {
-  --blyrics-glow-color: transparent;
-}
-```
-
-The renderer [reads some CSS properties directly](#which-css-properties-carry-over), including
-translation colours. For line opacity, filters and animation, use the controls below. The layout
-elements never get `.blyrics--active`, `.blyrics--animating`, `.blyrics--paused` or `[data-word-state]`.
-The comment setting `blyrics-image-highlights = true;` still fills the instrumental note with
-`--blyrics-highlight-image`.
+Set renderer properties on `.blyrics-container`. The web adapter reads those inputs when
+the theme changes. Line and word selectors do not control the glyphs.
 
 ### Line effects by distance or time
 
@@ -288,11 +320,8 @@ The sung looks stand in for rules on `.blyrics--active`, which the renderer neve
 goes from its own colours to the sung ones and then to the hovered ones, and the translation and
 romanization ease to theirs on the line scale's timing.
 
-The shadows, the box, the past opacity and the rest pose are read from each element, so selectors
-scope them as they do colours: `[data-layout="stage"] > .blyrics--line` gives only the stage view's
-lines a box, for instance. The box's corner is the line's `border-radius` as a length (a percentage
-or an elliptical corner reads as square), and a line with nothing to draw, such as an empty blank
-line, has no box. The browsing opacity and the distance lists are read from the container.
+The program supplies the shadows, box, past opacity, resting pose, browsing opacity and
+distance lists. Use a separate program for a stage view that needs a different look.
 Each shadow is drawn once with the line and cross-fades with its state, so a sung or hovered shadow
 eases in and out rather than moving from one offset to another.
 
@@ -310,15 +339,18 @@ on every frame the lyrics move, where the renderer draws the fade as it draws th
 }
 ```
 
-Both are 0 by default, for no fade. They are read from the container, so a page can set them on any
-element around the lyrics.
+Both default to zero. Stage layouts disable the edge fade to keep the lowest line legible.
+
+For configurable weight sampling and direct rendering, see [Font weight quality](EXPRESSIVE.md#font-weight-quality). For distance-based line weight and horizontal scale, see [Word pulses and line focus](EXPRESSIVE.md#word-pulses-and-line-focus).
+
+Set `--blyrics-instrumental-icon: ring` on the container for a clockwise progress arc. Its track and wave use the inactive and active lyric colors. The arc follows seeks, flattens on pause and near the end, and keeps showing progress with reduced motion. Set `--blyrics-ring-wave-duration` for one lobe to travel (default 700ms), `--blyrics-ring-lobes` for the number of waves (1–12, default 9), and `--blyrics-ring-amplitude` for the displacement in a 24-unit square (0–1.1, default 0.8).
 
 Instrumental lines and the no-lyrics message, which themes restyled with `::before` and `::after`,
 take these instead:
 
 ```css
 .blyrics-container {
-  /* note (the default), dots (lit one after another in reading order), or text such as "♫" */
+  /* note (the default), dots, ring, or text such as "♫" */
   --blyrics-instrumental-icon: dots;
   /* swells to this scale and back once a period while the instrumental plays */
   --blyrics-instrumental-pulse-scale: 1.14;
@@ -335,21 +367,15 @@ take these instead:
   --blyrics-no-lyrics-icon: "♫";
 }
 
-/* the no-lyrics icon is an element of its own, 4em by default */
-.blyrics-no-lyrics-icon { font-size: 6rem; }
+
 ```
 
-The wobble and the letter wave have a few more controls. A held word is one sung for longer than
-`blyrics-long-word-threshold`, and with `blyrics-long-word-max-letters = 8;` one of at most 8
-letters, so a long word like "everybody" is not one however long it is held.
-`blyrics-letter-wave = long;` waves only held words; the rest move as one piece.
+Letter motion comes from the theme’s keyframes and formulas. Without a letter animation,
+the renderer can draw a run together. See [combined theme inputs](EXPRESSIVE.md#combined-theme-inputs)
+for letter position and sweep timing. The word wobble has separate controls.
 
 ```css
 .blyrics-container {
-  /* held words: the outermost letters move this far out at their crest, the rest in proportion */
-  --blyrics-letter-wave-spread: 0.04em;
-  /* held words that glow: each letter's glow up to 1 + this as bright at its crest */
-  --blyrics-letter-wave-glow: 0.8;
   /* word (the default) or syllable: each syllable wobbles on its own, about its own centre */
   --blyrics-word-wobble-scope: syllable;
   /* the wobble lasts --blyrics-wobble-duration plus this many times the syllable's duration */
@@ -358,40 +384,12 @@ letters, so a long word like "everybody" is not one however long it is held.
   --blyrics-word-wobble-easing: linear(0, 0.6 20%, 1.08 40%, 0.98 65%, 1);
 }
 
-.blyrics--romanized {
+.blyrics-container {
   /* the box behind romanization; transparent for none */
   --blyrics-romanized-bg-color: transparent;
-  /* the box's padding and border-radius are the theme's own, as in the DOM renderer */
-  padding: 0;
+  --blyrics-romanized-padding: 0;
 }
 ```
-
-The glow peak brightens a glow up to its colour fully opaque, so it shows on a translucent glow
-colour such as the default. A word's text-shadow moves with the word, but not with each letter's
-wave.
-
-### Which CSS properties carry over
-
-The renderer reads the following styles from the layout elements.
-
-- **Romanization box:** the background a theme gives `.blyrics--romanized` fills the box, and
-  `background: none` takes the box away. `--blyrics-romanized-bg-color` wins over both. A gradient
-  keeps the default box.
-- **Alignment:** a line's `text-align` (`left`, `right`, `center`, `start`, `end`) is the theme's
-  to change at any specificity. Lines scale about the side their text is aligned to.
-- **Translations and romanizations:** each keeps its own colour, and their `opacity` is drawn.
-  `display: none` drops them.
-- **Spacing:** a theme's padding and margins on lines and translations apply as they did in the DOM
-  renderer.
-- **Instrumental note:** a `.blyrics--instrumental-icon` rule sizes it, as it sized the DOM
-  renderer's icon.
-- **Glow colour:** a glow colour set on a word's `::after`, where the DOM renderer drew the glow,
-  is read, so `.blyrics--word[data-long-word]::after { --blyrics-glow-color: … }` still makes only
-  held words glow.
-- **Credits:** their colour can follow `[data-credits-focused]` on the container, as their opacity
-  does, and eases with it. In both scrolling lyrics and stage mode, songwriter credits brighten
-  over 0.3 seconds by default. Set `--blyrics-credits-fade-duration` on `.blyrics-container` to a
-  time such as `800ms` or `1.2s`. Use `0s` to skip the fade. Reduced motion also skips it.
 
 ### Translation and romanization entry
 
@@ -402,90 +400,57 @@ Reduced motion always skips the slide.
 
 ## How it works
 
-The lines are laid out by the browser in an invisible copy of `@braccato/core`'s markup, inside the
-element. That gives the same wrapping, bidi reordering and font fallback, and it stays in the page
-for scrolling, clicks and screen readers. A layout reads the line boxes for scrolling. In the
-scrolling view the browser can estimate distant lines' heights until they approach the viewport.
-As a skipped line gets its real height, the renderer shifts the lines below it and keeps their
-cached text. During playback it releases textures for lines more than 1.25 screens above the
-viewport. Manual scrolling keeps three screens in either direction to allow quick reversals.
-The renderer measures words and letters as their lines come into view. On a resize or a late
-translation, it continues drawing the previous text while it prepares replacement textures in
-short browser idle periods. It gives the sung line priority, then other visible lines, distant
-timed romanizations and nearby lines to prefetch. A seek to an uncached line draws it immediately.
+Parley shapes the text, resolves bidirectional runs and wraps each row before animation.
+Rust associates visual clusters with timed byte ranges and keeps the breaks stable through
+weight and width changes. The web adapter projects the resulting heights onto a transcript
+with one focus target per synced line. Host geometry supplies the viewport and scroll offset.
 
-These tasks share the main thread with the page because measuring text needs the live DOM.
-Idle work targets 1 ms for prefetch and 2 ms for visible changes and deferred rows. A complex
-line can take longer. Without idle callbacks, the renderer prepares at most one texture per
-frame. The host can still read the original words immediately. Timed romanizations on distant
-lines become available in `view.lines` as their rows finish.
-
-Each line is then drawn once with the browser's own text engine (Canvas 2D), as coverage the shader
-tints, and copied into the line pages: one array texture with mipmaps, each layer packed with lines
-on shelves.
+Swash provides glyph outlines and masks. The wgpu renderer paints outlines into cached line
+textures, patches changed weights and reuses blur regions. The native and web adapters share
+the shaders, animation evaluation, layout and texture compositor.
+See [Font weight quality](EXPRESSIVE.md#font-weight-quality).
 
 Every frame, Rust works out each visible line's state from the lyric clock: its scale, how far the
-sweep has got, the glow's radius, the wobble and the letter wave. It writes one quad per letter or
+sweep has got, the glow's radius, the wobble and any letter transforms. It writes one quad per letter or
 word, placed on its line's spot in the pages, and draws them all with one instanced call. The
 fragment shader mixes the inactive and lit colours across the sweep's edge.
 
 Glows, the instrumental note's glow and blurred lines are real Gaussian blurs of what is lit (the
-letters behind the sweep, the filled part of the note), made on the GPU each frame. What is to be
+letters behind the sweep, the filled part of the note), made on the GPU. What is to be
 blurred is drawn with the same quads into an atlas, scaled down so its standard deviation spans 1.5
 to 3 texels and reading the matching mip level, blurred across and then down with an instanced pass
-each, and drawn back onto the canvas as one quad among the rest. Six glowing words cost about 0.1 ms
-of GPU time. However many lines are on screen, a frame is four draws at most: the blur jobs, the two
-blur passes, and the canvas. The atlas is only drawn and blurred again when what it blurs changes,
-and a frame whose quads are the ones the canvas already shows draws nothing: the canvas keeps its
-picture. Lines at rest are not painted again either, only moved with the scroll.
+each, and drawn back onto the canvas as one quad among the rest. The atlas retains regions with
+the same placement, source masks, local quads and kernel. An instanced clear lets changed regions
+share the atlas with those cached results. A frame with unchanged instances, textures and viewport
+skips the draw.
 
-The shader is written in WGSL. `build.rs` parses and validates it with naga, a build-dependency
-only, and writes GLSL ES 3.00 for WebGL2, so a shader mistake fails `cargo build` with naga's report
-rather than showing up as a compile log in the browser. naga renames the uniform buffer and the
-textures, and the build script writes those names out as Rust constants for `gpu.rs` to bind by.
-Every draw reads its instances from its own section of one buffer, with attributes set up once, so
-a frame uploads once and draws, and it makes only the WebGL calls that change something: on a slow
-machine a call costs more than most of the work it asks for. Texture sizes come from
-`textureDimensions` in the shader, and the small uniform buffers are written when the canvas
-resizes or its fade changes.
+The shaders are written in WGSL and validated at build time by naga. The renderer
+generates the smaller texture levels on demand for blur jobs.
 
 | File | What it holds |
 | ---- | ------------- |
 | `src/model.rs` | The `Lyric` input shapes |
 | `src/song.rs` | Lyrics into lines, rows, word groups and timed parts (core's rules) |
-| `src/layout.rs`, `src/style.rs` | The hidden DOM and its measurement into drawable slots |
-| `src/raster.rs` | Drawing a line's slots onto a canvas, for the line pages |
+| `src/layout.rs`, `src/style.rs` | Rust line geometry and web host styles |
+| `src/raster.rs` | Packing glyphs and icons into line textures |
 | `src/paint.rs` | What every line looks like at a given moment, as quads |
 | `src/scroll.rs` | Autoscroll targets and the per-line glide |
 | `src/stage.rs` | The stage layout's roles and motion |
 | `src/clock.rs` | Smoothing the media clock between reports |
-| `src/shaders/*.wgsl` | The quad and blur shaders, in WGSL |
-| `build.rs` | Validates the WGSL with naga and writes GLSL ES 3.00 and its resource names at build time |
-| `src/gpu.rs` | WebGL2: the programs, instance buffers, the line pages and their allocator, the blur atlas |
+| `src/shaders/*.wgsl` | The page, quad and blur shaders, in WGSL |
+| `build.rs` | Validates the WGSL with naga |
+| `src/gpu.rs`, `src/gpu/webgpu.rs` | WebGPU pipelines, instance buffers, the line pages and their allocator, the blur atlas |
 | `src/renderer.rs` | The view: state, a frame, events |
 | `src/profile.rs` | Per-frame timings by phase, for `takeProfile()` and `pnpm bench` |
 | `src/lib.rs` | The `Renderer` exported to JavaScript, and its event wiring |
 | `js/element.js` | The custom element |
 
-## Cost
+## Benchmarks and profiles
 
-Measured with `pnpm bench` on an Intel Arc iGPU (Meteor Lake) in Chrome: a 1632 × 1000 canvas at
-device pixel ratio 1.33, 240 Hz, the song playing. Medians of three 15 s runs:
-
-| Demo song | Renderer CPU per frame, mean / p99 | GPU per frame |
-| --------- | ---------------------------------- | ------------- |
-| Kettle | 0.063 / 0.125 ms | 0.13 ms |
-| Kettle, Sustain theme (lines blurred by distance) | 0.075 / 0.140 ms | 0.41 ms |
-| The Steps (long glowing words) | 0.065 / 0.145 ms | 0.18 ms |
-| Kettle, stage layout | 0.049 / 0.100 ms | 0.07 ms |
-
-At 240 Hz that is about 1.5% of a core and 3 to 10% of the GPU. A line costs about 1 ms more on the
-frame it is rasterized, as it scrolls into view. In Better Lyrics on YouTube Music, counting the whole
-page with the video playing, the main thread was 13 to 14% busy against 40 to 45% for
-`@braccato/core` 1.21.6, Chrome's renderer process used 32 to 34% of a core against 70 to 77%, and
-its GPU process 38 to 39% against 51%.
-
-### Benchmarks and profiles
+Use `pnpm bench --headless` for offscreen checks. The Linux headless configuration uses software
+rendering. To measure hardware, check the active adapter and run on an isolated display. Collect
+live playback separately with profiling disabled. GPU timing spans the first render pass through
+the canvas in the main submission. Separate uploads and early flushes fall outside that interval.
 
 `pnpm bench:scroll` profiles a 120-line song with timed words, translation and romanization in
 headless Chrome. It follows ten automatic line changes at 600 ms per line, then scrolls 120
@@ -517,9 +482,9 @@ Each row reports the median and range over the first 800 ms of each change.
 - `firstDraw` measures time to the first frame with lyric quads. `firstVisible` also waits for the
   first word's box to enter the viewport.
 
-Headless Chrome uses software WebGL. Compare the same machine and browser under similar load.
+Compare the same machine and browser under similar load.
 Use a high refresh display to check actual presentation. The benchmark also verifies that all
-timed romanization words eventually reach the DOM, including offscreen rows.
+timed romanization words become available to the host, including offscreen rows.
 
 `pnpm bench` (`tooling/bench.ts`) plays demo songs on the compare page in a real Chrome, one
 renderer at a time, and reports for each scenario the median and range over several runs:
@@ -561,12 +526,3 @@ pnpm -C packages/core-rs test              # cargo test: song building, timing, 
 `@braccato/core` on one clock. Its URL holds the
 whole state (`?song=kettle&t=10.6&layout=stage&mode=split`), so a moment can be screenshotted
 again and compared.
-
-## Differences from the 1.x DOM renderer
-
-- See [Theming](#theming) for the styles the canvas reads and replacements for state selectors.
-- Image highlights are drawn into the canvas, which is standard dynamic range: an HDR image shows
-  its SDR rendition.
-- On Firefox, core centres the sung line about 3% of the view higher than it does on Chrome (its
-  line measurement differs there); this renderer centres it as core does on Chrome, in both.
-- Checked in Chrome and Firefox; Safari has not been screenshotted.

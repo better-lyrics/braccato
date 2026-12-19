@@ -2,81 +2,96 @@
 //
 // Each instance is a region: what was drawn there (a glowing word's lit letters, the note's filled
 // part, a line) at a coarse scale, where sigma is between 1.5 and 3 texels. The pass blurs across,
-// the next down. Texels are read exactly (no filtering), and only from inside the region, so regions
-// packed side by side never bleed into one another.
+// the next down. A linear sample combines two adjacent taps inside the same region.
 //
-// build.rs checks this file and translates it to GLSL ES 3.00 for WebGL2. The instance layout must
-// match `BlurInstance` in gpu.rs.
+// build.rs validates this source before wgpu passes it to WebGPU. The
+// instance layout must match `BlurRegion` in gpu.rs.
 
 struct Globals {
     // The atlas size in texels, which region rectangles are given in.
     viewport: vec2<f32>,
-    // (1, 0) across or (0, 1) down.
-    direction: vec2<f32>,
+    // Match the 16-byte globals buffer.
+    _padding: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
 
 struct Instance {
-    // The quad's corner, 0 or 1 on each axis.
-    @location(0) corner: vec2<f32>,
-    // x, y, width, height of the region, in atlas texels.
+    // x, y, width, height of the region, in atlas texels, rows counted from the top.
     @location(1) rect: vec4<f32>,
-    // sigma in texels, then padding.
+    // sigma in texels, then the direction: (1, 0) across or (0, 1) down.
     @location(2) params: vec4<f32>,
 }
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) rect: vec4<f32>,
-    @location(1) @interpolate(flat) params: vec4<f32>,
+    @location(0) @interpolate(flat) bounds: vec4<f32>,
+    @location(1) @interpolate(flat) direction: vec2<f32>,
+    @location(2) @interpolate(flat) offsets: vec4<f32>,
+    @location(3) @interpolate(flat) weights: vec4<f32>,
+    @location(4) @interpolate(flat) centre_and_tail: vec2<f32>,
 }
 
 @vertex
-fn vs_main(instance: Instance) -> Varyings {
+fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
+    let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
     var out: Varyings;
-    let pos = instance.rect.xy + instance.corner * instance.rect.zw;
-    // Atlas texels to clip space. The atlas is a framebuffer, so its rows run bottom up, like clip space.
+    let pos = instance.rect.xy + corner * instance.rect.zw;
+    // Atlas texels, rows down from the top, to clip space, y up. The fragment's position then
+    // counts rows from the top too, as `rect` does.
     let clip = pos / globals.viewport * 2.0 - 1.0;
-    out.position = vec4<f32>(clip, 0.0, 1.0);
-    out.rect = instance.rect;
-    out.params = instance.params;
+    out.position = vec4<f32>(clip.x, -clip.y, 0.0, 1.0);
+    // Each region has a transparent one-texel border outside the three-sigma
+    // padding. The horizontal pass leaves the top and bottom rows transparent
+    // for the vertical pass. Clamp to texel centres, never to a shared edge.
+    out.bounds = vec4(instance.rect.xy + 0.5, instance.rect.xy + instance.rect.zw - 0.5);
+    out.direction = instance.params.yz;
+
+    // Compute the kernel at the corners instead of in every fragment. With
+    // sigma <= 3 the largest kernel has four pairs and a ninth tap per side.
+    let sigma = max(instance.params.x, 0.01);
+    let reach = ceil(3.0 * sigma);
+    let factor = -0.5 / (sigma * sigma);
+    let odd = vec4(1., 3., 5., 7.);
+    let even = odd + 1.;
+    let a = select(vec4(0.), exp(odd * odd * factor), odd <= vec4(reach));
+    let b = select(vec4(0.), exp(even * even * factor), even <= vec4(reach));
+    let tail = select(0., exp(81. * factor), reach >= 9.);
+    let total = 1. + 2. * (dot(a + b, vec4(1.)) + tail);
+    // (a+b) * lerp(left, right, b/(a+b)) = a*left + b*right.
+    out.offsets = odd + b / max(a + b, vec4(1e-20));
+    out.weights = (a + b) / total;
+    out.centre_and_tail = vec2(1., tail) / total;
     return out;
 }
 
-// Beyond three sigma a Gaussian's weight is below 1%, and sigma is at most 3 texels here.
-const MAX_REACH: i32 = 12;
-
-// The texel `k` steps from `here`, or nothing outside the region.
-fn tap(here: vec2<i32>, step: vec2<i32>, k: i32, low: vec2<i32>, high: vec2<i32>) -> vec4<f32> {
-    let at = here + step * k;
-    if all(at >= low) && all(at <= high) {
-        return textureLoad(source, at, 0);
-    }
-    return vec4<f32>(0.0);
+fn pair(here: vec2<f32>, delta: vec2<f32>, bounds: vec4<f32>, scale: vec2<f32>) -> vec4<f32> {
+    let lo = clamp(here - delta, bounds.xy, bounds.zw);
+    let hi = clamp(here + delta, bounds.xy, bounds.zw);
+    return textureSampleLevel(source, linear_sampler, lo * scale, 0.)
+         + textureSampleLevel(source, linear_sampler, hi * scale, 0.);
 }
 
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
-    let sigma = max(in.params.x, 0.01);
-    let step = vec2<i32>(globals.direction);
-    let here = vec2<i32>(in.position.xy);
-    let low = vec2<i32>(in.rect.xy);
-    let high = vec2<i32>(in.rect.xy + in.rect.zw) - vec2<i32>(1, 1);
-    let reach = min(i32(ceil(3.0 * sigma)), MAX_REACH);
-    // Taps in pairs, either side of the centre. The weights exp(-k^2 / 2 sigma^2) follow from one
-    // another by multiplying: each ratio is the last times exp(-1 / sigma^2), so no exp per tap.
-    let falloff = exp(-1.0 / (sigma * sigma));
-    var ratio = exp(-0.5 / (sigma * sigma));
-    var weight = 1.0;
-    var sum = tap(here, step, 0, low, high);
-    var total = 1.0;
-    for (var k = 1; k <= reach; k++) {
-        weight *= ratio;
-        ratio *= falloff;
-        sum += weight * (tap(here, step, k, low, high) + tap(here, step, -k, low, high));
-        total += 2.0 * weight;
+    let here = in.position.xy;
+    let scale = 1. / vec2<f32>(textureDimensions(source));
+    var sum = textureLoad(source, vec2<i32>(here), 0) * in.centre_and_tail.x;
+    for (var i = 0; i < 4; i++) {
+        if in.weights[i] == 0. { break; }
+        sum += in.weights[i] * pair(here, in.direction * in.offsets[i], in.bounds, scale);
     }
-    return sum / total;
+    if in.centre_and_tail.y > 0. {
+        sum += in.centre_and_tail.y * pair(here, in.direction * 9., in.bounds, scale);
+    }
+    return sum;
+}
+
+// Only clear the jobs that will be redrawn. Other regions of the final
+// texture are still valid and the canvas can sample them directly.
+@fragment
+fn fs_clear(in: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.);
 }

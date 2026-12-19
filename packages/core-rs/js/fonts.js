@@ -1,0 +1,198 @@
+import { decodeWebFont } from "../pkg/braccato_core_rs.js";
+import { downloadThemeFont, themeFonts } from "./themeFonts.js";
+
+// The host supplies fixed URLs for packaged faces. Theme faces have their
+// own transport, with an explicit origin policy and bounded downloads.
+async function readFont(url) {
+	const response = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
+	if (!response.ok) throw new Error(`Font request failed (${response.status})`);
+	const bytes = new Uint8Array(await response.arrayBuffer());
+	if (bytes.length < 12 || bytes.length > 16 * 1024 * 1024) throw new Error("Invalid font size");
+	return bytes;
+}
+
+function createFace({ url, match, family }, read = readFont) {
+	let bytes;
+	let pending;
+	return {
+		match,
+		family: family?.trim().toLowerCase(),
+		get bytes() {
+			return bytes;
+		},
+		load() {
+			pending ??= read(url)
+				.then((file) => {
+					bytes =
+						new DataView(file.buffer, file.byteOffset, file.byteLength).getUint32(0) === 0x774f4632
+							? decodeWebFont(file)
+							: file;
+					return bytes;
+				})
+				.catch((error) => {
+					pending = undefined; // Allow a later song to retry.
+					throw error;
+				});
+			return pending;
+		},
+	};
+}
+
+function songText(lyrics, decorations) {
+	const parts = [];
+	for (const line of lyrics) {
+		parts.push(line.words);
+		for (const part of line.parts ?? []) parts.push(part.words);
+		if (decorations?.translations) parts.push(line.translation?.text, ...Object.values(line.translations ?? {}));
+		if (decorations?.romanizations) {
+			parts.push(line.romanization);
+			for (const part of line.timedRomanization ?? []) parts.push(part.words);
+		}
+	}
+	return parts.join(" ");
+}
+
+function automatic(renderer, faces, options, inspect, subset) {
+	let installed = [];
+	let generation = 0;
+	let queued = false;
+	let source = "";
+	let language;
+	const additions = new Set();
+	let theme = {};
+	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
+
+	function apply(next) {
+		if (same(installed, next)) return;
+		try {
+			renderer.setFonts(
+				next.map((face) => face.bytes),
+				true,
+			);
+			installed = next;
+		} catch (error) {
+			// A damaged file must never prevent the host from setting lyrics.
+			if (installed.length) renderer.setFonts([]);
+			installed = [];
+			options.onError?.(error);
+		}
+	}
+
+	// The generation belongs to both requests of a web font (stylesheet and
+	// binary). Never apply an old theme or touch a destroyed renderer.
+	async function update() {
+		const ticket = ++generation;
+		if (!source) return;
+		try {
+			const matches = (face) => !face.match || face.match.test(source);
+			const next = faces.filter((face) => !face.family && matches(face));
+			if (theme.family) next.unshift(...faces.filter((face) => face.family === theme.family && matches(face)));
+			if (!installed.length && next.every((face) => face.bytes)) apply(next);
+			const ready = async (faces) => {
+				const results = await Promise.allSettled(faces.map((face) => face.load()));
+				if (ticket === generation)
+					for (const result of results) if (result.status === "rejected") options.onError?.(result.reason);
+				return faces.filter((face) => face.bytes);
+			};
+			const failed = (error) => {
+				if (ticket === generation) options.onError?.(error);
+				return [];
+			};
+			const packaged = ready(next);
+			const subsets = Promise.resolve(options.subsets?.(source, language))
+				.then((files) => ready((files ?? []).slice(0, 256).map(subset)))
+				.catch(failed);
+			const external = Promise.resolve(theme.remote?.(source))
+				.then((faces) => ready(faces ?? []))
+				.catch(failed);
+			const local = await packaged;
+			if (ticket !== generation) return;
+			if (!installed.length && local.length) apply(local);
+			const selected = await subsets;
+			if (ticket !== generation) return;
+			const fallback = [...local, ...selected];
+			if (!theme.remote || (selected.length && !selected.every((face) => installed.includes(face)))) apply(fallback);
+			const remote = await external;
+			if (ticket === generation) apply([...remote, ...fallback]);
+		} catch (error) {
+			if (ticket !== generation) return;
+			apply([]);
+			options.onError?.(error);
+		}
+	}
+
+	return {
+		song(lyrics, noLyrics, decorations, lang) {
+			language = lang;
+			additions.clear();
+			source = noLyrics ? "" : songText(lyrics, decorations);
+			void update();
+		},
+		theme(css) {
+			try {
+				theme = inspect(renderer, css, faces);
+			} catch (error) {
+				theme = { blocked: true };
+				options.onError?.(error);
+			}
+			void update();
+		},
+		decoration(text) {
+			// Remember late subsets across theme changes without retaining each
+			// version of a translation or scanning the entire song on every line.
+			if (!text) return;
+			let added = "";
+			for (const char of text) {
+				if (additions.has(char)) continue;
+				additions.add(char);
+				added += char;
+			}
+			if (added) {
+				source += added;
+				if (!queued) {
+					queued = true;
+					queueMicrotask(() => {
+						queued = false;
+						void update();
+					});
+				}
+			}
+		},
+		stop() {
+			++generation;
+			additions.clear();
+			source = "";
+		},
+	};
+}
+
+let catalog;
+export function configureFonts(options) {
+	if (!options || options === catalog?.options) return;
+	const faces = options.fonts.map((face) => {
+		if (face.match?.global || face.match?.sticky) throw new Error("Font matchers must be stateless");
+		return createFace(face);
+	});
+	const inspect = themeFonts(options.themeFonts, (url) => createFace({ url }, downloadThemeFont));
+	const cache = new Map();
+	function subset(url) {
+		const face = cache.get(url) ?? createFace({ url });
+		cache.delete(url);
+		cache.set(url, face);
+		if (cache.size > 256) cache.delete(cache.keys().next().value);
+		return face;
+	}
+	catalog = { options, faces, inspect, subset };
+	for (const face of faces) if (!face.match && !face.family) void face.load().catch((e) => options.onError?.(e));
+}
+
+export function newView(Renderer, mount, fonts) {
+	const renderer = new Renderer(mount);
+	return {
+		renderer,
+		automatic:
+			catalog && !fonts
+				? automatic(renderer, catalog.faces, catalog.options, catalog.inspect, catalog.subset)
+				: undefined,
+	};
+}

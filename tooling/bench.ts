@@ -5,6 +5,7 @@
 //   pnpm bench --scenarios kettle:sustain --runs 5 --seconds 20
 //   pnpm bench --save before.json                then, after a change:
 //   pnpm bench --baseline before.json            which prints each number's change and whether it is noise
+//   pnpm bench --expressive --weight-stages exact   (or 3 through 17)
 //   pnpm bench --profile                         adds one CPU-profiled run per scenario (see below)
 //
 // A scenario is `song[:theme[:layout]]`: a song id from demo/song.js, a theme from demo/themes.js
@@ -47,6 +48,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { headlessFlags } from "./browser/headless";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEMO = join(ROOT, "demo");
@@ -60,6 +62,8 @@ const { values: args } = parseArgs({
     },
     renderers: { type: "string", default: "rs" },
     timing: { type: "string", default: "syllables" },
+    expressive: { type: "boolean" },
+    "weight-stages": { type: "string" },
     runs: { type: "string", default: "3" },
     seconds: { type: "string", default: "15" },
     warmup: { type: "string", default: "3" },
@@ -86,6 +90,11 @@ if (args.help) {
       .join("\n")
   );
   process.exit(0);
+}
+
+const stages = args["weight-stages"];
+if (stages !== undefined && !/^(exact|[3-9]|1[0-7])$/.test(stages)) {
+  throw new Error("--weight-stages expects exact or a number from 3 to 17");
 }
 
 const RUNS = Number(args.runs);
@@ -280,7 +289,7 @@ async function startChrome(): Promise<{ cdp: Cdp; page: Page }> {
       `--window-size=${WIDTH},${HEIGHT}`,
       // The same screen every time: its refresh rate and pixel ratio change every number.
       "--window-position=0,0",
-      ...(args.headless ? ["--headless=new"] : []),
+      ...(args.headless ? headlessFlags : []),
       ...args["chrome-flag"],
       "about:blank",
     ],
@@ -332,6 +341,7 @@ interface PageProfile {
   frames: number[] | null;
   gpu: number[] | null;
   quads: number | null;
+  backend: string;
   canvas: string | null;
   songTime: number;
   ended: boolean;
@@ -386,6 +396,7 @@ async function measure(
     theme: scenario.theme,
     layout: scenario.layout,
     timing: args.timing,
+    ...(args.expressive ? { expressive: "" } : {}),
     mode: renderer,
     t: String(START),
     bench: "",
@@ -402,6 +413,7 @@ async function measure(
   const setup = await page.evaluate<Setup>(`(async () => {
 		await document.fonts.ready;
 		const { player, rsView } = window.compare;
+		${renderer === "rs" && stages ? `rsView.theme += " .blyrics-container { --blyrics-font-weight-stages: ${stages}; }";` : ""}
 		${timed ? "rsView.renderer.setProfiling(true);" : ""}
 		// Gone if the page reloads mid-run, as the dev server does when it finds a dependency.
 		window.benchRun = true;
@@ -439,12 +451,26 @@ async function measure(
 			frames: profile ? Array.from(profile.frames) : null,
 			gpu: profile ? Array.from(profile.gpu) : null,
 			quads: stats?.quads ?? null,
+			backend: stats?.backend ?? "unavailable",
 			canvas: canvas ? canvas.width + "x" + canvas.height : null,
 			songTime: player.currentTime,
 			ended: player.ended,
 		};
 	})()`);
   if (!result) throw new Reloaded();
+  if (renderer === "rs" && (args.expressive || stages)) {
+    // Take the snapshot after all counters stop. Submitting a nonempty draw
+    // list does not guarantee successful texture uploads.
+    const visible = await page.evaluate<boolean>(`(() => {
+      const copy = window.compare.rsView.renderer.snapshot();
+      if (!copy) return false;
+      const pixels = copy.getContext("2d").getImageData(0, 0, copy.width, copy.height).data;
+      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 16) return true;
+      return false;
+    })()`);
+    if (!visible) throw new Error(`Empty canvas at the end of the sample (${result.backend}, ${result.quads} quads)`);
+    console.log(`  ${result.backend} · ${result.quads} quads`);
+  }
   if (result.ended) throw new Error(`${label(scenario, renderer)}: the song ended during the measurement`);
   if (cpuProfile && profileTo) await writeFile(profileTo, JSON.stringify(cpuProfile));
 

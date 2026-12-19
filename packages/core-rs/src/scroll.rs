@@ -4,6 +4,64 @@
 
 use crate::easing::Easing;
 
+/// When line `index` stops being sung: when its words end or the next line starts, whichever is later.
+pub(crate) fn sung_until(song: &crate::song::Song, index: usize) -> f32 {
+    let next_start = song.lines.get(index + 1).map(|n| n.start_s).unwrap_or(f32::INFINITY);
+    next_start.max(song.lines[index].end_s() + 0.05)
+}
+
+pub(crate) fn metrics(
+    song: &crate::song::Song,
+    measured: &crate::layout::Measured,
+    theme: &crate::theme::Theme,
+    offset: f32,
+) -> (Vec<ScrollLine>, Option<ScrollLine>, ScrollParams) {
+    let lines: Vec<ScrollLine> = song
+        .lines
+        .iter()
+        .zip(&measured.lines)
+        .map(|(line, layout)| ScrollLine {
+            start_s: line.start_s,
+            duration_s: line.duration_s,
+            top: layout.top + offset,
+            height: layout.scroll_height.unwrap_or(layout.height),
+            instrumental: line.instrumental,
+        })
+        .collect();
+    let credits = measured.credits.as_ref().map(|c| ScrollLine {
+        start_s: f32::INFINITY,
+        duration_s: 0.0,
+        top: c.geometry.top + offset,
+        height: c.geometry.height,
+        instrumental: false,
+    });
+    let params = ScrollParams {
+        ratio: theme.target_scroll_ratio,
+        early_consider_s: theme.settings.early_scroll_consider_s,
+        ending_threshold_s: theme.settings.lyric_ending_threshold_s,
+    };
+    (lines, credits, params)
+}
+
+pub(crate) fn passive(settings: &crate::theme::CommentSettings, seconds: f64, down: f64, max: f64) -> f64 {
+    if down <= 0. || max <= 0. {
+        return 0.;
+    }
+    let (bottom, reset, top) =
+        (settings.passive_bottom_pause_s as f64, settings.passive_reset_s as f64, settings.passive_top_pause_s as f64);
+    let cycle = seconds.rem_euclid(down + bottom + reset + top);
+    if cycle < down {
+        cycle / down * max
+    } else if cycle < down + bottom {
+        max
+    } else if cycle < down + bottom + reset {
+        let u = (cycle - down - bottom) / reset;
+        max * (1.0 - u).powi(2)
+    } else {
+        0.0
+    }
+}
+
 /// What autoscroll needs to know about one line.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollLine {
@@ -28,6 +86,7 @@ impl ScrollLine {
 /// A line's offset easing from `from` px back to zero.
 #[derive(Clone, Copy, Debug)]
 pub struct Curve {
+    pub reveal_ratio: f32,
     pub from: f32,
     pub start_ms: f64,
     pub duration_ms: f64,
@@ -35,9 +94,20 @@ pub struct Curve {
 }
 
 impl Curve {
+    pub fn decoration(from: f32, now: f64, height: f32, delay: f32, theme: &crate::theme::Theme) -> Self {
+        Self {
+            from,
+            start_ms: now + f64::from(delay) * 1000.,
+            duration_ms: f64::from(theme.decoration_duration_s) * 1000.,
+            easing: theme.decoration_easing,
+            reveal_ratio: (theme.decoration_reveal / height.max(1.)).max(1.),
+        }
+    }
+
     pub fn value(&self, now_ms: f64) -> f32 {
         let progress = ((now_ms - self.start_ms) / self.duration_ms).clamp(0.0, 1.0) as f32;
-        self.from * (1.0 - self.easing.at(progress))
+        let amount = self.easing.at(progress);
+        self.from * (1.0 - if self.reveal_ratio > 0. { (amount * self.reveal_ratio).clamp(0., 1.) } else { amount })
     }
 
     pub fn done(&self, now_ms: f64) -> bool {
@@ -91,6 +161,20 @@ impl AutoScroll {
         *self = AutoScroll { force: true, ..AutoScroll::default() };
     }
 
+    pub fn follows(&self, index: usize) -> bool {
+        self.committed.contains(&index)
+    }
+
+    /// Skip building a song's worth of geometry between scroll targets. A pinned
+    /// line can release at its end or at the overlap threshold, even mid-glide.
+    pub fn needs_tick(&self, jumped: bool, reached_new: bool, credits_focused: bool) -> bool {
+        self.pinned.is_some() || self.retarget(jumped, reached_new, credits_focused)
+    }
+
+    fn retarget(&self, jumped: bool, reached_new: bool, credits_focused: bool) -> bool {
+        jumped || reached_new || self.force || credits_focused != self.credits_focused
+    }
+
     /// The first line the last scroll followed.
     pub fn followed(&self) -> Option<usize> {
         self.committed.first().copied()
@@ -135,7 +219,7 @@ impl AutoScroll {
             return None;
         }
         let focused = Self::focused(lines, s, params.early_consider_s);
-        let reached_new = focused.iter().any(|&i| s >= lines[i].start_s && !self.committed.contains(&i));
+        let reached_new = focused.iter().any(|&i| s >= lines[i].start_s && !self.follows(i));
         let followed: Vec<usize> = if focused.is_empty() { vec![0] } else { focused };
         let lead = *followed.last().unwrap();
 
@@ -144,7 +228,6 @@ impl AutoScroll {
         let last_sung = lines.iter().rposition(|l| !l.instrumental);
         let credits_focused =
             credits.is_some_and(|c| c.height > 0.0) && last_sung.is_some_and(|i| s >= lines[i].end_s());
-        let credits_changed = credits_focused != self.credits_focused;
 
         let sung: Vec<usize> = followed
             .iter()
@@ -153,13 +236,12 @@ impl AutoScroll {
             .collect();
         let pinned_finished = self.pinned.is_some_and(|p| !sung.contains(&p) || s >= lines[p].end_s());
 
-        let must_commit = jumped || reached_new || credits_changed || pinned_finished || self.force;
-        if !must_commit {
+        if !pinned_finished && !self.retarget(jumped, reached_new, credits_focused) {
             return None;
         }
         self.force = false;
         self.credits_focused = credits_focused;
-        self.committed = followed.clone();
+        self.committed = followed;
 
         let target_offset = view.height * params.ratio;
         let visible_bottom = view.height - view.inset_bottom;
@@ -313,7 +395,7 @@ pub fn start_glides(
         let (own, easing) = timings.at(Side::of(index, plan.lead, delta), index.abs_diff(plan.lead));
         let duration = active + (own - active) * squeeze;
         let from = delta + shifts.get(index).copied().unwrap_or(0.0);
-        curves[index].push(Curve { from, start_ms: now_ms, duration_ms: duration.max(1.0), easing });
+        curves[index].push(Curve { reveal_ratio: 0., from, start_ms: now_ms, duration_ms: duration.max(1.0), easing });
     }
 }
 
@@ -382,6 +464,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_duet_can_change_target_without_a_new_line_starting() {
+        let lines = [line(0., 100.), line(0.4, 300.)];
+        let params = ScrollParams { ratio: 0.5, early_consider_s: 0.54, ending_threshold_s: 0.5 };
+        let view = Viewport { height: 200., max_scroll: 1000., ..Default::default() };
+        let mut scroll = AutoScroll::default();
+        let first = scroll.tick(&lines, None, 0., &params, view, 0., true).unwrap();
+        assert!(scroll.follows(0) && scroll.follows(1));
+        assert!(scroll.needs_tick(false, false, false));
+        let second = scroll.tick(&lines, None, 1.6, &params, view, first.to, false).unwrap();
+        assert!(second.to > first.to);
+        assert!(!scroll.needs_tick(false, false, false));
+        assert!(scroll.needs_tick(false, false, true));
+    }
+
+    #[test]
     fn credits_take_the_focus_during_a_closing_instrumental() {
         let outro = ScrollLine { start_s: 2.0, duration_s: 6.0, top: 100.0, height: 100.0, instrumental: true };
         let lines = [line(0.0, 0.0), outro];
@@ -399,10 +496,24 @@ mod tests {
     }
 
     #[test]
+    fn reveal_delays_and_saturates_at_the_row_height() {
+        let mut p = crate::program::ThemeProgram::default();
+        for (key, value) in
+            [("decoration-reveal", "500px"), ("decoration-duration", "500ms"), ("decoration-easing", "linear")]
+        {
+            p.values.insert(format!("--blyrics-{key}"), value.into());
+        }
+        let curve = Curve::decoration(-50., 0., 50., 0.125, &p.theme(10.));
+        assert_eq!(curve.value(120.), -50.);
+        assert!((curve.value(150.) + 25.).abs() < 0.01);
+        assert_eq!(curve.value(180.), 0.);
+    }
+
+    #[test]
     fn curves_add_and_expire() {
         let mut curves = vec![
-            Curve { from: 100.0, start_ms: 0.0, duration_ms: 100.0, easing: Easing::Linear },
-            Curve { from: 50.0, start_ms: 50.0, duration_ms: 100.0, easing: Easing::Linear },
+            Curve { reveal_ratio: 0., from: 100.0, start_ms: 0.0, duration_ms: 100.0, easing: Easing::Linear },
+            Curve { reveal_ratio: 0., from: 50.0, start_ms: 50.0, duration_ms: 100.0, easing: Easing::Linear },
         ];
         assert_eq!(offset(&mut curves, 50.0), 100.0);
         assert_eq!(offset(&mut curves, 200.0), 0.0);

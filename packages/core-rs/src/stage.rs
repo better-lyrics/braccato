@@ -174,6 +174,101 @@ impl Motion {
     }
 }
 
+pub(crate) fn metrics(song: &crate::song::Song, measured: &crate::layout::Measured) -> (Vec<Item>, Vec<f32>, f32) {
+    let mut items: Vec<Item> = song
+        .lines
+        .iter()
+        .map(|line| Item {
+            kind: if line.instrumental {
+                Kind::Instrumental
+            } else if line.blank {
+                Kind::Blank
+            } else {
+                Kind::Line
+            },
+            start: line.start_s,
+            end: line.end_s(),
+        })
+        .collect();
+    let mut heights: Vec<f32> = measured.lines.iter().map(|l| l.height).collect();
+    if let Some(credits) = &measured.credits {
+        let last_end = song.lines.iter().map(|l| l.end_s()).fold(0.0, f32::max);
+        items.push(Item { kind: Kind::Credits, start: last_end, end: f32::INFINITY });
+        heights.push(credits.geometry.height);
+    }
+    (items, heights, GAP_EM * measured.lines.first().map(|l| l.font_px).unwrap_or(16.))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Timeline(Vec<Vec<(f32, Motion)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Timeline {
+    // Retain only the changes to each line. Seeking samples the same motion
+    // curves as continuous playback without replaying preceding frames.
+    pub fn new(
+        song: &crate::song::Song,
+        measured: &crate::layout::Measured,
+        height: f32,
+        theme: &crate::theme::Theme,
+    ) -> Self {
+        let (items, heights, gap) = metrics(song, measured);
+        let mut tracks = vec![Vec::new(); items.len()];
+        if song.sync == crate::model::SyncType::None {
+            return Self(tracks);
+        }
+        let mut events = Vec::with_capacity(items.len() * 2);
+        for i in 0..items.len() {
+            events.push((enter(&items, i), i, true));
+            if overlaps_previous(&items, i) {
+                events.push((items[i - 1].end, i - 1, false));
+            }
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut current = None;
+        let mut previous = None;
+        for (time, i, entering) in events {
+            let mut change = |index: usize, visible: bool, y: Option<f32>| {
+                let track: &mut Vec<(f32, Motion)> = &mut tracks[index];
+                let mut m =
+                    track.last().map(|t| t.1).unwrap_or_else(|| Motion::at_rest(height - heights[index] + gap, false));
+                let fade = (items[index].kind == Kind::Credits).then_some(theme.credits_fade_s);
+                m.retarget(y.unwrap_or(m.to_y), visible, time as f64 * 1000., theme.reduced_motion, fade);
+                track.push((time, m));
+            };
+            if entering {
+                if current.is_some_and(|c| i <= c) {
+                    continue;
+                }
+                if let Some(old) = previous.take() {
+                    change(old, false, None)
+                }
+                let y = height - heights[i];
+                if let Some(old) = current {
+                    if old + 1 == i && overlaps_previous(&items, i) && time < items[old].end {
+                        change(old, true, Some(y - heights[old] - gap));
+                        previous = Some(old);
+                    } else {
+                        change(old, false, None)
+                    }
+                }
+                change(i, true, Some(y));
+                current = Some(i);
+            } else if previous == Some(i) {
+                change(i, false, None);
+                previous = None;
+            }
+        }
+        Self(tracks)
+    }
+    pub fn sample(&self, index: usize, time: f32) -> (f32, f32) {
+        let track = &self.0[index];
+        let Some(i) = track.partition_point(|t| t.0 <= time).checked_sub(1) else { return (0., 0.) };
+        let m = &track[i].1;
+        (m.y(time as f64 * 1000.), m.opacity(time as f64 * 1000.))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

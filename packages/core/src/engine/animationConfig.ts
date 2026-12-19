@@ -153,12 +153,12 @@ function readAnimationConfig(engine: AnimationEngineInstance, lyricsElement: HTM
       wobbleSettleOffset: css.fraction("--blyrics-word-wobble-settle-offset", 0.75),
     },
     letterWave: {
-      transform: css.string("--blyrics-letter-wave-transform", "translateY(-0.06em)"),
-      settle: css.string("--blyrics-letter-wave-settle", "translateY(-0.05em)"),
-      emphasisScale: css.string("--blyrics-letter-wave-emphasis-scale", "1.08"),
+      transform: css.string("--blyrics-letter-wave-transform", "translateY(-0.05em)"),
+      settle: css.string("--blyrics-letter-wave-settle", "translateY(-0.02em)"),
+      emphasisScale: css.string("--blyrics-letter-wave-emphasis-scale", "1.11"),
       durationMs: css.durationMs("--blyrics-letter-wave-duration", "0.9s"),
       riseEasing: css.string("--blyrics-letter-wave-rise-easing", "ease-in-out"),
-      fallEasing: css.string("--blyrics-letter-wave-fall-easing", "ease-in-out"),
+      fallEasing: css.string("--blyrics-letter-wave-fall-easing", "ease-out"),
     },
     instrumental: {
       fillFadeDurationMs: css.durationMs("--blyrics-instrumental-fill-fade-duration", "150ms"),

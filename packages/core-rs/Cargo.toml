@@ -3,31 +3,49 @@ name = "braccato-core-rs"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "The braccato lyrics renderer, drawn with WebGL2 from Rust."
+description = "The braccato lyrics renderer, drawn with WebGPU from Rust."
 license = "MIT"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+color = "0.3"
+unicode-segmentation = "1"
+parley = { version = "0.14", default-features = false, features = ["std", "complex-scripts"] }
+woff2-patched = "0.4"
+swash = "0.2"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+send_wrapper = "0.6"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan", "metal", "dx12"] }
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster = "0.4"
+serde_json = "1"
+png = "0.18"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["webgpu"] }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
-serde = { version = "1", features = ["derive"] }
 serde-wasm-bindgen = "0.6"
-unicode-segmentation = "1"
+wasm-bindgen-futures = "0.4"
 
 [build-dependencies]
-# Only the build script uses naga, to check the WGSL shaders and translate them to GLSL.
-naga = { version = "30", default-features = false, features = ["wgsl-in", "glsl-out"] }
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }
 
-[dependencies.web-sys]
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
 features = [
-  "console", "Window", "IdleDeadline", "IdleRequestOptions", "Document", "Element", "HtmlElement", "HtmlCanvasElement",
-  "CanvasRenderingContext2d", "TextMetrics", "WebGl2RenderingContext", "WebGlProgram",
-  "WebGlShader", "WebGlBuffer", "WebGlTexture", "WebGlUniformLocation",
-  "WebGlVertexArrayObject", "Node", "Text", "Range", "DomRect", "DomRectList",
-  "CssStyleDeclaration", "Performance", "MediaQueryList", "Path2d", "DomTokenList", "TreeWalker", "DomMatrix", "HtmlMediaElement", "Event", "EventTarget", "CustomEvent", "CustomEventInit", "MouseEvent", "Selection", "ResizeObserver", "ResizeObserverEntry", "FontFaceSet", "HtmlStyleElement", "HtmlHeadElement", "AddEventListenerOptions", "ImageData", "HtmlCollection", "WebGlQuery", "HtmlImageElement", "IntersectionObserver", "WebGlFramebuffer",
+  "console", "Window", "IdleDeadline", "IdleRequestOptions", "Document", "Element",
+  "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "Node", "Text",
+  "DomRect", "CssStyleDeclaration", "Performance", "MediaQueryList", "DomTokenList",
+  "DomMatrix", "HtmlMediaElement", "Event", "EventTarget", "CustomEvent", "CustomEventInit",
+  "MouseEvent", "Selection", "ResizeObserver", "ResizeObserverEntry", "HtmlHeadElement",
+  "AddEventListenerOptions", "HtmlCollection", "IntersectionObserver",
 ]
 
 [profile.release]
@@ -40,3 +58,15 @@ panic = "abort"
 # Rust functions instead of `wasm-function[123]`.
 [package.metadata.wasm-pack.profile.profiling]
 wasm-opt = ["-O", "-g"]
+
+# Limit inlining in the large font libraries without changing the frame loop.
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"
+[profile.release.package.read-fonts]
+opt-level = "s"
+[profile.release.package.brotli-decompressor]
+opt-level = "z"
+[profile.release.package.woff2-patched]
+opt-level = "z"
