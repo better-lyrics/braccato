@@ -120,18 +120,23 @@ pub struct Placement {
     /// Reserved mask cell and the exact weight currently rasterized in it.
     pub cell: (u32, u32),
     pub mask_weight: f32,
+    /// Normalized weight actually used for this mask, after the font's axis mapping.
+    pub mask_coord: Option<i16>,
+    /// Single exact outline and quarter-pixel phase currently in this cell.
+    pub mask_stamp: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct Slot {
     pub ink: Ink,
     pub owner: Owner,
-    /// The union of the slot's glyphs, in line coordinates.
+    /// The slot's raster bounds in line coordinates. The painted region can be narrower for split ligatures.
     pub rect: Rect,
     /// Room kept around `rect` in the texture for overhanging glyphs and the glow.
     pub margin: f32,
     pub halo: bool,
-    pub glyphs: Vec<Glyph>,
+    /// One painted region, even when shaping produced several font glyphs.
+    pub glyph: Glyph,
     pub placement: Placement,
 }
 

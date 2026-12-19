@@ -34,7 +34,8 @@ runCheck(async check => {
       }
     };
     view.setLyrics(song);
-    await frame();
+    // Only check deferred work once the device has drawn the first frame.
+    for (let i = 0; i < 120 && !view.renderer.stats().drawnFrames; i++) await frame();
     add("first");
     await frame();
     await frame();

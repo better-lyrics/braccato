@@ -21,9 +21,8 @@ pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell
     }
     for slot in &layout.slots {
         let Owner::Part(part) = slot.owner else { continue };
-        for glyph in &slot.glyphs {
-            cells.push(Cell { draw: cells.len(), part, row: line.parts[part].row, y: slot.rect.y, map: glyph.sweep });
-        }
+        let glyph = &slot.glyph;
+        cells.push(Cell { draw: cells.len(), part, row: line.parts[part].row, y: slot.rect.y, map: glyph.sweep });
     }
     cells.sort_unstable_by(|a, b| a.row.cmp(&b.row).then(a.y.total_cmp(&b.y)));
     for row in cells.chunk_by_mut(|a, b| a.row == b.row && (a.y - b.y).abs() < 0.5) {

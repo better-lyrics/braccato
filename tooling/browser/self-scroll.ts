@@ -38,11 +38,10 @@ async function red(check: Check): Promise<{ top: number; bottom: number } | null
 }
 
 runCheck(async check => {
-  await check.evaluate(`document.getElementById("theme").textContent = ${JSON.stringify(THEME)}`);
   for (const early of [false, true]) {
     const name = early ? "written before the element is defined" : "set on the defined element";
     const box = await check.evaluate<{ scrolled: number; top: number | null; bottom: number | null }>(
-      `selfScrolling(${JSON.stringify({ seconds: AT_S, line: LINE, early })})`
+      `selfScrolling(${JSON.stringify({ seconds: AT_S, line: LINE, early, theme: THEME })})`
     );
     check.expect(`${name}: scrolls itself to the time`, box.scrolled > 500, `scrolled to ${box.scrolled}`);
     const { top, bottom } = box;

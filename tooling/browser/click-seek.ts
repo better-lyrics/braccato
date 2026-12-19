@@ -19,12 +19,18 @@ interface Point {
 // Encode the line or word index in the number of vertical strokes. Decode the
 // actual pixels independently of scrolling, hit testing and the transcript.
 async function paint(check: Check, words: boolean) {
-  const css =
-    ".blyrics-container{--blyrics-font-size:26px;--blyrics-padding:18px;--blyrics-scale:1;--blyrics-active-scale:1;" +
-    "--blyrics-lyric-inactive-color:white;--blyrics-lyric-active-color:white;--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}" +
-    "#mount{width:500px}";
+  const values = {
+    "--blyrics-font-size": "26px",
+    "--blyrics-padding": "18px",
+    "--blyrics-scale": "1",
+    "--blyrics-active-scale": "1",
+    "--blyrics-lyric-inactive-color": "white",
+    "--blyrics-lyric-active-color": "white",
+    "--blyrics-animate-highlight-glow": "0",
+    "--blyrics-animate-word-wobble": "0",
+  };
   await check.evaluate(
-    `window.identifyRows=true;window.wordRows=${words};document.getElementById("theme").textContent=${JSON.stringify(css)}`
+    `window.identifyRows=${JSON.stringify(values)};window.wordRows=${words};document.getElementById("theme").textContent="#mount{width:500px}"`
   );
 }
 

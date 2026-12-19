@@ -107,6 +107,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "color",
+ "foldhash",
  "js-sys",
  "naga",
  "parley",
@@ -116,6 +117,8 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
+ "skrifa",
+ "smallvec",
  "swash",
  "unicode-segmentation",
  "wasm-bindgen",
