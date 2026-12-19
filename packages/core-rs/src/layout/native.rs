@@ -76,22 +76,12 @@ struct Decorations {
     translation: Decoration,
     romanization: Decoration,
     fill: Rgba,
-    solid: bool,
-    radius: f32,
 }
 
 struct Decoration {
     size: f32,
-    weight: f32,
-    spacing: f32,
-    leading: f32,
-    families: String,
     color: Rgba,
     active: Option<Rgba>,
-    margin: [f32; 4],
-    align: Option<Align>,
-    visible: bool,
-    inset: [f32; 4],
 }
 
 impl Decorations {
@@ -104,10 +94,6 @@ impl Decorations {
             };
             Decoration {
                 size: spec.size,
-                weight: spec.weight,
-                spacing: spec.spacing,
-                leading: spec.leading,
-                families: spec.family.clone(),
                 color: fade(if roman { style.romanized } else { style.translated }),
                 active: if roman {
                     style.romanized_active.or(style.translated_active)
@@ -115,19 +101,9 @@ impl Decorations {
                     style.translated_active
                 }
                 .map(fade),
-                margin: spec.margin,
-                inset: spec.padding,
-                align: spec.align,
-                visible: spec.visible,
             }
         };
-        Self {
-            translation: read(false),
-            romanization: read(true),
-            fill: style.pill,
-            solid: style.pill_solid,
-            radius: style.pill_radius,
-        }
+        Self { translation: read(false), romanization: read(true), fill: style.pill }
     }
 }
 
@@ -444,8 +420,7 @@ impl Typesetter {
             let margin = if stage { 0. } else { text.margin_inline.clamp(-width * 0.45, width * 0.45) };
             let gap = if stage { 0. } else { text.margin_block };
             y += if stage { 0. } else { text.margin_top.unwrap_or(gap) };
-            let pending =
-                self.line(line, stage_align, left + margin, y, width - 2. * margin, theme, decorations.as_ref())?;
+            let pending = self.line(line, stage_align, left + margin, y, width - 2. * margin, theme)?;
             y += gap;
             lines.push(pending.geometry);
             y += pending.geometry.height;
@@ -480,7 +455,7 @@ impl Typesetter {
                 small.typography.family.clone_from(&style.credit_family);
             }
             let inset = style.credit_padding[2].max(0.).min(width * 0.45);
-            let mut pending = self.line(&line, None, left + inset, y, width - 2. * inset, &small, None)?;
+            let mut pending = self.line(&line, None, left + inset, y, width - 2. * inset, &small)?;
             pending.geometry.height =
                 (pending.geometry.height + style.credit_padding[1].max(0.) - small.typography.padding).max(1.);
             pending.geometry.scroll_height = Some(pending.geometry.height);
@@ -496,7 +471,7 @@ impl Typesetter {
             None
         };
         self.cache.truncate(self.cursor);
-        Some(Measured { lines, credits, content_height: y, root_px, hover_shadows: false })
+        Some(Measured { lines, credits, content_height: y, root_px })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -508,7 +483,6 @@ impl Typesetter {
         top: f32,
         width: f32,
         theme: &Theme,
-        decorations: Option<&Decorations>,
     ) -> Option<PendingLine> {
         let style = &theme.typography;
         let size = if self.no_lyrics {
@@ -633,8 +607,8 @@ impl Typesetter {
             let start_y = y;
             let background = matches!(kind, RowKind::Background(_));
             let decoration = match (kind, owner) {
-                (RowKind::Romanization, _) => Some(&decorations?.romanization),
-                (_, Owner::Translation) => Some(&decorations?.translation),
+                (RowKind::Romanization, _) => Some(&style.romanization),
+                (_, Owner::Translation) => Some(&style.translation),
                 _ => None,
             };
             let mut x = inset;
@@ -662,7 +636,7 @@ impl Typesetter {
                 paragraph.spacing = style.spacing;
                 bottom_inset = style.icon_gap;
             } else if let Some(d) = decoration {
-                let [l, t, r, b] = d.inset;
+                let [l, t, r, b] = d.padding;
                 if !d.visible {
                     continue;
                 }
@@ -686,7 +660,7 @@ impl Typesetter {
                 paragraph.width -= l + r;
                 paragraph.leading = d.leading;
                 paragraph.spacing = d.spacing;
-                paragraph.families = &d.families;
+                paragraph.families = &d.family;
                 paragraph.variations = "";
             } else if background {
                 // The smaller inline backing vocal sits on the parent line's baseline.
@@ -706,8 +680,7 @@ impl Typesetter {
             let available = paragraph.width;
             let (ink, metrics) = self.shape(paragraph)?;
             if kind == RowKind::Romanization {
-                let d = decorations?;
-                let [l, t, r, b] = d.romanization.inset;
+                let [l, t, r, b] = style.romanization.padding;
                 let space = (available - metrics.width).max(0.);
                 let offset = match align {
                     Align::Left => 0.,
@@ -715,9 +688,9 @@ impl Typesetter {
                     Align::Center => space / 2.,
                 };
                 let rect = Rect { x: inset + offset, y: y - t, w: metrics.width + l + r, h: metrics.height + t + b };
-                if d.fill[3] > 0. {
+                if style.pill[3] > 0. {
                     slots.push(Slot {
-                        ink: Ink::Pill { radius: d.radius, solid: d.solid },
+                        ink: Ink::Pill { radius: style.pill_radius, solid: style.pill_solid },
                         owner: Owner::Pill,
                         rect,
                         margin: 1.,
@@ -781,7 +754,6 @@ impl Typesetter {
                     timing_base: 0,
                     cluster_start: 0,
                     cluster_count: 0,
-                    atomic: false,
                     past_opacity,
                     rest
                 };
@@ -822,8 +794,6 @@ impl Typesetter {
             } else {
                 style.stage_box.unwrap_or(style.line_box)
             },
-            hover_shadows: false,
-            state_shadows: false,
         };
 
         if let Some(color) = style.long_glow {

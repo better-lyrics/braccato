@@ -1183,7 +1183,7 @@ impl View {
     /// Whether the line under the pointer matters: the theme has a hover look (a shadow of the
     /// hovered line's among them), or the browsing opacity leaves that line alone.
     fn tracks_hover(&self) -> bool {
-        self.theme.tracks_hover() || self.measured.as_ref().is_some_and(|m| m.hover_shadows)
+        self.theme.tracks_hover()
     }
 
     /// The line drawn under the pointer, if the theme has a hover look.
@@ -1870,7 +1870,6 @@ impl View {
                     ink
                 }
             };
-            measured.hover_shadows |= ink.hover_shadows;
             if let Some(old) = state.previous.take() {
                 state.update_entry(&old, &song.lines[index], now_ms);
             }

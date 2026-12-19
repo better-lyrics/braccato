@@ -1,7 +1,7 @@
 //! Follow the song in logical order, but displace neighbours in visual order.
 //! Build the ordering once, after shaping, bidi resolution and wrapping.
 use super::{exit_fade, word_pulse, Affine, Moment, Phase};
-use crate::layout::{Ink, LineLayout, Owner, SweepMap};
+use crate::layout::{LineLayout, Owner, SweepMap};
 use crate::song::Line;
 use crate::theme::Theme;
 
@@ -21,9 +21,6 @@ pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell
     }
     for slot in &layout.slots {
         let Owner::Part(part) = slot.owner else { continue };
-        if matches!(slot.ink, Ink::Shadow(..)) {
-            continue;
-        }
         for glyph in &slot.glyphs {
             cells.push(Cell { draw: cells.len(), part, row: line.parts[part].row, y: slot.rect.y, map: glyph.sweep });
         }

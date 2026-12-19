@@ -1,9 +1,9 @@
 //! Browser-independent line geometry, shaped glyphs and animation slots.
 use crate::song::{Align, Line, RowKind, Song};
-use crate::theme::{InstrumentalIcon, Motion, TextShadow, Theme};
+use crate::theme::{InstrumentalIcon, Motion, Theme};
 #[cfg(target_arch = "wasm32")]
 pub use crate::transcript::*;
-use std::rc::Rc;
+
 pub mod native;
 pub type Rgba = [f32; 4];
 
@@ -50,59 +50,6 @@ pub enum Ink {
         radius: f32,
         solid: bool,
     },
-    /// The text-shadows of the runs, in their own colours, without the text: drawn under the text
-    /// slot that follows it, which has the same owner and rect, in the line states it is set for.
-    Shadow((), Rc<[TextShadow]>, ShadowStates),
-}
-
-/// The line states a shadow is drawn in, as bits: `REST` (neither sung nor hovered), `ACTIVE`
-/// (sung), `HOVER` (hovered) and `ACTIVE_HOVER` (both). A line between states, easing from one to
-/// another, draws each of its shadows at the share of the states it is set for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShadowStates(pub u8);
-
-impl ShadowStates {
-    pub const REST: u8 = 1;
-    pub const ACTIVE: u8 = 2;
-    pub const HOVER: u8 = 4;
-    pub const ACTIVE_HOVER: u8 = 8;
-    pub const ALL: ShadowStates = ShadowStates(15);
-
-    /// How much of the shadow shows, with the line `active` sung and `hovered` hovered, 0 to 1.
-    pub fn share(self, active: f32, hovered: f32) -> f32 {
-        let bit = |b: u8, w: f32| if self.0 & b != 0 { w } else { 0.0 };
-        bit(Self::REST, (1.0 - active) * (1.0 - hovered))
-            + bit(Self::ACTIVE, active * (1.0 - hovered))
-            + bit(Self::HOVER, (1.0 - active) * hovered)
-            + bit(Self::ACTIVE_HOVER, active * hovered)
-    }
-}
-
-/// An element's shadows by state: `rest` always, `active` while sung and `hover` while hovered when
-/// the theme sets them. Equal lists share one entry; empty ones are left out.
-pub fn shadow_states(
-    rest: Rc<[TextShadow]>,
-    active: Option<Rc<[TextShadow]>>,
-    hover: Option<Rc<[TextShadow]>>,
-) -> Vec<(Rc<[TextShadow]>, ShadowStates)> {
-    let active = active.unwrap_or_else(|| rest.clone());
-    let by_state = [
-        (ShadowStates::REST, &rest),
-        (ShadowStates::ACTIVE, &active),
-        (ShadowStates::HOVER, hover.as_ref().unwrap_or(&rest)),
-        (ShadowStates::ACTIVE_HOVER, hover.as_ref().unwrap_or(&active)),
-    ];
-    let mut out: Vec<(Rc<[TextShadow]>, ShadowStates)> = Vec::new();
-    for (bit, shadows) in by_state {
-        if shadows.is_empty() {
-            continue;
-        }
-        match out.iter_mut().find(|(seen, _)| seen == shadows) {
-            Some((_, states)) => states.0 |= bit,
-            None => out.push((shadows.clone(), ShadowStates(bit))),
-        }
-    }
-    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,8 +150,6 @@ pub struct PartStyle {
     pub timing_base: usize,
     pub cluster_start: u32,
     pub cluster_count: u32,
-    /// Whether the word is its own box (swept as one) rather than flowing inline.
-    pub atomic: bool,
     /// The opacity the word eases to once it has been sung (`--blyrics-word-past-opacity`).
     pub past_opacity: f32,
     /// The pose the word waits in until it is sung (`--blyrics-word-rest-transform`).
@@ -257,10 +202,6 @@ pub struct LineLayout {
     pub static_em: f32,
     /// The box drawn behind the line.
     pub line_box: LineBox,
-    /// Whether any of the line's text has a shadow of its own for when the line is hovered.
-    pub hover_shadows: bool,
-    /// Whether any of the line's shadows is drawn in some of its states only.
-    pub state_shadows: bool,
 }
 
 /// The box behind a line, over its whole border box: its fill (`--blyrics-line-bg-color`), a border
@@ -343,32 +284,5 @@ pub struct Measured {
     pub lines: Vec<LineGeometry>,
     pub credits: Option<LineLayout>,
     pub content_height: f32,
-    /// Whether a measured line has a shadow for when it is hovered, which makes hover matter.
-    pub hover_shadows: bool,
     pub root_px: f32,
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn shadow(blur: f32) -> Rc<[TextShadow]> {
-        Rc::from([TextShadow { color: "black".into(), x: 0.0, y: 0.0, blur }])
-    }
-
-    #[test]
-    fn shadows_are_kept_once_per_look_and_shared_out_by_state() {
-        // Nothing set for the sung or hovered line: one shadow, drawn in every state.
-        assert_eq!(shadow_states(shadow(2.0), None, None), vec![(shadow(2.0), ShadowStates::ALL)]);
-        // A sung-line shadow, and none at rest: hovering keeps each state's own.
-        let states = shadow_states(Rc::from([]), Some(shadow(4.0)), None);
-        assert_eq!(states, vec![(shadow(4.0), ShadowStates(ShadowStates::ACTIVE | ShadowStates::ACTIVE_HOVER))]);
-        // A hover shadow wins over the sung one, which is drawn only while not hovered.
-        let states = shadow_states(shadow(2.0), Some(shadow(4.0)), Some(shadow(8.0)));
-        assert_eq!(states.len(), 3);
-        let share = |i: usize, active: f32, hovered: f32| states[i].1.share(active, hovered);
-        assert_eq!((share(0, 0.0, 0.0), share(1, 0.0, 0.0), share(2, 0.0, 0.0)), (1.0, 0.0, 0.0));
-        assert_eq!((share(0, 1.0, 1.0), share(1, 1.0, 1.0), share(2, 1.0, 1.0)), (0.0, 0.0, 1.0));
-        // Halfway into being sung, the two cross-fade.
-        assert_eq!((share(0, 0.5, 0.0), share(1, 0.5, 0.0)), (0.5, 0.5));
-    }
 }

@@ -15,7 +15,7 @@ use crate::animation::{Clock, Pose, Timing};
 use crate::easing::Easing;
 use crate::formula::{Inputs, LetterInputs};
 use crate::gpu::Quad;
-use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, ShadowStates, Slot};
+use crate::layout::{Glyph, Ink, LineLayout, Owner, PartStyle, Rect, Rgba, Slot};
 use crate::model::SyncType;
 use crate::song::{Line, Part, RowKind};
 use crate::theme::{Motion, Theme};
@@ -643,22 +643,6 @@ fn highlight(color: Rgba, placement: &Placement, gain: f32) -> Rgba {
     color
 }
 
-/// The shadows of a text slot, in their own colours, under where its text is drawn.
-fn push_shadow(under: &mut Vec<Quad>, slot: &Slot, affine: Affine, alpha: f32, placement: &Placement) {
-    if alpha <= 0.0 {
-        return;
-    }
-    let outer = slot.rect.expand(slot.margin, slot.margin);
-    under.push(Quad {
-        rect: to_canvas(affine.rect(outer), placement),
-        uv: uv_of(slot, outer, placement.dpr),
-        unlit: [0.0, 0.0, 0.0, alpha],
-        lit: [0.0, 0.0, 0.0, alpha],
-        ramp: [0.0, 0.0, 1.0, 0.0],
-        wave: [0.0, 0.0, Quad::COLOR, 0.0],
-    });
-}
-
 fn reveal_rect(mut rect: Rect, bottom: f32) -> Option<Rect> {
     rect.h = rect.h.min(bottom - rect.y);
     (rect.h > 0.).then_some(rect)
@@ -800,9 +784,6 @@ impl<'a> Frame<'a> {
         let mut i = 0;
         for slot in &layout.slots {
             let Owner::Part(index) = slot.owner else { continue };
-            if matches!(slot.ink, Ink::Shadow(..)) {
-                continue;
-            }
             let style = &layout.parts[index];
             for glyph in &slot.glyphs {
                 let change = changes.next();
@@ -829,7 +810,12 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Draws one line into `out`, its text-shadows into `under` (drawn before its glows), and what of
+fn shadow_weights(active: f32, hover: f32, has_hover: bool) -> [f32; 2] {
+    let hover = if has_hover { hover } else { 0. };
+    [active * (1. - hover), active * hover]
+}
+
+/// Draws one line into `out`, its background into `under` (drawn before its glows), and what of
 /// it glows into `blurs`.
 pub(crate) fn paint_line(
     out: &mut Vec<Quad>,
@@ -857,7 +843,6 @@ pub(crate) fn paint_line(
     let fade = theme.swipe_fade();
     let line_box = layout.line_box;
     let sung_looks = !theme.typography.active_backdrop.is_empty()
-        || layout.state_shadows
         || line_box.active_fill.is_some()
         || line_box.active_border.is_some()
         || layout.static_active.is_some()
@@ -932,8 +917,8 @@ pub(crate) fn paint_line(
         };
         progress.clamp(0., 1.)
     };
-    let hover = if typ.hot_shadows.is_empty() { 0. } else { placement.shadow_hover };
-    let accent_layers = [(&typ.active_shadows, shadow_mix * (1. - hover)), (&typ.hot_shadows, shadow_mix * hover)];
+    let [active_alpha, hover_alpha] = shadow_weights(shadow_mix, placement.shadow_hover, !typ.hot_shadows.is_empty());
+    let accent_layers = [(&typ.active_shadows, active_alpha), (&typ.hot_shadows, hover_alpha)];
     let accent_start = blurs.len();
     if shadow_mix > 0. {
         for (layers, alpha) in accent_layers {
@@ -953,17 +938,9 @@ pub(crate) fn paint_line(
     let mut previous = None;
     for slot in &layout.slots {
         if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
-            if matches!(slot.owner, Owner::Part(_)) && !matches!(slot.ink, Ink::Shadow(..)) {
+            if matches!(slot.owner, Owner::Part(_)) {
                 changes.by_ref().take(slot.glyphs.len()).for_each(drop);
             }
-            continue;
-        }
-        let (shadow, shadow_share) = match slot.ink {
-            Ink::Shadow(_, _, states) if states == ShadowStates::ALL => (true, 1.0),
-            Ink::Shadow(_, _, states) => (true, states.share(active, placement.hovered)),
-            _ => (false, 1.0),
-        };
-        if shadow && shadow_share <= 0.0 {
             continue;
         }
         match slot.owner {
@@ -1045,10 +1022,6 @@ pub(crate) fn paint_line(
                         result
                     }
                 };
-                if shadow {
-                    push_shadow(under, slot, word_affine, opacity * shadow_share, &placement);
-                    continue;
-                }
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
                 let glowing = slot.halo && !slot.color && look.glow_alpha > 0.0 && look.glow > 0.0;
@@ -1232,11 +1205,6 @@ pub(crate) fn paint_line(
                 }
                 if slot.owner == Owner::Translation {
                     slide.ty += placement.translation_dy;
-                }
-                if shadow {
-                    let alpha = placement.opacity * entry * shadow_share;
-                    push_shadow(under, slot, line_affine.then(slide), alpha, &placement);
-                    continue;
                 }
                 let flat = premultiply(filtered(color, &placement), placement.opacity * entry);
                 if let Ink::Pill { radius, solid } = slot.ink {
@@ -1561,9 +1529,6 @@ pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Them
         let Owner::Part(index) = slot.owner else {
             continue;
         };
-        if matches!(slot.ink, Ink::Shadow(..)) {
-            continue;
-        }
         let style = &layout.parts[index];
         let group = layout.groups.get(line.parts[index].group).copied().unwrap_or(slot.rect);
         let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
@@ -1759,6 +1724,15 @@ pub(crate) fn paint_static(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_replaces_active_shadows_only_when_configured() {
+        assert_eq!(shadow_weights(0., 1., true), [0., 0.]);
+        assert_eq!(shadow_weights(1., 1., false), [1., 0.]);
+        assert_eq!(shadow_weights(1., 1., true), [0., 1.]);
+        assert_eq!(shadow_weights(0.5, 0., true), [0.5, 0.]);
+        assert_eq!(shadow_weights(1., 0.5, true), [0.5, 0.5]);
+    }
 
     fn placement(saturate: f32, brightness: f32) -> Placement {
         Placement {
