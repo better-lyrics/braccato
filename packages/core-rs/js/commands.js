@@ -93,12 +93,6 @@ export function textBindings(programs, pages, atlas, buffer) {
 	return { programs, pages, atlas, buffer, targets: new Map() };
 }
 
-export function submitText(groups, texture, globals, pointer, length, count) {
-	const { device } = groups.programs;
-	device.queue.writeBuffer(groups.buffer, 0, groups.programs.memory.buffer, pointer, length);
-	present(groups, device.createCommandEncoder(), texture, globals, 0, count);
-}
-
 export function glowBindings(programs, pages, atlas, buffer, code, size) {
 	const { device, line } = programs;
 	programs.glow ??= device.createComputePipeline({
@@ -107,7 +101,7 @@ export function glowBindings(programs, pages, atlas, buffer, code, size) {
 		compute: { module: device.createShaderModule({ code }), entryPoint: "cs_main" },
 	});
 	const source = bind(device, programs.glow, { buffer, size }, pages, line, atlas);
-	return { programs, pages, atlas, buffer, source, targets: new Map() };
+	return { ...textBindings(programs, pages, atlas, buffer), source };
 }
 
 function dispatchGlow(groups, encoder, tiles) {
@@ -122,15 +116,15 @@ function dispatchGlow(groups, encoder, tiles) {
 	compute.end();
 }
 
-export function submitGlow(groups, texture, globals, pointer, length, tiles, count) {
+export function submitBatch(groups, texture, globals, pointer, length, tiles, count) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
-	dispatchGlow(groups, encoder, tiles);
-	present(groups, encoder, texture, globals, length - count * stride, count);
+	if (tiles) dispatchGlow(groups, encoder, tiles);
+	present(groups, encoder, texture, globals, groups.source ? length - count * stride : 0, count);
 }
 
 // The single-channel coverage pass uses source alpha to clear stale ink.
@@ -182,11 +176,8 @@ export function maskBindings(
 	const across = bind(device, filter, viewport, atlas, blur);
 	const down = bind(device, filter, viewport, scratch, blur);
 	return {
-		programs,
-		pages,
-		buffer,
+		...textBindings(programs, pages, atlas, buffer),
 		edges,
-		atlas,
 		scratch,
 		coverage,
 		jobs,
@@ -197,7 +188,6 @@ export function maskBindings(
 		pageTexture,
 		pageCode,
 		finer: [],
-		targets: new Map(),
 	};
 }
 

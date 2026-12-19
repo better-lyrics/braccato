@@ -1023,16 +1023,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn font_tables_follow_the_blob_and_collection_index() {
-        use crate::layout::{native::Typesetter, Ink};
+    fn single_glyph(theme: &crate::theme::Theme) -> crate::layout::LineLayout {
+        use crate::layout::native::Typesetter;
 
-        let theme = crate::program::ThemeProgram::default().theme(10.);
         let lyric = crate::model::Lyric { words: "W".into(), duration_ms: 1000., ..Default::default() };
         let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
         let mut fonts = Typesetter::bundled();
-        fonts.measure(640., false, &song, &theme).unwrap();
-        let mut layout = fonts.take_line(0, &song.lines[0], &theme).unwrap();
+        fonts.measure(640., false, &song, theme).unwrap();
+        fonts.take_line(0, &song.lines[0], theme).unwrap()
+    }
+
+    #[test]
+    fn font_tables_follow_the_blob_and_collection_index() {
+        use crate::layout::Ink;
+        let mut layout = single_glyph(&crate::program::ThemeProgram::default().theme(10.));
         let Ink::Native(shape, ..) = &layout.slots[0].ink else { unreachable!() };
         let original = shape.font.clone();
         let mut other = original.clone();
@@ -1059,15 +1063,11 @@ mod tests {
 
     #[test]
     fn repeated_exact_weights_keep_each_phase_and_base_advance() {
-        use crate::layout::{native::Typesetter, Ink, Owner};
+        use crate::layout::{Ink, Owner};
         let mut theme = crate::program::ThemeProgram::default().theme(10.);
         theme.weight_stages = crate::weights::Stages::Exact;
         theme.pulse.weight = 100.;
-        let lyric = crate::model::Lyric { words: "W".into(), duration_ms: 1000., ..Default::default() };
-        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
-        let mut fonts = Typesetter::bundled();
-        fonts.measure(640., false, &song, &theme).unwrap();
-        let mut layout = fonts.take_line(0, &song.lines[0], &theme).unwrap();
+        let mut layout = single_glyph(&theme);
         let weights = [777.5, 777.5, 777.5, 777.5, 323., 777.5, 777.5, 777.5];
         layout.slots = vec![layout.slots[0].clone(); weights.len()];
         for (i, slot) in layout.slots.iter_mut().enumerate() {

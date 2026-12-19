@@ -19,15 +19,6 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = textBindings)]
     fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
         -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = submitText)]
-    fn submit_text(
-        groups: &JsValue,
-        texture: &JsValue,
-        globals: &JsValue,
-        pointer: u32,
-        length: u32,
-        count: u32,
-    ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = glowBindings)]
     fn glow_bindings(
         program: &JsValue,
@@ -37,8 +28,8 @@ extern "C" {
         shader: &str,
         size: u32,
     ) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = submitGlow)]
-    fn submit_glow(
+    #[wasm_bindgen(catch, js_name = submitBatch)]
+    fn submit_frame(
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
@@ -301,41 +292,36 @@ impl Context {
                     draw.partial,
                 )
                 .ok()
-            } else if draw.dirty == 0 {
-                if groups.text.as_ref().is_none_or(|(kind, _)| *kind != self.tiled) {
-                    let view = if self.tiled {
-                        self.glow_view.as_ref()?
-                    } else {
-                        self.atlas.as_ref().map(|a| &a.views[0]).unwrap_or(&self.empty)
-                    };
-                    groups.text = Some((
-                        self.tiled,
-                        text_bindings(
-                            program,
-                            pages.view.as_webgpu()?.as_ref(),
-                            view.as_webgpu()?.as_ref(),
-                            stream.buffer.as_webgpu()?.as_ref(),
-                        )
-                        .ok()?,
-                    ));
-                }
-                submit_text(
-                    &groups.text.as_ref()?.1,
-                    texture.as_ref(),
-                    globals.as_ref(),
-                    draw.upload.as_ptr() as u32,
-                    draw.upload.len() as u32,
-                    count,
-                )
-                .ok()
             } else {
-                submit_glow(
-                    groups.glow.as_ref()?,
+                let (bindings, tiles) = if draw.dirty == 0 {
+                    if groups.text.as_ref().is_none_or(|(kind, _)| *kind != self.tiled) {
+                        let view = if self.tiled {
+                            self.glow_view.as_ref()?
+                        } else {
+                            self.atlas.as_ref().map(|a| &a.views[0]).unwrap_or(&self.empty)
+                        };
+                        groups.text = Some((
+                            self.tiled,
+                            text_bindings(
+                                program,
+                                pages.view.as_webgpu()?.as_ref(),
+                                view.as_webgpu()?.as_ref(),
+                                stream.buffer.as_webgpu()?.as_ref(),
+                            )
+                            .ok()?,
+                        ));
+                    }
+                    (&groups.text.as_ref()?.1, 0)
+                } else {
+                    (groups.glow.as_ref()?, draw.tiles?)
+                };
+                submit_frame(
+                    bindings,
                     texture.as_ref(),
                     globals.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
-                    draw.tiles?,
+                    tiles,
                     count,
                 )
                 .ok()
