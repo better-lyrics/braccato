@@ -1,5 +1,9 @@
 // Benchmarks the renderers on the demo's compare page, in a real Chrome, and optionally profiles them.
 //
+//   pnpm compare --save .bench/before.json       save matched screenshots and timings
+//   pnpm compare --baseline .bench/before.json   render the offline comparison in .bench/comparison.html
+//   --times 1,3,6 --scale 1 --hz 60              capture seconds, device scale and target refresh rate
+//   --headless                                   software validation only
 //   pnpm bench                                   the default scenarios, Rust renderer, 3 runs each
 //   pnpm bench --renderers rs,dom                both renderers, for a comparison
 //   pnpm bench --scenarios kettle:sustain --runs 5 --seconds 20
@@ -49,30 +53,38 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { headlessFlags } from "./browser/headless";
+import { captureFrames, readBaseline, saveComparison, verifyAdapter, type Comparison } from "./comparison";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEMO = join(ROOT, "demo");
 const WASM = join(ROOT, "packages/core-rs/pkg/braccato_core_rs_bg.wasm");
 
+const comparing = process.argv.includes("--compare");
 const { values: args } = parseArgs({
   options: {
     scenarios: {
       type: "string",
-      default: "kettle:default,kettle:sustain,the-steps:default,kettle*4:default,kettle:default:stage",
+      default: comparing
+        ? "kettle:default,kettle:default:stage"
+        : "kettle:default,kettle:sustain,the-steps:default,kettle*4:default,kettle:default:stage",
     },
     renderers: { type: "string", default: "rs" },
     timing: { type: "string", default: "syllables" },
     expressive: { type: "boolean" },
     "weight-stages": { type: "string" },
     runs: { type: "string", default: "3" },
-    seconds: { type: "string", default: "15" },
-    warmup: { type: "string", default: "3" },
+    seconds: { type: "string", default: comparing ? "3" : "15" },
+    warmup: { type: "string", default: comparing ? "1" : "3" },
     start: { type: "string", default: "0" },
     window: { type: "string", default: "1280x960" },
     profile: { type: "boolean", default: false },
     out: { type: "string", default: join(ROOT, ".bench") },
     save: { type: "string" },
     baseline: { type: "string" },
+    compare: { type: "boolean" },
+    times: { type: "string", default: "1,3,6" },
+    scale: { type: "string", default: "1" },
+    hz: { type: "string", default: "60" },
     url: { type: "string" },
     headless: { type: "boolean", default: false },
     "chrome-flag": { type: "string", multiple: true, default: [] },
@@ -104,6 +116,27 @@ const START = Number(args.start);
 const [WIDTH, HEIGHT] = args.window.split("x").map(Number);
 const RENDERERS = args.renderers.split(",").map(r => r.trim()) as Renderer[];
 const SCENARIOS = args.scenarios.split(",").map(parseScenario);
+const times = args.times.split(",").map(Number);
+const hz = Number(args.hz);
+const scale = Number(args.scale);
+if (
+  args.compare &&
+  (args.url ||
+    args.renderers !== "rs" ||
+    args.times.split(",").some(t => !t.trim()) ||
+    ![START, WARMUP, SECONDS].every(t => Number.isFinite(t) && t >= 0) ||
+    !/^[1-9]\d*x[1-9]\d*$/.test(args.window) ||
+    !times.every(t => Number.isFinite(t) && t >= 0) ||
+    !Number.isInteger(RUNS) ||
+    RUNS < 1 ||
+    !(SECONDS > 0) ||
+    !(hz > 0 && hz <= 500) ||
+    !(scale > 0 && scale <= 8))
+) {
+  throw new Error(
+    "compare requires local rs, positive runs/seconds, scale up to 8, Hz up to 500 and nonnegative capture times"
+  );
+}
 
 type Renderer = "rs" | "dom";
 interface Scenario {
@@ -163,7 +196,22 @@ class Cdp {
   send(method: string, params: object = {}, sessionId?: string): Promise<any> {
     const id = ++this.#id;
     this.ws.send(JSON.stringify({ id, method, params, sessionId }));
-    return new Promise((resolve, reject) => this.#pending.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error("Chrome timed out during " + method));
+      }, 30000);
+      this.#pending.set(id, {
+        resolve: value => {
+          clearTimeout(timeout);
+          resolve(value);
+        },
+        reject: error => {
+          clearTimeout(timeout);
+          reject(error);
+        },
+      });
+    });
   }
 
   close() {
@@ -337,6 +385,7 @@ async function counters(cdp: Cdp, page: Page): Promise<Counters> {
 }
 
 interface PageProfile {
+  intervals?: number[];
   fields: string[] | null;
   frames: number[] | null;
   gpu: number[] | null;
@@ -390,26 +439,28 @@ async function measure(
   base: string,
   profileTo?: string
 ): Promise<{ setup: Setup; numbers: Numbers }> {
-  const query = new URLSearchParams({
-    song: scenario.song,
-    repeat: String(scenario.repeat),
-    theme: scenario.theme,
-    layout: scenario.layout,
-    timing: args.timing,
-    ...(args.expressive ? { expressive: "" } : {}),
-    mode: renderer,
-    t: String(START),
-    bench: "",
-  });
+  const query = scenarioQuery(scenario, renderer, START);
   await page.send("Page.navigate", { url: `${base}/compare.html?${query}` });
   const view = renderer === "rs" ? "rsView" : "domView";
   // A profiled run leaves the renderer's own timers off, so the profile shows only the renderer.
   const timed = renderer === "rs" && !profileTo;
   await waitFor(
     "the renderer",
-    () => page.evaluate<boolean>(`!!window.compare?.${view}?.renderer && window.compare.player.readyState >= 1`),
+    () =>
+      page.evaluate<boolean>(
+        `location.search === ${JSON.stringify("?" + query)} && !!window.compare?.${view}?.renderer && window.compare.player.readyState >= 1`
+      ),
     60_000
   );
+  if (comparison && (await page.evaluate("window.rendererHash")) !== comparison.wasm)
+    throw new Error("Browser loaded a different renderer binary");
+  if (comparison) {
+    await waitFor(
+      "the first rendered frame",
+      () => page.evaluate<boolean>("window.compare.rsView.renderer.stats().drawnFrames > 0"),
+      30000
+    );
+  }
   const setup = await page.evaluate<Setup>(`(async () => {
 		await document.fonts.ready;
 		const { player, rsView } = window.compare;
@@ -429,6 +480,17 @@ async function measure(
   }
   await sleep(WARMUP * 1000);
   if (timed) await page.evaluate("void window.compare.rsView.renderer.takeProfile()");
+  if (comparison && timed)
+    await page.evaluate(`(()=>{
+    window.intervals=[];
+    let last;
+    requestAnimationFrame(function sample(now){
+      if (!window.benchRun) return;
+      if (last!==undefined) window.intervals.push(now-last);
+      last=now;
+      requestAnimationFrame(sample);
+    });
+  })()`);
   if (profileTo) {
     await page.send("Profiler.enable");
     await page.send("Profiler.setSamplingInterval", { interval: 100 });
@@ -446,7 +508,9 @@ async function measure(
 		const canvas = renderer ? rsView.querySelector("canvas") : null;
 		if (!window.benchRun) return null;
 		player.pause();
+    window.benchRun=false;
 		return {
+      intervals:window.intervals,
 			fields: profile?.fields ?? null,
 			frames: profile ? Array.from(profile.frames) : null,
 			gpu: profile ? Array.from(profile.gpu) : null,
@@ -458,6 +522,9 @@ async function measure(
 		};
 	})()`);
   if (!result) throw new Reloaded();
+  if (comparison && (await page.evaluate("window.rendererGPU?.adapter")) !== comparison.adapter)
+    throw new Error("Renderer changed WebGPU adapters during measurement");
+
   if (renderer === "rs" && (args.expressive || stages)) {
     // Take the snapshot after all counters stop. Submitting a nonempty draw
     // list does not guarantee successful texture uploads.
@@ -487,6 +554,7 @@ async function measure(
     "process browser": perSecond(before.processes, after.processes, "browser"),
   };
   if (result.fields && result.frames) {
+    if (comparison && !result.frames.length) throw new Error("No timed renderer frames");
     const width = result.fields.length;
     const count = result.frames.length / width;
     const column = (index: number) => Array.from({ length: count }, (_, row) => result.frames![row * width + index]);
@@ -501,9 +569,17 @@ async function measure(
     if (result.gpu && result.gpu.length > 0) {
       const gpu = [...result.gpu].sort((a, b) => a - b);
       numbers["gpu mean"] = mean(gpu);
+      numbers["gpu p50"] = percentile(gpu, 0.5);
       numbers["gpu p95"] = percentile(gpu, 0.95);
+      numbers["gpu p99"] = percentile(gpu, 0.99);
     }
     if (result.quads !== null) numbers.quads = result.quads;
+  }
+  if (result.intervals) {
+    numbers["estimated missed refreshes"] = result.intervals.reduce(
+      (sum, ms) => sum + Math.max(0, Math.round((ms * hz) / 1000) - 1),
+      0
+    );
   }
   return {
     setup: { ...setup, viewport: `${setup.viewport}${result.canvas ? `, canvas ${result.canvas}` : ""}` },
@@ -692,12 +768,32 @@ function hasNames(wasm: Buffer): boolean {
 
 // -- Main ----------------------------------------------------------------------------
 
+let comparison: Comparison | undefined;
+let sequence = 0;
+function scenarioQuery(scenario: Scenario, renderer: Renderer, t: number) {
+  return new URLSearchParams({
+    song: scenario.song,
+    repeat: String(scenario.repeat),
+    theme: scenario.theme,
+    layout: scenario.layout,
+    timing: args.timing,
+    ...(args.expressive ? { expressive: "" } : {}),
+    mode: renderer,
+    t: String(t),
+    bench: "",
+    ...(args.compare ? { verify: "" } : {}),
+    run: String(++sequence),
+  });
+}
+
 async function main() {
+  const before = args.compare ? await readBaseline(args, args.out, args.save, args.baseline) : undefined;
   if (RENDERERS.includes("rs") && !existsSync(WASM)) {
     throw new Error("core-rs is not built: pnpm -C packages/core-rs build (or build:profiling)");
   }
   if (!existsSync(join(ROOT, "packages/core/dist"))) throw new Error("core is not built: pnpm build");
   if (RENDERERS.includes("rs") && newestSource() > statSync(WASM).mtimeMs) {
+    if (args.compare) throw new Error("Stale renderer Wasm. Run pnpm -C packages/core-rs build first.");
     console.warn("The wasm is older than core-rs's Rust sources, so this measures old code: rebuild it first.");
   }
   if (args.profile && RENDERERS.includes("rs") && !hasNames(readFileSync(WASM))) {
@@ -707,6 +803,15 @@ async function main() {
   }
   const base = args.url ?? (await startDevServer());
   const { cdp, page } = await startChrome();
+  if (args.compare) {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: WIDTH,
+      height: HEIGHT,
+      deviceScaleFactor: scale,
+      mobile: false,
+    });
+    comparison = await verifyAdapter(page, base, WASM, (await cdp.send("Browser.getVersion")).product, !!args.headless);
+  }
   const results: RunResult[] = [];
   let isolated = true;
   for (let run = 1; run <= RUNS; run++) {
@@ -729,9 +834,38 @@ async function main() {
   }
 
   const report = summarize(results);
-  const baseline = args.baseline ? (JSON.parse(await readFile(args.baseline, "utf8")).report as Report) : undefined;
-  printReport(report, baseline);
-  if (args.save) {
+  const baseline = args.compare
+    ? before
+    : args.baseline
+      ? JSON.parse(await readFile(args.baseline, "utf8"))
+      : undefined;
+  const comparable =
+    !comparison ||
+    (!comparison.software &&
+      before?.comparison.adapter === comparison.adapter &&
+      before?.comparison.browser === comparison.browser &&
+      !before.comparison.software);
+  if (baseline && !comparable) console.warn("Skipping timing deltas for software runs or different GPUs or browsers.");
+  printReport(report, comparable ? baseline?.report : undefined);
+  if (comparison) {
+    for (const scenario of SCENARIOS) {
+      const name = label(scenario, "rs");
+      comparison.frames[name] = await captureFrames(
+        page,
+        base,
+        times,
+        t => scenarioQuery(scenario, "rs", t),
+        comparison,
+        stages
+      );
+    }
+    await saveComparison(
+      { args, date: new Date().toISOString(), report, results, comparison },
+      args.out,
+      args.save,
+      before
+    );
+  } else if (args.save) {
     await writeFile(args.save, JSON.stringify({ args, date: new Date().toISOString(), report, results }, null, "\t"));
     console.log(`\nSaved to ${args.save}`);
   }

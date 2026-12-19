@@ -387,13 +387,46 @@ pnpm lint             # Biome linting
 pnpm lint:fix         # Auto-fix
 pnpm typecheck        # TypeScript checks
 
-pnpm package          # Emit the @braccato/core artifact to packages/core/dist
+pnpm package          # Emit the DOM renderer to packages/core/dist
 pnpm -C demo dev      # Serve the page at http://localhost:5173/
 pnpm -C demo build    # Build the page to demo/dist
 ```
 
 The demo is a workspace member, so `pnpm dev` and `pnpm build` reach it too. Either way its own
 `predev` and `prebuild` synthesize the demo audio first, which is generated rather than committed.
+
+Self-checks run in up to four isolated processes. Use `pnpm selfcheck --jobs 1 boundary`
+to debug a single group. Each supplied path fragment must match. Multiple fragments select
+the union of matching files.
+
+### Comparing renderer changes
+
+Build with Rust and wasm-pack installed. Use a recent Chrome with WebGPU, or set
+`CHROME_PATH` to its executable. Run both captures with the same settings on the same
+machine. Store the baseline outside the worktree if you plan to switch checkouts.
+
+```bash
+pnpm build
+pnpm compare --save .bench/before.json
+# Edit the renderer, rebuild it and capture the same cases again
+pnpm build
+pnpm compare --baseline .bench/before.json
+```
+
+Open `.bench/comparison.html` locally to scrub both captures and their amplified pixel
+differences. Each capture includes the revision, Wasm digest, browser, adapter and
+per-run measurements. The default run measures the scrolling and stage layouts three
+times each, then takes screenshots at 1, 3 and 6 seconds. Use `--scenarios kettle:default`,
+`--times 1,2,3`, `--scale 1.25` or `--window 1280x960` to isolate a case. See
+`pnpm compare --help` for benchmark options. A sibling Better Lyrics checkout can also run
+`npm run bl -- compare` to rebuild changed renderer inputs first. Output paths are relative
+to Braccato.
+
+Use `--headless` for software validation. Performance comparisons require a hardware adapter.
+The report omits timing changes for software runs or different browsers or GPUs. GPU timings
+depend on timestamp query support. Missed refreshes are estimates based on animation frame
+intervals at the target `--hz` (default 60). Screenshots and optional `--profile` sampling
+run separately from timing measurements. Remote fonts are blocked for repeatability.
 
 ## Project structure
 

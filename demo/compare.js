@@ -127,12 +127,40 @@ function shape(score, timing) {
   return score;
 }
 
+async function loadRenderer() {
+  const options = {
+    fonts: [{ url: new URL("../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url).href }],
+  };
+  if (!params.has("verify")) return load(undefined, options);
+  // Record the renderer's actual choice, including a fallback after device loss.
+  if (navigator.gpu) {
+    const request = navigator.gpu.requestAdapter.bind(navigator.gpu);
+    navigator.gpu.requestAdapter = async options => {
+      const gpu = await request(options);
+      if (gpu) {
+        const { vendor, architecture, device, description, isFallbackAdapter } = gpu.info;
+        const adapter = [vendor, architecture, device, description].filter(Boolean).join(" ");
+        const software = !!(
+          isFallbackAdapter ||
+          gpu.isFallbackAdapter ||
+          !adapter ||
+          /swiftshader|llvmpipe|software|lavapipe|warp/i.test(adapter)
+        );
+        window.rendererGPU = { adapter, software };
+      }
+      return gpu;
+    };
+  }
+  const url = new URL("../packages/core-rs/pkg/braccato_core_rs_bg.wasm", import.meta.url);
+  const bytes = await (await fetch(url, { cache: "no-store" })).arrayBuffer();
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  window.rendererHash = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+  return load(bytes, options);
+}
 const [, core] = await Promise.all([
   import("@braccato/core-dom/element"),
   import("@braccato/core-dom"),
-  load(undefined, {
-    fonts: [{ url: new URL("../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url).href }],
-  }),
+  loadRenderer(),
 ]).then(([a, b]) => [a, b]);
 defineLyricsElement("braccato-lyrics-rs");
 
