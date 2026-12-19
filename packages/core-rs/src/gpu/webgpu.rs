@@ -410,15 +410,20 @@ struct MaskLine {
     instances: std::ops::Range<u32>,
 }
 
-/// Entries describe the last completed atlas, in packing order. A hit must
-/// occupy exactly the same rectangle and use the same source pixels.
-/// Current regions never overlap, so a dirty entry can
-/// be cleared and replaced without disturbing any hits.
+/// Regions never overlap, so each cached rectangle tracks its own last
+/// draw. Reusing one for a subpixel change must not move its reference
+/// point when another region is redrawn.
 #[derive(Default)]
 struct BlurCache {
-    inputs: Vec<BlurInput>,
-    quads: Vec<Quad>,
+    entries: Vec<BlurEntry>,
     dirty: Vec<usize>,
+}
+
+#[derive(Default)]
+struct BlurEntry {
+    upload: u64,
+    region: BlurRegion,
+    quads: Vec<Quad>,
 }
 
 impl BlurCache {
@@ -426,29 +431,22 @@ impl BlurCache {
         self.dirty.clear();
         for (i, input) in inputs.iter().enumerate() {
             if !resized
-                && self.inputs.get(i).is_some_and(|old| {
+                && self.entries.get(i).is_some_and(|old| {
                     old.upload == input.upload
                         && old.region == input.region
-                        && as_bytes::<_, u8>(&self.quads[old.quads.clone()])
-                            == as_bytes::<_, u8>(&quads[input.quads.clone()])
+                        && as_bytes::<_, u8>(&old.quads) == as_bytes::<_, u8>(&quads[input.quads.clone()])
                 })
             {
                 continue;
             }
-            self.dirty.push(i);
-        }
-        // As a focus transition settles, the radius, padding and opacity
-        // can change by far less than a visible step. Retain the atlas only
-        // when *all* changes are that small. A partial redraw still replaces
-        // every differing region, so remember() always describes real pixels
-        // and we never accumulate the tolerance from one frame to the next.
-        if !resized && !self.dirty.is_empty() && self.dirty.iter().all(|&i| self.near(i, &inputs[i], quads)) {
-            self.dirty.clear();
+            if resized || !self.near(i, input, quads) {
+                self.dirty.push(i);
+            }
         }
     }
 
     fn near(&self, i: usize, input: &BlurInput, quads: &[Quad]) -> bool {
-        let Some(old) = self.inputs.get(i) else { return false };
+        let Some(old) = self.entries.get(i) else { return false };
         if old.upload != input.upload
             || old.region.rect != input.region.rect
             || old.quads.len() != input.quads.len()
@@ -458,7 +456,7 @@ impl BlurCache {
         {
             return false;
         }
-        let prior = &self.quads[old.quads.clone()];
+        let prior = &old.quads;
         let current = &quads[input.quads.clone()];
         prior.iter().zip(current).all(|(a, b)| {
             // Allow only flat, tinted glyph masks. A shape, emoji,
@@ -479,10 +477,17 @@ impl BlurCache {
     }
 
     fn remember(&mut self, inputs: &[BlurInput], quads: &[Quad]) {
-        self.inputs.clear();
-        self.inputs.extend_from_slice(inputs);
-        self.quads.clear();
-        self.quads.extend_from_slice(quads);
+        // Keep each comparison anchored to the last pixels actually
+        // rendered in that rectangle, even when its neighbours change.
+        self.entries.resize_with(inputs.len(), BlurEntry::default);
+        for &i in &self.dirty {
+            let input = &inputs[i];
+            let entry = &mut self.entries[i];
+            entry.upload = input.upload;
+            entry.region = input.region;
+            entry.quads.clear();
+            entry.quads.extend_from_slice(&quads[input.quads.clone()]);
+        }
     }
 }
 
@@ -2275,10 +2280,11 @@ mod tests {
             unlit: [0.2; 4],
             ..Default::default()
         }; 2];
+        cache.compare(&inputs, &quads, true);
         cache.remember(&inputs, &quads);
 
-        // The same small change twice must still be measured against the
-        // original image. A second dirty job also forces both to be updated.
+        // Two small changes must add up against the original image even
+        // if a neighbouring region is redrawn in between.
         inputs[0].region.params[0] += 0.005;
         quads[0].rect[1] += 0.02;
         quads[0].lit = [0.2003; 4];
@@ -2291,12 +2297,19 @@ mod tests {
         quads[0].rect[1] -= 0.02;
         inputs[1].upload += 1;
         cache.compare(&inputs, &quads, false);
-        assert_eq!(cache.dirty, [0, 1]);
+        assert_eq!(cache.dirty, [1]);
+        cache.remember(&inputs, &quads);
+        cache.compare(&inputs, &quads, false);
+        assert!(cache.dirty.is_empty());
+        quads[0].rect[1] += 0.02;
+        cache.compare(&inputs, &quads, false);
+        assert_eq!(cache.dirty, [0]);
 
         // HDR colours and kernel tap count changes require an exact match.
         inputs[0].region.params[0] = 2.;
         quads[1].lit[0] = 1.2;
         quads[1].unlit = quads[1].lit;
+        cache.compare(&inputs, &quads, true);
         cache.remember(&inputs, &quads);
         inputs[0].region.params[0] += 0.001;
         quads[1].rect[1] += 0.001;
@@ -2315,6 +2328,7 @@ mod tests {
             })
             .collect();
         let mut quads = [Quad::default(); 4];
+        cache.compare(&inputs, &quads, true);
         cache.remember(&inputs, &quads);
         cache.compare(&inputs, &quads, false);
         assert!(cache.dirty.is_empty());

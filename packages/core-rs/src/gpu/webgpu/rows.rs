@@ -25,12 +25,14 @@ pub(super) fn span(quad: &Quad) -> (f32, f32) {
 /// quad. Grow immediately for a taller line, but wait for more than a block of headroom to
 /// shrink, so a line crossing a block boundary during its entrance cannot thrash the surface.
 pub(super) fn stage_skip(height: u32, css_height: f32, first_y: f32, skip: u32) -> u32 {
-    const BLOCK: u32 = 96;
+    // Keep a single short line in the same two blocks through its entrance.
+    // A wrap can then grow the bitmap by one block at a time.
+    const BLOCK: u32 = 48;
     let top = (first_y * height as f32 / css_height).floor() as u32;
     let need = height.saturating_sub(top).saturating_add(2);
     let held = height - skip;
     if need > held || need.saturating_add(BLOCK + 32) < held {
-        height.saturating_sub(need.next_multiple_of(BLOCK))
+        height.saturating_sub(need.max(2 * BLOCK).next_multiple_of(BLOCK))
     } else {
         skip
     }
@@ -354,9 +356,12 @@ mod tests {
     fn stage_surface_grows_before_ink_would_clip_and_holds_near_a_boundary() {
         let skip = stage_skip(900, 600., 540., 0);
         assert_eq!(skip, 804);
-        assert_eq!(stage_skip(900, 600., 537., skip), 708);
-        assert_eq!(stage_skip(900, 600., 540., 708), 708);
-        assert_eq!(stage_skip(900, 600., 570., 708), skip);
+        assert_eq!(stage_skip(900, 600., 590., 0), skip);
+        assert_eq!(stage_skip(900, 600., 500., 0), 708);
+        assert_eq!(stage_skip(80, 80., 60., 0), 0);
+        assert_eq!(stage_skip(900, 600., 537., skip), 756);
+        assert_eq!(stage_skip(900, 600., 540., 756), 756);
+        assert_eq!(stage_skip(900, 600., 570., 756), skip);
         assert_eq!(stage_skip(900, 600., -10., skip), 0);
         assert_eq!(stage_skip(1, 1., 0., 0), 0);
     }
