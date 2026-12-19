@@ -1298,28 +1298,42 @@ impl Context {
         Atlas { _textures: textures, views, width, height }
     }
 
+    fn bind_group<const N: usize>(
+        device: &wgpu::Device,
+        label: &str,
+        layout: &wgpu::BindGroupLayout,
+        resources: [wgpu::BindingResource<'_>; N],
+    ) -> wgpu::BindGroup {
+        let entries = std::array::from_fn::<_, N, _>(|i| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: resources[i].clone(),
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+    }
+
+    fn atlas_views<'a>(atlas: &'a Option<Atlas>, empty: &'a wgpu::TextureView) -> [&'a wgpu::TextureView; 2] {
+        atlas.as_ref().map_or([empty; 2], |atlas| atlas.views.each_ref())
+    }
+
     /// Makes the bind groups that are missing, for what there is.
     fn bind(&mut self) {
         let Some(pages) = self.pages.as_ref() else { return };
         let quad = |globals: &wgpu::Buffer, atlas: &wgpu::TextureView| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("quads"),
-                layout: &self.quad_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pages.view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.line_sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(atlas) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.blur_sampler) },
+            Self::bind_group(
+                &self.device,
+                "quads",
+                &self.quad_layout,
+                [
+                    globals.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&pages.view),
+                    wgpu::BindingResource::Sampler(&self.line_sampler),
+                    wgpu::BindingResource::TextureView(atlas),
+                    wgpu::BindingResource::Sampler(&self.blur_sampler),
                 ],
-            })
+            )
         };
-        let atlas_views = self.atlas.as_ref().map(|a| &a.views);
-        let result = if self.tiled {
-            self.glow_view.as_ref().unwrap()
-        } else {
-            atlas_views.map(|v| &v[0]).unwrap_or(&self.empty)
-        };
+        let [atlas, _] = Self::atlas_views(&self.atlas, &self.empty);
+        let result = if self.tiled { self.glow_view.as_ref().unwrap() } else { atlas };
         if self.bindings.canvas.is_none() {
             self.bindings.canvas = Some(quad(&self.canvas_globals.buffer, result));
         }
@@ -1331,20 +1345,18 @@ impl Context {
             // Not the atlas, which the jobs are drawn into.
             self.bindings.jobs = Some(quad(&self.atlas_globals.buffer, &self.empty));
         }
-        if let (None, Some(views)) = (&self.bindings.blur, atlas_views) {
+        if let (None, Some(Atlas { views, .. })) = (&self.bindings.blur, &self.atlas) {
             let blur = |source: &wgpu::TextureView| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("blur"),
-                    layout: &self.blur_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: self.atlas_globals.buffer.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.blur_sampler),
-                        },
+                Self::bind_group(
+                    &self.device,
+                    "blur",
+                    &self.blur_layout,
+                    [
+                        self.atlas_globals.buffer.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(source),
+                        wgpu::BindingResource::Sampler(&self.blur_sampler),
                     ],
-                })
+                )
             };
             self.bindings.blur = Some([blur(&views[0]), blur(&views[1])]);
         }

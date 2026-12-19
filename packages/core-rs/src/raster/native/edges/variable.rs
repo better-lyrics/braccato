@@ -248,20 +248,20 @@ fn fill(
                 let (left, right) = (points[a], points[b]);
                 let (d, e) = (deltas[a], deltas[b]);
                 let mut inherit = |v: i32, x: i32, y: i32, dx: i32, dy: i32, vertical| {
+                    let (lo, hi, d1, d2) = if x < y { (x, y, dx, dy) } else { (y, x, dy, dx) };
                     if dx == dy {
                         Some(dx)
                     } else if x == y {
                         Some(0)
-                    } else if v <= x.min(y) {
-                        Some(if x < y { dx } else { dy })
-                    } else if v >= x.max(y) {
-                        Some(if x < y { dy } else { dx })
+                    } else if v <= lo {
+                        Some(d1)
+                    } else if v >= hi {
+                        Some(d2)
                     } else {
                         // Keep these spans in the representable 16.16 range.
                         if [x, y, dx, dy].iter().any(|v| v.unsigned_abs() >= 8192) {
                             return None;
                         }
-                        let (lo, hi, d1, d2) = if x < y { (x, y, dx, dy) } else { (y, x, dy, dx) };
                         interpolate.push(Between {
                             index: i as u8,
                             vertical,

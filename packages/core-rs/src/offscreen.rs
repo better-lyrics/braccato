@@ -498,9 +498,7 @@ mod tests {
             })
             .collect();
         let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Default::default());
-        let mut measured = Typesetter::bundled()
-            .measure(Viewport { width: 480., left: 0., top: 0., stage: false }, &song, &theme, 10.)
-            .unwrap();
+        let mut measured = Typesetter::bundled().measure(480., false, &song, &theme).unwrap();
         let height = 250.;
         let scroll = Scroll::new(&song, &measured, &theme, &Default::default(), height);
         let lines = &measured.lines;
@@ -576,9 +574,7 @@ mod tests {
             ..Default::default()
         });
         let song = build_song(&lyrics, &[], &Default::default(), &theme.settings, Decorations::default());
-        let measured = Typesetter::bundled()
-            .measure(Viewport { width: 480., left: 0., top: 0., stage: true }, &song, &theme, 10.)
-            .unwrap();
+        let measured = Typesetter::bundled().measure(480., true, &song, &theme).unwrap();
         let timeline = crate::stage::Timeline::new(&song, &measured, 300., &theme);
         assert!(timeline.visible(0.).is_empty());
         let mut peak = 0;

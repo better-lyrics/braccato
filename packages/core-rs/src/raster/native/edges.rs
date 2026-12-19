@@ -395,43 +395,38 @@ impl Paths {
         }
     }
 
-    fn scaled(&mut self, key: &Key, points: &[u8], build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
-        let hash = foldhash::fast::FixedState::default().hash_one(points);
+    fn get_or_draw(
+        &mut self,
+        key: &Key,
+        points: Option<&[u8]>,
+        build: impl FnOnce() -> Option<Path>,
+    ) -> Option<Rc<Path>> {
         let now = self.clock;
         let limit = self.limit();
-        let shard = &mut self.shards[hash as usize % SHARDS];
-        let (font, glyph) = (key.font, key.glyph);
-        let search = OutlineKey::Scaled { font, glyph, hash, points: Cow::Borrowed(points) };
-        if let Some(hit) = shard.entries.get(&search) {
+        let (shard, id) = if let Some(points) = points {
+            let hash = foldhash::fast::FixedState::default().hash_one(points);
+            let shard = &mut self.shards[hash as usize % SHARDS];
+            let id = OutlineKey::Scaled { font: key.font, glyph: key.glyph, hash, points: Cow::Borrowed(points) };
+            (shard, id)
+        } else {
+            (self.shard(key), OutlineKey::Raw(key.clone()))
+        };
+        if let Some(hit) = shard.entries.get(&id) {
             hit.last_used.set(now);
             return Some(hit.clone());
         }
         let path = Rc::new(build()?);
-        let id = OutlineKey::Scaled { font, glyph, hash, points: Cow::Owned(points.to_vec()) };
-        shard.entries.insert(id, path.clone());
-        shard.bytes += points.len();
         let next = now.wrapping_add(1);
-        shard.account(&path, limit, next);
-        self.clock = next;
-        Some(path)
-    }
-
-    fn get_or_draw(&mut self, key: &Key, build: impl FnOnce() -> Option<Path>) -> Option<Rc<Path>> {
-        let now = self.clock;
-        let limit = self.limit();
-        let shard = self.shard(key);
-        let entry = match shard.entries.entry(OutlineKey::Raw(key.clone())) {
-            std::collections::hash_map::Entry::Occupied(hit) => {
-                let path = hit.get();
-                path.last_used.set(now);
-                return Some(path.clone());
+        path.last_used.set(next);
+        shard.bytes += id.bytes() + path.edges.capacity() * size_of::<Edge>();
+        let owned = match id {
+            OutlineKey::Raw(key) => OutlineKey::Raw(key),
+            OutlineKey::Scaled { font, glyph, hash, points } => {
+                OutlineKey::Scaled { font, glyph, hash, points: Cow::Owned(points.into_owned()) }
             }
-            std::collections::hash_map::Entry::Vacant(entry) => entry,
         };
-        let path = Rc::new(build()?);
-        entry.insert(path.clone());
-        let next = now.wrapping_add(1);
-        shard.account(&path, limit, next);
+        shard.entries.insert(owned, path.clone());
+        shard.trim(limit, next);
         self.clock = next;
         Some(path)
     }
@@ -450,12 +445,6 @@ impl PathShard {
     const BYTES: usize = 8 * 1024 * 1024 / SHARDS;
     const EXPANDED: usize = 16 * 1024 * 1024 / SHARDS;
     const ENTRIES: usize = 8192 / SHARDS;
-
-    fn account(&mut self, path: &Path, limit: usize, now: u32) {
-        path.last_used.set(now);
-        self.bytes += path.edges.capacity() * size_of::<Edge>();
-        self.trim(limit, now);
-    }
 
     fn trim(&mut self, limit: usize, now: u32) {
         if self.bytes < limit && self.entries.len() < Self::ENTRIES {
@@ -495,7 +484,7 @@ impl Masks {
         if animating {
             if let Some(glyph) = self.templates.scale(font.data, key) {
                 self.paths.expanded |= self.cache.is_empty();
-                if let Some(path) = self.paths.scaled(key, glyph.bytes(), || {
+                if let Some(path) = self.paths.get_or_draw(key, Some(glyph.bytes()), || {
                     self.pen.reset();
                     if !glyph.draw(&mut self.pen) {
                         return None;
@@ -507,7 +496,7 @@ impl Masks {
                 }
             }
         }
-        self.paths.get_or_draw(key, || {
+        self.paths.get_or_draw(key, None, || {
             // Resolve font tables once per run, on its first miss. Cached
             // variable contours need no further font table lookups.
             let collection = match outlines {
@@ -721,20 +710,20 @@ mod tests {
         let mut key = cache_key(1);
         let draw = || Path::new(&Pen::default());
         let points = [1; 16];
-        let original = paths.scaled(&key, &points, draw).unwrap();
+        let original = paths.get_or_draw(&key, Some(&points), draw).unwrap();
         key.coords.push(57);
         key.size = 30f32.to_bits();
-        let same = paths.scaled(&key, &points, || panic!("rebuilt an identical outline")).unwrap();
+        let same = paths.get_or_draw(&key, Some(&points), || panic!("rebuilt an identical outline")).unwrap();
         assert!(Rc::ptr_eq(&original, &same));
         let mut changed = points;
         changed[15] += 1;
-        let different = paths.scaled(&key, &changed, draw).unwrap();
-        let raw = paths.get_or_draw(&key, draw).unwrap();
+        let different = paths.get_or_draw(&key, Some(&changed), draw).unwrap();
+        let raw = paths.get_or_draw(&key, None, draw).unwrap();
         key.glyph += 1;
-        let other_glyph = paths.scaled(&key, &points, draw).unwrap();
+        let other_glyph = paths.get_or_draw(&key, Some(&points), draw).unwrap();
         key.glyph -= 1;
         key.font[1] += 1;
-        let other_face = paths.scaled(&key, &points, draw).unwrap();
+        let other_face = paths.get_or_draw(&key, Some(&points), draw).unwrap();
         for path in [different, raw, other_glyph, other_face] {
             assert!(!Rc::ptr_eq(&original, &path));
         }
@@ -745,7 +734,7 @@ mod tests {
     fn image_fallback_returns_the_borrowed_outline_budget() {
         let mut paths = Paths { expanded: true, ..Default::default() };
         let points = vec![0; PathShard::BYTES];
-        let path = paths.scaled(&cache_key(1), &points, || Path::new(&Pen::default())).unwrap();
+        let path = paths.get_or_draw(&cache_key(1), Some(&points), || Path::new(&Pen::default())).unwrap();
         assert!(paths.shards.iter().any(|s| s.bytes >= PathShard::BYTES));
         paths.reserve_images();
         assert_eq!(paths.limit(), PathShard::BYTES);
@@ -770,16 +759,16 @@ mod tests {
         // The same glyph in different faces lands in one shard, but each
         // face needs a distinct outline. Touch only the first one again.
         paths.clock = u32::MAX - 16;
-        let hot = paths.get_or_draw(&cache_key(0), draw).unwrap();
-        let queued = paths.get_or_draw(&cache_key(1), draw).unwrap();
-        paths.get_or_draw(&cache_key(2), draw).unwrap();
+        let hot = paths.get_or_draw(&cache_key(0), None, draw).unwrap();
+        let queued = paths.get_or_draw(&cache_key(1), None, draw).unwrap();
+        paths.get_or_draw(&cache_key(2), None, draw).unwrap();
 
         // Let other shards age these entries past the sweep boundary.
         paths.clock = paths.clock.wrapping_add(40);
-        let hit = paths.get_or_draw(&cache_key(0), || panic!("redrew a hit")).unwrap();
+        let hit = paths.get_or_draw(&cache_key(0), None, || panic!("redrew a hit")).unwrap();
         assert!(Rc::ptr_eq(&hot, &hit));
         assert!(!Rc::ptr_eq(&hot, &queued));
-        paths.get_or_draw(&cache_key(3), draw).unwrap();
+        paths.get_or_draw(&cache_key(3), None, draw).unwrap();
 
         let shard = paths.shard(&cache_key(0));
         assert_eq!((shard.entries.len(), shard.bytes), (2, 2 * block));
@@ -787,8 +776,8 @@ mod tests {
         assert!(shard.entries.contains_key(&OutlineKey::Raw(cache_key(3))));
         assert!(!shard.entries.contains_key(&OutlineKey::Raw(cache_key(1))));
         paths.clock += 40;
-        paths.get_or_draw(&cache_key(4), draw).unwrap();
-        paths.get_or_draw(&cache_key(5), draw).unwrap();
+        paths.get_or_draw(&cache_key(4), None, draw).unwrap();
+        paths.get_or_draw(&cache_key(5), None, draw).unwrap();
         let shard = paths.shard(&cache_key(0));
         assert_eq!((shard.entries.len(), shard.bytes), (2, 2 * block));
         assert!(!shard.entries.contains_key(&OutlineKey::Raw(cache_key(0))));
@@ -802,9 +791,9 @@ mod tests {
         pen.reset();
         for face in 0..PathShard::ENTRIES {
             let key = cache_key(face as u64);
-            paths.get_or_draw(&key, || Path::new(&pen)).unwrap();
+            paths.get_or_draw(&key, None, || Path::new(&pen)).unwrap();
             if face + 1 < PathShard::ENTRIES {
-                paths.get_or_draw(&key, || panic!("redrew an empty glyph")).unwrap();
+                paths.get_or_draw(&key, None, || panic!("redrew an empty glyph")).unwrap();
             }
         }
         let shard = paths.shard(&cache_key(0));

@@ -82,29 +82,21 @@ impl Context {
         if self.bindings.glow.as_ref().is_some_and(|(size, _)| *size == stream.capacity) {
             return;
         }
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glow"),
-            layout: &self.glow.as_ref().unwrap().get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &stream.buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(MAX_BYTES),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.pages.as_ref().unwrap().view),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.line_sampler) },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(self.glow_view.as_ref().unwrap()),
-                },
+        let group = Self::bind_group(
+            &self.device,
+            "glow",
+            &self.glow.as_ref().unwrap().get_bind_group_layout(0),
+            [
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &stream.buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(MAX_BYTES),
+                }),
+                wgpu::BindingResource::TextureView(&self.pages.as_ref().unwrap().view),
+                wgpu::BindingResource::Sampler(&self.line_sampler),
+                wgpu::BindingResource::TextureView(self.glow_view.as_ref().unwrap()),
             ],
-        });
+        );
         self.bindings.glow = Some((stream.capacity, group));
     }
 }

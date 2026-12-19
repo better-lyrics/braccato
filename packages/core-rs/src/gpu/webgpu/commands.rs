@@ -166,6 +166,7 @@ impl Context {
         if self.timer.is_some() || draw.upload.len() as u64 > stream.capacity || draw.canvas.is_empty() {
             return false;
         }
+        let [atlas, scratch] = Self::atlas_views(&self.atlas, &self.empty);
         let commands = &mut self.commands;
         let targets = &mut self.bindings.commands;
         let hdr = self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
@@ -253,14 +254,13 @@ impl Context {
                         }
                         layers.push(&levels);
                     }
-                    let atlas = |index: usize| self.atlas.as_ref().map_or(&self.empty, |a| &a.views[index]);
                     let group = mask_bindings(
                         program,
                         pages.view.as_webgpu()?.as_ref(),
                         stream.buffer.as_webgpu()?.as_ref(),
                         edges.as_webgpu()?.as_ref(),
-                        atlas(0).as_webgpu()?.as_ref(),
-                        atlas(1).as_webgpu()?.as_ref(),
+                        atlas.as_webgpu()?.as_ref(),
+                        scratch.as_webgpu()?.as_ref(),
                         self.atlas_globals.buffer.as_webgpu()?.as_ref(),
                         self.empty.as_webgpu()?.as_ref(),
                         &layers,
@@ -295,17 +295,12 @@ impl Context {
             } else {
                 let (bindings, tiles) = if draw.dirty == 0 {
                     if groups.text.as_ref().is_none_or(|(kind, _)| *kind != self.tiled) {
-                        let view = if self.tiled {
-                            self.glow_view.as_ref()?
-                        } else {
-                            self.atlas.as_ref().map(|a| &a.views[0]).unwrap_or(&self.empty)
-                        };
                         groups.text = Some((
                             self.tiled,
                             text_bindings(
                                 program,
                                 pages.view.as_webgpu()?.as_ref(),
-                                view.as_webgpu()?.as_ref(),
+                                (if self.tiled { self.glow_view.as_ref()? } else { atlas }).as_webgpu()?.as_ref(),
                                 stream.buffer.as_webgpu()?.as_ref(),
                             )
                             .ok()?,

@@ -240,7 +240,7 @@ impl Context {
                 (None, Ends::default())
             };
         let active = self.band.as_ref().and_then(|b| b.area);
-        let overlay = self.moving_rows(view, damage, matched, canvas);
+        let overlay = self.moving_rows(view, active, damage, matched, canvas);
         let area = overlay.as_ref().and_then(|_| {
             let band = self.band.as_ref()?;
             Some((band.area?, band.hidden))
@@ -281,11 +281,11 @@ impl Context {
     fn moving_rows(
         &mut self,
         view: Viewport<'_>,
+        active: Option<Rows>,
         damage: Option<Rows>,
         matched: Ends,
         canvas: &[Quad],
     ) -> Option<wgpu::SurfaceTexture> {
-        let active = self.band.as_ref().and_then(|b| b.area);
         let rows = self.candidate.next(active, damage, self.config.height)?;
         if self.band.is_none() {
             self.band = Band::new(self, view.source);

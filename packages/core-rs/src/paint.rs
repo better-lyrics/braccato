@@ -1873,7 +1873,7 @@ mod tests {
         assert!(glow.visible(false));
         glow.quads[0] = Quad { unlit: [1.; 4], ..faint };
         assert!(glow.visible(false));
-        glow.quads[0] = Quad { wave: [0., 0., -2., 0.], ..faint };
+        glow.quads[0] = Quad { wave: [0., 0., Quad::RING, 0.], ..faint };
         assert!(glow.visible(false));
     }
 

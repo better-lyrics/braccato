@@ -1,20 +1,12 @@
 // Stage lines share a floor. An invisible line there should not consume a
 // texture until it approaches its cue, even after a resize or a long seek.
-import { runCheck } from "./harness";
+import { runReport } from "./harness";
 
-runCheck(async check => {
-  const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const { Renderer } = await import("/pkg/braccato_core_rs.js");
-    const mount = document.getElementById("mount");
+runReport(`
     mount.style.cssText = "width:640px;height:360px;position:relative";
     const view = new Renderer(mount);
-    const wait = async n => { while (n-- > 0) await new Promise(requestAnimationFrame); };
     const current = () => Number(mount.querySelector('[data-stage-role="current"]')?.dataset.lineNumber);
-    const ink = () => {
-      const canvas = view.snapshot();
-      const rgba = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
-      return rgba.some((value,i) => i%4 === 3 && value > 100);
-    };
+    const ink = () => pixels(view).some((value,i) => i%4 === 3 && value > 100);
     try {
       const lines = Array.from({length: 200}, (_, i) => ({
         words: "Voice number " + i, startTimeMs: i*4000, durationMs: i===160 ? 5500 : 3700
@@ -55,6 +47,4 @@ runCheck(async check => {
       view.destroy();
       view.free();
     }
-  })()`);
-  for (const [name, ok] of Object.entries(report)) check.expect(name, ok);
-});
+`);

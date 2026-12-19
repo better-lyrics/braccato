@@ -216,13 +216,13 @@ fn mask_bounds(rect: Rect, margin: f32, dpr: f32) -> (f32, f32, f32, f32) {
 #[cfg(test)]
 #[test]
 fn alternating_weights_reuse_cells_without_growing_tall_lines() {
-    use crate::layout::native::{Typesetter, Viewport};
+    use crate::layout::native::Typesetter;
     use crate::model::Lyric;
     let theme = crate::program::ThemeProgram::from_stylesheet("").theme(10.);
     let lyric = Lyric { words: "ab".into(), duration_ms: 1000., ..Default::default() };
     let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
     let mut engine = Typesetter::bundled();
-    engine.measure(Viewport { width: 640., top: 0., left: 0., stage: false }, &song, &theme, 10.).unwrap();
+    engine.measure(640., false, &song, &theme).unwrap();
     let mut layout = engine.take_line(0, &song.lines[0], &theme).unwrap();
     layout.stages = Stages::Exact;
     layout.slots = vec![layout.slots[0].clone(); 2];

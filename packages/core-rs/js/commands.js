@@ -2,7 +2,7 @@
 // the shaders and instance buffers, and acquires and presents the surface.
 const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
 
-function pipeline(device, label, module, format, stride, blend, vertex = "vs_main", fragment = "fs_main") {
+function pipeline(device, label, module, format, stride, blend, shader = {}) {
 	const attributes = Array.from({ length: stride / 16 }, (_, index) => ({
 		format: "float32x4",
 		offset: index * 16,
@@ -12,9 +12,13 @@ function pipeline(device, label, module, format, stride, blend, vertex = "vs_mai
 	return device.createRenderPipeline({
 		label,
 		layout: "auto",
-		vertex: { module, entryPoint: vertex, buffers },
-		fragment: { module, entryPoint: fragment, targets: [{ format, blend: blend && { color: blend, alpha: blend } }] },
-		primitive: { topology: "triangle-strip" },
+		vertex: { module, entryPoint: shader.vertex ?? "vs_main", buffers },
+		fragment: {
+			module,
+			entryPoint: shader.fragment ?? "fs_main",
+			targets: [{ format, blend: blend && { color: blend, alpha: blend } }],
+		},
+		primitive: { topology: shader.topology ?? "triangle-strip" },
 	});
 }
 
@@ -25,13 +29,13 @@ export function textPipelines(device, format, source, stride, memory, kind = "te
 	const module = device.createShaderModule({ code: source });
 	let text;
 	if (kind === "panels") {
-		text = pipeline(device, "batched panels", module, format, stride, over, "vs_main", "fs_panels");
+		text = pipeline(device, "batched panels", module, format, stride, over, { fragment: "fs_panels" });
 	} else if (kind === "quads") {
 		text = pipeline(device, "batched quads", module, format, stride, over);
 	} else if (format === "rgba16float") {
-		text = pipeline(device, "batched text", module, format, stride, over, "vs_main", "fs_hdr_text");
+		text = pipeline(device, "batched text", module, format, stride, over, { fragment: "fs_hdr_text" });
 	} else {
-		text = pipeline(device, "batched text", module, format, stride, over, "vs_text", "fs_text");
+		text = pipeline(device, "batched text", module, format, stride, over, { vertex: "vs_text", fragment: "fs_text" });
 	}
 	const filter = { magFilter: "linear", minFilter: "linear" };
 	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
@@ -73,16 +77,12 @@ function present(groups, encoder, texture, globals, offset, count) {
 	// Older implementations reject it during Web IDL conversion, before
 	// recording any commands. Retry on the same encoder, once per device.
 	let pass;
-	if (programs.needsView) {
+	try {
+		pass = begin(encoder, programs.needsView ? texture.createView() : texture);
+	} catch (error) {
+		if (programs.needsView || !(error instanceof TypeError)) throw error;
+		programs.needsView = true;
 		pass = begin(encoder, texture.createView());
-	} else {
-		try {
-			pass = begin(encoder, texture);
-		} catch (error) {
-			if (!(error instanceof TypeError)) throw error;
-			programs.needsView = true;
-			pass = begin(encoder, texture.createView());
-		}
 	}
 	draw(pass, text, target, buffer, offset, count);
 	pass.end();
@@ -136,16 +136,9 @@ function maskPipelines(programs, glyphCode, blurCode, region) {
 	const add = { srcFactor: "one", dstFactor: "src-alpha" };
 	const masks = pipeline(device, "glyph masks", glyphs, "r8unorm", 0, add);
 	const compose = pipeline(device, "quads into the atlas", module, "rgba16float", stride, over);
-	const clear = pipeline(
-		device,
-		"clear blur regions",
-		effects,
-		"rgba16float",
-		region,
-		undefined,
-		"vs_main",
-		"fs_clear",
-	);
+	const clear = pipeline(device, "clear blur regions", effects, "rgba16float", region, undefined, {
+		fragment: "fs_clear",
+	});
 	const filter = pipeline(device, "blur", effects, "rgba16float", region);
 	return { masks, compose, clear, filter, region };
 }
@@ -197,22 +190,22 @@ function downsample(groups, encoder, ranges, start) {
 	let i = start;
 	const { programs, layers, pageTexture, pageCode, finer } = groups;
 	const { device } = programs;
-	if (!programs.reducer) {
-		const module = device.createShaderModule({ code: pageCode });
-		programs.reducer = device.createRenderPipeline({
-			label: "batched line mips",
-			layout: "auto",
-			vertex: { module, entryPoint: "vs_main" },
-			fragment: { module, entryPoint: "fs_downsample", targets: [{ format: "r8unorm" }] },
-		});
-	}
-	const pipeline = programs.reducer;
+	programs.reducer ??= pipeline(
+		device,
+		"batched line mips",
+		device.createShaderModule({ code: pageCode }),
+		"r8unorm",
+		0,
+		undefined,
+		{ fragment: "fs_downsample", topology: "triangle-list" },
+	);
+	const reducer = programs.reducer;
 	while (i < ranges.length) {
 		const level = ranges[i];
 		const layer = ranges[i + 1];
 		finer[level] ??= bind(
 			device,
-			pipeline,
+			reducer,
 			pageTexture.createView({
 				dimension: "2d-array",
 				baseMipLevel: level - 1,
@@ -220,7 +213,7 @@ function downsample(groups, encoder, ranges, start) {
 			}),
 		);
 		const pass = begin(encoder, layers[layer][level], true);
-		pass.setPipeline(pipeline);
+		pass.setPipeline(reducer);
 		pass.setBindGroup(0, finer[level]);
 		do {
 			pass.setScissorRect(ranges[i + 2], ranges[i + 3], ranges[i + 4], ranges[i + 5]);
