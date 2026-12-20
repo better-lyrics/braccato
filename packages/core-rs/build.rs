@@ -3,6 +3,9 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        dictionaries();
+    }
     for name in ["quad", "blur", "glow", "pages", "glyphs", "glyphs_texture"] {
         let shader = if name == "glyphs_texture" { "glyphs" } else { name };
         let path = format!("src/shaders/{shader}.wgsl");
@@ -35,4 +38,42 @@ fn main() {
             std::fs::write(out.join(format!("{name}.ir")), postcard::to_allocvec(&module).unwrap()).unwrap();
         }
     }
+}
+
+fn dictionaries() {
+    use icu_provider::prelude::*;
+    use icu_segmenter::provider::{
+        Baked, DictionaryBreakData, SegmenterDictionaryAutoV2, SegmenterDictionaryExtendedV2,
+    };
+    use std::{fs, path::PathBuf};
+
+    let dir = PathBuf::from("target/dictionaries");
+    fs::create_dir_all(&dir).unwrap();
+    let mut entries = String::from("&[");
+    for name in ["cjdict", "thaidict", "laodict", "khmerdict", "burmesedict"] {
+        let request = DataRequest {
+            id: DataIdentifierBorrowed::for_marker_attributes(DataMarkerAttributes::from_str_or_panic(name)),
+            ..Default::default()
+        };
+        let data: DataResponse<SegmenterDictionaryExtendedV2> = if name == "cjdict" {
+            DataProvider::<SegmenterDictionaryAutoV2>::load(&Baked, request).unwrap().cast()
+        } else {
+            Baked.load(request).unwrap()
+        };
+        let (bytes, alphabet) = match data.payload.get() {
+            DictionaryBreakData::Char16Trie(trie) => (trie.data.as_bytes(), vec![]),
+            DictionaryBreakData::ZeroTrie { alphabet, trie } => {
+                (trie.as_bytes(), alphabet.iter_ranges().flat_map(|r| [*r.start(), r.end() + 1]).collect::<Vec<_>>())
+            }
+        };
+        let path = dir.join(format!("{name}.bin"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        if fs::read(&path).as_deref().ok() != Some(bytes) {
+            fs::write(path, bytes).unwrap();
+        }
+        entries.push_str(&format!("({name:?}, {}, &{alphabet:?}),", crc32fast::hash(bytes)));
+    }
+    entries.push(']');
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("dictionaries.rs"), entries).unwrap();
 }

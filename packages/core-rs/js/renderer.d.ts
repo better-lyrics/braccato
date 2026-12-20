@@ -8,6 +8,7 @@ export type { Lyric, LyricPart, LyricSyncType };
 export type WasmSource = string | URL | Request | Response | BufferSource | WebAssembly.Module;
 
 export interface FontOptions {
+	dictionaryUrl?: (name: string) => string;
 	fonts: { url: string; match?: RegExp; family?: string }[];
 	themeFonts?: { fontOrigins: string[]; stylesheetOrigins: string[] };
 	/** Resolve packaged unicode subsets locally. Text must never be sent to a font provider. */

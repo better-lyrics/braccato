@@ -59,6 +59,8 @@ and uses Naga IR built from the same shaders. Keep `pkg/webgl/braccato_gl.js` an
 JavaScript file as the third argument to `load` or `loadSync`. A switch replaces the canvas
 and the underlying renderer, so read the current `.renderer` from the view after a switch.
 
+Keep `pkg/dictionaries/` alongside the Wasm modules. The renderer loads the ICU4X dictionaries for Han and Hiragana (shared), Thai, Lao, Khmer and Myanmar in parallel with fonts as those scripts appear. Hangul alone uses no dictionary. Hosts that relocate the files can supply `dictionaryUrl: name => new URL(name + ".bin", base).href` in the font options. When any required dictionary is unavailable, the affected paragraph uses Parley’s dictionary-free breaks until all its files load. Native builds still include the dictionaries.
+
 Read `renderer.backend` for `"webgpu"`, `"webgl2"`, or `null` while disconnected.
 The mount emits `braccato:backend` with `event.detail.backend` when a device becomes ready.
 Listen on the mount for `braccato:error` with `event.detail.phase === "gpu"` to show a message

@@ -13,7 +13,7 @@
 // once Rust is installed, and Cargo already rebuilds only what changed.
 
 import { spawnSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { cpSync, rmSync } from "node:fs";
 
 const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--no-pack", "--out-dir"];
 
@@ -85,4 +85,9 @@ for (const [command, ...args] of step.run) {
 	// wasm-pack adds a nested "*" ignore file that strips the binaries
 	// from npm pack. The package's own .gitignore already excludes pkg/.
 	if (command === "wasm-pack") rmSync(`${args[args.indexOf("--out-dir") + 1]}/.gitignore`, { force: true });
+}
+
+if (process.argv[2].startsWith("build")) {
+	cpSync("target/dictionaries", "pkg/dictionaries", { recursive: true });
+	cpSync("fonts/UNICODE-LICENSE.txt", "pkg/dictionaries/UNICODE-LICENSE.txt");
 }

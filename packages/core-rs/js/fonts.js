@@ -3,15 +3,15 @@ import { downloadThemeFont, themeFonts } from "./themeFonts.js";
 
 // The host supplies fixed URLs for packaged faces. Theme faces have their
 // own transport, with an explicit origin policy and bounded downloads.
-async function readFont(url) {
+async function readAsset(url) {
 	const response = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
-	if (!response.ok) throw new Error(`Font request failed (${response.status})`);
+	if (!response.ok) throw new Error(`Asset request failed (${response.status})`);
 	const bytes = new Uint8Array(await response.arrayBuffer());
-	if (bytes.length < 12 || bytes.length > 16 * 1024 * 1024) throw new Error("Invalid font size");
+	if (bytes.length < 12 || bytes.length > 16 * 1024 * 1024) throw new Error("Invalid asset size");
 	return bytes;
 }
 
-function createFace({ url, match, family }, read = readFont) {
+function createFace({ url, match, family }, read = readAsset) {
 	let bytes;
 	let pending;
 	return {
@@ -52,9 +52,36 @@ function songText(lyrics, decorations) {
 	return parts.join(" ");
 }
 
+const dictionaries = new Map();
+
+function loadDictionary(renderer, name, options, current) {
+	const url = options.dictionaryUrl?.(name) ?? new URL(`../pkg/dictionaries/${name}.bin`, import.meta.url).href;
+	const file = dictionaries.get(url) ?? readAsset(url);
+	dictionaries.set(url, file);
+	file
+		.then((bytes) => {
+			if (current()) renderer.addDictionary(name, bytes);
+		})
+		.catch((error) => {
+			if (dictionaries.get(url) === file) dictionaries.delete(url);
+			if (current()) options.onError?.(error);
+		});
+}
+
 function automatic(renderer, faces, options, inspect, subset) {
 	let installed = [];
 	let generation = 0;
+	let songId = 0;
+	const requested = new Set();
+	function dictionariesFor(text) {
+		if (!/[^\p{ASCII}]/u.test(text)) return;
+		const id = songId;
+		for (const name of renderer.missingDictionaries(text)) {
+			if (requested.has(name)) continue;
+			requested.add(name);
+			loadDictionary(renderer, name, options, () => id === songId);
+		}
+	}
 	let queued = false;
 	let source = "";
 	let language;
@@ -82,7 +109,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 	// binary). Never apply an old theme or touch a destroyed renderer.
 	async function update() {
 		const ticket = ++generation;
-		if (!source) return;
+		if (!source || !subset) return;
 		try {
 			const matches = (face) => !face.match || face.match.test(source);
 			const next = faces.filter((face) => !face.family && matches(face));
@@ -123,9 +150,12 @@ function automatic(renderer, faces, options, inspect, subset) {
 
 	return {
 		song(lyrics, noLyrics, decorations, lang) {
+			++songId;
+			requested.clear();
 			language = lang;
 			additions.clear();
 			source = noLyrics ? "" : songText(lyrics, decorations);
+			dictionariesFor(source);
 			void update();
 		},
 		theme(css) {
@@ -149,6 +179,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			}
 			if (added) {
 				source += added;
+				dictionariesFor(added);
 				if (!queued) {
 					queued = true;
 					queueMicrotask(() => {
@@ -159,6 +190,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			}
 		},
 		stop() {
+			++songId;
 			++generation;
 			additions.clear();
 			source = "";
@@ -193,6 +225,6 @@ export function newView(Renderer, mount, fonts) {
 		automatic:
 			catalog && !fonts
 				? automatic(renderer, catalog.faces, catalog.options, catalog.inspect, catalog.subset)
-				: undefined,
+				: automatic(renderer, [], catalog?.options ?? {}, () => ({})),
 	};
 }

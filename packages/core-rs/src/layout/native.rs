@@ -1,5 +1,7 @@
 //! Shaping has no knowledge of timing. The lookup from logical UTF-8 ranges to
 //! visual clusters happens after wrapping and bidi resolution, including RTL digits.
+#[cfg(target_arch = "wasm32")]
+mod dictionaries;
 use super::*;
 use parley::{
     Alignment, FontContext, FontData, FontFamily, FontFamilyName, FontWeight, LayoutContext, LineHeight, OverflowWrap,
@@ -31,6 +33,8 @@ pub struct Shape {
 
 #[derive(Default)]
 pub struct Typesetter {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) dictionaries: dictionaries::Dictionaries,
     fonts: FontContext,
     pub(crate) prefer_catalog: bool,
     families: String,
@@ -301,6 +305,10 @@ impl Typesetter {
                 FontFamily::Source(format!("{family},{}", self.families).into())
             };
             let mut b = self.context.style_run_builder(&mut self.fonts, 1., true);
+            #[cfg(target_arch = "wasm32")]
+            if self.dictionaries.covers(p.text) {
+                b.set_dictionary_provider(Some(&self.dictionaries));
+            }
             let style = b.push_style(
                 TextStyle {
                     font_family,

@@ -19,7 +19,7 @@ smallvec = "1.15"
 serde = { version = "1", features = ["derive"] }
 color = "0.3"
 unicode-segmentation = "1"
-parley = { version = "0.14", default-features = false, features = ["std", "complex-scripts"] }
+parley = { version = "0.14", default-features = false, features = ["std"] }
 woff2-patched = "0.4"
 swash = "0.2"
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
@@ -28,6 +28,7 @@ bytemuck = { version = "1", features = ["derive"] }
 send_wrapper = "0.6"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+parley = { version = "0.14", default-features = false, features = ["complex-scripts"] }
 wgpu = { version = "31", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
@@ -35,6 +36,14 @@ serde_json = "1"
 png = "0.18"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+icu_segmenter = { version = "~2.4.0", default-features = false, features = ["compiled_data"] }
+icu_provider = { version = "2.4.0", features = ["alloc"] }
+crc32fast = "1"
+icu_collections = { version = "2.4.0", features = ["alloc"] }
+icu_properties = { version = "2.4.0", default-features = false }
+parley_data = "0.14"
+zerotrie = "0.2"
+zerovec = "0.11"
 naga = { version = "31", default-features = false, optional = true }
 postcard = { version = "1", default-features = false, optional = true }
 wasm-bindgen = "0.2"
@@ -43,6 +52,9 @@ serde-wasm-bindgen = "0.6"
 wasm-bindgen-futures = "0.4"
 
 [build-dependencies]
+icu_segmenter = { version = "~2.4.0", default-features = false, features = ["compiled_data"] }
+icu_provider = { version = "2.4.0", features = ["alloc"] }
+crc32fast = "1"
 postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
 naga = { version = "31", default-features = false, features = ["wgsl-in"] }
 

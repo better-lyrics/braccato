@@ -378,10 +378,26 @@ impl Renderer {
         self.shared.view.borrow().typesetter.font_count()
     }
 
+    #[wasm_bindgen(js_name=missingDictionaries)]
+    pub fn missing_dictionaries(&self, text: &str) -> Vec<String> {
+        self.shared.view.borrow().typesetter.dictionaries.missing(text)
+    }
+
+    #[wasm_bindgen(js_name=addDictionary)]
+    pub fn add_dictionary(&self, name: &str, bytes: Box<[u8]>) -> Result<(), JsValue> {
+        let mut view = self.shared.view.borrow_mut();
+        view.typesetter.dictionaries.insert(name, bytes)?;
+        view.typesetter.clear();
+        view.fonts_changed();
+        drop(view);
+        self.shared.request_frame();
+        Ok(())
+    }
+
     /// Install ordered SFNT fonts. An empty array restores the bundled typeface.
     #[wasm_bindgen(js_name=setFonts)]
     pub fn set_fonts(&self, files: js_sys::Array, prefer_catalog: Option<bool>) -> Result<(), JsValue> {
-        let fonts = if files.length() == 0 {
+        let mut fonts = if files.length() == 0 {
             layout::native::Typesetter::bundled()
         } else {
             let mut bytes = vec![];
@@ -401,6 +417,7 @@ impl Renderer {
             fonts
         };
         let mut view = self.shared.view.borrow_mut();
+        fonts.dictionaries = std::mem::take(&mut view.typesetter.dictionaries);
         view.typesetter = fonts;
         view.fonts_changed();
         drop(view);
