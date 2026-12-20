@@ -8,6 +8,7 @@
 //   t       seconds to start from (the view is paused there unless `play` is set)
 //   play    start playing, muted, from `t`
 //   mode    split | dom | rs (the other view is taken off the page, so it does no work)
+//   expressive   play a sample intensity/stretch curve and two theme animations
 //   bench   turn off the page's own per-frame work (`pnpm bench` sets it)
 
 import "@braccato/core-dom/styles/variables.css";
@@ -126,9 +127,41 @@ function shape(score, timing) {
   return score;
 }
 
-const [, core] = await Promise.all([import("@braccato/core-dom/element"), import("@braccato/core-dom"), load()]).then(
-  ([a, b]) => [a, b]
-);
+async function loadRenderer() {
+  const options = {
+    fonts: [{ url: new URL("../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url).href }],
+  };
+  if (!params.has("verify")) return load(undefined, options);
+  // Record the renderer's actual choice, including a fallback after device loss.
+  if (navigator.gpu) {
+    const request = navigator.gpu.requestAdapter.bind(navigator.gpu);
+    navigator.gpu.requestAdapter = async options => {
+      const gpu = await request(options);
+      if (gpu) {
+        const { vendor, architecture, device, description, isFallbackAdapter } = gpu.info;
+        const adapter = [vendor, architecture, device, description].filter(Boolean).join(" ");
+        const software = !!(
+          isFallbackAdapter ||
+          gpu.isFallbackAdapter ||
+          !adapter ||
+          /swiftshader|llvmpipe|software|lavapipe|warp/i.test(adapter)
+        );
+        window.rendererGPU = { adapter, software };
+      }
+      return gpu;
+    };
+  }
+  const url = new URL("../packages/core-rs/pkg/braccato_core_rs_bg.wasm", import.meta.url);
+  const bytes = await (await fetch(url, { cache: "no-store" })).arrayBuffer();
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  window.rendererHash = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+  return load(bytes, options);
+}
+const [, core] = await Promise.all([
+  import("@braccato/core-dom/element"),
+  import("@braccato/core-dom"),
+  loadRenderer(),
+]).then(([a, b]) => [a, b]);
 defineLyricsElement("braccato-lyrics-rs");
 
 const domView = document.getElementById("dom");
@@ -177,15 +210,41 @@ domView.addEventListener("braccato:lyrics-loaded", () => {
   );
 });
 
+const expressive = params.has("expressive");
+
+const animationCss = `
+.blyrics-container { --blyrics-syllable-animation: pulse; --blyrics-word-animation: hop; }
+@keyframes pulse { 45% { font-weight: 900; transform: scale(1.08, 1); } }
+@keyframes hop { 50% { transform: translateY(-.15em); opacity: .8; } }
+`;
+
 function apply() {
   const mixed = state.song === "mixed";
   const song = mixed
     ? { ...SONGS[0], songwriters: ["Test Writer", "مؤلف الاختبار"] }
     : (SONGS.find(s => s.id === state.song) ?? SONGS[0]);
   const lyrics = shape(repeated(mixed ? mixedSong() : buildScore(song.id).lyrics, state.repeat), state.timing);
+  if (expressive) {
+    for (const line of lyrics) {
+      for (const part of line.parts ?? []) {
+        part.expression = {
+          intensity: [
+            [0, 0],
+            [0.45, 1],
+            [1, 0],
+          ],
+          stretch: [
+            [0, 0],
+            [0.5, 0.5],
+            [1, 0],
+          ],
+        };
+      }
+    }
+  }
   const theme = THEMES.find(t => t.id === state.theme) ?? THEMES[0];
   for (const view of shownViews) {
-    view.theme = theme.css;
+    view.theme = expressive ? theme.css + animationCss : theme.css;
     view.lyricsOptions = { songwriters: song.songwriters };
     view.lyrics = lyrics;
     view.tickOptions = { countEveryUserScroll: true };
@@ -201,6 +260,7 @@ function syncUrl() {
     theme: state.theme,
     mode: state.mode,
     layout: state.layout,
+    ...(expressive ? { expressive: "" } : {}),
     ...(state.repeat > 1 ? { repeat: String(state.repeat) } : {}),
   });
   history.replaceState(null, "", `?${next}`);

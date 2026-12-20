@@ -34,11 +34,12 @@ runCheck(async check => {
       }
     };
     view.setLyrics(song);
-    await frame();
+    // Only check deferred work once the device has drawn the first frame.
+    for (let i = 0; i < 120 && !view.renderer.stats().drawnFrames; i++) await frame();
     add("first");
     await frame();
     await frame();
-    const deferred = !!pending && view.lines[0].parts.length === 3 && view.lines[25].parts.length === 2;
+    const deferred = !mount.querySelector(".blyrics--word") && view.lines.every(line=>line.parts.length>=2);
     view.lines[25].parts[1].time = 25.25;
     add("second");
     await frame();
@@ -74,7 +75,7 @@ runCheck(async check => {
     fallbackView.destroy();
     return { deferred, settled, switched, cancelled, fallback };
   })()`);
-  check.expect("distant timed rows wait for spare time", result.deferred);
+  check.expect("distant rows have timing metadata without word DOM", result.deferred);
   check.expect("latest version completes with zero idle time and preserves timing edits", result.settled);
   check.expect("old work cannot reach another song", result.switched);
   check.expect("destroy cancels outstanding work", result.cancelled);

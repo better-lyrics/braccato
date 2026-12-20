@@ -48,7 +48,7 @@ const measure = `(async () => {
       if (stats.quads > 0) {
         firstDraw ??= now - start;
         if (name === "load" && firstVisible === undefined) {
-          const word = mount.querySelector(".blyrics--word").getBoundingClientRect();
+          const word = mount.querySelector(".blyrics--line").getBoundingClientRect();
           if (word.top < scroller.getBoundingClientRect().bottom) firstVisible = now - start;
         }
       }
@@ -92,7 +92,7 @@ const measure = `(async () => {
   });
   // A fast frame is only useful if the work completes, including rows far below the fold.
   const timeout = performance.now() + 5000;
-  while (mount.querySelectorAll(".blyrics--romanized .blyrics--word").length < lyrics.length * lyrics[0].parts.length) {
+  while (view.lines.some(line=>line.parts.length!==lyrics[0].parts.length*2)) {
     if (performance.now() > timeout) throw new Error("Timed romanizations did not finish");
     await frame();
   }

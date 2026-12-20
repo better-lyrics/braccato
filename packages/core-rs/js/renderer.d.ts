@@ -2,15 +2,27 @@
 import type { Lyric, LyricPart, LyricSyncType } from "@braccato/types";
 import type { Renderer } from "../pkg/braccato_core_rs.js";
 
+export { decodeWebFont } from "../pkg/braccato_core_rs.js";
 export type { Lyric, LyricPart, LyricSyncType };
 
 /** What `load` and `loadSync` take: an address, a response, bytes, or a compiled module. */
 export type WasmSource = string | URL | Request | Response | BufferSource | WebAssembly.Module;
 
+export interface FontOptions {
+	readThemeFont?: (url: string) => Promise<Uint8Array> | undefined;
+	readSubset?: (url: string) => Promise<Uint8Array>;
+	dictionaryUrl?: (name: string) => string;
+	fonts: { url: string; match?: RegExp; family?: string }[];
+	themeFonts?: { fontOrigins: string[]; stylesheetOrigins: string[] };
+	/** Resolve packaged unicode subsets locally. Text must never be sent to a font provider. */
+	subsets?: (text: string, language?: string) => Promise<string[]>;
+	onError?: (error: unknown) => void;
+}
+
 /** Loads the wasm. Resolves once renderers can be created; later calls return the same promise. */
-export function load(source?: WasmSource): Promise<void>;
+export function load(source?: WasmSource, fonts?: FontOptions, webglModule?: string): Promise<void>;
 /** Loads the wasm from bytes or a compiled module, without waiting. */
-export function loadSync(module: BufferSource | WebAssembly.Module): void;
+export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions, webglModule?: string): void;
 /** Whether `createLyricsRenderer` can be called. */
 export function isLoaded(): boolean;
 
@@ -20,7 +32,7 @@ export function resetPlaybackClock(): void;
 export function resumeAllAutoscroll(): void;
 /**
  * A 2D copy of what the renderer drawing on `canvas` shows now, styled like it, or null when no
- * renderer here draws on it. A WebGL canvas clones blank, so a host cloning the page uses this.
+ * renderer here draws on it. A WebGPU canvas clones blank, so a host cloning the page uses this.
  */
 export function snapshotCanvas(canvas: HTMLCanvasElement): HTMLCanvasElement | null;
 /** The canvas the renderer that built `container` draws on, or null. */
@@ -86,6 +98,8 @@ export interface LyricsRendererHost {
 export type LyricsLayout = "scroll" | "stage";
 
 export interface LyricsRendererOptions {
+	/** Ordered TTF/OTF fallback fonts. */
+	fonts?: Uint8Array[];
 	document: Document;
 	window: Window;
 	mount?: HTMLElement;
@@ -133,7 +147,28 @@ export interface LyricsRenderer {
 	setLyrics(lyrics: Lyric[], options?: SetLyricsOptions): void;
 	setLanguage(language?: string | null): void;
 	/** Always false: the Rust renderer keeps the lyrics and rebuilds them itself. */
-	setTheme(css: string): boolean;
+	setTheme(
+		css: string,
+		program?: {
+			rules: readonly {
+				conditions: readonly string[];
+				values: Record<string, string>;
+				settings: Record<string, string>;
+				keyframes: Record<string, readonly { offset: string; values: Record<string, string> }[]>;
+			}[];
+			values?: Record<string, string>;
+			sync: LyricSyncType;
+			playing: boolean;
+			host: {
+				mode: "scroll" | "stage" | "pip" | "pip-stage";
+				root: number;
+				fullscreen: boolean;
+				stage_scale?: number;
+				reduced_motion?: boolean;
+				stylized?: boolean;
+			};
+		},
+	): boolean;
 	tick(currentTimeS: number, options: TickOptions): AnimationTickStatus;
 	relayout(measureLines?: boolean): void;
 	clear(): void;

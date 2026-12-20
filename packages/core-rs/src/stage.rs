@@ -59,25 +59,31 @@ fn enter(items: &[Item], i: usize) -> f32 {
     }
 }
 
-/// Every item's role at lyric time `t`.
-pub fn roles(items: &[Item], t: f32) -> Vec<Role> {
-    let current = (0..items.len()).rev().find(|&i| enter(items, i) <= t);
-    (0..items.len())
-        .map(|i| match current {
-            None => Role::Queued,
-            Some(c) if i < c => {
-                let prev_still_sung =
-                    i + 1 == c && items[i].kind == Kind::Line && overlaps_previous(items, c) && t < items[i].end;
-                if prev_still_sung {
-                    Role::Previous
-                } else {
-                    Role::Gone
-                }
+/// Every item's role at lyric time `t` and the interval over which the
+/// cast stays the same. A later item can enter before an earlier one.
+pub fn roles(items: &[Item], t: f32) -> (Vec<Role>, std::ops::Range<f32>) {
+    let mut roles = vec![Role::Queued; items.len()];
+    let mut until = f32::INFINITY;
+    for current in (0..items.len()).rev() {
+        let mut since = enter(items, current);
+        if t < since {
+            until = until.min(since);
+            continue;
+        }
+        roles[..current].fill(Role::Gone);
+        roles[current] = Role::Current;
+        if overlaps_previous(items, current) {
+            let end = items[current - 1].end;
+            if t < end {
+                roles[current - 1] = Role::Previous;
+                until = until.min(end);
+            } else {
+                since = since.max(end);
             }
-            Some(c) if i > c => Role::Queued,
-            _ => Role::Current,
-        })
-        .collect()
+        }
+        return (roles, since..until);
+    }
+    (roles, f32::NEG_INFINITY..until)
 }
 
 /// Where each item rests for its role: (y, visible).
@@ -148,9 +154,9 @@ impl Motion {
         }
     }
 
-    pub fn moving(&self, now_ms: f64) -> bool {
+    pub fn moving_until(&self) -> f64 {
         let fade_ms = if self.visible { SHOW_DELAY_MS + self.entrance().0 } else { HIDE_MS };
-        now_ms - self.moved_ms < MOVE_MS || now_ms - self.faded_ms < fade_ms
+        (self.moved_ms + MOVE_MS).max(self.faded_ms + fade_ms)
     }
 
     /// Heads for a new rest. A line coming into view rises from where it was queued; `instant`
@@ -174,6 +180,119 @@ impl Motion {
     }
 }
 
+pub(crate) fn metrics(song: &crate::song::Song, measured: &crate::layout::Measured) -> (Vec<Item>, Vec<f32>, f32) {
+    let mut items: Vec<Item> = song
+        .lines
+        .iter()
+        .map(|line| Item {
+            kind: if line.instrumental {
+                Kind::Instrumental
+            } else if line.blank {
+                Kind::Blank
+            } else {
+                Kind::Line
+            },
+            start: line.start_s,
+            end: line.end_s(),
+        })
+        .collect();
+    let mut heights: Vec<f32> = measured.lines.iter().map(|l| l.height).collect();
+    if let Some(credits) = &measured.credits {
+        let last_end = song.lines.iter().map(|l| l.end_s()).fold(0.0, f32::max);
+        items.push(Item { kind: Kind::Credits, start: last_end, end: f32::INFINITY });
+        heights.push(credits.geometry.height);
+    }
+    (items, heights, GAP_EM * measured.lines.first().map(|l| l.font_px).unwrap_or(16.))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Timeline {
+    tracks: Vec<Vec<(f32, Motion)>>,
+    entrances: Vec<(f32, usize)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Timeline {
+    // Retain only the changes to each line. Seeking samples the same motion
+    // curves as continuous playback without replaying preceding frames.
+    pub fn new(
+        song: &crate::song::Song,
+        measured: &crate::layout::Measured,
+        height: f32,
+        theme: &crate::theme::Theme,
+    ) -> Self {
+        let (items, heights, gap) = metrics(song, measured);
+        let mut tracks = vec![Vec::new(); items.len()];
+        let mut entrances = Vec::with_capacity(items.len());
+        if song.sync == crate::model::SyncType::None {
+            return Self { tracks, entrances };
+        }
+        let mut events = Vec::with_capacity(items.len() * 2);
+        for i in 0..items.len() {
+            events.push((enter(&items, i), i, true));
+            if overlaps_previous(&items, i) {
+                events.push((items[i - 1].end, i - 1, false));
+            }
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut current = None;
+        let mut previous = None;
+        for (time, i, entering) in events {
+            let mut change = |index: usize, visible: bool, y: Option<f32>| {
+                let track: &mut Vec<(f32, Motion)> = &mut tracks[index];
+                let mut m =
+                    track.last().map(|t| t.1).unwrap_or_else(|| Motion::at_rest(height - heights[index] + gap, false));
+                let fade = (items[index].kind == Kind::Credits).then_some(theme.credits_fade_s);
+                m.retarget(y.unwrap_or(m.to_y), visible, time as f64 * 1000., theme.reduced_motion, fade);
+                track.push((time, m));
+            };
+            if entering {
+                if current.is_some_and(|c| i <= c) {
+                    continue;
+                }
+                if let Some(old) = previous.take() {
+                    change(old, false, None)
+                }
+                let y = height - heights[i];
+                if let Some(old) = current {
+                    if old + 1 == i && overlaps_previous(&items, i) && time < items[old].end {
+                        change(old, true, Some(y - heights[old] - gap));
+                        previous = Some(old);
+                    } else {
+                        change(old, false, None)
+                    }
+                }
+                change(i, true, Some(y));
+                entrances.push((time, i));
+                current = Some(i);
+            } else if previous == Some(i) {
+                change(i, false, None);
+                previous = None;
+            }
+        }
+        Self { tracks, entrances }
+    }
+    /// The newest entrance and the preceding line can still be active.
+    /// Look back by a whole exit fade to include lines they displaced,
+    /// including several in quick succession.
+    pub fn visible(&self, time: f32) -> std::ops::Range<usize> {
+        let n = self.entrances.partition_point(|&(at, _)| at <= time);
+        let past = &self.entrances[..n];
+        let Some(&(_, last)) = past.last() else { return 0..0 };
+        let now = time as f64 * 1000.;
+        let settled = past.partition_point(|&(at, _)| now - at as f64 * 1000. >= HIDE_MS);
+        let lead = past[settled.saturating_sub(1)].1;
+        lead.saturating_sub(1)..last + 1
+    }
+
+    pub fn sample(&self, index: usize, time: f32) -> (f32, f32) {
+        let track = &self.tracks[index];
+        let Some(i) = track.partition_point(|t| t.0 <= time).checked_sub(1) else { return (0., 0.) };
+        let m = &track[i].1;
+        (m.y(time as f64 * 1000.), m.opacity(time as f64 * 1000.))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,25 +309,52 @@ mod tests {
         credits.retarget(0.0, true, 0.0, false, Some(1.2));
         assert_eq!(line.opacity(500.0), 1.0);
         assert!(credits.opacity(500.0) > 0.0 && credits.opacity(500.0) < 0.5);
-        assert!(credits.moving(900.0));
+        assert!(credits.moving_until() > 900.0);
         assert!(credits.opacity(900.0) > 0.5 && credits.opacity(900.0) < 1.0);
         assert_eq!(credits.opacity(1500.0), 1.0);
-        assert!(!credits.moving(1500.0));
+        assert!(credits.moving_until() <= 1500.0);
     }
 
     #[test]
     fn the_next_line_takes_over_half_a_second_early() {
         let items = [line(0.0, 2.0), line(2.0, 4.0)];
-        assert_eq!(roles(&items, 1.0), [Role::Current, Role::Queued]);
-        assert_eq!(roles(&items, 1.9), [Role::Gone, Role::Current]);
+        assert_eq!(roles(&items, 1.0).0, [Role::Current, Role::Queued]);
+        assert_eq!(roles(&items, 1.9).0, [Role::Gone, Role::Current]);
+    }
+
+    #[test]
+    fn a_stage_interval_ends_at_every_handoff_even_when_times_are_edited() {
+        let items = [
+            line(1., 5.),
+            line(3., 6.),
+            line(9., 10.),
+            line(7., 11.),
+            Item { kind: Kind::Instrumental, start: 11., end: 19. },
+            Item { kind: Kind::Credits, start: 19., end: f32::INFINITY },
+        ];
+        let mut interval = f32::NEG_INFINITY..f32::NEG_INFINITY;
+        let mut cast = Vec::new();
+        for t in (-5..=210).chain((-5..=210).rev()).map(|i| i as f32 / 10.) {
+            let (actual, valid) = roles(&items, t);
+            assert!(valid.contains(&t));
+            if interval.contains(&t) {
+                assert_eq!(cast, actual, "at {t}");
+            } else {
+                (cast, interval) = (actual, valid);
+            }
+        }
+        assert_eq!(roles(&items, 2.5).1.end, 5.);
+        assert_eq!(roles(&items, 5.).1.start, 5.);
+        assert_eq!(roles(&items, 13.).1.end, 15.);
+        assert_eq!(roles(&items, 15.).0.last(), Some(&Role::Current));
     }
 
     #[test]
     fn an_overlapped_line_stays_above_until_it_ends() {
         let items = [line(0.0, 3.0), line(2.0, 4.0)];
-        assert_eq!(roles(&items, 2.5), [Role::Previous, Role::Current]);
-        assert_eq!(roles(&items, 3.1), [Role::Gone, Role::Current]);
-        let rests = targets(&roles(&items, 2.5), &[50.0, 40.0], 200.0, 10.0, &[]);
+        assert_eq!(roles(&items, 2.5).0, [Role::Previous, Role::Current]);
+        assert_eq!(roles(&items, 3.1).0, [Role::Gone, Role::Current]);
+        let rests = targets(&roles(&items, 2.5).0, &[50.0, 40.0], 200.0, 10.0, &[]);
         assert_eq!(rests, [(100.0, true), (160.0, true)]);
     }
 }

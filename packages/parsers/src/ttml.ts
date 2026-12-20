@@ -1,5 +1,6 @@
 import { type X2jOptions, XMLParser } from "fast-xml-parser";
 import { uniqueNames } from "./credits.js";
+import { EXPRESSION_NS, normalizeExpressions } from "./expression.js";
 import { isTtml } from "./formatPredicates.js";
 import { type InstrumentalBreakOptions, insertInstrumentalBreaks } from "./instrumentalBreaks.js";
 import type {
@@ -159,6 +160,7 @@ function parseLyricPart(
 					isBackground,
 					...group,
 					words: spanText,
+					...(subPart[":@"]?.expression && { expression: subPart[":@"].expression }),
 					explicit,
 				});
 				text += spanText;
@@ -267,7 +269,8 @@ function findInMetadata(
  * than reaching a caller that has no channel for it.
  */
 function readTtmlRoot(xml: string): TtmlRootObject | null {
-	const parser = new XMLParser(PARSER_OPTIONS);
+	const expressive = xml.includes(EXPRESSION_NS);
+	const parser = new XMLParser(expressive ? { ...PARSER_OPTIONS, removeNSPrefix: false } : PARSER_OPTIONS);
 
 	// A TTML document that arrived inside a JSON string keeps its escaped quotes.
 	const cleanedXml = xml.replace(/\\"/g, '"');
@@ -275,6 +278,7 @@ function readTtmlRoot(xml: string): TtmlRootObject | null {
 	let rawObj: TtmlRoot;
 	try {
 		rawObj = parser.parse(declareMissingNamespaces(cleanedXml)) as TtmlRoot;
+		if (expressive) normalizeExpressions(rawObj as unknown as Record<string, unknown>[]);
 	} catch {
 		return null;
 	}

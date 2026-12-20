@@ -201,7 +201,7 @@
 	display: block;
 	margin-inline-start: -100%;
 	width: calc(var(--blyrics-sweep-widths) * 100%);
-	/* Room above and below for the halo, the letter wave and glyphs that reach past the line box. */
+	/* Room above and below for the halo, letter transforms and glyphs that reach past the line box. */
 	padding-block: calc(0.5em + var(--blyrics-highlight-glow-radius-from, 0.8rem));
 	margin-block: calc(-0.5em - var(--blyrics-highlight-glow-radius-from, 0.8rem));
 	--blyrics-sweep-solid: calc(250% / var(--blyrics-sweep-widths));

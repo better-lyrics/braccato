@@ -19,6 +19,7 @@
 		"package": "tsx tooling/build-package.ts",
 		"selfcheck": "tsx tooling/run-selfchecks.ts",
 		"bench": "tsx tooling/bench.ts",
+		"compare": "tsx tooling/bench.ts --compare",
 		"bench:layout": "tsx tooling/browser/layout.ts",
 		"bench:scroll": "tsx tooling/browser/scroll.ts"
 	},

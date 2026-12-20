@@ -636,4 +636,4 @@ image may be an SDR texture or an HDR gain-map asset. The theme owns HDR media q
 color path until its SVG image loads, reuses the original animated wave clip and fade group, and
 forced colors fall back to system colors. Words no longer take an image fill.
 
-Words that mix RTL characters with LTR letters or numbers retain native text shaping instead of per-letter motion.
+Words that mix RTL characters with LTR letters or numbers retain browser text shaping instead of per-letter motion.

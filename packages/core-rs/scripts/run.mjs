@@ -13,23 +13,46 @@
 // once Rust is installed, and Cargo already rebuilds only what changed.
 
 import { spawnSync } from "node:child_process";
+import { cpSync, rmSync } from "node:fs";
 
-const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--out-dir", "pkg", "--no-pack"];
+const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--no-pack", "--out-dir"];
 
+const WEBGL = [
+	...WASM_PACK,
+	"pkg/webgl",
+	"--release",
+	"--out-name",
+	"braccato_gl",
+	"--no-default-features",
+	"--features",
+	"webgl",
+];
 const STEPS = {
 	build: {
 		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--release"]],
+		run: [[...WASM_PACK, "pkg", "--release"], WEBGL],
 	},
 	"build:profiling": {
 		needs: ["cargo", "wasm-pack"],
-		run: [[...WASM_PACK, "--profiling"]],
+		run: [[...WASM_PACK, "pkg", "--profiling"], WEBGL],
 	},
 	lint: {
 		needs: ["cargo", "rustfmt", "cargo-clippy"],
 		run: [
 			["cargo", "fmt", "--check"],
-			// The wasm target: the renderer's code only compiles there.
+			["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+			[
+				"cargo",
+				"clippy",
+				"--target",
+				"wasm32-unknown-unknown",
+				"--no-default-features",
+				"--features",
+				"webgl",
+				"--",
+				"-D",
+				"warnings",
+			],
 			["cargo", "clippy", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"],
 		],
 	},
@@ -59,4 +82,12 @@ if (missing.length > 0) {
 for (const [command, ...args] of step.run) {
 	const result = spawnSync(command, args, { stdio: "inherit" });
 	if (result.status !== 0) process.exit(result.status ?? 1);
+	// wasm-pack adds a nested "*" ignore file that strips the binaries
+	// from npm pack. The package's own .gitignore already excludes pkg/.
+	if (command === "wasm-pack") rmSync(`${args[args.indexOf("--out-dir") + 1]}/.gitignore`, { force: true });
+}
+
+if (process.argv[2].startsWith("build")) {
+	cpSync("target/dictionaries", "pkg/dictionaries", { recursive: true });
+	cpSync("fonts/UNICODE-LICENSE.txt", "pkg/dictionaries/UNICODE-LICENSE.txt");
 }

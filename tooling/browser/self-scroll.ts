@@ -11,10 +11,8 @@ const LINE = Math.floor(AT_S / STEP_S);
 /** Line LINE drawn red, every other line blue. */
 const THEME =
   ".blyrics-container{--blyrics-font-size:26px;--blyrics-scale:1;--blyrics-active-scale:1;" +
-  "--blyrics-lyric-inactive-color:rgb(0,0,255);--blyrics-lyric-active-color:rgb(0,0,255);" +
-  "--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}" +
-  `.blyrics--line[data-line-number="${LINE}"],.blyrics--line[data-line-number="${LINE}"] .blyrics--word` +
-  "{--blyrics-lyric-inactive-color:rgb(255,0,0);--blyrics-lyric-active-color:rgb(255,0,0)}";
+  "--blyrics-lyric-inactive-color:blue;--blyrics-lyric-active-color:red;" +
+  "--blyrics-animate-highlight-glow:0;--blyrics-animate-word-wobble:0}";
 
 /** The first and last screen rows, in CSS pixels, with red drawn in them. */
 async function red(check: Check): Promise<{ top: number; bottom: number } | null> {
@@ -40,11 +38,10 @@ async function red(check: Check): Promise<{ top: number; bottom: number } | null
 }
 
 runCheck(async check => {
-  await check.evaluate(`document.getElementById("theme").textContent = ${JSON.stringify(THEME)}`);
   for (const early of [false, true]) {
     const name = early ? "written before the element is defined" : "set on the defined element";
     const box = await check.evaluate<{ scrolled: number; top: number | null; bottom: number | null }>(
-      `selfScrolling(${JSON.stringify({ seconds: AT_S, line: LINE, early })})`
+      `selfScrolling(${JSON.stringify({ seconds: AT_S, line: LINE, early, theme: THEME })})`
     );
     check.expect(`${name}: scrolls itself to the time`, box.scrolled > 500, `scrolled to ${box.scrolled}`);
     const { top, bottom } = box;

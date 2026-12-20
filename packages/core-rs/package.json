@@ -1,7 +1,7 @@
 {
 	"name": "@braccato/core",
 	"version": "2.0.0-beta.23",
-	"description": "Synchronized lyrics renderer with word-by-word animations, in Rust and WebGL2",
+	"description": "Synchronized lyrics renderer with word-by-word animations, in Rust and WebGPU",
 	"type": "module",
 	"license": "MIT",
 	"repository": {
@@ -10,7 +10,7 @@
 		"directory": "packages/core-rs"
 	},
 	"homepage": "https://braccato.boidu.dev",
-	"keywords": ["lyrics", "sync", "karaoke", "ttml", "webgl", "wasm"],
+	"keywords": ["lyrics", "sync", "karaoke", "ttml", "webgpu", "wasm"],
 	"sideEffects": ["./js/element.js", "./dist/styles/*.css"],
 	"exports": {
 		".": {
@@ -41,7 +41,17 @@
 		"./styles/*.css": "./dist/styles/*.css",
 		"./package.json": "./package.json"
 	},
-	"files": ["js", "pkg/*.js", "pkg/*.wasm", "pkg/*.d.ts", "dist"],
+	"files": [
+		"EXPRESSIVE.md",
+		"fonts/OFL.txt",
+		"js",
+		"pkg/*.js",
+		"pkg/*.wasm",
+		"pkg/*.d.ts",
+		"pkg/webgl",
+		"pkg/dictionaries",
+		"dist"
+	],
 	"publishConfig": {
 		"access": "public"
 	},

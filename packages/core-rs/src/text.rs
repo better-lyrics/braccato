@@ -65,17 +65,6 @@ pub fn has_joining_script(text: &str) -> bool {
     })
 }
 
-/// Whether the text holds an emoji, which is drawn in its own colours rather than tinted.
-pub fn has_color_glyphs(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(c as u32,
-            0x1F000..=0x1FAFF   // mahjong to pictographs extended-A, flags included
-            | 0x2600..=0x27BF   // miscellaneous symbols, dingbats
-            | 0xFE0F            // emoji presentation selector
-        )
-    })
-}
-
 /// Byte ranges of the grapheme clusters in `text`.
 pub fn grapheme_ranges(text: &str) -> Vec<(usize, usize)> {
     text.grapheme_indices(true).map(|(start, g)| (start, start + g.len())).collect()
