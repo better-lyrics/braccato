@@ -2,12 +2,14 @@
 import type { Lyric, LyricPart, LyricSyncType } from "@braccato/types";
 import type { Renderer } from "../pkg/braccato_core_rs.js";
 
+export { decodeWebFont } from "../pkg/braccato_core_rs.js";
 export type { Lyric, LyricPart, LyricSyncType };
 
 /** What `load` and `loadSync` take: an address, a response, bytes, or a compiled module. */
 export type WasmSource = string | URL | Request | Response | BufferSource | WebAssembly.Module;
 
 export interface FontOptions {
+	readSubset?: (url: string) => Promise<Uint8Array>;
 	dictionaryUrl?: (name: string) => string;
 	fonts: { url: string; match?: RegExp; family?: string }[];
 	themeFonts?: { fontOrigins: string[]; stylesheetOrigins: string[] };

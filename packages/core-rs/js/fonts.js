@@ -108,6 +108,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 	// The generation belongs to both requests of a web font (stylesheet and
 	// binary). Never apply an old theme or touch a destroyed renderer.
 	async function update() {
+		window.removeEventListener("online", update);
 		const ticket = ++generation;
 		if (!source || !subset) return;
 		try {
@@ -127,7 +128,14 @@ function automatic(renderer, faces, options, inspect, subset) {
 			};
 			const packaged = ready(next);
 			const subsets = Promise.resolve(options.subsets?.(source, language))
-				.then((files) => ready((files ?? []).slice(0, 256).map(subset)))
+				.then(async (files) => {
+					const wanted = (files ?? []).slice(0, 256).map(subset);
+					const loaded = await ready(wanted);
+					if (ticket === generation && loaded.length < wanted.length) {
+						window.addEventListener("online", update, { once: true });
+					}
+					return loaded;
+				})
 				.catch(failed);
 			const external = Promise.resolve(theme.remote?.(source))
 				.then((faces) => ready(faces ?? []))
@@ -190,6 +198,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			}
 		},
 		stop() {
+			window.removeEventListener("online", update);
 			++songId;
 			++generation;
 			additions.clear();
@@ -208,7 +217,7 @@ export function configureFonts(options) {
 	const inspect = themeFonts(options.themeFonts, (url) => createFace({ url }, downloadThemeFont));
 	const cache = new Map();
 	function subset(url) {
-		const face = cache.get(url) ?? createFace({ url });
+		const face = cache.get(url) ?? createFace({ url }, options.readSubset);
 		cache.delete(url);
 		cache.set(url, face);
 		if (cache.size > 256) cache.delete(cache.keys().next().value);

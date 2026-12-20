@@ -1,6 +1,7 @@
 //! Sample variable outlines into RGB triples, or rasterize the requested
 //! weight directly. Shaping, advances and wrapping stay at the base weight.
 pub(crate) mod edges;
+use crate::layout::native::GlyphSource;
 use crate::layout::{Ink, LineLayout, Rect};
 use crate::weights::Stages;
 use std::{
@@ -145,6 +146,8 @@ pub struct Masks {
     outline: Outline,
     scratch: Scratch,
     cache: HashMap<Key, Rc<Image>>,
+    #[cfg(target_arch = "wasm32")]
+    system: HashMap<(char, u32, u32, u32), Rc<Image>>,
     bytes: usize,
     paths: edges::Paths,
     pen: edges::Pen,
@@ -153,11 +156,17 @@ pub struct Masks {
 }
 
 impl Masks {
+    fn clear_images(&mut self) {
+        self.cache.clear();
+        #[cfg(target_arch = "wasm32")]
+        self.system.clear();
+        self.bytes = 0;
+    }
+
     fn image(&mut self, font: FontRef<'_>, key: Key) -> &Rc<Image> {
         self.paths.reserve_images();
         if self.bytes > 8 * 1024 * 1024 || self.cache.len() >= 8192 {
-            self.cache.clear();
-            self.bytes = 0;
+            self.clear_images();
         }
         self.cache.entry(key).or_insert_with_key(|key| {
             let mut scaler = self
@@ -314,7 +323,15 @@ impl Masks {
                         gpu && changed.is_some() && axes == 1 && weight != shape.weight && shape.coords.len() <= 1
                     });
                     let mut advances = None;
-                    for &(glyph, gx, gy) in &shape.glyphs {
+                    for &(source, gx, gy) in &shape.glyphs {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let GlyphSource::Font(glyph) = source;
+                        #[cfg(target_arch = "wasm32")]
+                        let glyph = match source {
+                            GlyphSource::Font(id) => id,
+                            GlyphSource::System(_) if gpu => return None,
+                            GlyphSource::System(_) => 0,
+                        };
                         key.glyph = glyph;
                         let sample_key = repeat.map(|coord| SampleKey {
                             font: id,
@@ -362,7 +379,31 @@ impl Masks {
                             Glyph::Edges(path, phase)
                         } else {
                             key.phase = phase;
-                            Glyph::Mask(self.image(font, key.clone()).clone())
+                            let image = match source {
+                                GlyphSource::Font(_) => self.image(font, key.clone()).clone(),
+                                #[cfg(target_arch = "wasm32")]
+                                GlyphSource::System(ch) => {
+                                    let size = f32::from_bits(key.size);
+                                    let advance = metrics
+                                        .materialize_glyph_metrics(&font, &shape.coords)
+                                        .scale(size)
+                                        .advance_width(0);
+                                    let id = (ch, key.size, advance.to_bits(), weight.to_bits());
+                                    if let Some(mask) = self.system.get(&id) {
+                                        mask.clone()
+                                    } else if let Some(mask) = system_mask(ch, size, advance, weight) {
+                                        if self.bytes > 8 * 1024 * 1024 || self.system.len() >= 2048 {
+                                            self.clear_images();
+                                        }
+                                        self.bytes += mask.data.len();
+                                        self.system.insert(id, mask.clone());
+                                        mask
+                                    } else {
+                                        self.image(font, key.clone()).clone()
+                                    }
+                                }
+                            };
+                            Glyph::Mask(image)
                         };
                         let p = match &glyph {
                             Glyph::Mask(img) => img.placement,
@@ -456,6 +497,44 @@ fn fractional_scale_preserves_a_clear_texel_after_the_crop() {
     assert_eq!(patch_origin(crop, 1., dpr, (22, 26)), Some((-5., 0.)));
     assert_eq!(patch_origin(crop, 1., dpr, (21, 27)), None);
     assert_eq!(patch_origin(crop, 1., dpr, (23, 25)), None);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn system_mask(ch: char, size: f32, advance: f32, weight: f32) -> Option<Rc<Image>> {
+    use wasm_bindgen::JsCast;
+    use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
+    thread_local! {
+        static CONTEXT: Option<CanvasRenderingContext2d> = (|| {
+            let canvas: HtmlCanvasElement = web_sys::window()?.document()?.create_element("canvas").ok()?.dyn_into().ok()?;
+            let options = js_sys::Object::new();
+            js_sys::Reflect::set(&options, &"willReadFrequently".into(), &true.into()).ok()?;
+            canvas.get_context_with_context_options("2d", &options).ok()??.dyn_into().ok()
+        })();
+    }
+    CONTEXT.with(|context| {
+        let context = context.as_ref()?;
+        let canvas = context.canvas()?;
+        let width = advance.max(size * 0.5);
+        let em = size.min(width);
+        let side = (size * 1.5).ceil() as u32;
+        if canvas.width() < side {
+            canvas.set_width(side);
+        }
+        if canvas.height() < side {
+            canvas.set_height(side);
+        }
+        let extent = f64::from(side);
+        context.clear_rect(0., 0., extent, extent);
+        context.set_font(&format!("{weight:.0} {em}px sans-serif"));
+        let top = ((size + em) * 0.5).ceil() as i32;
+        context.fill_text_with_max_width(&ch.to_string(), 0., f64::from(top), f64::from(width)).ok()?;
+        let pixels = context.get_image_data(0., 0., extent, extent).ok()?.data();
+        Some(Rc::new(Image {
+            placement: swash::zeno::Placement { width: side, height: side, left: 0, top },
+            data: pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect(),
+            ..Image::default()
+        }))
+    })
 }
 
 enum Glyph {

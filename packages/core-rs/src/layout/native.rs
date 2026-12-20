@@ -21,12 +21,19 @@ pub(crate) fn sampled_masks(song: &Song, theme: &Theme) -> bool {
         && (theme.dynamic_weight() || song.lines.iter().any(varies_weight))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GlyphSource {
+    Font(u16),
+    #[cfg(target_arch = "wasm32")]
+    System(char),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub font: FontData,
     pub size: f32,
     pub coords: Vec<i16>,
-    pub glyphs: Vec<(u16, f32, f32)>,
+    pub glyphs: Vec<(GlyphSource, f32, f32)>,
     pub weight: f32,
     pub dynamic_weight: bool,
 }
@@ -400,7 +407,12 @@ impl Typesetter {
                     if !text[start..].starts_with(char::is_whitespace) {
                         let mut pen = 0.;
                         for g in c.glyphs() {
-                            glyphs.push((g.id as u16, pen + g.x, g.y));
+                            let source = match g.id {
+                                #[cfg(target_arch = "wasm32")]
+                                0 => GlyphSource::System(text[start..].chars().next().unwrap_or_default()),
+                                id => GlyphSource::Font(id as u16),
+                            };
+                            glyphs.push((source, pen + g.x, g.y));
                             pen += g.advance;
                         }
                     }
@@ -993,7 +1005,7 @@ impl Typesetter {
 
 struct Piece<'a> {
     source: &'a Shape,
-    glyphs: &'a [(u16, f32, f32)],
+    glyphs: &'a [(GlyphSource, f32, f32)],
     x: f32,
     baseline: f32,
     owner: Owner,

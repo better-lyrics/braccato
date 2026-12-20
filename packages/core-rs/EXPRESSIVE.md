@@ -25,6 +25,12 @@ Requests for external theme fonts require explicit origins. Use an upright HTTPS
 or a leading `@import` and select the family with `--blyrics-font-family`.
 The host matches script coverage locally and reflows with available fonts as downloads finish.
 
+For a persistent cache, return stable slice keys from `subsets(text, language)` and supply
+`readSubset(key)` to return WOFF2 or decoded SFNT bytes. A cache owner can call
+`decodeWebFont(bytes)` after `load()` to store the decoded font. In the browser, missing
+characters use the system sans-serif font until the matching slice arrives. Failed slices
+retry when the browser comes online or a new song requests them.
+
 ## Theme keyframes
 
 Set the following CSS through the element's `theme` or the adapter's `setTheme`. Use top-level keyframes. Rust imports tracks on theme changes. Rust samples the resulting property tracks at the current media time, including after a backwards seek.

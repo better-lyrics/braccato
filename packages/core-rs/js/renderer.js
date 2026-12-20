@@ -11,6 +11,8 @@ import init, { initSync, Renderer } from "../pkg/braccato_core_rs.js";
 import { configureFallback, recoverGpu } from "./fallback.js";
 import { configureFonts, newView } from "./fonts.js";
 
+export { decodeWebFont } from "../pkg/braccato_core_rs.js";
+
 // -- Loading --------------------------------------------
 
 let ready = null;

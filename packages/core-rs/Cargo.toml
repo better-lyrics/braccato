@@ -62,7 +62,7 @@ naga = { version = "31", default-features = false, features = ["wgsl-in"] }
 version = "0.3"
 features = [
   "console", "Window", "IdleDeadline", "IdleRequestOptions", "Document", "Element",
-  "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "Node", "Text",
+  "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Node", "Text",
   "DomRect", "CssStyleDeclaration", "Performance", "MediaQueryList", "DomTokenList",
   "DomMatrix", "HtmlMediaElement", "Event", "EventTarget", "CustomEvent", "CustomEventInit",
   "MouseEvent", "Selection", "ResizeObserver", "ResizeObserverEntry", "HtmlHeadElement",
