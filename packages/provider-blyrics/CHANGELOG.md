@@ -1,5 +1,12 @@
 # @braccato/provider-blyrics
 
+## 0.2.5-beta.0
+
+### Patch Changes
+
+- Updated dependencies [115c3f3]
+  - @braccato/parsers@0.5.0-beta.0
+
 ## 0.2.4
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
 	"name": "@braccato/provider-blyrics",
-	"version": "0.2.4",
+	"version": "0.2.5-beta.0",
 	"description": "Lyrics provider chain with priority and validation",
 	"type": "module",
 	"license": "MIT",
@@ -32,7 +32,7 @@
 		"test:watch": "vitest"
 	},
 	"dependencies": {
-		"@braccato/parsers": "workspace:^0.4.3"
+		"@braccato/parsers": "workspace:^0.5.0-beta.0"
 	},
 	"devDependencies": {
 		"typescript": "^5.7.3",

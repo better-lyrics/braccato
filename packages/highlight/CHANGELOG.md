@@ -1,5 +1,12 @@
 # @braccato/highlight
 
+## 0.3.3-beta.0
+
+### Patch Changes
+
+- Updated dependencies [115c3f3]
+  - @braccato/parsers@0.5.0-beta.0
+
 ## 0.3.2
 
 ### Patch Changes
