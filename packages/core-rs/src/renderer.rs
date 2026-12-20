@@ -525,6 +525,7 @@ impl View {
         set_style(&canvas, "height", "0px");
         let _ = canvas.set_attribute("aria-hidden", "true");
         let container = element(&doc, "div", "blyrics-container brs-layout");
+        dom::set_attr(&container, "data-waiting-for-fonts", "");
         host.append_child(&canvas).map_err(|_| "append canvas")?;
         host.append_child(&container).map_err(|_| "append container")?;
         let gpu = Gpu::new(&canvas)?;
@@ -533,7 +534,7 @@ impl View {
         Ok(View {
             host,
             raster: Rasterizer::default(),
-            typesetter: layout::native::Typesetter::bundled(),
+            typesetter: layout::native::Typesetter::default(),
             program: Default::default(),
             environment: crate::program::Host { root: 16., ..Default::default() },
             doc,
@@ -1157,6 +1158,12 @@ impl View {
     }
 
     pub fn fonts_changed(&mut self) {
+        if !self.typesetter.has_fonts() {
+            dom::set_attr(&self.container, "data-waiting-for-fonts", "");
+            self.measured = None;
+            self.prior = None;
+            self.gpu.reset_presentation();
+        }
         self.relayout(true);
         self.release_textures();
     }
@@ -1529,6 +1536,10 @@ impl View {
     }
 
     fn layout(&mut self, resize_only: bool) {
+        if !self.typesetter.has_fonts() {
+            return;
+        }
+        let _ = self.container.remove_attribute("data-waiting-for-fonts");
         self.layout_pass(resize_only, true);
     }
 
@@ -1928,6 +1939,9 @@ impl View {
             if let Some(settle) = self.pending_refresh.take() {
                 self.refresh(settle);
             }
+        }
+        if !self.typesetter.has_fonts() {
+            return false;
         }
         let resized = std::mem::take(&mut self.resized);
         let resize_only = !self.needs_layout && resized;

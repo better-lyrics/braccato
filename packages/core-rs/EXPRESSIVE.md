@@ -5,6 +5,10 @@ The web package prefers WebGPU in a secure context and falls back to WebGL2.
 
 ## Fonts
 
+The web renderer starts with no fonts. While it waits for a font, the browser shows the
+transcript in system fonts. Setting an empty array returns to that state. Native and
+offscreen rendering still support the bundled Latin face.
+
 Supply ordered SFNT byte arrays through `element.fonts` or `createLyricsRenderer({ fonts, ... })`.
 For automatic loading, configure the host before creating views.
 

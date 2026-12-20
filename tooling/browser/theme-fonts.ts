@@ -32,12 +32,33 @@ runReport(`
     });
     const make = () => core.createLyricsRenderer({ document, window, mount });
     const song = [{ words: "office", startTimeMs: 0, durationMs: 3000 }];
+    const bare = new Renderer(mount);
+    bare.setLyrics(song, {});
+    bare.setTime(1, false);
+    await wait(6);
+    const visible = () => {
+      const line = mount.querySelector(".blyrics--line");
+      return line.textContent === "office" && line.offsetHeight > 10 &&
+        getComputedStyle(line).color !== "rgba(0, 0, 0, 0)" && getComputedStyle(bare.canvas).display === "none";
+    };
+    const checks = { waiting: bare.fontCount === 0 && !bare.stats().drawnFrames && visible() };
+    bare.setFonts([window.fixtureFont]);
+    await wait(8);
+    checks.started = bare.fontCount === 1 && bare.stats().drawnFrames > 0;
+    bare.setLayout("stage");
+    bare.setFonts([]);
+    await wait(6);
+    checks.cleared = bare.fontCount === 0 && visible();
+    bare.setFonts([window.fixtureFont]);
+    await wait(8);
+    checks.resumed = bare.stats().drawnFrames > 0 && getComputedStyle(bare.canvas).display !== "none";
+    bare.destroy();
     await setup();
     const first = make();
     first.setTheme(face("disabled") + family);
     first.setLyrics(song);
     await wait(8);
-    const checks = { optIn: first.renderer.fontCount===1 && !requests.length };
+    checks.optIn = first.renderer.fontCount===1 && !requests.length;
     first.destroy();
     await setup({fontOrigins:[cdn], stylesheetOrigins:[styles]});
     const view = make();

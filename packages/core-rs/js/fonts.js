@@ -107,7 +107,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 
 	// The generation belongs to both requests of a web font (stylesheet and
 	// binary). Never apply an old theme or touch a destroyed renderer.
-	async function update() {
+	async function update(retry = true) {
 		window.removeEventListener("online", update);
 		const ticket = ++generation;
 		if (!source || !subset) return;
@@ -115,7 +115,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			const matches = (face) => !face.match || face.match.test(source);
 			const next = faces.filter((face) => !face.family && matches(face));
 			if (theme.family) next.unshift(...faces.filter((face) => face.family === theme.family && matches(face)));
-			if (!installed.length && next.every((face) => face.bytes)) apply(next);
+			if (!options.readSubset && !installed.length && next.every((face) => face.bytes)) apply(next);
 			const ready = async (faces) => {
 				const results = await Promise.allSettled(faces.map((face) => face.load()));
 				if (ticket === generation)
@@ -133,6 +133,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 					const loaded = await ready(wanted);
 					if (ticket === generation && loaded.length < wanted.length) {
 						window.addEventListener("online", update, { once: true });
+						if (options.readSubset) return null;
 					}
 					return loaded;
 				})
@@ -142,13 +143,24 @@ function automatic(renderer, faces, options, inspect, subset) {
 				.catch(failed);
 			const local = await packaged;
 			if (ticket !== generation) return;
-			if (!installed.length && local.length) apply(local);
+			if (!options.readSubset && !installed.length && local.length) apply(local);
 			const selected = await subsets;
 			if (ticket !== generation) return;
+			if (!selected) {
+				apply([]);
+				if (retry && navigator.onLine) {
+					setTimeout(() => {
+						if (ticket === generation) void update(false);
+					}, 500);
+				}
+				return;
+			}
 			const fallback = [...local, ...selected];
-			if (!theme.remote || (selected.length && !selected.every((face) => installed.includes(face)))) apply(fallback);
+			if (!theme.remote || (!installed.length && fallback.length)) apply(fallback);
 			const remote = await external;
-			if (ticket === generation) apply([...remote, ...fallback]);
+			if (ticket !== generation) return;
+			if (theme.remote && !remote.length) window.addEventListener("online", update, { once: true });
+			apply([...remote, ...fallback]);
 		} catch (error) {
 			if (ticket !== generation) return;
 			apply([]);
@@ -162,7 +174,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			requested.clear();
 			language = lang;
 			additions.clear();
-			source = noLyrics ? "" : songText(lyrics, decorations);
+			source = noLyrics ? " " : songText(lyrics, decorations);
 			dictionariesFor(source);
 			void update();
 		},
@@ -214,7 +226,9 @@ export function configureFonts(options) {
 		if (face.match?.global || face.match?.sticky) throw new Error("Font matchers must be stateless");
 		return createFace(face);
 	});
-	const inspect = themeFonts(options.themeFonts, (url) => createFace({ url }, downloadThemeFont));
+	const inspect = themeFonts(options.themeFonts, (url) =>
+		createFace({ url }, (address) => options.readThemeFont?.(address) ?? downloadThemeFont(address)),
+	);
 	const cache = new Map();
 	function subset(url) {
 		const face = cache.get(url) ?? createFace({ url }, options.readSubset);

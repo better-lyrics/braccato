@@ -3,6 +3,7 @@ import { runReport } from "./harness";
 runReport(`
     const results = {};
     const view = new Renderer(mount);
+    view.setFonts([window.fixtureFont]);
 
     const pipeline = GPURenderPassEncoder.prototype.setPipeline;
     let blurs = 0;

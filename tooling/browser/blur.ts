@@ -4,6 +4,7 @@ import { runReport } from "./harness";
 
 runReport(`
     const view = new Renderer(mount);
+    view.setFonts([window.fixtureFont]);
     const proto = GPURenderPassEncoder.prototype;
     const {setPipeline, draw} = proto;
     const pipelines = new WeakMap();

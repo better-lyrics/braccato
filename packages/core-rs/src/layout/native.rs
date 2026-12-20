@@ -148,8 +148,13 @@ pub fn decode_web_font(mut bytes: &[u8]) -> Option<Vec<u8>> {
 
 impl Typesetter {
     pub fn font_count(&self) -> usize {
-        self.families.split(',').count()
+        self.families.split_terminator(',').count()
     }
+    pub fn has_fonts(&self) -> bool {
+        !self.families.is_empty()
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn bundled() -> Self {
         thread_local! {static FONT:Vec<u8>=decode_web_font(include_bytes!("../../fonts/noto-sans-latin-wght-normal.woff2")).expect("bundled font");}
         Self::new(vec![FONT.with(Clone::clone)]).expect("bundled font")

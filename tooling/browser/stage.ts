@@ -5,6 +5,7 @@ import { runReport } from "./harness";
 runReport(`
     mount.style.cssText = "width:640px;height:360px;position:relative";
     const view = new Renderer(mount);
+    view.setFonts([window.fixtureFont]);
     const current = () => Number(mount.querySelector('[data-stage-role="current"]')?.dataset.lineNumber);
     const ink = () => pixels(view).some((value,i) => i%4 === 3 && value > 100);
     try {

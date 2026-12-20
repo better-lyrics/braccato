@@ -127,9 +127,13 @@ function shape(score, timing) {
   return score;
 }
 
-const [, core] = await Promise.all([import("@braccato/core-dom/element"), import("@braccato/core-dom"), load()]).then(
-  ([a, b]) => [a, b]
-);
+const [, core] = await Promise.all([
+  import("@braccato/core-dom/element"),
+  import("@braccato/core-dom"),
+  load(undefined, {
+    fonts: [{ url: new URL("../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url).href }],
+  }),
+]).then(([a, b]) => [a, b]);
 defineLyricsElement("braccato-lyrics-rs");
 
 const domView = document.getElementById("dom");

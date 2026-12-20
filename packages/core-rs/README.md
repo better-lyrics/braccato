@@ -74,7 +74,7 @@ by loading the wasm first:
 ```js
 import { createLyricsRenderer, injectTranslation, load } from "@braccato/core";
 
-await load(); // or load(wasmUrl), or loadSync(bytes); the file is "@braccato/core/wasm"
+await load(undefined, { fonts: [{ url: "/fonts/primary.woff2" }] });
 const view = createLyricsRenderer({ document, window, host: { getScrollElement: () => scroller } });
 view.setLyrics(lyrics, { mount, songKey: videoId });
 view.tick(player.currentTime, { isPlaying: true, eventCreationTime: Date.now() });
@@ -112,7 +112,7 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
 <script type="module">
   import { defineLyricsElement, load } from "@braccato/core/element";
 
-  await load();
+  await load(undefined, { fonts: [{ url: "/fonts/primary.woff2" }] });
   defineLyricsElement(); // or defineLyricsElement("my-lyrics")
   document.querySelector("braccato-lyrics").lyrics = lyricsArray;
 </script>

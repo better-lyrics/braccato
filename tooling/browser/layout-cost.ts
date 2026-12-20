@@ -6,6 +6,7 @@ runCheck(async check => {
     const { Renderer } = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const mount = document.getElementById("mount");
     const renderer = new Renderer(mount);
+    renderer.setFonts([window.fixtureFont]);
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     const measure = async action => {
       renderer.stats();

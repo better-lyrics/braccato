@@ -9,6 +9,7 @@ export type { Lyric, LyricPart, LyricSyncType };
 export type WasmSource = string | URL | Request | Response | BufferSource | WebAssembly.Module;
 
 export interface FontOptions {
+	readThemeFont?: (url: string) => Promise<Uint8Array> | undefined;
 	readSubset?: (url: string) => Promise<Uint8Array>;
 	dictionaryUrl?: (name: string) => string;
 	fonts: { url: string; match?: RegExp; family?: string }[];

@@ -55,7 +55,9 @@ window.thaw = () => {
 </script>
 <script type="module">
 import * as core from "/js/renderer.js";
-await core.load();
+const fontUrl = "/fixture.woff2";
+await core.load(undefined, { fonts: [{ url: fontUrl }] });
+window.fixtureFont = core.decodeWebFont(new Uint8Array(await (await fetch(fontUrl)).arrayBuffer()));
 if (!navigator.gpu) await (await import("/pkg/webgl/braccato_gl.js")).default();
 let view, ticker, scroller, button, seeks;
 window.start = ({ hostFirst = false, playing = true, synced = true, words = false, lines = 40, at = 24 }) => {
@@ -325,6 +327,10 @@ export async function runCheck(body: (check: Check) => Promise<void>): Promise<v
   const server = createServer(async (request, response) => {
     const path = normalize(new URL(request.url ?? "/", "http://localhost").pathname);
     if (path === "/") return response.writeHead(200, { "content-type": "text/html" }).end(PAGE);
+    if (path === "/fixture.woff2") {
+      const font = new URL("../../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url);
+      return response.writeHead(200).end(await readFile(font));
+    }
     const file = /^\/(js|pkg)\//.test(path) ? await readFile(join(root, path)).catch(() => null) : null;
     if (!file) return response.writeHead(404).end();
     response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "text/plain" }).end(file);

@@ -394,11 +394,11 @@ impl Renderer {
         Ok(())
     }
 
-    /// Install ordered SFNT fonts. An empty array restores the bundled typeface.
+    /// Install ordered SFNT fonts. An empty array pauses layout until fonts arrive.
     #[wasm_bindgen(js_name=setFonts)]
     pub fn set_fonts(&self, files: js_sys::Array, prefer_catalog: Option<bool>) -> Result<(), JsValue> {
         let mut fonts = if files.length() == 0 {
-            layout::native::Typesetter::bundled()
+            layout::native::Typesetter::default()
         } else {
             let mut bytes = vec![];
             let mut total = 0u64;

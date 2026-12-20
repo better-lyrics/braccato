@@ -26,6 +26,7 @@ runReport(`
       });
     };
     const view = new Renderer(mount);
+    view.setFonts([window.fixtureFont]);
     const theme = (gain, panel = false) => view.setProgram(".blyrics-container { --blyrics-active-hdr-gain: 1 !important; }", {
       sync:"richsync",playing:false,host:{root:10,mode:"scroll",fullscreen:true},
       rules:[{conditions:["paused","fullscreen","richsync"],values:{
