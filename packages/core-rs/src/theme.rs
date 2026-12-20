@@ -235,6 +235,14 @@ impl CommentSettings {
 /// The animation knobs, read from custom properties on the layout container.
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub(crate) numeric: Numeric,
+    pub(crate) glow_to: f32,
+    pub(crate) glow_opacity: f32,
+    pub(crate) glow_progress: Option<f32>,
+    pub(crate) swipe_progress: Option<f32>,
+    pub(crate) wobble_progress: Option<f32>,
+    pub(crate) ring_progress: Option<f32>,
+    pub(crate) dot_progress: Option<f32>,
     pub typography: Typography,
     pub animations: crate::animation::Animations,
     pub expression_strength: f32,
@@ -424,6 +432,9 @@ pub struct Theme {
     pub no_lyrics_icon: Option<String>,
 }
 
+mod numeric;
+use numeric::Numeric;
+
 pub(crate) fn plate_origin(v: &str) -> Option<f32> {
     match v {
         "left" => Some(0.),
@@ -441,7 +452,10 @@ impl Theme {
     }
 
     pub fn dynamic_weight(&self) -> bool {
-        self.pulse.weight != 0. || !self.line_effects.weight.is_empty() || self.animations.animates_weight()
+        self.numeric.pulse.weighted
+            || self.pulse.weight != 0.
+            || !self.line_effects.weight.is_empty()
+            || self.animations.animates_weight()
     }
 
     /// Whether the line under the pointer matters: it has a hover look, or it is the line the
@@ -1048,8 +1062,13 @@ fn read_line_scroll(
             let key = if differential && props.contains_key(&own) { own } else { shared };
             crate::program::resolve(&props, &key)
         };
-        let duration =
-            crate::program::duration_ms(&read("duration")).filter(|ms| ms.is_finite() && *ms > 0.).unwrap_or(750.);
+        let text = read("duration");
+        let duration = Program::parse(&text)
+            .and_then(|p| p.eval(&Inputs { distance: signed as f32, ..Default::default() }))
+            .map(f64::from)
+            .or_else(|| crate::program::duration_ms(&text))
+            .filter(|ms| ms.is_finite() && *ms > 0.)
+            .unwrap_or(750.);
         let easing = read("start-easing");
         (duration, if easing.is_empty() { fallback } else { Easing::parse(&easing) })
     })
@@ -1064,6 +1083,53 @@ impl Theme {
         keys: &Keyframes,
         raw: impl Fn(&str) -> String + Copy,
     ) -> Theme {
+        let pulse = keys.get(&raw("--blyrics-word-pulse-animation"));
+        let raw = |key: &str| {
+            let (stop, property) = match key {
+                "--blyrics-word-pulse-weight" => ("attack", "font-weight"),
+                "--blyrics-word-pulse-width" => ("attack", "width"),
+                "--blyrics-word-pulse-attack-easing" => ("from", "animation-timing-function"),
+                "--blyrics-word-pulse-settle-easing" => ("release", "animation-timing-function"),
+                _ => return raw(key),
+            };
+            pulse
+                .and_then(|frames| frames.iter().find(|frame| frame.offset == stop))
+                .and_then(|f| f.values.get(property))
+                .map(|s| s.trim_start_matches('+').to_owned())
+                .unwrap_or_else(|| raw(key))
+        };
+        let inputs = Inputs {
+            frame: crate::formula::FrameInputs { viewport, rate: 1., ..Default::default() },
+            ..Default::default()
+        };
+        let mut settings = settings;
+        for name in [
+            "target-scroll-pos-ratio",
+            "early-scroll-consider-s",
+            "lyric-ending-threshold-s",
+            "long-word-threshold",
+            "long-word-wrap-threshold",
+            "long-word-max-letters",
+            "line-synced-animation-delay",
+            "passive-scroll-seconds-per-line",
+            "passive-scroll-bottom-pause-s",
+            "passive-scroll-top-pause-s",
+            "passive-scroll-reset-duration-s",
+        ] {
+            let key = format!("blyrics-{name}");
+            if let Some(v) = Program::parse(&raw(&format!("--{key}"))).and_then(|p| p.eval(&inputs)) {
+                settings.apply(&key, &v.to_string());
+            }
+        }
+        let raw = |key: &str| {
+            let value = raw(key);
+            if key.ends_with("-timing-offset") {
+                if let Some(ms) = Program::parse(&value).and_then(|p| p.eval(&inputs)) {
+                    return format!("{ms}ms");
+                }
+            }
+            value
+        };
         let flag = |name: &str| {
             let value = raw(name);
             match value.as_str() {
@@ -1117,8 +1183,18 @@ impl Theme {
         let glow_to = raw("--blyrics-highlight-glow-radius-to");
         let glow_rests_invisible = glow_to.is_empty() || length_px("--blyrics-highlight-glow-radius-to", 0.0) == 0.0;
 
+        let mut numeric = Numeric::read(raw, reduced_motion);
+        let typography = numeric.typography(raw, root_font_px, viewport);
         Theme {
-            typography: Typography::read(raw, root_font_px, viewport),
+            numeric,
+            glow_to: 0.,
+            glow_opacity: 1.,
+            glow_progress: None,
+            swipe_progress: None,
+            wobble_progress: None,
+            ring_progress: None,
+            dot_progress: None,
+            typography,
             animations: if reduced_motion { Default::default() } else { crate::animation::Animations::read(keys, raw) },
             expression_strength: if reduced_motion {
                 0.

@@ -183,6 +183,7 @@ pub struct LineLayout {
     /// Last rendered weights in timed glyph order, only in exact mode.
     pub(crate) exact_weights: Vec<f32>,
     pub(crate) timings: Vec<crate::animation::Timing>,
+    pub(crate) effects: Vec<Theme>,
     pub(crate) flow: Vec<crate::paint::flow::Cell>,
     pub geometry: LineGeometry,
     pub slots: Vec<Slot>,
@@ -248,7 +249,10 @@ impl Slot {
 impl LineLayout {
     // Count shaped clusters in logical order once, even for words made of several timed parts.
     fn finish_parts(&mut self, line: &Line, theme: &Theme) {
-        if !theme.animations.letter.is_empty() {
+        if !theme.animations.letter.is_empty()
+            || !theme.numeric.pulse.fields.is_empty()
+            || theme.numeric.pulse.timeline.is_some()
+        {
             for group in &line.groups {
                 let mut total = 0;
                 for &i in &group.parts {
@@ -259,6 +263,15 @@ impl LineLayout {
                     self.parts[i].cluster_count = total;
                 }
             }
+        }
+        if theme.numeric.part.iter().any(|field| field.fixed()) {
+            self.effects = (0..line.parts.len())
+                .map(|i| {
+                    let mut inputs = crate::formula::Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
+                    crate::paint::part_durations(line, i, &mut inputs);
+                    theme.numeric.for_part(theme, &inputs, true)
+                })
+                .collect();
         }
         self.timings = crate::paint::prepare_timings(line, self, theme).unwrap_or_default();
         self.flow = crate::paint::flow::cells(line, self, theme);

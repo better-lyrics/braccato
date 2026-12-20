@@ -212,6 +212,9 @@ impl Window<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Property {
+    Scalar,
+    Advance,
+    Spacing(bool),
     Timeline,
     Condition,
     Weight,
@@ -233,6 +236,7 @@ enum Property {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     property: Property,
+    relative: bool,
     ops: Vec<Op>,
     pub uses_cues: bool,
 }
@@ -246,10 +250,15 @@ impl Program {
         }
         let mut tokens = text.trim().strip_prefix("formula(")?.strip_suffix(')')?.split_whitespace();
         let name = tokens.next()?;
+        let relative = name.starts_with('+');
+        let name = name.strip_prefix('+').unwrap_or(name);
         let unit = tokens.next()?;
         use Property::*;
         let property = match (name, unit) {
             ("animation-timeline", "number") => Timeline,
+            ("value", "number" | "px" | "em") => Scalar,
+            ("width", "number") => Advance,
+            ("letter-spacing", "px" | "em") => Spacing(unit == "em"),
             ("when", "number") => Condition,
             ("font-weight", "number") => Weight,
             ("opacity", "number") => Opacity,
@@ -335,7 +344,7 @@ impl Program {
             }
             ops.push(op);
         }
-        (depth == 1).then_some(Self { property, ops, uses_cues })
+        (depth == 1).then_some(Self { property, relative, ops, uses_cues })
     }
 
     pub fn timeline(&self) -> bool {
@@ -345,6 +354,9 @@ impl Program {
         self.property == Property::Condition
     }
 
+    pub fn reflows(&self) -> bool {
+        matches!(self.property, Property::Advance | Property::Spacing(_))
+    }
     pub fn animates_weight(&self) -> bool {
         self.property == Property::Weight
     }
@@ -460,7 +472,8 @@ impl Program {
         use Property::*;
         Some(match self.property {
             Timeline => value.clamp(0., 1.),
-            Condition => value,
+            Condition | Scalar | Advance | Spacing(_) => value,
+            Weight | Blur | GlowRadius if self.relative => value,
             Weight => value.clamp(1., 1000.),
             Opacity => value.clamp(0., 1.),
             Glow => value.clamp(0., 4.),
@@ -475,10 +488,29 @@ impl Program {
 
     pub fn pose(&self, inputs: &Inputs) -> Pose {
         let Some(v) = self.eval(inputs) else { return Pose::REST };
+        self.with_value(v)
+    }
+    pub(crate) fn neutral(&self, weight: f32) -> f32 {
+        use Property::*;
+        match self.property {
+            Scale | ScaleX | ScaleY | Opacity | Glow | Brightness | Saturate => 1.,
+            Weight if !self.relative => weight,
+            _ => 0.,
+        }
+    }
+    pub(crate) fn with_value(&self, v: f32) -> Pose {
         let mut p = Pose::REST;
         use Property::*;
         match self.property {
+            Weight if self.relative => p.weight_delta = v,
             Weight => p.weight = Some(v),
+            Advance => p.width = v,
+            Spacing(em) => p.spacing[em as usize] = v,
+            Blur => p.blur = v,
+            Brightness => p.brightness = v,
+            Saturate => p.saturation = v,
+            Hue => p.hue = v,
+            GlowRadius if self.relative => p.radius_delta = v,
             Opacity => p.alpha = v,
             Glow => p.glow = v,
             GlowRadius => p.glow_radius = Some(v),

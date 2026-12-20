@@ -459,20 +459,25 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
                 1.0
             };
             let edge = if swept && theme.animate_swipe {
-                let progress = theme.swipe_easing.at(swipe_time(t, part.duration_s, theme));
+                let progress = theme
+                    .swipe_progress
+                    .unwrap_or_else(|| theme.swipe_easing.at(swipe_time(t, part.duration_s, theme)));
                 theme.swipe_start_from + (theme.swipe_start_to - theme.swipe_start_from) * progress
             } else {
                 ALL_LIT
             };
             // The glow: one drop shadow on the lit word, shrinking from its full radius.
             let span = glow_span(part, theme);
-            let (glow, glow_alpha) =
-                if theme.animate_glow && glow_color[3] > 0.0 && (t < span || !theme.glow_rests_invisible) {
-                    let shrink = theme.glow_easing.at(t / span);
-                    (1.0 - shrink, glow_color[3] * lit)
-                } else {
-                    (0.0, 0.0)
-                };
+            let (glow, glow_alpha) = if theme.animate_glow
+                && glow_color[3] > 0.0
+                && (t < span || theme.glow_progress.is_some() || theme.glow_to > 0. || !theme.glow_rests_invisible)
+            {
+                let shrink = theme.glow_progress.unwrap_or_else(|| theme.glow_easing.at(t / span));
+                let end = theme.glow_to / theme.glow_radius_px.max(0.001);
+                (1.0 - shrink + end * shrink, glow_color[3] * lit * theme.glow_opacity)
+            } else {
+                (0.0, 0.0)
+            };
             WordLook { lit, edge, glow, glow_alpha }
         }
     }
@@ -503,7 +508,7 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
         return Motion::IDENTITY;
     }
     let length = wobble_span(duration_s, theme);
-    let progress = theme.wobble_easing.at(t / length);
+    let progress = theme.wobble_progress.unwrap_or_else(|| theme.wobble_easing.at(t / length));
     let settle = theme.wobble_settle_offset.max(theme.wobble_peak_offset);
     keyframes(
         &[
@@ -737,7 +742,12 @@ impl Blur {
 pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, last_lyric: f32) -> bool {
     let tracks = &theme.animations;
     if line.instrumental
+        || !theme.numeric.part.is_empty()
+        || !theme.numeric.line.is_empty()
         || !layout.flow.is_empty()
+        || !tracks.focus.is_empty()
+        || !tracks.before.is_empty()
+        || !tracks.after.is_empty()
         || !tracks.line.is_empty()
         || !tracks.word.is_empty()
         || !tracks.syllable.is_empty()
@@ -821,8 +831,11 @@ pub(crate) struct Frame<'a> {
     phase: Phase,
     moment: Moment,
     poses: Vec<(Pose, Pose, f32)>,
+    part_themes: Vec<Theme>,
+    advance_only: bool,
     line_pose: Pose,
     changes: Vec<flow::Change>,
+    letters: Vec<Pose>,
     live: bool,
     weight: f32,
 }
@@ -833,7 +846,10 @@ impl<'a> Frame<'a> {
         let tracks = &theme.animations;
         let weight = layout.parts.first().map_or(400., |part| part.weight);
         let poses = if live
-            && ((!theme.pulse.letter && theme.pulse.width != 0.)
+            && ((!theme.pulse.letter
+                && theme.numeric.pulse.fields.is_empty()
+                && theme.numeric.pulse.timeline.is_none()
+                && theme.pulse.width != 0.)
                 || !tracks.word.is_empty()
                 || !tracks.syllable.is_empty()
                 || line.parts.iter().any(|p| p.expression.is_some()))
@@ -862,15 +878,60 @@ impl<'a> Frame<'a> {
         } else {
             Pose::REST
         };
-        let changes = if !layout.flow.is_empty() && moment.sync != SyncType::None {
-            flow::sample(line, layout, theme, phase, moment)
+        let side = if moment.distance < 0. { &tracks.before } else { &tracks.after };
+        let line_pose = if tracks.focus.is_empty() && side.is_empty() {
+            line_pose
         } else {
-            Vec::new()
+            let clock = Clock {
+                weight,
+                elapsed: 0.,
+                duration: line.duration_s,
+                index: 0,
+                expression: None,
+                inputs: Inputs::for_line(line, moment.lyric, moment.distance, true, moment.frame),
+            };
+            tracks.focus.sample(clock).compose(side.sample(clock)).compose(line_pose)
         };
-        Self { line, theme, phase, moment, poses, line_pose, changes, live, weight }
+        let part_themes = if theme.numeric.part.iter().all(|field| field.fixed()) {
+            Vec::new()
+        } else {
+            (0..line.parts.len())
+                .map(|index| {
+                    let clock = part_clock(line, index, theme, moment, weight);
+                    let mut inputs = clock.inputs;
+                    inputs.cues = Inputs::channels(clock.expression, inputs.part);
+                    theme.numeric.for_part(layout.effects.get(index).unwrap_or(theme), &inputs, false)
+                })
+                .collect()
+        };
+        let mut frame = Self {
+            line,
+            theme,
+            phase,
+            moment,
+            poses,
+            part_themes,
+            advance_only: false,
+            line_pose,
+            changes: Vec::new(),
+            letters: Vec::new(),
+            live,
+            weight,
+        };
+        if !layout.flow.is_empty() && moment.sync != SyncType::None {
+            let mut letters = Vec::new();
+            let advance = if live && !layout.timings.is_empty() { tracks.letter.advance_track() } else { None };
+            frame.advance_only = advance.is_some();
+            frame.changes = flow::sample(&frame, layout, &mut letters, advance);
+            frame.letters = letters;
+        }
+        frame
     }
 
     fn letter(&self, index: usize, glyph: &Glyph, style: &PartStyle, group: Rect, timings: &[Timing]) -> Pose {
+        if self.advance_only {
+            return Pose::REST;
+        }
         let clips = &self.theme.animations.letter;
         let Some(i) = glyph.letter.filter(|_| self.live && !clips.is_empty()) else {
             return Pose::REST;
@@ -880,7 +941,14 @@ impl<'a> Frame<'a> {
             return clips.sample_prepared(*timing, elapsed, self.weight);
         }
         let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
-        clock.inputs.letter = letter_inputs(self.theme, &clock.inputs, i, glyph.rect, style, group);
+        clock.inputs.letter = letter_inputs(
+            self.part_themes.get(index).unwrap_or(self.theme),
+            &clock.inputs,
+            i,
+            glyph.rect,
+            style,
+            group,
+        );
         clock.index = i as usize;
         clips.sample(clock)
     }
@@ -888,7 +956,7 @@ impl<'a> Frame<'a> {
     fn pulse(&self, index: usize) -> f32 {
         if !self.theme.pulse.letter && self.theme.pulse.weight != 0. {
             let group = &self.line.groups[self.line.parts[index].group];
-            word_pulse(self.line, group, self.phase, self.moment, self.theme)
+            word_pulse(self.line, group, self.phase, self.moment, self.theme) * self.theme.pulse.weight
         } else {
             0.
         }
@@ -899,7 +967,8 @@ impl<'a> Frame<'a> {
         let rest = placement.weight.map_or(base, |(w, s)| base + (w - base) * s);
         let part = self.poses.get(index).and_then(|(pose, word, _)| pose.weight.or(word.weight));
         let weight = custom.weight.or(part).or(self.line_pose.weight).unwrap_or(rest);
-        (weight + pulse * self.theme.pulse.weight).clamp(100., 900.)
+        let delta = self.poses.get(index).map_or(0., |(a, b, _)| a.weight_delta + b.weight_delta);
+        (weight + pulse + self.line_pose.weight_delta + delta + custom.weight_delta).clamp(100., 900.)
     }
 
     /// Keep the previous upload across pauses, seeks to the same pose and
@@ -910,6 +979,7 @@ impl<'a> Frame<'a> {
         }
         let letter_weight = self.live && self.theme.animations.letter.animates_weight();
         let mut changes = self.changes.iter();
+        let mut letters = self.letters.iter();
         let mut dirty = false;
         let mut i = 0;
         for slot in &layout.slots {
@@ -917,11 +987,14 @@ impl<'a> Frame<'a> {
             let style = &layout.parts[index];
             let glyph = &slot.glyph;
             let change = changes.next();
+            let cached = letters.next();
             if !slot.weighted() {
                 continue;
             }
             let pulse = change.map_or_else(|| self.pulse(index), |change| change.share);
-            let custom = if letter_weight {
+            let custom = if let Some(pose) = cached {
+                *pose
+            } else if letter_weight {
                 let group = layout.groups.get(self.line.parts[index].group).copied().unwrap_or(slot.rect);
                 self.letter(index, glyph, style, group, &layout.timings)
             } else {
@@ -955,6 +1028,8 @@ pub(crate) fn paint_line(
     frame: Frame<'_>,
 ) {
     let Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
+    let resolved = theme.numeric.for_line(theme, line, moment);
+    let theme = resolved.as_deref().unwrap_or(theme);
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;
@@ -969,7 +1044,7 @@ pub(crate) fn paint_line(
         placement.x = (placement.x * dpr).round() / dpr;
         placement.y = (placement.y * dpr).round() / dpr;
     }
-    let fade = theme.swipe_fade();
+
     let line_box = layout.line_box;
     let sung_looks = !theme.typography.active_backdrop.is_empty()
         || line_box.active_fill.is_some()
@@ -1029,6 +1104,7 @@ pub(crate) fn paint_line(
     // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
+    let mut letters = frame.letters.iter();
     let typ = &theme.typography;
     let shadow_mix = if placement.hide_shadow || (typ.active_shadows.is_empty() && typ.hot_shadows.is_empty()) {
         0.
@@ -1069,6 +1145,7 @@ pub(crate) fn paint_line(
         if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
             if matches!(slot.owner, Owner::Part(_)) {
                 changes.next();
+                letters.next();
             }
             continue;
         }
@@ -1080,6 +1157,7 @@ pub(crate) fn paint_line(
                 let group_rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
                 let bounds = style.bounds.as_ref().unwrap_or(&slot.rect);
                 let (pose, word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
+                let theme = frame.part_themes.get(index).or_else(|| layout.effects.get(index)).unwrap_or(theme);
                 let (word_affine, opacity, look, unlit, lit, glow_color, pulse) = match previous {
                     Some((i, result)) if i == index && style.bounds.is_some() && part.group < layout.groups.len() => {
                         result
@@ -1153,13 +1231,28 @@ pub(crate) fn paint_line(
                 };
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
+                let custom = letters
+                    .next()
+                    .copied()
+                    .unwrap_or_else(|| frame.letter(index, &slot.glyph, style, group_rect, &layout.timings));
                 let glowing = slot.halo && look.glow_alpha > 0.0 && look.glow > 0.0;
                 // Cluster slots in one timed span share a blur pass.
-                if glowing && glow_part != Some(index) {
-                    glow_part = Some(index);
+                if glowing && (glow_part != Some(index) || custom.glow_radius.is_some() || custom.radius_delta != 0.) {
+                    glow_part =
+                        if custom.glow_radius.is_some() || custom.radius_delta != 0. { None } else { Some(index) };
                     blurs.push(Blur {
                         quads: Vec::new(),
-                        sigma: pose.glow_radius.or(word.glow_radius).unwrap_or(theme.glow_radius_px)
+                        sigma: (custom
+                            .glow_radius
+                            .or(pose.glow_radius)
+                            .or(word.glow_radius)
+                            .or(line_pose.glow_radius)
+                            .unwrap_or(theme.glow_radius_px)
+                            + line_pose.radius_delta
+                            + word.radius_delta
+                            + pose.radius_delta
+                            + custom.radius_delta)
+                            .clamp(0., 128.)
                             * look.glow
                             * pose.glow
                             * word.glow
@@ -1167,7 +1260,7 @@ pub(crate) fn paint_line(
                     });
                 }
                 let glyph = &slot.glyph;
-                let custom = frame.letter(index, glyph, style, group_rect, &layout.timings);
+
                 let (affine, pulse) = if let Some(change) = changes.next() {
                     (word_affine.then(change.transform()), change.share)
                 } else {
@@ -1187,12 +1280,21 @@ pub(crate) fn paint_line(
                 let offset = strip as f32 * slot.placement.weight_stride;
                 uv[1] += offset;
                 uv[3] += offset;
+                let color = |c| {
+                    let saturation = line_pose.saturation * word.saturation * pose.saturation * custom.saturation;
+                    let brightness = line_pose.brightness * word.brightness * pose.brightness * custom.brightness;
+                    let hue = line_pose.hue + word.hue + pose.hue + custom.hue;
+                    if saturation == 1. && brightness == 1. && hue == 0. {
+                        return c;
+                    }
+                    filtered(c, &Placement { saturate: saturation, brightness, tint: Tint::new(0., hue), ..placement })
+                };
                 let quad = Quad {
                     rect: to_canvas(affine.rect(rect), &placement),
                     uv,
-                    unlit: fade_letter(unlit),
-                    lit: fade_letter(lit),
-                    ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
+                    unlit: fade_letter(color(unlit)),
+                    lit: fade_letter(color(lit)),
+                    ramp: sweep_ramp(slot, glyph, look.edge, theme.swipe_fade(), dpr),
                     wave: [weight, 0.0, Quad::TEXT, 0.0],
                 };
                 if shadow_mix > 0. && group.kind == RowKind::Main {
@@ -1224,7 +1326,13 @@ pub(crate) fn paint_line(
                     let lit = fade_letter(glow_color.map(|c| c * custom.glow));
                     blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
                 }
-                out.push(quad);
+                let blur = (line_pose.blur + word.blur + pose.blur + custom.blur).clamp(0., 128.);
+                if blur > 0. {
+                    blurs.push(Blur { sigma: blur, quads: vec![quad] });
+                    glow_part = None;
+                } else {
+                    out.push(quad);
+                }
             }
             Owner::Note => {
                 let swell =
@@ -1389,7 +1497,9 @@ fn push_ring(
     let remaining = (1. - progress) * duration;
     let settle = Easing::EASE_IN_OUT.at(remaining / (0.4 * duration).clamp(0.001, 0.8));
     let amplitude = theme.ring_amplitude * settle * moment.ring_motion;
-    let angle = ((moment.lyric - line.start_s) / theme.ring_wave_s).rem_euclid(1.) * std::f32::consts::TAU;
+    let angle =
+        theme.ring_progress.unwrap_or_else(|| ((moment.lyric - line.start_s) / theme.ring_wave_s).rem_euclid(1.))
+            * std::f32::consts::TAU;
     let rect = to_canvas(rect, placement);
     if placement.opacity > 0. && rect[2] > 0. {
         out.push(Quad {
@@ -1589,7 +1699,9 @@ fn push_dots(
     ramp[usize::from(theme.dot_up)] = slope;
     let mut wave = [0., 0., Quad::TEXT, 0.];
     if theme.dot_wave > 0. && !theme.reduced_motion {
-        let cycle = ((moment.lyric - line.start_s) / theme.instrumental_oscillation_s).rem_euclid(1.);
+        let cycle = theme
+            .dot_progress
+            .unwrap_or_else(|| ((moment.lyric - line.start_s) / theme.instrumental_oscillation_s).rem_euclid(1.));
         let swing = 2. * (2. * Easing::EASE_IN_OUT.at(cycle) - 1.).abs() - 1.;
         ramp[3] = theme.dot_wave * unit * swing / soft;
         if ramp[3] != 0. {
@@ -1646,6 +1758,9 @@ fn letter_inputs(
 /// Shaping fixes cluster indices, positions and sweep windows. Keep their timing
 /// with the layout, independent of texture eviction and the order of seeks.
 pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Theme) -> Option<Vec<Timing>> {
+    if theme.numeric.part.iter().any(|f| !f.fixed()) {
+        return None;
+    }
     let schedule = theme.animations.letter.schedule()?;
     let mut len = 0;
     for style in &mut layout.parts {
@@ -1668,13 +1783,13 @@ pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Them
         if i >= style.letters {
             return None;
         }
-        inputs.letter = letter_inputs(theme, &inputs, i, glyph.rect, style, group);
+        inputs.letter = letter_inputs(layout.effects.get(index).unwrap_or(theme), &inputs, i, glyph.rect, style, group);
         timings[style.timing_base + i as usize] = schedule.prepare(&inputs)?;
     }
     Some(timings)
 }
 
-fn part_durations(line: &Line, index: usize, inputs: &mut Inputs) -> (f32, f32) {
+pub(crate) fn part_durations(line: &Line, index: usize, inputs: &mut Inputs) -> (f32, f32) {
     let part = &line.parts[index];
     let group = &line.groups[part.group];
     let first = &line.parts[group.parts[0]];
@@ -1754,7 +1869,12 @@ fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, w
             }
         }
 
-        if !theme.pulse.letter && theme.pulse.width != 0. && !group.joining {
+        if !theme.pulse.letter
+            && theme.numeric.pulse.fields.is_empty()
+            && theme.numeric.pulse.timeline.is_none()
+            && theme.pulse.width != 0.
+            && !group.joining
+        {
             let first = &line.parts[group.parts[0]];
             let last = &line.parts[*group.parts.last().unwrap()];
             pose.motion.sx *=
