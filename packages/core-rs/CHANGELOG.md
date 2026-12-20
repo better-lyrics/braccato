@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.26
+
+### Patch Changes
+
+- 1372a98: Let the final letters finish their pulse and keyframe animations as the next line starts. Pausing and seeking keep the motion in sync with the song. The first line transition after loading or switching songs now eases like later transitions.
+
 ## 2.0.0-beta.25
 
 ### Minor Changes
