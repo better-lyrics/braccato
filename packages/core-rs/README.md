@@ -1,6 +1,6 @@
 # @braccato/core 2
 
-Braccato shapes and animates lyrics in Rust. The web package uses WebGPU.
+Braccato shapes and animates lyrics in Rust. The web package prefers WebGPU and falls back to WebGL2.
 Native applications can render a frame to a GPU texture without opening a window.
 
 ## Render a PNG without a browser
@@ -51,7 +51,16 @@ document cascade.
 
 ## Use
 
-Use a secure context with WebGPU available. Adapter and device requests run asynchronously.
+Use a secure context for WebGPU. If WebGPU is unavailable or cannot recover after device loss,
+the renderer tries WebGL2. This compatibility mode can increase CPU and GPU use.
+The default Wasm passes WGSL directly to WebGPU. The separate WebGL2 module loads on demand
+and uses Naga IR built from the same shaders. Keep `pkg/webgl/braccato_gl.js` and
+`pkg/webgl/braccato_gl_bg.wasm` together. Hosts that copy assets can pass the absolute URL of that
+JavaScript file as the third argument to `load` or `loadSync`. A switch replaces the canvas
+and the underlying renderer, so read the current `.renderer` from the view after a switch.
+
+Read `renderer.backend` for `"webgpu"`, `"webgl2"`, or `null` while disconnected.
+The mount emits `braccato:backend` with `event.detail.backend` when a device becomes ready.
 Listen on the mount for `braccato:error` with `event.detail.phase === "gpu"` to show a message
 if the browser cannot provide a device. The renderer retries after device loss.
 
@@ -126,7 +135,7 @@ Properties written before the element is defined, as a page that imports it lazi
 are applied once it connects. `@braccato/core/element` has types, which name each event's `detail`.
 
 It dispatches the same events: `braccato:lyrics-loaded`, `braccato:line-click`,
-`braccato:scroll-state`, `braccato:stage-layout` and `braccato:error`. A line click's `timeS` is the
+`braccato:scroll-state`, `braccato:stage-layout`, `braccato:backend` and `braccato:error`. A line click's `timeS` is the
 player time to seek to, to the microsecond.
 
 Lines light ahead of the player by the theme's `--blyrics-richsync-timing-offset` (word-synced,
@@ -446,7 +455,7 @@ generates the smaller texture levels on demand for blur jobs.
 | `src/clock.rs` | Smoothing the media clock between reports |
 | `src/shaders/*.wgsl` | The page, quad and blur shaders, in WGSL |
 | `build.rs` | Validates the WGSL with naga |
-| `src/gpu.rs`, `src/gpu/webgpu.rs` | WebGPU pipelines, instance buffers, the line pages and their allocator, the blur atlas |
+| `src/gpu.rs`, `src/gpu/webgpu.rs` | wgpu pipelines, instance buffers, the line pages and their allocator, the blur atlas |
 | `src/renderer.rs` | The view: state, a frame, events |
 | `src/profile.rs` | Per-frame timings by phase, for `takeProfile()` and `pnpm bench` |
 | `src/lib.rs` | The `Renderer` exported to JavaScript, and its event wiring |
@@ -528,6 +537,10 @@ pnpm -C packages/core-rs build:profiling   # the same, with function names for C
 pnpm -C packages/core-rs lint              # cargo fmt --check, clippy with warnings as errors
 pnpm -C packages/core-rs test              # cargo test: song building, timing, scroll, stage, clock, easing, line pages
 ```
+
+From the workspace root, run `BRACCATO_FORCE_WEBGL=1 pnpm exec tsx tooling/browser/held-lines.ts`
+to exercise the WebGL2 fallback in Chrome. Run `pnpm exec tsx tooling/browser/device-recovery.ts`
+with both backends available to check recovery and the final error when neither works.
 
 `demo/compare.html`, on the dev server only (`pnpm -C demo dev`), puts this renderer next to
 `@braccato/core` on one clock. Its URL holds the

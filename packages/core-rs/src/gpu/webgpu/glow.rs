@@ -57,8 +57,10 @@ impl Gpu {
     }
 }
 
+#[cfg(not(feature = "webgl"))]
 pub(super) const SHADER: &str = include_str!("../../shaders/glow.wgsl");
 
+#[cfg(not(feature = "webgl"))]
 pub(super) fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("glow"),

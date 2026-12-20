@@ -4,7 +4,7 @@ import { runCheck } from "./harness";
 runCheck(async check => {
   for (const words of [false, true]) {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-    const core = await import("/pkg/braccato_core_rs.js");
+    const core = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const view = new core.Renderer(document.getElementById("mount"));
     const frame = () => new Promise(requestAnimationFrame);
     const read = performance.now;
@@ -83,7 +83,10 @@ runCheck(async check => {
       for (let i = 0; i < 12; i++) await tick(.25 + i * .017);
       const host = document.getElementById("mount");
       const canvases = () => host.querySelectorAll("canvas").length;
-      const hasOverlay = canvases() === 2;
+      const webgl = ${process.env.BRACCATO_FORCE_WEBGL === "1"};
+      const backend = view.backend === (webgl ? "webgl2" : "webgpu");
+      const settledCanvases = webgl ? 1 : 2;
+      const ready = canvases() === settledCanvases;
       const readRect = host.getBoundingClientRect;
       let measured = 0;
       host.getBoundingClientRect = function() {
@@ -105,7 +108,7 @@ runCheck(async check => {
       frozenAt += 1200;
       for (let i = 0; i < 12; i++) await tick(.2 + i * .017);
       const quietQuads = view.stats().quads;
-      const plateReady = canvases() === 2;
+      const plateReady = canvases() === settledCanvases;
       const keptNeighbours = view.stats().residentLines === 4;
       const transcript = host.querySelector(".blyrics-container");
       const box = transcript.querySelector("[data-line-number]").getBoundingClientRect();
@@ -119,10 +122,10 @@ runCheck(async check => {
       const exitInView = canvases() === 1;
       frozenAt += 500;
       for (let i = 0; i < 10; i++) await tick(.75 + i * .017);
-      const overlayRestored = canvases() === 2;
+      const canvasesRestored = canvases() === settledCanvases;
       return {
         ...report, secondWord, trailingGlow, activeOpacityFading, heldInGap, resumed, backIntoGap,
-        hasOverlay, measuredWithoutOverlay, keptNeighbours, plateReady, plateInView, exitInView, overlayRestored,
+        backend, ready, measuredWithoutOverlay, keptNeighbours, plateReady, plateInView, exitInView, canvasesRestored,
       };
     } finally {
       performance.now = read;

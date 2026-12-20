@@ -16,9 +16,9 @@ export interface FontOptions {
 }
 
 /** Loads the wasm. Resolves once renderers can be created; later calls return the same promise. */
-export function load(source?: WasmSource, fonts?: FontOptions): Promise<void>;
+export function load(source?: WasmSource, fonts?: FontOptions, webglModule?: string): Promise<void>;
 /** Loads the wasm from bytes or a compiled module, without waiting. */
-export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions): void;
+export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions, webglModule?: string): void;
 /** Whether `createLyricsRenderer` can be called. */
 export function isLoaded(): boolean;
 

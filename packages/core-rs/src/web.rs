@@ -604,6 +604,11 @@ impl Renderer {
         out.into()
     }
 
+    #[wasm_bindgen(getter, unchecked_return_type = "'webgpu' | 'webgl2' | null")]
+    pub fn backend(&self) -> JsValue {
+        self.shared.view.borrow().gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL)
+    }
+
     /// `{ frames, cpuMs, maxCpuMs, maxIdleMs, gpuMs, quads, residentLines, textureBytes }`: averages over recent frames, and
     /// the slowest frame and idle slice since the last call.
     pub fn stats(&self) -> JsValue {

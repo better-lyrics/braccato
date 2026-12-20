@@ -33,6 +33,7 @@ const PAGE = `<!doctype html><meta charset="utf-8"><style id="theme"></style>
 <style>html,body{margin:0;background:#000}#scroller{height:700px;width:820px;overflow:auto;overflow-anchor:none}</style>
 <div id="scroller"><div id="mount"></div></div>
 <script>
+${process.env.BRACCATO_FORCE_WEBGL === "1" ? 'Object.defineProperty(navigator, "gpu", { value: undefined });' : ""}
 const realNow = performance.now.bind(performance);
 const realDate = Date.now.bind(Date);
 const realFrame = requestAnimationFrame.bind(window);
@@ -55,6 +56,7 @@ window.thaw = () => {
 <script type="module">
 import * as core from "/js/renderer.js";
 await core.load();
+if (!navigator.gpu) await (await import("/pkg/webgl/braccato_gl.js")).default();
 let view, ticker, scroller, button, seeks;
 window.start = ({ hostFirst = false, playing = true, synced = true, words = false, lines = 40, at = 24 }) => {
   clearInterval(ticker);
@@ -266,7 +268,7 @@ export function testFont() {
 export function runReport(body: string) {
   return runCheck(async check => {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-      const { Renderer, decodeWebFont } = await import("/pkg/braccato_core_rs.js");
+      const { Renderer, decodeWebFont } = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
       const mount = document.getElementById("mount");
       const wait = async (count = 1) => {
         for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);

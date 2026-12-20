@@ -346,6 +346,7 @@ pub struct TickOptions {
 
 pub enum Event {
     GpuError(String),
+    BackendChanged(&'static str),
     LyricsLoaded {
         line_count: usize,
         sync: SyncType,
@@ -1896,8 +1897,13 @@ impl View {
                 paint.live = None;
             }
         }
+        let ready = self.gpu.is_ready();
         if let Some(message) = self.gpu.poll() {
             self.events.push(Event::GpuError(message));
+        } else if !ready {
+            if let Some(backend) = self.gpu.backend() {
+                self.events.push(Event::BackendChanged(backend));
+            }
         }
         if !self.gpu.is_ready() {
             return false;
@@ -3080,6 +3086,10 @@ fn seek_time(start: f32, shift: f64) -> f64 {
 pub fn event_detail(event: &Event) -> (&'static str, JsValue) {
     let detail = js_sys::Object::new();
     let name = match event {
+        Event::BackendChanged(backend) => {
+            dom::set(&detail, "backend", &JsValue::from_str(backend));
+            "braccato:backend"
+        }
         Event::GpuError(message) => {
             dom::set(&detail, "phase", &"gpu".into());
             dom::set(&detail, "error", &JsValue::from_str(message));

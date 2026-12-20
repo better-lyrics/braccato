@@ -6,6 +6,10 @@ publish = false
 description = "The braccato lyrics renderer, drawn with WebGPU from Rust."
 license = "MIT"
 
+[features]
+default = ["wgpu/webgpu", "wgpu/wgsl"]
+webgl = ["wgpu/webgl", "wgpu/naga-ir", "dep:naga", "dep:postcard", "naga/serialize", "naga/deserialize"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
@@ -19,25 +23,27 @@ parley = { version = "0.14", default-features = false, features = ["std", "compl
 woff2-patched = "0.4"
 swash = "0.2"
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+wgpu = { version = "31", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["derive"] }
 send_wrapper = "0.6"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = { version = "31", default-features = false, features = ["vulkan", "metal", "dx12"] }
+wgpu = { version = "31", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
 serde_json = "1"
 png = "0.18"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "31", default-features = false, features = ["webgpu"] }
+naga = { version = "31", default-features = false, optional = true }
+postcard = { version = "1", default-features = false, optional = true }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 serde-wasm-bindgen = "0.6"
 wasm-bindgen-futures = "0.4"
 
 [build-dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
 naga = { version = "31", default-features = false, features = ["wgsl-in"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]

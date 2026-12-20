@@ -1,7 +1,7 @@
 # Expressive lyrics
 
 Rust shapes, wraps and paints glyphs for both web and [offscreen rendering](README.md#render-a-png-without-a-browser).
-Use WebGPU in a secure context for the web package.
+The web package prefers WebGPU in a secure context and falls back to WebGL2.
 
 ## Fonts
 

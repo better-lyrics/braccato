@@ -41,7 +41,7 @@
 		"./styles/*.css": "./dist/styles/*.css",
 		"./package.json": "./package.json"
 	},
-	"files": ["EXPRESSIVE.md", "fonts/OFL.txt", "js", "pkg/*.js", "pkg/*.wasm", "pkg/*.d.ts", "dist"],
+	"files": ["EXPRESSIVE.md", "fonts/OFL.txt", "js", "pkg/*.js", "pkg/*.wasm", "pkg/*.d.ts", "pkg/webgl", "dist"],
 	"publishConfig": {
 		"access": "public"
 	},

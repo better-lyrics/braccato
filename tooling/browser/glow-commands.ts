@@ -22,7 +22,7 @@ runCheck(async check => {
     const exact = ${mode === "exact weights"} || weightedGlow || masksOnly;
     const atlas = ${mode === "blur atlas" || mode === "exact weights"};
     const plain = ${mode === "text only"};
-    const core = await import("/pkg/braccato_core_rs.js");
+    const core = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const { memory } = await core.default();
     const view = new core.Renderer(document.getElementById("mount"));
     const proto = GPURenderPassEncoder.prototype;

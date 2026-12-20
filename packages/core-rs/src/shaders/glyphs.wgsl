@@ -1,7 +1,5 @@
-@group(0) @binding(0) var<storage, read> records: array<vec4<u32>>;
-
 fn record(index: u32) -> vec4<f32> {
-    return bitcast<vec4<f32>>(records[index]);
+    return bitcast<vec4<f32>>(load_record(index));
 }
 
 fn clip_position(uv: vec2<f32>) -> vec2<f32> {
@@ -49,7 +47,7 @@ fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
     let row = u32(-in.local.y);
     // One word per row. Its low half is a record offset relative to the
     // outline and the high half is the number of crossings on this row.
-    let band = records[in.edges.x + row / 4u][row % 4u];
+    let band = load_record(in.edges.x + row / 4u)[row % 4u];
     let first = in.edges.x + (band & 0xffffu);
     let channel = in.edges.y;
     let x = floor(in.local.x) + in.origin.x;

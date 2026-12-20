@@ -30,11 +30,10 @@
 //!
 //! The device arrives asynchronously, a few frames after the view is made. Until then, and while a
 //! lost device is replaced, nothing is drawn and no line is placed; `is_ready` says which. Once it
-//! arrives the view is woken to draw. A view whose browser has no WebGPU is told
-//! through `poll`, once.
+//! arrives the view is woken to draw.
 
 use super::*;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
 mod commands;
 mod glow;
 #[cfg(target_arch = "wasm32")]
@@ -57,11 +56,23 @@ use web_sys::HtmlCanvasElement;
 const QUAD_BYTES: u64 = std::mem::size_of::<Quad>() as u64;
 const REGION_BYTES: u64 = std::mem::size_of::<BlurRegion>() as u64;
 
-/// The shaders, as written: build.rs has checked them.
+#[cfg(not(feature = "webgl"))]
 const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
-const GLYPH_SHADER: &str = include_str!("../shaders/glyphs.wgsl");
+#[cfg(not(feature = "webgl"))]
+const GLYPH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/glyphs.wgsl"));
+#[cfg(not(feature = "webgl"))]
 const BLUR_SHADER: &str = include_str!("../shaders/blur.wgsl");
+#[cfg(not(feature = "webgl"))]
 const PAGES_SHADER: &str = include_str!("../shaders/pages.wgsl");
+
+#[cfg(feature = "webgl")]
+const QUAD_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.ir"));
+#[cfg(feature = "webgl")]
+const GLYPH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyphs_texture.ir"));
+#[cfg(feature = "webgl")]
+const BLUR_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.ir"));
+#[cfg(feature = "webgl")]
+const PAGES_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.ir"));
 
 /// `Globals` in the shaders: viewport, fades, visible rows, two padding floats, then five vec4s.
 const GLOBALS_BYTES: u64 = 112;
@@ -230,7 +241,7 @@ impl Stream {
 /// The bind groups the frame's draws use, made again when the pages or the atlas they name change.
 #[derive(Default)]
 struct Bindings {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
     commands: commands::Targets<commands::Groups>,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
@@ -544,7 +555,7 @@ struct Context {
     candidate: Candidate,
     #[cfg(target_arch = "wasm32")]
     band: Option<Band>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
     commands: commands::Targets<commands::Commands>,
     shown_atlas: Option<(u32, u32)>,
     canvas_globals: Globals,
@@ -625,18 +636,21 @@ fn watch_device(device: &wgpu::Device, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<Dev
     fault
 }
 
-/// Creates a WebGPU device and surface.
 #[cfg(target_arch = "wasm32")]
 async fn connect(
     canvas: HtmlCanvasElement,
     wake: Rc<dyn Fn()>,
     preference: wgpu::PowerPreference,
 ) -> Result<Context, String> {
+    if cfg!(feature = "webgl") {
+        let connected = request_device(&canvas, preference, wgpu::Backends::GL).await?;
+        return Context::new(connected, wake);
+    }
     // An adapter can expire before its device is made, as Chrome's does when it starts its GPU
     // client over; the answer to a failed request is a fresh adapter, so there is a second try.
     let mut webgpu = String::new();
     for _ in 0..2 {
-        match request_device(&canvas, preference).await {
+        match request_device(&canvas, preference, wgpu::Backends::BROWSER_WEBGPU).await {
             Ok(connected) => return Context::new(connected, wake),
             Err(error) => webgpu = error,
         }
@@ -645,25 +659,31 @@ async fn connect(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn request_device(canvas: &HtmlCanvasElement, preference: wgpu::PowerPreference) -> Result<Connected, String> {
+async fn request_device(
+    canvas: &HtmlCanvasElement,
+    preference: wgpu::PowerPreference,
+    backends: wgpu::Backends,
+) -> Result<Connected, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::BROWSER_WEBGPU,
+        backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let surface_of = |instance: &wgpu::Instance| {
         instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())
     };
+    let webgl = backends == wgpu::Backends::GL;
+    let surface = webgl.then(|| surface_of(&instance)).transpose()?;
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: preference,
             force_fallback_adapter: false,
-            compatible_surface: None,
+            compatible_surface: surface.as_ref(),
             ..Default::default()
         })
         .await
         .map_err(|e| e.to_string())?;
     let required_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-    let limits = wgpu::Limits::default();
+    let limits = if webgl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("braccato"),
@@ -673,7 +693,10 @@ async fn request_device(canvas: &HtmlCanvasElement, preference: wgpu::PowerPrefe
         })
         .await
         .map_err(|e| e.to_string())?;
-    let surface = surface_of(&instance)?;
+    let surface = match surface {
+        Some(surface) => surface,
+        None => surface_of(&instance)?,
+    };
     Ok(Connected { instance, adapter, device, queue, surface })
 }
 
@@ -716,6 +739,7 @@ impl Context {
             (fault, caps, format, config)
         };
 
+        let texture_records = cfg!(feature = "webgl");
         let half = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
         let half_float =
             half.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
@@ -723,6 +747,9 @@ impl Context {
                     .flags
                     .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE | wgpu::TextureFormatFeatureFlags::BLENDABLE);
         let atlas_format = if half_float { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+        #[cfg(feature = "webgl")]
+        let glow = None;
+        #[cfg(not(feature = "webgl"))]
         let glow = (half_float && half.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING))
             .then(|| glow::pipeline(&device));
 
@@ -771,10 +798,13 @@ impl Context {
             label: Some("blur"),
             entries: &[globals_entry, texture_entry(1, wgpu::TextureViewDimension::D2), sampler_entry(2)],
         });
-        let module = |label: &'static str, source: &'static str| {
+        let module = |label: &'static str, source| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
+                #[cfg(not(feature = "webgl"))]
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
+                #[cfg(feature = "webgl")]
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(postcard::from_bytes(source).unwrap())),
             })
         };
         let quad_module = module("quad", QUAD_SHADER);
@@ -885,10 +915,18 @@ impl Context {
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    ty: if texture_records {
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        }
+                    } else {
+                        wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        }
                     },
                     count: None,
                 }],
@@ -968,7 +1006,7 @@ impl Context {
             candidate: Candidate::default(),
             #[cfg(target_arch = "wasm32")]
             band: None,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
             commands: commands::Targets::default(),
             shown_atlas: None,
             canvas_globals: Globals::new(&device, "canvas globals"),
@@ -1157,6 +1195,43 @@ impl Context {
             return;
         }
         let pages = self.pages.as_ref().unwrap();
+        if cfg!(feature = "webgl") {
+            let line = &self.lines[0];
+            let width = 1024;
+            let height = self.geometry.pending.len().div_ceil(width);
+            self.geometry.pending.resize(width * height, [0.; 4]);
+            let size = wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("glyph records"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            self.queue.write_texture(
+                texture.as_image_copy(),
+                as_bytes(&self.geometry.pending),
+                wgpu::TexelCopyBufferLayout { bytes_per_row: Some(size.width * 16), ..Default::default() },
+                size,
+            );
+            let group = Self::bind_group(
+                &self.device,
+                "glyph records",
+                &pages.pipelines.glyphs.get_bind_group_layout(0),
+                [wgpu::BindingResource::TextureView(&texture.create_view(&Default::default()))],
+            );
+            let mut pass = render_pass(encoder, &pages.targets[line.layer as usize][0], None, None);
+            pass.set_pipeline(&pages.pipelines.glyphs);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..4, line.instances.clone());
+            self.geometry.reset();
+            self.lines.clear();
+            return;
+        }
         let bytes = as_bytes(&self.geometry.pending);
         let size = bytes.len() as u64;
         if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
@@ -1206,7 +1281,7 @@ impl Context {
     ) {
         let full = [crate::raster::MaskEdit { rect: [0, 0, held.0, held.1], clear: true }];
         let edits = if edits.is_empty() { &full[..] } else { &edits };
-        if !self.geometry.fits(&data, edits.len()) {
+        if cfg!(feature = "webgl") || !self.geometry.fits(&data, edits.len()) {
             self.flush_records();
             self.geometry.reset();
         }
@@ -1452,7 +1527,7 @@ impl Gpu {
             #[cfg(target_arch = "wasm32")]
             stage: false,
             #[cfg(target_arch = "wasm32")]
-            single_canvas: false,
+            single_canvas: cfg!(feature = "webgl"),
             pages_wanted: None,
             sampled_masks: false,
             pages_generation: 0,
@@ -1541,8 +1616,11 @@ impl Gpu {
         self.context.is_some()
     }
 
-    /// "webgpu", once there is a device.
     pub fn backend(&self) -> Option<&'static str> {
+        #[cfg(target_arch = "wasm32")]
+        if cfg!(feature = "webgl") {
+            return self.is_ready().then_some("webgl2");
+        }
         self.is_ready().then_some("webgpu")
     }
 
@@ -1992,7 +2070,7 @@ impl Gpu {
         }
         if blurring || !canvas.is_empty() {
             let data = if blurring { &upload[..] } else { as_bytes(canvas) };
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
             if context.submit_batch(
                 texture.as_ref(),
                 overlay.as_ref(),
