@@ -472,7 +472,8 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
                 && glow_color[3] > 0.0
                 && (t < span || theme.glow_progress.is_some() || theme.glow_to > 0. || !theme.glow_rests_invisible)
             {
-                let shrink = theme.glow_progress.unwrap_or_else(|| theme.glow_easing.at(t / span));
+                let shrink =
+                    theme.glow_progress.unwrap_or_else(|| crate::animation::segment(0., span, t, theme.glow_easing));
                 let end = theme.glow_to / theme.glow_radius_px.max(0.001);
                 (1.0 - shrink + end * shrink, glow_color[3] * lit * theme.glow_opacity)
             } else {
@@ -492,7 +493,7 @@ fn keyframes(frames: &[(f32, Motion, Easing)], progress: f32) -> Motion {
         let (from, to) = (&pair[0], &pair[1]);
         if progress <= to.0 {
             let span = (to.0 - from.0).max(1e-6);
-            return Motion::lerp(from.1, to.1, from.2.at((progress - from.0) / span));
+            return Motion::lerp(from.1, to.1, crate::animation::segment(from.0, span, progress, from.2));
         }
     }
     frames[frames.len() - 1].1
@@ -508,7 +509,8 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
         return Motion::IDENTITY;
     }
     let length = wobble_span(duration_s, theme);
-    let progress = theme.wobble_progress.unwrap_or_else(|| theme.wobble_easing.at(t / length));
+    let progress =
+        theme.wobble_progress.unwrap_or_else(|| crate::animation::segment(0., length, t, theme.wobble_easing));
     let settle = theme.wobble_settle_offset.max(theme.wobble_peak_offset);
     keyframes(
         &[
@@ -879,7 +881,7 @@ impl<'a> Frame<'a> {
             Pose::REST
         };
         let side = if moment.distance < 0. { &tracks.before } else { &tracks.after };
-        let line_pose = if tracks.focus.is_empty() && side.is_empty() {
+        let line_pose = if tracks.focus.is_empty() && (moment.distance == 0. || side.is_empty()) {
             line_pose
         } else {
             let clock = Clock {
@@ -890,7 +892,8 @@ impl<'a> Frame<'a> {
                 expression: None,
                 inputs: Inputs::for_line(line, moment.lyric, moment.distance, true, moment.frame),
             };
-            tracks.focus.sample(clock).compose(side.sample(clock)).compose(line_pose)
+            let side_pose = if moment.distance == 0. { Pose::REST } else { side.sample(clock) };
+            tracks.focus.sample(clock).compose(side_pose).compose(line_pose)
         };
         let part_themes = if theme.numeric.part.iter().all(|field| field.fixed()) {
             Vec::new()
@@ -1028,8 +1031,6 @@ pub(crate) fn paint_line(
     frame: Frame<'_>,
 ) {
     let Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
-    let resolved = theme.numeric.for_line(theme, line, moment);
-    let theme = resolved.as_deref().unwrap_or(theme);
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;

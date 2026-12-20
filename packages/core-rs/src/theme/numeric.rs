@@ -31,6 +31,10 @@ pub(crate) struct Numeric {
     typography: Option<std::sync::Arc<LayoutInputs>>,
     viewport: (f32, f32),
     pub pulse: Pulse,
+    pub hover: bool,
+    pub credits: bool,
+    pub hdr: bool,
+    pub browsing: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,11 +126,17 @@ impl Numeric {
         macro_rules! bind {
             ($list:expr, $($key:literal => $set:expr),* $(,)?) => { $(
                 if let Some(program) = Program::parse(&raw(concat!("--blyrics-", $key))) {
+                    result.hdr |= $key.ends_with("-hdr-gain");
+                    result.credits |= $key.starts_with("credits-");
+                    result.hover |= $key.starts_with("line-hover-");
+                    result.browsing |= $key.contains("browsing");
                     $list.push(Binding { program, set: $set });
                 }
             )*};
         }
         bind!(result.layout,
+            "instrumental-blank-line-height" => |t, v| t.blank_leading = v.clamp(0.5, 5.),
+            "ring-margin-block" => |t, v| t.ring_margin = v.max(0.),
             "instrumental-dot-radius" => |t, v| t.dot_radius = v.clamp(0.1, 6.),
             "instrumental-dot-spacing" => |t, v| t.dot_spacing = v.clamp(0., 12.),
         );
@@ -145,7 +155,6 @@ impl Numeric {
         result.pulse.timeline = Program::parse(&raw("--blyrics-word-pulse-timeline"));
         bind!(result.part,
             "highlight-glow-opacity" => |t, v| t.glow_opacity = v.clamp(0., 1.),
-            "highlight-swipe-feather" => |t, v| t.swipe_end_to = t.swipe_start_to + v.clamp(0., 1.),
             "highlight-glow-duration-ratio" => |t, v| t.glow_duration_ratio = v.max(0.),
             "highlight-glow-min-duration" => |t, v| t.glow_min_s = (v * 0.001).max(0.001),
             "highlight-glow-radius-from" => |t, v| t.glow_radius_px = v.clamp(0., 128.),
@@ -158,6 +167,7 @@ impl Numeric {
             "highlight-swipe-start-to" => |t, v| t.swipe_start_to = v,
             "highlight-swipe-end-from" => |t, v| t.swipe_end_from = v,
             "highlight-swipe-end-to" => |t, v| t.swipe_end_to = v,
+            "highlight-swipe-feather" => |t, v| t.swipe_end_to = t.swipe_start_to + v.clamp(0., 1.),
             "highlight-swipe-timeline" => |t, v| t.swipe_progress = Some(v),
             "highlight-swipe-easing" => |t, v| t.swipe_progress = Some(v.clamp(0., 1.)),
             "word-wobble-timeline" => |t, v| t.wobble_progress = Some(v),
@@ -172,6 +182,10 @@ impl Numeric {
             "glow-hdr-gain" => |t, v| t.glow_gain = v.clamp(1., 4.),
         );
         bind!(result.line,
+            "expression-strength" => |t, v| t.expression_strength = v.clamp(0., 2.),
+            "instrumental-browsing-opacity" => |t, v| t.icon_browsing_opacity = Some(v.clamp(0., 1.)),
+            "scale" => |t, v| t.rest_scale = v.clamp(0.01, 10.),
+            "line-hover-duration" => |t, v| t.line_hover.duration_s = (v * 0.001).max(0.001),
             "decoration-duration" => |t, v| t.decoration_duration_s = (v * 0.001).max(0.001),
             "decoration-reveal" => |t, v| t.decoration_reveal = v.clamp(0., 10000.),
             "translation-delay" => |t, v| t.translation_delay_s = (v * 0.001).max(0.),
@@ -239,6 +253,7 @@ impl Numeric {
         let mut out = Box::new(theme.clone());
         let mut inputs = Inputs::for_line(line, line.start_s, 0., false, Default::default());
         inputs.frame.viewport = self.viewport;
+        inputs.frame.rate = 1.;
         if let Some(data) = &self.typography {
             out.typography = Typography::read(
                 |key| {

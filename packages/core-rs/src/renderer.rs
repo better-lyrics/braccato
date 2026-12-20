@@ -1139,7 +1139,8 @@ impl View {
             self.win.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches());
         self.theme =
             env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
-        self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1.)
+        self.settings = self.theme.settings.clone();
+        self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1. || self.theme.numeric.hdr)
             && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask);
     }
@@ -2135,7 +2136,13 @@ impl View {
                 _ if in_window => Phase::Live,
                 Phase::Live if stale && jumped => Phase::Idle,
                 Phase::Live => Phase::Exiting { since_ms: now_ms, lyric_s: lyric },
-                Phase::Exiting { since_ms, .. } if now_ms - since_ms >= paint::line_exit_ms(&self.theme, line) => {
+                Phase::Exiting { since_ms, .. }
+                    if now_ms - since_ms
+                        >= paint::line_exit_ms(
+                            self.theme.numeric.for_line(&self.theme, line, moment).as_deref().unwrap_or(&self.theme),
+                            line,
+                        ) =>
+                {
                     Phase::Idle
                 }
                 other => other,
@@ -2174,6 +2181,12 @@ impl View {
         let last_end = song.lines.iter().rev().find(|l| !l.instrumental).map(|l| l.end_s()).unwrap_or(f32::INFINITY);
         let focused = song.sync == SyncType::None || (self.started && scroll_time >= last_end);
         let target = if focused { 1.0 } else { 0.0 };
+        let credits_theme = if self.theme.numeric.credits {
+            song.lines.last().and_then(|line| self.theme.numeric.for_line(&self.theme, line, moment))
+        } else {
+            None
+        };
+        let credits_duration = credits_theme.as_deref().unwrap_or(&self.theme).credits_fade_s;
         unchanged &= target == self.credits_focus.to;
         if target != self.credits_focus.to {
             if focused {
@@ -2184,14 +2197,11 @@ impl View {
             // A theme can colour the credits by the focus, as it does their opacity.
 
             let credits = self.measured.as_mut().and_then(|m| m.credits.as_mut());
-            if self.theme.reduced_motion
-                || self.theme.credits_fade_s == 0.0
-                || song.sync == SyncType::None
-                || credits.is_none()
+            if self.theme.reduced_motion || credits_duration == 0.0 || song.sync == SyncType::None || credits.is_none()
             {
                 self.credits_focus = Tween { from: target, to: target, since_ms: now_ms };
             } else {
-                self.credits_focus.aim(target, now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
+                self.credits_focus.aim(target, now_ms, credits_duration, Easing::EASE_IN_OUT);
             }
             if let Some(credits) = credits {
                 self.credits_color_from = credits.static_color;
@@ -2280,7 +2290,18 @@ impl View {
                             scroll_top,
                             self.viewport.height,
                             now_ms,
-                            &self.theme.line_scroll,
+                            |index, side, distance| {
+                                self.theme.line_scroll.resolve(side, distance, |d| {
+                                    song.lines.get(index).map_or_else(
+                                        || crate::formula::Inputs {
+                                            frame: moment.frame,
+                                            distance: d,
+                                            ..Default::default()
+                                        },
+                                        |line| crate::formula::Inputs::for_line(line, lyric, d, true, moment.frame),
+                                    )
+                                })
+                            },
                         ) {
                             if let Some(line) = lines.get(index) {
                                 let top = line.top - self.host_top_in_scroll;
@@ -2313,7 +2334,11 @@ impl View {
             if to != self.focus.to {
                 let from = if self.focus.duration_ms > 0.0 { self.focus.at(now_ms) } else { to };
                 // They follow the sung lines to their next place as the sung line's glide does.
-                let (duration_ms, easing) = self.theme.line_scroll.at(scroll::Side::Active, 0);
+                let (duration_ms, easing) = self.theme.line_scroll.resolve(scroll::Side::Active, 0, |d| {
+                    song.lines.get(first).map_or_else(Default::default, |line| {
+                        crate::formula::Inputs::for_line(line, lyric, d, true, moment.frame)
+                    })
+                });
                 self.focus = Focus { from, to, start_ms: now_ms, duration_ms, easing };
             }
         }
@@ -2331,11 +2356,6 @@ impl View {
         }
         // Lines other than the sung and hovered ones ease to the browsing opacity while the pointer
         // is over the lyrics or a reader scrolls.
-        let scale_timing = self.theme.browsing_scale_timing;
-        let browse_timing = self.theme.browsing_timing;
-        let blur_timing = self.theme.browsing_blur_timing;
-        let browsing_opacity = self.theme.line_opacity_browsing.filter(|_| !self.stage && !song.no_lyrics);
-        let browsing_blur = self.theme.line_blur_browsing.filter(|_| !self.stage && !song.no_lyrics);
         let has_browsing = !self.stage && !song.no_lyrics && self.theme.tracks_browsing();
         let browsing = has_browsing && (self.pointer.is_some() || !following);
         // Unsynced lyrics have nothing to follow, so they drift instead.
@@ -2384,7 +2404,8 @@ impl View {
         });
         // The clock, phase transitions and scroll planner still run at display
         // refresh. Skip only the drawing work between two stationary poses.
-        let quiet = animating
+        let quiet = self.theme.numeric.line.is_empty()
+            && animating
             && playing
             && !moving
             && !effects_on
@@ -2475,8 +2496,28 @@ impl View {
                     (rest + scroll::pixel_shift(rest, self.dpr) + offset, 1.0)
                 }
             };
+            let at = index as f32;
+            let focus_lines = if self.stage {
+                0.
+            } else if preplay {
+                at + 1.
+            } else if at < first {
+                at - first
+            } else if at > last {
+                at - last
+            } else {
+                0.
+            };
+            moment.distance = focus_lines;
+            let resolved = self.theme.numeric.for_line(&self.theme, line, moment);
+            let theme = resolved.as_deref().unwrap_or(&self.theme);
+            let scale_timing = theme.browsing_scale_timing;
+            let browse_timing = theme.browsing_timing;
+            let blur_timing = theme.browsing_blur_timing;
+            let browsing_opacity = theme.line_opacity_browsing.filter(|_| !self.stage && !song.no_lyrics);
+            let browsing_blur = theme.line_blur_browsing.filter(|_| !self.stage && !song.no_lyrics);
             // The line under the pointer eases to the theme's hover look.
-            let hover = self.theme.line_hover;
+            let hover = theme.line_hover;
             let target = if pointed == Some(index) { 1.0 } else { 0.0 };
             state.hover.aim(target, now_ms, hover.duration_s, hover.easing);
             let hovered = if self.stage || song.no_lyrics || !tracks_hover {
@@ -2487,29 +2528,26 @@ impl View {
                 }
                 state.hover.at(now_ms, hover.duration_s, hover.easing)
             };
-            let shadow_hover =
-                if !self.theme.typography.hot_shadows.is_empty() && !self.stage && !self.theme.reduced_motion {
-                    let (duration, easing) = (self.theme.shadow_duration, self.theme.shadow_ease);
-                    state.shadow_hover.aim(target, now_ms, duration, easing);
-                    moving |= state.shadow_hover.moving(now_ms, duration);
-                    state.shadow_hover.at(now_ms, duration, easing).clamp(0., 1.)
-                } else {
-                    hovered.clamp(0., 1.)
-                };
+            let shadow_hover = if !theme.typography.hot_shadows.is_empty() && !self.stage && !theme.reduced_motion {
+                let (duration, easing) = (theme.shadow_duration, theme.shadow_ease);
+                state.shadow_hover.aim(target, now_ms, duration, easing);
+                moving |= state.shadow_hover.moving(now_ms, duration);
+                state.shadow_hover.at(now_ms, duration, easing).clamp(0., 1.)
+            } else {
+                hovered.clamp(0., 1.)
+            };
             let plate_progress = if tracks_hover
-                && !self.theme.reduced_motion
-                && (self.theme.hover_plate_scale != 1.
-                    || self.theme.hover_plate_scale_y != 1.
-                    || self.theme.hover_keyframe.is_some())
+                && !theme.reduced_motion
+                && (theme.hover_plate_scale != 1. || theme.hover_plate_scale_y != 1. || theme.hover_keyframe.is_some())
                 && !self.stage
                 && !song.no_lyrics
             {
                 let (duration, easing) = (
-                    self.theme.hover_plate_duration,
-                    if self.theme.hover_keyframe.is_some() {
+                    theme.hover_plate_duration,
+                    if theme.hover_keyframe.is_some() {
                         crate::easing::Easing::Linear
                     } else {
-                        self.theme.hover_plate_easing
+                        theme.hover_plate_easing
                     },
                 );
                 state.hover_plate.aim(target, now_ms, duration, easing);
@@ -2523,7 +2561,7 @@ impl View {
                 // still while a reader has paused it. A line is live a little before it starts,
                 // to prepare its animation; it is sung from its start.
                 let target = if browsing && !state.sung { 1.0 } else { 0.0 };
-                if self.theme.browsing_scale.is_some() && scale_timing.0 > 0.001 && !self.theme.reduced_motion {
+                if theme.browsing_scale.is_some() && scale_timing.0 > 0.001 && !theme.reduced_motion {
                     state.browse_scale.aim(f32::from(browsing), now_ms, scale_timing.0, scale_timing.1);
                     moving |= state.browse_scale.moving(now_ms, scale_timing.0);
                 }
@@ -2546,8 +2584,8 @@ impl View {
             if !distant
                 || !state.curves.is_empty()
                 || state.hover.moving(now_ms, hover.duration_s)
-                || state.shadow_hover.moving(now_ms, self.theme.shadow_duration)
-                || state.hover_plate.moving(now_ms, self.theme.hover_plate_duration)
+                || state.shadow_hover.moving(now_ms, theme.shadow_duration)
+                || state.hover_plate.moving(now_ms, theme.hover_plate_duration)
                 || state.browse_scale.moving(now_ms, scale_timing.0)
                 || state.browse.moving(now_ms, browse_timing.0)
                 || (browsing_blur.is_some() && state.browse_blur.moving(now_ms, blur_timing.0))
@@ -2564,25 +2602,13 @@ impl View {
                 continue;
             }
             let mut look = LineLook::PLAIN;
-            let mut rest_scale = self.theme.rest_scale;
+            let mut rest_scale = theme.rest_scale;
             let mut scale_x = 1.;
             let mut weight = None;
-            let at = index as f32;
-            let focus_lines = if self.stage {
-                0.
-            } else if preplay {
-                at + 1.
-            } else if at < first {
-                at - first
-            } else if at > last {
-                at - last
-            } else {
-                0.
-            };
             // Focus formulas only affect paint. Skip their evaluation for
             // offscreen lines, using the same visibility margin as drawing.
             if effects_on && y + layout.height + layout.font_px > 0. && y - layout.font_px < view_h {
-                let effects = &self.theme.line_effects;
+                let effects = &theme.line_effects;
                 // The last line has no next one to hand over to, so by time it is over when its words end.
                 let until =
                     if index + 1 < song.lines.len() { scroll::sung_until(song, index) } else { line.end_s() + 0.05 };
@@ -2600,7 +2626,7 @@ impl View {
                 }
             }
             if !self.stage && state.phase == Phase::Live && lyric < line.start_s {
-                look = self.theme.lead_in(look);
+                look = theme.lead_in(look);
             }
             opacity *= look.opacity;
             let mut line_blur = look.blur;
@@ -2624,8 +2650,8 @@ impl View {
                     line_blur += (to - line_blur) * hovered;
                 }
             }
-            let hover_scale = if let Some(scale) = self.theme.browsing_scale.filter(|_| has_browsing) {
-                let share = if scale_timing.0 > 0.001 && !self.theme.reduced_motion {
+            let hover_scale = if let Some(scale) = theme.browsing_scale.filter(|_| has_browsing) {
+                let share = if scale_timing.0 > 0.001 && !theme.reduced_motion {
                     state.browse_scale.at(now_ms, scale_timing.0, scale_timing.1).clamp(0., 1.)
                 } else {
                     f32::from(browsing)
@@ -2665,16 +2691,14 @@ impl View {
                 complete &= !visible || (!state.needs_ink && state.ink.as_ref().is_some_and(|l| l.slots.is_empty()));
                 continue;
             }
+            let theme = resolved.as_deref().unwrap_or(&self.theme);
             let line = state.previous.as_deref().unwrap_or(line);
             let Some(layout) = &mut state.ink else { continue };
             let translation_dy = scroll::offset(&mut state.translation_curves, now_ms);
             moving |= !state.translation_curves.is_empty();
-            let translation_entry = decoration_entry(
-                state.translated_ms + 1000. * self.theme.translation_delay_s as f64,
-                now_ms,
-                &self.theme,
-            );
-            let romanization_entry = decoration_entry(state.romanized_ms, now_ms, &self.theme);
+            let translation_entry =
+                decoration_entry(state.translated_ms + 1000. * theme.translation_delay_s as f64, now_ms, theme);
+            let romanization_entry = decoration_entry(state.romanized_ms, now_ms, theme);
             if (translation_entry < 1.0 && line.translation.is_some())
                 || (romanization_entry < 1.0 && (line.romanization.is_some() || line.rows.len() > 1))
             {
@@ -2692,10 +2716,7 @@ impl View {
                 hover_scale,
                 hover_color: hover.color.map(|color| (color, hovered)),
                 // An easing that overshoots moves the line, but no colour or shadow past its own.
-                held_pulse: if browsing
-                    && state.sung
-                    && self.theme.pause_pulse_browsing
-                    && (line.instrumental || line.blank)
+                held_pulse: if browsing && state.sung && theme.pause_pulse_browsing && (line.instrumental || line.blank)
                 {
                     Some(*state.held_pulse.get_or_insert(lyric))
                 } else {
@@ -2703,7 +2724,7 @@ impl View {
                     None
                 },
                 shadow_hover,
-                hide_shadow: browsing && self.theme.hide_shadow_browsing,
+                hide_shadow: browsing && theme.hide_shadow_browsing,
                 browsing_sung: browsing && state.sung,
                 plate_progress,
                 hovered: hovered.clamp(0.0, 1.0),
@@ -2723,7 +2744,7 @@ impl View {
             let texture = state.texture.as_ref().unwrap();
             // Keep scrolling out of the atlas coordinates. Adding and then subtracting
             // a fractional glide would spoil byte-for-byte blur cache hits.
-            let idle = state.phase == Phase::Idle && empty_elapsed.is_none();
+            let idle = resolved.is_none() && state.phase == Phase::Idle && empty_elapsed.is_none();
             let (dy, at) = if !placement.snap { (y, Placement { y: 0.0, ..placement }) } else { (0.0, placement) };
             let cached = state.painted.as_ref().filter(|cache| {
                 idle && cache.epoch == self.paint_epoch && cache.spot == texture.spot() && cache.placement == at
@@ -2734,13 +2755,7 @@ impl View {
                 self.line_quads.clear();
                 self.line_under.clear();
                 self.line_blurs.clear();
-                let frame = paint::Frame::new(
-                    line,
-                    layout,
-                    state.phase,
-                    Moment { distance: focus_lines, ..moment },
-                    &self.theme,
-                );
+                let frame = paint::Frame::new(line, layout, state.phase, moment, theme);
                 if frame.update_exact(layout, &at) {
                     self.profile.lap(profile::Phase::Paint);
                     let texture = state.texture.take().unwrap();
@@ -2818,16 +2833,17 @@ impl View {
                     complete &= self.credits_texture.is_some() || credits.slots.is_empty();
                     self.profile.lap(profile::Phase::Raster);
                 }
-                let eased = self.credits_focus.at(now_ms, self.theme.credits_fade_s, Easing::EASE_IN_OUT);
-                let (from, to) = (self.theme.credits_opacity, self.theme.credits_focused_opacity);
+                let eased = self.credits_focus.at(now_ms, credits_duration, Easing::EASE_IN_OUT);
+                let appearance = credits_theme.as_deref().unwrap_or(&self.theme);
+                let (from, to) = (appearance.credits_opacity, appearance.credits_focused_opacity);
                 let opacity = from + (to - from) * eased;
                 let (a, b) = (self.credits_color_from, credits.static_color);
                 let progress = if focused { eased } else { 1.0 - eased };
                 let color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * progress);
-                moving |= self.credits_focus.moving(now_ms, self.theme.credits_fade_s);
+                moving |= self.credits_focus.moving(now_ms, credits_duration);
                 if let Some(texture) = &self.credits_texture {
                     let first = self.compositor.quads.len();
-                    let opacity = if self.stage { stage_opacity * self.theme.credits_focused_opacity } else { opacity };
+                    let opacity = if self.stage { stage_opacity * appearance.credits_focused_opacity } else { opacity };
                     let placement = Placement {
                         x: self.bleed_left + credits.geometry.left,
                         y,

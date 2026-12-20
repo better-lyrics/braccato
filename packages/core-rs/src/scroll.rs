@@ -328,6 +328,7 @@ pub const TIMED_DISTANCE: usize = 32;
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineScrollTimings {
     rows: [Vec<(f64, Easing)>; 3],
+    pub(crate) durations: [Option<crate::formula::Program>; 3],
 }
 
 impl LineScrollTimings {
@@ -340,7 +341,7 @@ impl LineScrollTimings {
             (0..=TIMED_DISTANCE).map(|k| (if k == 0 { trailing(0.0) } else { duration(k as f64) }, easing)).collect()
         };
         let above = if differential { row(&|k| 750.0 + k.min(6.0) * 20.0) } else { row(&trailing) };
-        LineScrollTimings { rows: [above, row(&trailing), row(&trailing)] }
+        LineScrollTimings { durations: Default::default(), rows: [above, row(&trailing), row(&trailing)] }
     }
 
     /// From resolved timings: `at(side, distance)` for every side and distance up to
@@ -352,7 +353,22 @@ impl LineScrollTimings {
         };
         let above = row(Side::Above, &mut at);
         let below = row(Side::Below, &mut at);
-        LineScrollTimings { rows: [above, vec![lead], below] }
+        LineScrollTimings { durations: Default::default(), rows: [above, vec![lead], below] }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        side: Side,
+        distance: usize,
+        inputs: impl FnOnce(f32) -> crate::formula::Inputs,
+    ) -> (f64, Easing) {
+        let fallback = self.at(side, distance);
+        let Some(program) = &self.durations[side as usize] else { return fallback };
+        let signed = if side == Side::Above { -(distance as f32) } else { distance as f32 };
+        program
+            .eval(&inputs(signed))
+            .filter(|ms| ms.is_finite() && *ms > 0.)
+            .map_or(fallback, |ms| (ms as f64, fallback.1))
     }
 
     pub fn at(&self, side: Side, distance: usize) -> (f64, Easing) {
@@ -381,7 +397,9 @@ pub fn start_glides(
     now_ms: f64,
     timings: &LineScrollTimings,
 ) {
-    for (index, mut curve) in glides(tops.iter().copied(), plan, from, view_height, now_ms, timings) {
+    for (index, mut curve) in
+        glides(tops.iter().copied(), plan, from, view_height, now_ms, |_, side, distance| timings.at(side, distance))
+    {
         curve.from += shifts.get(index).copied().unwrap_or(0.0);
         curves[index].push(curve);
     }
@@ -395,12 +413,12 @@ pub(crate) fn glides<'a>(
     from: f32,
     view_height: f32,
     now_ms: f64,
-    timings: &'a LineScrollTimings,
+    timing: impl Fn(usize, Side, usize) -> (f64, Easing) + 'a,
 ) -> impl Iterator<Item = (usize, Curve)> + 'a {
     let delta = plan.to - from;
     let band_top = from.min(plan.to);
     let band_bottom = from.max(plan.to) + view_height;
-    let (active, _) = timings.at(Side::Active, 0);
+    let (active, _) = timing(plan.lead, Side::Active, 0);
     // A big jump squeezes every duration toward the lead's so lines do not overtake each other.
     let squeeze = if plan.continues {
         1.0
@@ -420,7 +438,7 @@ pub(crate) fn glides<'a>(
         if top + height < band_top || top > band_bottom {
             return None;
         }
-        let (own, easing) = timings.at(Side::of(index, plan.lead, delta), index.abs_diff(plan.lead));
+        let (own, easing) = timing(index, Side::of(index, plan.lead, delta), index.abs_diff(plan.lead));
         let duration = active + (own - active) * squeeze;
         Some((index, Curve { reveal_ratio: 0., from: delta, start_ms: now_ms, duration_ms: duration.max(1.0), easing }))
     })
@@ -472,8 +490,9 @@ mod tests {
         for (from, to) in [(60., 100.), (100., 60.)] {
             let plan = Plan { to, lead: 1, continues: false };
             let tops = lines.iter().chain(&credits).copied();
-            let moving: Vec<_> =
-                glides(tops, &plan, from, 80., 0., &timings).map(|(i, curve)| (i, curve.from)).collect();
+            let moving: Vec<_> = glides(tops, &plan, from, 80., 0., |_, side, distance| timings.at(side, distance))
+                .map(|(i, curve)| (i, curve.from))
+                .collect();
             assert_eq!(moving, [(1, to - from), (2, to - from)]);
         }
     }

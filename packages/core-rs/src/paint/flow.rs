@@ -127,6 +127,7 @@ pub(super) fn sample(
                     }
                 }
                 if let Some(progress) = progress {
+                    pulse.start = 0.;
                     let length = pulse.attack_s + pulse.hold_s + pulse.settle_s;
                     change.share = pulse.share(progress * length, pulse.attack_s) * fade;
                     change.extra = pulse.width * change.share;

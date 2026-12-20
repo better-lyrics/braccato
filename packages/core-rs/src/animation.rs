@@ -56,6 +56,63 @@ impl Pose {
     }
 }
 
+pub(crate) fn segment(start: f32, duration: f32, time: f32, easing: Easing) -> f32 {
+    easing.at((time - start) / duration)
+}
+
+/// A word's added weight and horizontal expansion follow the same envelope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WordPulse {
+    pub letter: bool,
+    pub weight: f32,
+    pub width: f32,
+    pub start: f32,
+    pub attack_s: f32,
+    pub attack_easing: Easing,
+    pub hold_s: f32,
+    pub settle_s: f32,
+    pub settle_easing: Option<Easing>,
+}
+
+impl WordPulse {
+    /// The cluster's share of its own timed span follows the sweep, even in
+    /// a multi-syllable word. Each cluster releases on its own clock.
+    pub fn cluster(self, elapsed: f32, duration: f32, offset: f32, width: f32) -> f32 {
+        let span = duration * (1. - self.start);
+        let local = elapsed - duration * self.start - span * offset;
+        self.share_from(local, span * width, 0.)
+    }
+
+    pub fn share(self, elapsed: f32, duration: f32) -> f32 {
+        self.share_from(elapsed, duration, duration * self.start)
+    }
+
+    fn share_from(self, elapsed: f32, duration: f32, start: f32) -> f32 {
+        if elapsed < start || duration <= 0. {
+            return 0.;
+        }
+        // Short clusters can pass the highlight in a single frame. Let their
+        // attacks overlap, while retaining the cue-bound attack in word mode.
+        let attack = if self.letter { self.attack_s } else { self.attack_s.min((duration - start).max(0.001)) };
+        let peak = start + attack;
+        if elapsed < peak {
+            return segment(start, attack, elapsed, self.attack_easing).clamp(0., 1.);
+        }
+        let release = duration.max(peak) + self.hold_s;
+        if elapsed <= release {
+            return 1.;
+        }
+        let t = (elapsed - release) / self.settle_s;
+        if t >= 1. {
+            return 0.;
+        }
+        match self.settle_easing {
+            Some(easing) => 1. - easing.at(t).clamp(0., 1.),
+            None => (1. - t).powi(2),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Stop<T> {
     at: f32,
@@ -99,7 +156,7 @@ impl<T: Copy> Track<T> {
             return Some(value(a.value));
         }
         let Some(b) = self.0.get(end) else { return Some(value(a.value)) };
-        let u = a.easing.at((t - a.at) / (b.at - a.at));
+        let u = segment(a.at, b.at - a.at, t, a.easing);
         Some(mix(value(a.value), value(b.value), u))
     }
 }
@@ -178,10 +235,35 @@ struct FormulaTrack {
 
 impl FormulaTrack {
     fn sample(&self, progress: f32, clock: &Clock<'_>) -> Pose {
-        let program = &self.values[0];
-        let rest = program.neutral(clock.weight);
-        let read = |i: Option<usize>| i.and_then(|i| self.values[i].eval(&clock.inputs)).unwrap_or(rest);
-        program.with_value(self.stops.map_at(progress, read, mix).unwrap_or(rest))
+        let read = |index: Option<usize>| {
+            let program = index.map_or(&self.values[0], |i| &self.values[i]);
+            let value =
+                index.and_then(|_| program.eval(&clock.inputs)).unwrap_or_else(|| program.neutral(clock.weight));
+            program.with_value(value)
+        };
+        self.stops
+            .map_at(progress, read, |a, b, t| Pose {
+                motion: Motion::lerp(a.motion, b.motion, t),
+                alpha: mix(a.alpha, b.alpha, t),
+                glow: mix(a.glow, b.glow, t),
+                glow_radius: a
+                    .glow_radius
+                    .or(b.glow_radius)
+                    .map(|_| mix(a.glow_radius.unwrap_or(0.), b.glow_radius.unwrap_or(0.), t)),
+                weight: a
+                    .weight
+                    .or(b.weight)
+                    .map(|_| mix(a.weight.unwrap_or(clock.weight), b.weight.unwrap_or(clock.weight), t)),
+                weight_delta: mix(a.weight_delta, b.weight_delta, t),
+                width: mix(a.width, b.width, t),
+                spacing: std::array::from_fn(|i| mix(a.spacing[i], b.spacing[i], t)),
+                radius_delta: mix(a.radius_delta, b.radius_delta, t),
+                blur: mix(a.blur, b.blur, t),
+                brightness: mix(a.brightness, b.brightness, t),
+                saturation: mix(a.saturation, b.saturation, t),
+                hue: mix(a.hue, b.hue, t),
+            })
+            .unwrap_or(Pose::REST)
     }
 }
 
@@ -475,7 +557,7 @@ impl AdvanceTrack<'_> {
         let start = &self.width.0[index];
         let weight = self.weight.0[index].value;
         let Some(end) = self.width.0.get(index + 1) else { return [weight, start.value] };
-        let u = start.easing.at((t - start.at) / (end.at - start.at));
+        let u = segment(start.at, end.at - start.at, t, start.easing);
         [mix(weight, self.weight.0[index + 1].value, u), mix(start.value, end.value, u)]
     }
 }
@@ -734,6 +816,24 @@ mod tests {
             let pose = clips.sample_prepared(timing, t, 450.);
             assert_eq!(track.sample(timing, t), [pose.weight_delta, pose.width]);
         }
+    }
+
+    #[test]
+    fn formula_stops_keep_their_own_length_unit() {
+        let stop = |offset: &str, text: &str| Keyframe {
+            offset: offset.into(),
+            values: [("translate-y".into(), text.into())].into_iter().collect(),
+        };
+        let clip = Clip::read(
+            &[stop("from", "formula(translate-y px 0)"), stop("to", "formula(translate-y em -1 playback.rate mul)")],
+            "".split_whitespace(),
+        )
+        .unwrap();
+        let mut clock =
+            Clock { weight: 400., elapsed: 0.5, duration: 1., index: 0, expression: None, inputs: Default::default() };
+        clock.inputs.frame.rate = 2.;
+        let motion = clip.sample(&clock).motion;
+        assert_eq!((motion.ty_em, motion.ty_px), (-1., 0.));
     }
 
     #[test]
