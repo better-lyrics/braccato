@@ -834,6 +834,7 @@ pub(crate) struct Frame<'a> {
     moment: Moment,
     poses: Vec<(Pose, Pose, f32)>,
     part_themes: Vec<Theme>,
+    release: f32,
     advance_only: bool,
     line_pose: Pose,
     changes: Vec<flow::Change>,
@@ -844,7 +845,7 @@ pub(crate) struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     pub fn new(line: &'a Line, layout: &LineLayout, phase: Phase, moment: Moment, theme: &'a Theme) -> Self {
-        let live = phase == Phase::Live && moment.sync != SyncType::None;
+        let live = moment.sync != SyncType::None && (phase == Phase::Live || layout.finishing(line, moment.lyric));
         let tracks = &theme.animations;
         let weight = layout.parts.first().map_or(400., |part| part.weight);
         let poses = if live
@@ -862,7 +863,7 @@ impl<'a> Frame<'a> {
         };
         let line_pose = if let Some(elapsed) = moment.empty_elapsed {
             tracks.empty.empty_pose(elapsed, weight)
-        } else if live && !tracks.line.is_empty() {
+        } else if phase == Phase::Live && live && !tracks.line.is_empty() {
             tracks.line.sample(Clock {
                 weight,
                 elapsed: moment.lyric - line.start_s,
@@ -914,6 +915,12 @@ impl<'a> Frame<'a> {
             moment,
             poses,
             part_themes,
+            release: if live && phase != Phase::Live {
+                let span = (layout.motion_end_s - line.end_s()).max(0.001);
+                Easing::EASE_IN_OUT.at(((moment.lyric - line.end_s()) / span).clamp(0., 1.))
+            } else {
+                0.
+            },
             advance_only: false,
             line_pose,
             changes: Vec::new(),
@@ -941,7 +948,7 @@ impl<'a> Frame<'a> {
         };
         if let Some(timing) = timings.get(style.timing_base + i as usize) {
             let elapsed = (self.moment.lyric - self.line.parts[index].start_s) * 1000.;
-            return clips.sample_prepared(*timing, elapsed, self.weight);
+            return clips.sample_prepared(*timing, elapsed, self.weight, self.release);
         }
         let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
         clock.inputs.letter = letter_inputs(
@@ -957,9 +964,9 @@ impl<'a> Frame<'a> {
     }
 
     fn pulse(&self, index: usize) -> f32 {
-        if !self.theme.pulse.letter && self.theme.pulse.weight != 0. {
+        if self.live && !self.theme.pulse.letter && self.theme.pulse.weight != 0. {
             let group = &self.line.groups[self.line.parts[index].group];
-            word_pulse(self.line, group, self.phase, self.moment, self.theme) * self.theme.pulse.weight
+            word_pulse(self.line, group, self.moment.lyric, self.theme.pulse) * self.theme.pulse.weight
         } else {
             0.
         }
@@ -1719,15 +1726,10 @@ const NOTE_BOTTOM_UNITS: f32 = 21.0;
 /// The fill's glow in the DOM renderer was an SVG blur with a standard deviation of 5 view-box units.
 const NOTE_GLOW_UNITS: f32 = 5.0;
 
-fn word_pulse(line: &Line, group: &crate::song::Group, phase: Phase, moment: Moment, theme: &Theme) -> f32 {
-    let (time, fade) = match phase {
-        Phase::Live => (moment.lyric, 1.),
-        Phase::Exiting { lyric_s, since_ms } => (lyric_s, 1. - exit_fade(since_ms, moment, theme)),
-        Phase::Idle => return 0.,
-    };
+fn word_pulse(line: &Line, group: &crate::song::Group, lyric: f32, pulse: crate::theme::WordPulse) -> f32 {
     let first = &line.parts[group.parts[0]];
     let last = &line.parts[*group.parts.last().unwrap()];
-    theme.pulse.share(time - first.start_s, last.end_s() - first.start_s) * fade
+    pulse.share(lyric - first.start_s, last.end_s() - first.start_s)
 }
 
 fn letter_inputs(
@@ -1754,6 +1756,61 @@ fn letter_inputs(
         duration,
         progress,
     }
+}
+
+pub(crate) fn motion_end(line: &Line, layout: &LineLayout, theme: &Theme) -> f32 {
+    if theme.reduced_motion {
+        return 0.;
+    }
+    let tracks = &theme.animations;
+    let mut end = 0_f32;
+    if theme.pulse.weight != 0. || theme.pulse.width != 0. || !theme.numeric.pulse.fields.is_empty() {
+        if layout.flow.is_empty() {
+            end = line.parts.iter().map(|p| p.end_s()).fold(0., f32::max) + theme.pulse.hold_s + theme.pulse.settle_s;
+        } else {
+            for cell in &layout.flow {
+                end = end.max(cell.pulse_end(line, theme));
+            }
+        }
+    }
+    if tracks.letter.is_empty() && tracks.syllable.is_empty() && tracks.word.is_empty() {
+        return end;
+    }
+    let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
+    if !tracks.word.is_empty() || !tracks.syllable.is_empty() {
+        for (i, part) in line.parts.iter().enumerate() {
+            let (start, span) = part_durations(line, i, &mut inputs);
+            let first = line.groups[part.group].parts[0];
+            if i == first {
+                end = end.max(start + tracks.word.end_s(&inputs, span, part.group));
+            }
+            end = end.max(part.start_s + tracks.syllable.end_s(&inputs, part.duration_s, i - first));
+        }
+    }
+    if !layout.timings.is_empty() {
+        for (part, style) in line.parts.iter().zip(&layout.parts) {
+            for timing in &layout.timings[style.timing_base..style.timing_base + style.letters as usize] {
+                end = end.max(part.start_s + timing.end_s());
+            }
+        }
+    } else if !tracks.letter.is_empty() {
+        for slot in &layout.slots {
+            let (Owner::Part(i), Some(j)) = (slot.owner, slot.glyph.letter) else { continue };
+            let part = &line.parts[i];
+            part_durations(line, i, &mut inputs);
+            let group = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
+            inputs.letter = letter_inputs(
+                layout.effects.get(i).unwrap_or(theme),
+                &inputs,
+                j,
+                slot.glyph.rect,
+                &layout.parts[i],
+                group,
+            );
+            end = end.max(part.start_s + tracks.letter.end_s(&inputs, part.duration_s, j as usize));
+        }
+    }
+    end
 }
 
 /// Shaping fixes cluster indices, positions and sweep windows. Keep their timing
@@ -1876,10 +1933,7 @@ fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, w
             && theme.pulse.width != 0.
             && !group.joining
         {
-            let first = &line.parts[group.parts[0]];
-            let last = &line.parts[*group.parts.last().unwrap()];
-            pose.motion.sx *=
-                1. + theme.pulse.width * theme.pulse.share(lyric - first.start_s, last.end_s() - first.start_s);
+            pose.motion.sx *= 1. + theme.pulse.width * word_pulse(line, group, lyric, theme.pulse);
         }
         poses.push((pose, word, 0.));
     }

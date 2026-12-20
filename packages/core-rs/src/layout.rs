@@ -182,6 +182,7 @@ pub struct LineLayout {
     pub(crate) stages: crate::weights::Stages,
     /// Last rendered weights in timed glyph order, only in exact mode.
     pub(crate) exact_weights: Vec<f32>,
+    pub(crate) motion_end_s: f32,
     pub(crate) timings: Vec<crate::animation::Timing>,
     pub(crate) effects: Vec<Theme>,
     pub(crate) flow: Vec<crate::paint::flow::Cell>,
@@ -275,6 +276,11 @@ impl LineLayout {
         }
         self.timings = crate::paint::prepare_timings(line, self, theme).unwrap_or_default();
         self.flow = crate::paint::flow::cells(line, self, theme);
+        self.motion_end_s = crate::paint::motion_end(line, self, theme);
+    }
+
+    pub(crate) fn finishing(&self, line: &Line, lyric: f32) -> bool {
+        lyric < self.motion_end_s && lyric >= line.end_s()
     }
 
     /// Whether a texture drawn for `other` is a texture of this line too, so a re-measure that

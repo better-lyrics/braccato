@@ -37,6 +37,26 @@ impl Pose {
         saturation: 1.,
         hue: 0.,
     };
+    fn lerp(a: Self, b: Self, t: f32, weight: f32) -> Self {
+        Pose {
+            motion: Motion::lerp(a.motion, b.motion, t),
+            alpha: mix(a.alpha, b.alpha, t),
+            glow: mix(a.glow, b.glow, t),
+            glow_radius: a
+                .glow_radius
+                .or(b.glow_radius)
+                .map(|_| mix(a.glow_radius.unwrap_or(0.), b.glow_radius.unwrap_or(0.), t)),
+            weight: a.weight.or(b.weight).map(|_| mix(a.weight.unwrap_or(weight), b.weight.unwrap_or(weight), t)),
+            weight_delta: mix(a.weight_delta, b.weight_delta, t),
+            width: mix(a.width, b.width, t),
+            spacing: std::array::from_fn(|i| mix(a.spacing[i], b.spacing[i], t)),
+            radius_delta: mix(a.radius_delta, b.radius_delta, t),
+            blur: mix(a.blur, b.blur, t),
+            brightness: mix(a.brightness, b.brightness, t),
+            saturation: mix(a.saturation, b.saturation, t),
+            hue: mix(a.hue, b.hue, t),
+        }
+    }
     pub fn compose(self, inner: Self) -> Self {
         Self {
             motion: self.motion.then(inner.motion),
@@ -241,29 +261,7 @@ impl FormulaTrack {
                 index.and_then(|_| program.eval(&clock.inputs)).unwrap_or_else(|| program.neutral(clock.weight));
             program.with_value(value)
         };
-        self.stops
-            .map_at(progress, read, |a, b, t| Pose {
-                motion: Motion::lerp(a.motion, b.motion, t),
-                alpha: mix(a.alpha, b.alpha, t),
-                glow: mix(a.glow, b.glow, t),
-                glow_radius: a
-                    .glow_radius
-                    .or(b.glow_radius)
-                    .map(|_| mix(a.glow_radius.unwrap_or(0.), b.glow_radius.unwrap_or(0.), t)),
-                weight: a
-                    .weight
-                    .or(b.weight)
-                    .map(|_| mix(a.weight.unwrap_or(clock.weight), b.weight.unwrap_or(clock.weight), t)),
-                weight_delta: mix(a.weight_delta, b.weight_delta, t),
-                width: mix(a.width, b.width, t),
-                spacing: std::array::from_fn(|i| mix(a.spacing[i], b.spacing[i], t)),
-                radius_delta: mix(a.radius_delta, b.radius_delta, t),
-                blur: mix(a.blur, b.blur, t),
-                brightness: mix(a.brightness, b.brightness, t),
-                saturation: mix(a.saturation, b.saturation, t),
-                hue: mix(a.hue, b.hue, t),
-            })
-            .unwrap_or(Pose::REST)
+        self.stops.map_at(progress, read, |a, b, t| Pose::lerp(a, b, t, clock.weight)).unwrap_or(Pose::REST)
     }
 }
 
@@ -400,11 +398,8 @@ impl Clip {
             };
             value.clamp(0., 1.)
         } else {
-            let seconds = |i: usize, default: f32| {
-                self.timing[i].as_ref().and_then(|p| p.eval(&clock.inputs)).map_or(default, |ms| ms * 0.001)
-            };
-            let t = (clock.elapsed - seconds(1, self.delay) - seconds(2, self.stagger) * clock.index as f32)
-                / seconds(0, self.duration.unwrap_or(clock.duration)).max(0.001);
+            let (delay, duration) = self.interval(&clock.inputs, clock.duration, clock.index);
+            let t = (clock.elapsed - delay) / duration;
             if !(0.0..=self.repeat as f32).contains(&t) {
                 return Pose::REST;
             }
@@ -413,6 +408,16 @@ impl Clip {
         self.formulas
             .iter()
             .fold(self.at(progress, clock.weight), |pose, track| pose.compose(track.sample(progress, clock)))
+    }
+
+    fn interval(&self, inputs: &Inputs, duration: f32, index: usize) -> (f32, f32) {
+        let seconds = |i: usize, default: f32| {
+            self.timing[i].as_ref().and_then(|p| p.eval(inputs)).map_or(default, |ms| ms * 0.001)
+        };
+        (
+            seconds(1, self.delay) + seconds(2, self.stagger) * index as f32,
+            seconds(0, self.duration.unwrap_or(duration)).max(0.001),
+        )
     }
 
     fn iteration_progress(&self, t: f32) -> f32 {
@@ -500,6 +505,14 @@ pub(crate) struct Timing {
 }
 
 impl Timing {
+    pub(crate) fn end_s(self) -> f32 {
+        if self.enabled == 0 {
+            0.
+        } else {
+            (self.start + self.duration) * 0.001
+        }
+    }
+
     fn progress(self, elapsed_ms: f32) -> Option<f32> {
         let local = elapsed_ms - self.start;
         let progress = if self.duration == 0. {
@@ -574,7 +587,9 @@ impl Clips {
             return None;
         }
         let [(Channel::WeightDelta, weight), (Channel::Width, width)] = clip.channels.as_slice() else { return None };
-        if weight.0.len() != width.0.len()
+        if weight.0.last()?.value != 0.
+            || width.0.last()?.value != 0.
+            || weight.0.len() != width.0.len()
             || !weight.0.iter().zip(&width.0).all(|(a, b)| a.at == b.at && a.easing == b.easing)
         {
             return None;
@@ -599,6 +614,25 @@ impl Clips {
         })
     }
 
+    pub(crate) fn end_s(&self, inputs: &Inputs, duration: f32, index: usize) -> f32 {
+        self.0.iter().fold(0., |end, binding| {
+            let Binding::Keyframes(clip) = binding else { return end };
+            if clip.channel.is_some()
+                || clip.condition.as_ref().is_some_and(|p| p.fixed() && p.eval(inputs).unwrap_or(0.) == 0.)
+            {
+                return end;
+            }
+            if let Some(timeline) = &clip.timeline {
+                return timeline
+                    .window()
+                    .and_then(|w| w.resolve(inputs))
+                    .map_or(end, |(start, span)| end.max((start + span) * 0.001));
+            }
+            let (delay, span) = clip.interval(inputs, duration, index);
+            end.max(delay + span * clip.repeat as f32)
+        })
+    }
+
     pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
         let Binding::Keyframes(first) = self.0.first()? else {
             return None;
@@ -618,7 +652,7 @@ impl Clips {
         Some(Schedule { bindings: &self.0, window })
     }
 
-    pub(crate) fn sample_prepared(&self, timing: Timing, elapsed_ms: f32, weight: f32) -> Pose {
+    pub(crate) fn sample_prepared(&self, timing: Timing, elapsed_ms: f32, weight: f32, release: f32) -> Pose {
         let mut enabled = timing.enabled;
         if enabled == 0 {
             return Pose::REST;
@@ -626,14 +660,15 @@ impl Clips {
         let Some(progress) = timing.progress(elapsed_ms) else {
             return Pose::REST;
         };
-        if enabled == 1 {
-            let Binding::Keyframes(clip) = &self.0[0] else { unreachable!() };
-            return clip.at(progress, weight);
-        }
         let sample = |mask: u16| {
             let index = mask.trailing_zeros() as usize;
             let Binding::Keyframes(clip) = &self.0[index] else { unreachable!() };
-            clip.at(progress, weight)
+            let pose = clip.at(progress, weight);
+            if release > 0. && clip.at(1., weight) != Pose::REST {
+                Pose::lerp(pose, Pose::REST, release, weight)
+            } else {
+                pose
+            }
         };
         let mut pose = sample(enabled);
         enabled &= enabled - 1;
@@ -776,6 +811,33 @@ impl Expression {
 mod tests {
     use super::*;
     #[test]
+    fn exit_releases_a_held_lift_without_damping_a_returning_swell() {
+        let transform = |offset: &str, value: &str| Keyframe {
+            offset: offset.into(),
+            values: [("transform".into(), value.into())].into(),
+        };
+        let rules = Keyframes::from([
+            ("lift".into(), vec![transform("to", "translateY(-0.2em)")]),
+            ("swell".into(), vec![transform("50%", "scale(1.2)")]),
+        ]);
+        let tracks = Animations::read(&rules, |key| {
+            match key {
+            "--blyrics-letter-animation" => "lift formula(animation-timeline number syllable.elapsed 2000 div), swell formula(animation-timeline number syllable.elapsed 2000 div)".into(),
+            "--blyrics-word-animation" => "swell 1s 250ms stagger(125ms) 2".into(),
+            _ => String::new()
+        }
+        });
+        assert_eq!(tracks.word.end_s(&Inputs::default(), 1., 2), 2.5);
+        let timing = tracks.letter.schedule().unwrap().prepare(&Inputs::default()).unwrap();
+        let sample = |t, r| tracks.letter.sample_prepared(timing, t, 400., r).motion;
+        let during = sample(1500., 0.);
+        assert!(during.ty_em < 0. && during.sx > 1.);
+        assert_eq!(sample(1500., 0.5).ty_em, during.ty_em * 0.5);
+        assert_eq!(sample(1500., 0.5).sx, during.sx);
+        assert_eq!(sample(2000., 1.), Motion::IDENTITY);
+    }
+
+    #[test]
     fn paired_weight_and_width_match_independent_sampling_on_seek() {
         let frame = |offset: &str, weight: &str, width: &str| Keyframe {
             offset: offset.into(),
@@ -813,7 +875,7 @@ mod tests {
             })
             .unwrap();
         for t in [2000., 900., 0., 450., 1290., 760., 1600.] {
-            let pose = clips.sample_prepared(timing, t, 450.);
+            let pose = clips.sample_prepared(timing, t, 450., 0.);
             assert_eq!(track.sample(timing, t), [pose.weight_delta, pose.width]);
         }
     }
@@ -1027,7 +1089,7 @@ mod tests {
                         elapsed: ms / 1000.,
                         expression: None,
                     });
-                    assert_eq!(clips.sample_prepared(timing, ms, 420.), expected, "{code} at {ms} / {length}");
+                    assert_eq!(clips.sample_prepared(timing, ms, 420., 0.), expected, "{code} at {ms} / {length}");
                 }
             }
         }

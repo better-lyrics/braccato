@@ -3,7 +3,7 @@
 //
 //   pnpm exec tsx tooling/browser/song-switch.ts
 
-import { runCheck } from "./harness";
+import { runCheck, STEP_S } from "./harness";
 
 const CASES = [
   { clear: false, slide: false, reset: false },
@@ -32,26 +32,53 @@ runCheck(async check => {
   }
   // The old song's focus is far below the screen. Only the new song's first line should have
   // solid strokes on the very first frame, before the focus has had any time to move.
-  await check.evaluate(`document.getElementById("theme").textContent =
-    ".blyrics-container{--blyrics-line-blur:0 12px;--blyrics-font-size:28px;--blyrics-padding:16px;--blyrics-lyric-inactive-color:white}"`);
+  await check.evaluate(`window.identifyRows = {
+    "--blyrics-line-opacity": "1 0.5 0.1",
+    "--blyrics-font-size": "28px",
+    "--blyrics-padding": "16px",
+    "--blyrics-lyric-inactive-color": "white"
+  }`);
   await check.start({ at: 40, playing: false });
-  const [first, rest] = await check.evaluate<number[]>(`(() => {
+  const [first, rest, entering, settled] = await check.evaluate<number[]>(`(() => {
+    freeze();
     const tick = loadNextSong({ clear: true, reset: true });
-    tick(0.25, false); // Before autoscroll starts following the second line.
-    const canvas = snapshot();
-    const context = canvas.getContext("2d");
-    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-    const second = document.querySelector('.blyrics--line[data-line-number="1"]').getBoundingClientRect();
-    const split = Math.round((second.top - document.querySelector("canvas").getBoundingClientRect().top) * devicePixelRatio);
-    const peak = [0, 0];
-    for (let i = 3; i < data.length; i += 4) {
-      const part = i < split * canvas.width * 4 ? 0 : 1;
-      peak[part] = Math.max(peak[part], data[i]);
+    tick(0.25, true); // Before autoscroll starts following the second line.
+    const peaks = () => {
+      const canvas = snapshot();
+      const context = canvas.getContext("2d");
+      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      const top = document.querySelector("canvas").getBoundingClientRect().top;
+      const split = index => {
+        const line = document.querySelector('.blyrics--line[data-line-number="' + index + '"]');
+        return Math.round((line.getBoundingClientRect().top - top) * devicePixelRatio) * canvas.width * 4;
+      };
+      const second = split(1), third = split(2);
+      const peak = [0, 0, 0];
+      for (let i = 3; i < data.length; i += 4) {
+        const part = i < second ? 0 : i < third ? 1 : 2;
+        peak[part] = Math.max(peak[part], data[i]);
+      }
+      return peak;
+    };
+    const initial = peaks();
+    for (let ms = 350; ms <= ${STEP_S * 1000} - 350; ms += 100) {
+      passUndrawn(100);
+      tick(ms / 1000, true);
+      snapshot();
     }
-    return peak;
+    const entering = peaks()[2];
+    passUndrawn(750);
+    const settled = peaks()[2];
+    thaw();
+    return [initial[0], Math.max(initial[1], initial[2]), entering, settled];
   })()`);
   check.expect("the first frame focuses the new song", first > 230 && rest < 180, `peak alpha ${first}, ${rest}`);
-  await check.evaluate('document.getElementById("theme").textContent = ""');
+  check.expect(
+    "the first change of focus eases in",
+    entering > 26 && entering < 100 && settled > 110,
+    `peak alpha ${entering} to ${settled}`
+  );
+  await check.evaluate("delete window.identifyRows");
   // A time set by hand is not the old song's, and stays with the lyrics that follow it.
   const scrolled = await check.evaluate<number>("elementAt(40)");
   check.expect("<braccato-lyrics> keeps the time set before its lyrics", scrolled > 500, `scrolled to ${scrolled}`);

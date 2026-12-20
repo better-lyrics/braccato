@@ -17,6 +17,24 @@ pub(crate) struct Cell {
     window: Option<(f32, f32)>,
 }
 
+impl Cell {
+    pub(super) fn pulse_end(&self, line: &Line, theme: &Theme) -> f32 {
+        let part = &line.parts[self.part];
+        let pulse = self.prepared.unwrap_or(theme.pulse);
+        if let Some((start, span)) = self.window {
+            return part.start_s + (start + span) * 0.001;
+        }
+        let group = &line.groups[part.group];
+        let release = if pulse.letter && !group.joining {
+            let span = part.duration_s * (1. - pulse.start);
+            part.start_s + part.duration_s * pulse.start + span * self.map.a + (span * self.map.w).max(pulse.attack_s)
+        } else {
+            line.parts[*group.parts.last().unwrap()].end_s()
+        };
+        release + pulse.hold_s + pulse.settle_s
+    }
+}
+
 pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell> {
     let mut cells = Vec::new();
     let dynamic = &theme.numeric.pulse;
@@ -89,14 +107,20 @@ pub(super) fn sample(
     if reflow && frame.live && advance.is_none() && !theme.animations.letter.is_empty() {
         letters.resize(layout.flow.len(), Pose::REST);
     }
-    let (time, fade) = match phase {
-        Phase::Live => (moment.lyric, 1.),
-        Phase::Exiting { lyric_s, since_ms } => (lyric_s, 1. - exit_fade(since_ms, moment, theme)),
-        Phase::Idle if reflow => (moment.lyric, 0.),
-        Phase::Idle => return Vec::new(),
-    };
-    let mut changes = vec![Change::default(); layout.flow.len()];
     let dynamic = &theme.numeric.pulse;
+    if !frame.live && !reflow && phase == Phase::Idle {
+        return Vec::new();
+    }
+    let fade = if phase != Phase::Live && dynamic.timeline.as_ref().is_some_and(|p| p.window().is_none()) {
+        match phase {
+            Phase::Exiting { since_ms, .. } => 1. - exit_fade(since_ms, moment, theme),
+            _ => 0.,
+        }
+    } else {
+        f32::from(frame.live)
+    };
+    let time = moment.lyric;
+    let mut changes = vec![Change::default(); layout.flow.len()];
     let live = dynamic.live();
     let has_pulse = theme.pulse.weight != 0. || theme.pulse.width != 0. || !dynamic.fields.is_empty();
     for row in layout.flow.chunk_by(|a, b| a.row == b.row && (a.y - b.y).abs() < 0.5) {
@@ -131,17 +155,12 @@ pub(super) fn sample(
                     let length = pulse.attack_s + pulse.hold_s + pulse.settle_s;
                     change.share = pulse.share(progress * length, pulse.attack_s) * fade;
                     change.extra = pulse.width * change.share;
-                } else if group.joining {
-                    // One connected shape. Move it as a unit if a neighbour expands.
-                    change.share = word_pulse(line, group, phase, moment, theme);
-                } else if pulse.letter {
+                } else if pulse.letter && !group.joining {
                     change.share = pulse.cluster(elapsed, part.duration_s, cell.map.a, cell.map.w) * fade;
                     change.extra = pulse.width * change.share;
                 } else {
-                    let first = &line.parts[group.parts[0]];
-                    let last = &line.parts[*group.parts.last().unwrap()];
-                    change.share = pulse.share(time - first.start_s, last.end_s() - first.start_s) * fade;
-                    if cell.prepared.is_some() {
+                    change.share = word_pulse(line, group, time, pulse) * fade;
+                    if !group.joining && cell.prepared.is_some() {
                         change.extra = pulse.width * change.share;
                     }
                 }
@@ -222,6 +241,90 @@ fn place(row: &[Cell], changes: &mut [Change], width: f32, origin: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_letter_finishes_on_song_time_after_focus_moves() {
+        use crate::layout::native::Typesetter;
+        use crate::model::{Lyric, LyricPart};
+        use crate::paint::{Moment, SyncType};
+        use crate::program::{Keyframe, ThemeProgram};
+        let lyric = |start| Lyric {
+            words: "AB".into(),
+            start_time_ms: start,
+            duration_ms: 1000.,
+            parts: Some(vec![LyricPart {
+                words: "AB".into(),
+                start_time_ms: start,
+                duration_ms: 1000.,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let timeline = "formula(animation-timeline number syllable.elapsed 2000 div)";
+        let stop = |offset: &str, weight: &str, width: &str| Keyframe {
+            offset: offset.into(),
+            values: [("font-weight".into(), weight.into()), ("width".into(), width.into())].into(),
+        };
+        for mode in ["pulse", "keyframes", "cluster"] {
+            let mut source = ThemeProgram::default();
+            if mode == "keyframes" {
+                source.keyframes.insert(
+                    "expand".into(),
+                    vec![stop("from", "+0", "+0"), stop("50%", "+400", "+0.125"), stop("to", "+0", "+0")],
+                );
+                source.values.insert("--blyrics-letter-animation".into(), format!("expand {timeline}"));
+            } else {
+                for (key, value) in [
+                    ("weight", "400"),
+                    ("width", "0.125"),
+                    ("scope", "letter"),
+                    ("attack", "1s"),
+                    ("hold", "0ms"),
+                    ("settle", "1s"),
+                    ("settle-easing", "linear"),
+                ] {
+                    source.values.insert(format!("--blyrics-word-pulse-{key}"), value.into());
+                }
+                if mode == "pulse" {
+                    source.values.insert("--blyrics-word-pulse-timeline".into(), timeline.into());
+                }
+            }
+            let theme = source.theme(10.);
+            let song = crate::song::build_song(
+                &[lyric(0.), lyric(1000.)],
+                &[],
+                &Default::default(),
+                &theme.settings,
+                Default::default(),
+            );
+            let line = &song.lines[0];
+            let mut engine = Typesetter::bundled();
+            engine.measure(640., false, &song, &theme).unwrap();
+            let layout = engine.take_line(0, line, &theme).unwrap();
+            let sample = |phase, lyric, now_ms| {
+                let moment = Moment {
+                    lyric,
+                    now_ms,
+                    frame: Default::default(),
+                    sync: SyncType::Richsync,
+                    distance: 1.,
+                    ring_motion: 0.,
+                    empty_elapsed: None,
+                };
+                let frame = Frame::new(line, &layout, phase, moment, &theme);
+                frame.changes.first().map_or((0., 0.), |c| (c.share, c.extra))
+            };
+            let exit = Phase::Exiting { lyric_s: 1.05, since_ms: 1000. };
+            assert_eq!(sample(exit, 1.05, 1000.), sample(Phase::Live, 1.05, 1000.));
+            let mid = sample(exit, 1.6, 1600.);
+            assert!(mid.0 > 0. && mid.1 > 0., "{mode}: {mid:?}");
+            assert_eq!(mid, sample(exit, 1.6, 9000.));
+            assert_eq!(mid, sample(Phase::Idle, 1.6, 9000.));
+            assert_eq!(sample(Phase::Idle, 3., 10000.), (0., 0.));
+            assert_eq!(mid, sample(Phase::Idle, 1.6, 11000.));
+            assert!(sample(Phase::Idle, 1.9, 12000.).0 < mid.0);
+        }
+    }
 
     #[test]
     fn expansion_follows_visual_order_and_fits_without_rewrapping() {

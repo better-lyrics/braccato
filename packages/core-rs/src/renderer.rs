@@ -286,7 +286,6 @@ struct Focus {
     from: (f32, f32),
     to: (f32, f32),
     start_ms: f64,
-    /// Zero until the first lines are followed.
     duration_ms: f64,
     easing: crate::easing::Easing,
 }
@@ -491,7 +490,7 @@ pub struct View {
 
     /// The theme's distance effects: where the sung lines are, and how strongly the effects apply
     /// (1, easing to 0 while a reader scrolls): (from, to, since).
-    focus: Focus,
+    focus: Option<Focus>,
     effects: (f32, f32, f64),
 
     /// The stage layout: only the lines being sung, at the bottom of the element.
@@ -612,7 +611,7 @@ impl View {
             events: Vec::new(),
             stats: Stats::default(),
             profile: Profile::default(),
-            focus: Focus::default(),
+            focus: None,
             effects: (1.0, 1.0, 0.0),
             stage: false,
             stage_motion: Vec::new(),
@@ -647,7 +646,7 @@ impl View {
         self.autoscroll.reset();
         // The first scroll lands immediately. Its distance effects must not glide from the
         // previous song's line or fade back in from a reader's scroll there.
-        self.focus = Focus::default();
+        self.focus = None;
         self.effects = (1.0, 1.0, 0.0);
         if self.user_paused_until > 0.0 {
             self.user_paused_until = 0.0;
@@ -2331,15 +2330,16 @@ impl View {
             };
             let (first, last) = if animating { effects_range(followed, first_possible, time) } else { followed };
             let to = (first as f32, last as f32);
-            if to != self.focus.to {
-                let from = if self.focus.duration_ms > 0.0 { self.focus.at(now_ms) } else { to };
+            let focus = self.focus.get_or_insert_with(|| Focus { from: to, to, ..Focus::default() });
+            if to != focus.to {
+                let from = focus.at(now_ms);
                 // They follow the sung lines to their next place as the sung line's glide does.
                 let (duration_ms, easing) = self.theme.line_scroll.resolve(scroll::Side::Active, 0, |d| {
                     song.lines.get(first).map_or_else(Default::default, |line| {
                         crate::formula::Inputs::for_line(line, lyric, d, true, moment.frame)
                     })
                 });
-                self.focus = Focus { from, to, start_ms: now_ms, duration_ms, easing };
+                *focus = Focus { from, to, start_ms: now_ms, duration_ms, easing };
             }
         }
         let wanted = if following { 1.0 } else { 0.0 };
@@ -2349,9 +2349,10 @@ impl View {
         }
         let preplay = !self.started && self.theme.preplay_upcoming && !song.no_lyrics && song.sync != SyncType::None;
         let effects_on = !self.stage && (animating || preplay) && !self.theme.line_effects.is_empty();
-        let (first, last) = self.focus.at(now_ms);
+        let focus = self.focus.unwrap_or_default();
+        let (first, last) = focus.at(now_ms);
         let line_cues = self.theme.expression_strength > 0. && self.theme.line_effects.uses_cues();
-        if effects_on && (self.focus.moving(now_ms) || now_ms < self.effects.2 + EFFECTS_FADE_MS) {
+        if effects_on && (focus.moving(now_ms) || now_ms < self.effects.2 + EFFECTS_FADE_MS) {
             moving = true;
         }
         // Lines other than the sung and hovered ones ease to the browsing opacity while the pointer
@@ -2469,6 +2470,7 @@ impl View {
         // A later eviction can free space for a visible row that failed
         // to fit in the atlas. Keep retrying even in a stationary pose.
         let mut complete = true;
+        let mut finishing = false;
         for index in visit {
             let line = &song.lines[index];
             let Some(measured) = &self.measured else { return false };
@@ -2744,7 +2746,9 @@ impl View {
             let texture = state.texture.as_ref().unwrap();
             // Keep scrolling out of the atlas coordinates. Adding and then subtracting
             // a fractional glide would spoil byte-for-byte blur cache hits.
-            let idle = resolved.is_none() && state.phase == Phase::Idle && empty_elapsed.is_none();
+            let tail = state.phase == Phase::Idle && moment.sync != SyncType::None && layout.finishing(line, lyric);
+            finishing |= tail;
+            let idle = !tail && resolved.is_none() && state.phase == Phase::Idle && empty_elapsed.is_none();
             let (dy, at) = if !placement.snap { (y, Placement { y: 0.0, ..placement }) } else { (0.0, placement) };
             let cached = state.painted.as_ref().filter(|cache| {
                 idle && cache.epoch == self.paint_epoch && cache.spot == texture.spot() && cache.placement == at
@@ -2902,7 +2906,7 @@ impl View {
         let lines = start_line.min(end_line)..end_line;
         self.stats.resident = self.lines[lines.clone()].iter().filter(|l| l.texture.is_some()).count();
         self.windows.paint = Some(PaintWindow {
-            still: held && !committed && complete && !moving && self.ink_queue.is_empty(),
+            still: held && !finishing && !committed && complete && !moving && self.ink_queue.is_empty(),
             live: live.filter(|_| {
                 static_rows
                     && complete

@@ -443,6 +443,7 @@ impl Renderer {
             // axis. Give update_exact a chance to use that information first.
             let reusable = resolved.is_none()
                 && phase == Phase::Idle
+                && !layout.finishing(line, lyric)
                 && !credits
                 && !song.no_lyrics
                 && !line.instrumental
