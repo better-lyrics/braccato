@@ -235,6 +235,14 @@ impl CommentSettings {
 /// The animation knobs, read from custom properties on the layout container.
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub(crate) numeric: Numeric,
+    pub(crate) glow_to: f32,
+    pub(crate) glow_opacity: f32,
+    pub(crate) glow_progress: Option<f32>,
+    pub(crate) swipe_progress: Option<f32>,
+    pub(crate) wobble_progress: Option<f32>,
+    pub(crate) ring_progress: Option<f32>,
+    pub(crate) dot_progress: Option<f32>,
     pub typography: Typography,
     pub animations: crate::animation::Animations,
     pub expression_strength: f32,
@@ -424,6 +432,9 @@ pub struct Theme {
     pub no_lyrics_icon: Option<String>,
 }
 
+mod numeric;
+use numeric::Numeric;
+
 pub(crate) fn plate_origin(v: &str) -> Option<f32> {
     match v {
         "left" => Some(0.),
@@ -441,17 +452,24 @@ impl Theme {
     }
 
     pub fn dynamic_weight(&self) -> bool {
-        self.pulse.weight != 0. || !self.line_effects.weight.is_empty() || self.animations.animates_weight()
+        self.numeric.pulse.weighted
+            || self.pulse.weight != 0.
+            || !self.line_effects.weight.is_empty()
+            || self.animations.animates_weight()
     }
 
     /// Whether the line under the pointer matters: it has a hover look, or it is the line the
     /// browsing opacity leaves alone.
     pub fn tracks_hover(&self) -> bool {
-        self.line_hover.is_set() || !self.typography.hot_shadows.is_empty() || self.tracks_browsing()
+        self.numeric.hover
+            || self.line_hover.is_set()
+            || !self.typography.hot_shadows.is_empty()
+            || self.tracks_browsing()
     }
 
     pub fn tracks_browsing(&self) -> bool {
-        self.pause_pulse_browsing
+        self.numeric.browsing
+            || self.pause_pulse_browsing
             || self.hide_shadow_browsing
             || self.line_opacity_browsing.is_some()
             || self.line_blur_browsing.is_some()
@@ -460,58 +478,7 @@ impl Theme {
     }
 }
 
-/// A word's added weight and horizontal expansion follow the same envelope.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WordPulse {
-    pub letter: bool,
-    pub weight: f32,
-    pub width: f32,
-    pub start: f32,
-    pub attack_s: f32,
-    pub attack_easing: Easing,
-    pub hold_s: f32,
-    pub settle_s: f32,
-    pub settle_easing: Option<Easing>,
-}
-
-impl WordPulse {
-    /// The cluster's share of its own timed span follows the sweep, even in
-    /// a multi-syllable word. Each cluster releases on its own clock.
-    pub fn cluster(self, elapsed: f32, duration: f32, offset: f32, width: f32) -> f32 {
-        let span = duration * (1. - self.start);
-        let local = elapsed - duration * self.start - span * offset;
-        self.share_from(local, span * width, 0.)
-    }
-
-    pub fn share(self, elapsed: f32, duration: f32) -> f32 {
-        self.share_from(elapsed, duration, duration * self.start)
-    }
-
-    fn share_from(self, elapsed: f32, duration: f32, start: f32) -> f32 {
-        if elapsed < start || duration <= 0. {
-            return 0.;
-        }
-        // Short clusters can pass the highlight in a single frame. Let their
-        // attacks overlap, while retaining the cue-bound attack in word mode.
-        let attack = if self.letter { self.attack_s } else { self.attack_s.min((duration - start).max(0.001)) };
-        let peak = start + attack;
-        if elapsed < peak {
-            return self.attack_easing.at((elapsed - start) / attack).clamp(0., 1.);
-        }
-        let release = duration.max(peak) + self.hold_s;
-        if elapsed <= release {
-            return 1.;
-        }
-        let t = (elapsed - release) / self.settle_s;
-        if t >= 1. {
-            return 0.;
-        }
-        match self.settle_easing {
-            Some(easing) => 1. - easing.at(t).clamp(0., 1.),
-            None => (1. - t).powi(2),
-        }
-    }
-}
+pub use crate::animation::WordPulse;
 
 /// What an instrumental line shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -670,8 +637,9 @@ pub struct EffectList {
 }
 
 /// What one step of a list is.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Step {
+    Formula(Program),
     /// One line from the followed lines.
     #[default]
     Lines,
@@ -715,6 +683,10 @@ impl EffectList {
     fn steps(&self, distance: LineDistance) -> f32 {
         match self.step {
             Step::Lines => distance.lines,
+            Step::Formula(ref p) => p
+                .eval(&distance.inputs)
+                .filter(|ms| *ms > 0.)
+                .map_or(distance.lines, |ms| distance.seconds / (ms * 0.001)),
             Step::Time(step) => distance.seconds / step,
             Step::Relative { ratio, delay } => {
                 distance.seconds.signum() * (distance.seconds.abs() - delay).max(0.)
@@ -814,7 +786,10 @@ impl LineEffects {
 
     pub fn uses_cues(&self) -> bool {
         self.channels().into_iter().any(|effect| {
-            [&effect.before, &effect.after].iter().any(|list| list.program.as_ref().is_some_and(|p| p.uses_cues))
+            [&effect.before, &effect.after].iter().any(|list| {
+                list.program.as_ref().is_some_and(|p| p.uses_cues)
+                    || matches!(&list.step, Step::Formula(p) if p.uses_cues)
+            })
         })
     }
 
@@ -969,6 +944,9 @@ pub fn parse_list(value: &str, root_font_px: f32) -> Vec<f32> {
 pub fn resolve_step(settings: &[&str]) -> Step {
     let time = |text: &str| parse_seconds(text).filter(|s| s.is_finite() && *s > 0.0);
     for setting in settings {
+        if let Some(program) = Program::parse(setting) {
+            return Step::Formula(program);
+        }
         let words: Vec<&str> = setting.split_whitespace().collect();
         match words.as_slice() {
             ["duration", ratio, delay] => {
@@ -1038,7 +1016,8 @@ fn read_line_scroll(
             props.insert(key, if value.is_empty() { default.to_string() } else { value });
         }
     }
-    LineScrollTimings::from_fn(|side, distance| {
+    let mut durations: [Option<Program>; 3] = Default::default();
+    let mut timings = LineScrollTimings::from_fn(|side, distance| {
         let signed = if side == Side::Above { -(distance as i64) } else { distance as i64 };
         props.insert("--blyrics-line-scroll-relative-index".into(), signed.to_string());
         props.insert("--blyrics-line-scroll-abs-relative-index".into(), distance.to_string());
@@ -1048,11 +1027,22 @@ fn read_line_scroll(
             let key = if differential && props.contains_key(&own) { own } else { shared };
             crate::program::resolve(&props, &key)
         };
-        let duration =
-            crate::program::duration_ms(&read("duration")).filter(|ms| ms.is_finite() && *ms > 0.).unwrap_or(750.);
+        let text = read("duration");
+        let program = Program::parse(&text);
+        if distance <= 1 {
+            durations[side as usize] = program.clone();
+        }
+        let duration = program
+            .and_then(|p| p.eval(&Inputs { distance: signed as f32, ..Default::default() }))
+            .map(f64::from)
+            .or_else(|| crate::program::duration_ms(&text))
+            .filter(|ms| ms.is_finite() && *ms > 0.)
+            .unwrap_or(750.);
         let easing = read("start-easing");
         (duration, if easing.is_empty() { fallback } else { Easing::parse(&easing) })
-    })
+    });
+    timings.durations = durations;
+    timings
 }
 
 impl Theme {
@@ -1064,6 +1054,68 @@ impl Theme {
         keys: &Keyframes,
         raw: impl Fn(&str) -> String + Copy,
     ) -> Theme {
+        let pulse = keys.get(&raw("--blyrics-word-pulse-animation"));
+        let raw = |key: &str| {
+            let (stop, property) = match key {
+                "--blyrics-word-pulse-attack" => ("from", "duration"),
+                "--blyrics-word-pulse-hold" => ("attack", "duration"),
+                "--blyrics-word-pulse-settle" => ("release", "duration"),
+                "--blyrics-word-pulse-weight" => ("attack", "font-weight"),
+                "--blyrics-word-pulse-width" => ("attack", "width"),
+                "--blyrics-word-pulse-attack-easing" => ("from", "animation-timing-function"),
+                "--blyrics-word-pulse-settle-easing" => ("release", "animation-timing-function"),
+                _ => return raw(key),
+            };
+            pulse
+                .and_then(|frames| frames.iter().find(|frame| frame.offset == stop))
+                .and_then(|f| f.values.get(property))
+                .map(|s| s.trim_start_matches('+').to_owned())
+                .unwrap_or_else(|| raw(key))
+        };
+        let inputs = Inputs {
+            frame: crate::formula::FrameInputs { viewport, rate: 1., ..Default::default() },
+            ..Default::default()
+        };
+        let mut settings = settings;
+        for name in [
+            "target-scroll-pos-ratio",
+            "early-scroll-consider-s",
+            "lyric-ending-threshold-s",
+            "long-word-threshold",
+            "long-word-wrap-threshold",
+            "long-word-max-letters",
+            "line-synced-animation-delay",
+            "passive-scroll-seconds-per-line",
+            "passive-scroll-bottom-pause-s",
+            "passive-scroll-top-pause-s",
+            "passive-scroll-reset-duration-s",
+        ] {
+            let key = format!("blyrics-{name}");
+            if let Some(v) = Program::parse(&raw(&format!("--{key}"))).and_then(|p| p.eval(&inputs)) {
+                settings.apply(&key, &v.to_string());
+            }
+        }
+        let raw = |key: &str| {
+            let value = raw(key);
+            if matches!(
+                key,
+                "--blyrics-fade"
+                    | "--blyrics-fade-top"
+                    | "--blyrics-fade-bottom"
+                    | "--blyrics-font-weight-stages"
+                    | "--blyrics-pip-target-scroll-pos-ratio"
+            ) {
+                if let Some(value) = Program::parse(&value).and_then(|p| p.eval(&inputs)) {
+                    return value.to_string();
+                }
+            }
+            if key.ends_with("-timing-offset") {
+                if let Some(ms) = Program::parse(&value).and_then(|p| p.eval(&inputs)) {
+                    return format!("{ms}ms");
+                }
+            }
+            value
+        };
         let flag = |name: &str| {
             let value = raw(name);
             match value.as_str() {
@@ -1117,8 +1169,18 @@ impl Theme {
         let glow_to = raw("--blyrics-highlight-glow-radius-to");
         let glow_rests_invisible = glow_to.is_empty() || length_px("--blyrics-highlight-glow-radius-to", 0.0) == 0.0;
 
+        let mut numeric = Numeric::read(raw, reduced_motion);
+        let typography = numeric.typography(raw, root_font_px, viewport);
         Theme {
-            typography: Typography::read(raw, root_font_px, viewport),
+            numeric,
+            glow_to: length_px("--blyrics-highlight-glow-radius-to", 0.).clamp(0., 128.),
+            glow_opacity: 1.,
+            glow_progress: None,
+            swipe_progress: None,
+            wobble_progress: None,
+            ring_progress: None,
+            dot_progress: None,
+            typography,
             animations: if reduced_motion { Default::default() } else { crate::animation::Animations::read(keys, raw) },
             expression_strength: if reduced_motion {
                 0.
@@ -1497,6 +1559,34 @@ mod tests {
     /// `lines` from the followed lines, and as many seconds.
     fn away(lines: f32) -> LineDistance {
         LineDistance { inputs: Inputs::default(), lines, seconds: lines }
+    }
+
+    #[test]
+    fn duration_uses_the_gliding_line_and_current_rate() {
+        let mut program = crate::program::ThemeProgram::default();
+        program.values.insert(
+            "--blyrics-line-scroll-active-duration".into(),
+            "formula(value number line.duration playback.rate div)".into(),
+        );
+        let theme = program.theme(10.);
+        for rate in [1., 1.5, 2.] {
+            let (ms, _) = theme.line_scroll.resolve(Side::Active, 0, |distance| Inputs {
+                line_ms: 1200.,
+                distance,
+                frame: crate::formula::FrameInputs { rate, ..Default::default() },
+                ..Default::default()
+            });
+            assert_eq!(ms, 1200. / rate as f64);
+        }
+    }
+
+    #[test]
+    fn focus_step_uses_the_current_line_clock() {
+        let mut list = lines(&[1., 0.]);
+        list.step = resolve_step(&["formula(value number line.duration 2 div)"]);
+        let mut d = LineDistance::new(3., 4., 6., 3.5);
+        d.inputs.line_ms = 2000.;
+        assert_eq!(list.steps(d), 0.5);
     }
 
     #[test]

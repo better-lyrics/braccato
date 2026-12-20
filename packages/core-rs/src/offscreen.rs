@@ -295,10 +295,19 @@ impl Renderer {
             [0., -offset, width, if self.timeline.is_some() { height } else { self.measured.content_height }],
             1.,
         );
+        let timing = |i: usize| {
+            theme.line_scroll.resolve(Side::of(i, focus, delta), i.abs_diff(focus), |distance| {
+                let frame = FrameInputs { time, rate: 1., viewport: (width, height), velocity: 0. };
+                song.lines.get(i).map_or_else(
+                    || Inputs { distance, frame, ..Default::default() },
+                    |line| Inputs::for_line(line, lyric, distance, true, frame),
+                )
+            })
+        };
         let velocity = if delta == 0. || theme.reduced_motion {
             0.
         } else {
-            let (ms, ease) = theme.line_scroll.at(Side::of(focus, focus, delta), 0);
+            let (ms, ease) = timing(focus);
             let progress = |t: f32| ease.at((t / ms.max(1.) as f32).clamp(0., 1.));
             (progress(elapsed + 0.5) - progress(elapsed - 0.5)) * delta * 1000.
         };
@@ -308,7 +317,7 @@ impl Renderer {
             if !moving {
                 return 0.;
             }
-            let (duration, ease) = theme.line_scroll.at(Side::of(i, focus, delta), i.abs_diff(focus));
+            let (duration, ease) = timing(i);
             delta * (1. - ease.at((elapsed / duration.max(1.) as f32).clamp(0., 1.)))
         };
         let next = match &self.timeline {
@@ -374,6 +383,8 @@ impl Renderer {
                 sync,
                 ring_motion: if self.playing { 1. } else { 0. },
             };
+            let resolved = theme.numeric.for_line(theme, line, moment);
+            let theme = resolved.as_deref().unwrap_or(theme);
             let mut d = LineDistance::new(distance, line.start_s, end, lyric);
             let effects = &theme.line_effects;
             d.inputs = Inputs::for_line(line, lyric, distance, effects.uses_cues(), frame);
@@ -430,7 +441,8 @@ impl Renderer {
                 self.resident[i].get_or_insert_with(Box::default).as_mut();
             // The first raster determines which slots have a variable weight
             // axis. Give update_exact a chance to use that information first.
-            let reusable = phase == Phase::Idle
+            let reusable = resolved.is_none()
+                && phase == Phase::Idle
                 && !credits
                 && !song.no_lyrics
                 && !line.instrumental

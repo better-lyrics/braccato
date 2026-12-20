@@ -164,11 +164,19 @@ impl Host {
                 };
                 format!("{value}px")
             });
+        let scalar = |value: String| {
+            let Some(p) = crate::formula::Program::parse(&value) else { return value };
+            let inputs = crate::formula::Inputs {
+                frame: crate::formula::FrameInputs { viewport, rate: 1., ..Default::default() },
+                ..Default::default()
+            };
+            p.eval(&inputs).map_or(value, |n| n.to_string())
+        };
         for key in program.values.keys() {
             let Some((id, field)) = key.strip_prefix("--blyrics-singer-").and_then(|k| k.split_once('-')) else {
                 continue;
             };
-            let value = resolve(&program.values, key);
+            let value = scalar(resolve(&program.values, key));
             let singer = theme.typography.singers.entry(id.to_owned()).or_default();
             match field {
                 "plate-origin" => singer.plate_origin = crate::theme::plate_origin(&value),
@@ -185,7 +193,7 @@ impl Host {
             }
         }
         if self.mode == LayoutMode::Pip {
-            if let Some(ratio) = fraction(&resolve(&program.values, "--blyrics-pip-target-scroll-pos-ratio")) {
+            if let Some(ratio) = fraction(&scalar(resolve(&program.values, "--blyrics-pip-target-scroll-pos-ratio"))) {
                 theme.target_scroll_ratio = ratio.clamp(0., 1.);
             }
         }

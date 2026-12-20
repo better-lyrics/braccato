@@ -481,6 +481,9 @@ impl Typesetter {
         let singers = || song.lines.iter().filter(|l| l.has_text() && l.agent.as_deref() != Some("v1000"));
         let duet = stage && singers().any(second) && singers().any(|l| !second(l));
         for line in &song.lines {
+            let resolved = theme.numeric.for_layout(theme, line);
+            let theme = resolved.as_deref().unwrap_or(theme);
+            let text = &theme.typography;
             let stage_align = stage.then(|| {
                 if !duet || line.agent.as_deref() == Some("v1000") {
                     Align::Center
@@ -803,6 +806,8 @@ impl Typesetter {
     /// Only materialize glyphs and sweep cells for the visible window and prefetch
     /// margin. The cached shaping pass already resolved every row's height.
     pub fn take_line(&mut self, index: usize, line: &Line, theme: &Theme) -> Option<LineLayout> {
+        let resolved = theme.numeric.for_layout(theme, line);
+        let theme = resolved.as_deref().unwrap_or(theme);
         let PendingLine { geometry, slots, rows } = self.lines.get_mut(index)?.take()?;
         let size = geometry.font_px;
         let style = &theme.typography;
@@ -821,6 +826,7 @@ impl Typesetter {
             exact_weights: Vec::new(),
             timings: Vec::new(),
             flow: Vec::new(),
+            effects: Vec::new(),
             geometry,
             parts: vec![
                 PartStyle {
@@ -943,8 +949,9 @@ impl Typesetter {
                         ps.em = em;
                         ps.weight = weight;
                         ps.bounds = Some(ps.bounds.map_or(cell, |b| b.union(&cell)));
-                        if (!theme.animations.letter.is_empty() && part.can_split)
-                            || (theme.pulse.letter && !line.groups[part.group].joining)
+                        if ((!theme.animations.letter.is_empty() || theme.animations.reflows()) && part.can_split)
+                            || ((theme.pulse.letter || !theme.numeric.pulse.fields.is_empty())
+                                && !line.groups[part.group].joining)
                         {
                             letter = Some(ps.letters);
                             ps.letters = ps.letters.saturating_add(1);

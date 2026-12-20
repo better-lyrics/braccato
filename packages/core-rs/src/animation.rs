@@ -11,10 +11,32 @@ pub struct Pose {
     pub glow: f32,
     pub glow_radius: Option<f32>,
     pub weight: Option<f32>,
+    pub weight_delta: f32,
+    pub width: f32,
+    pub spacing: [f32; 2],
+    pub radius_delta: f32,
+    pub blur: f32,
+    pub brightness: f32,
+    pub saturation: f32,
+    pub hue: f32,
 }
 
 impl Pose {
-    pub const REST: Self = Self { motion: Motion::IDENTITY, alpha: 1., glow: 1., glow_radius: None, weight: None };
+    pub const REST: Self = Self {
+        motion: Motion::IDENTITY,
+        alpha: 1.,
+        glow: 1.,
+        glow_radius: None,
+        weight: None,
+        weight_delta: 0.,
+        width: 0.,
+        spacing: [0.; 2],
+        radius_delta: 0.,
+        blur: 0.,
+        brightness: 1.,
+        saturation: 1.,
+        hue: 0.,
+    };
     pub fn compose(self, inner: Self) -> Self {
         Self {
             motion: self.motion.then(inner.motion),
@@ -22,6 +44,71 @@ impl Pose {
             glow: self.glow * inner.glow,
             glow_radius: inner.glow_radius.or(self.glow_radius),
             weight: inner.weight.or(self.weight),
+            weight_delta: self.weight_delta + inner.weight_delta,
+            width: self.width + inner.width,
+            spacing: [self.spacing[0] + inner.spacing[0], self.spacing[1] + inner.spacing[1]],
+            radius_delta: self.radius_delta + inner.radius_delta,
+            blur: self.blur + inner.blur,
+            brightness: self.brightness * inner.brightness,
+            saturation: self.saturation * inner.saturation,
+            hue: self.hue + inner.hue,
+        }
+    }
+}
+
+pub(crate) fn segment(start: f32, duration: f32, time: f32, easing: Easing) -> f32 {
+    easing.at((time - start) / duration)
+}
+
+/// A word's added weight and horizontal expansion follow the same envelope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WordPulse {
+    pub letter: bool,
+    pub weight: f32,
+    pub width: f32,
+    pub start: f32,
+    pub attack_s: f32,
+    pub attack_easing: Easing,
+    pub hold_s: f32,
+    pub settle_s: f32,
+    pub settle_easing: Option<Easing>,
+}
+
+impl WordPulse {
+    /// The cluster's share of its own timed span follows the sweep, even in
+    /// a multi-syllable word. Each cluster releases on its own clock.
+    pub fn cluster(self, elapsed: f32, duration: f32, offset: f32, width: f32) -> f32 {
+        let span = duration * (1. - self.start);
+        let local = elapsed - duration * self.start - span * offset;
+        self.share_from(local, span * width, 0.)
+    }
+
+    pub fn share(self, elapsed: f32, duration: f32) -> f32 {
+        self.share_from(elapsed, duration, duration * self.start)
+    }
+
+    fn share_from(self, elapsed: f32, duration: f32, start: f32) -> f32 {
+        if elapsed < start || duration <= 0. {
+            return 0.;
+        }
+        // Short clusters can pass the highlight in a single frame. Let their
+        // attacks overlap, while retaining the cue-bound attack in word mode.
+        let attack = if self.letter { self.attack_s } else { self.attack_s.min((duration - start).max(0.001)) };
+        let peak = start + attack;
+        if elapsed < peak {
+            return segment(start, attack, elapsed, self.attack_easing).clamp(0., 1.);
+        }
+        let release = duration.max(peak) + self.hold_s;
+        if elapsed <= release {
+            return 1.;
+        }
+        let t = (elapsed - release) / self.settle_s;
+        if t >= 1. {
+            return 0.;
+        }
+        match self.settle_easing {
+            Some(easing) => 1. - easing.at(t).clamp(0., 1.),
+            None => (1. - t).powi(2),
         }
     }
 }
@@ -57,17 +144,20 @@ impl<T: Copy> Track<T> {
     }
 
     fn at(&self, t: f32, mix: impl Fn(T, T, f32) -> T) -> Option<T> {
+        self.map_at(t, |v| v, mix)
+    }
+    fn map_at<U>(&self, t: f32, value: impl Fn(T) -> U, mix: impl Fn(U, U, f32) -> U) -> Option<U> {
         if t == 1. {
-            return self.0.last().map(|stop| stop.value);
+            return self.0.last().map(|stop| value(stop.value));
         }
         let end = self.0.partition_point(|k| k.at <= t);
         let a = self.0.get(end.saturating_sub(1))?;
         if end == 0 {
-            return Some(a.value);
+            return Some(value(a.value));
         }
-        let Some(b) = self.0.get(end) else { return Some(a.value) };
-        let u = a.easing.at((t - a.at) / (b.at - a.at));
-        Some(mix(a.value, b.value, u))
+        let Some(b) = self.0.get(end) else { return Some(value(a.value)) };
+        let u = segment(a.at, b.at - a.at, t, a.easing);
+        Some(mix(value(a.value), value(b.value), u))
     }
 }
 
@@ -86,12 +176,106 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Channel {
+    WeightDelta,
+    Width,
+    Spacing(bool),
+    Radius(bool),
+    Blur,
+    Brightness,
+    Saturation,
+    Hue,
+}
+impl Channel {
+    fn parse(name: &str, raw: &str) -> Option<(Self, f32)> {
+        let relative = raw.starts_with('+');
+        let value = raw.strip_prefix('+').unwrap_or(raw);
+        let kind = match name {
+            "font-weight" if relative => Self::WeightDelta,
+            "width" => Self::Width,
+            "letter-spacing" => Self::Spacing(value.ends_with("em")),
+            "glow-radius" => Self::Radius(relative),
+            "blur" => Self::Blur,
+            "brightness" => Self::Brightness,
+            "saturate" => Self::Saturation,
+            "hue-rotate" => Self::Hue,
+            _ => return None,
+        };
+        Some((kind, number(value.trim_end_matches(|c: char| c.is_ascii_alphabetic()))?))
+    }
+    fn rest(self) -> f32 {
+        if matches!(self, Self::Brightness | Self::Saturation) {
+            1.
+        } else {
+            0.
+        }
+    }
+    fn apply(self, pose: &mut Pose, value: f32) {
+        match self {
+            Self::WeightDelta => pose.weight_delta = value,
+            Self::Width => pose.width = value,
+            Self::Spacing(em) => pose.spacing[em as usize] = value,
+            Self::Radius(false) => pose.glow_radius = Some(value),
+            Self::Radius(true) => pose.radius_delta = value,
+            Self::Blur => pose.blur = value,
+            Self::Brightness => pose.brightness = value,
+            Self::Saturation => pose.saturation = value,
+            Self::Hue => pose.hue = value,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FormulaTrack {
+    name: String,
+    stops: Track<Option<usize>>,
+    values: Vec<Program>,
+}
+
+impl FormulaTrack {
+    fn sample(&self, progress: f32, clock: &Clock<'_>) -> Pose {
+        let read = |index: Option<usize>| {
+            let program = index.map_or(&self.values[0], |i| &self.values[i]);
+            let value =
+                index.and_then(|_| program.eval(&clock.inputs)).unwrap_or_else(|| program.neutral(clock.weight));
+            program.with_value(value)
+        };
+        self.stops
+            .map_at(progress, read, |a, b, t| Pose {
+                motion: Motion::lerp(a.motion, b.motion, t),
+                alpha: mix(a.alpha, b.alpha, t),
+                glow: mix(a.glow, b.glow, t),
+                glow_radius: a
+                    .glow_radius
+                    .or(b.glow_radius)
+                    .map(|_| mix(a.glow_radius.unwrap_or(0.), b.glow_radius.unwrap_or(0.), t)),
+                weight: a
+                    .weight
+                    .or(b.weight)
+                    .map(|_| mix(a.weight.unwrap_or(clock.weight), b.weight.unwrap_or(clock.weight), t)),
+                weight_delta: mix(a.weight_delta, b.weight_delta, t),
+                width: mix(a.width, b.width, t),
+                spacing: std::array::from_fn(|i| mix(a.spacing[i], b.spacing[i], t)),
+                radius_delta: mix(a.radius_delta, b.radius_delta, t),
+                blur: mix(a.blur, b.blur, t),
+                brightness: mix(a.brightness, b.brightness, t),
+                saturation: mix(a.saturation, b.saturation, t),
+                hue: mix(a.hue, b.hue, t),
+            })
+            .unwrap_or(Pose::REST)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Clip {
+    formulas: Vec<FormulaTrack>,
+    timing: [Option<Program>; 3],
     motion: Track<Motion>,
     alpha: Track<f32>,
     glow: Track<f32>,
     weight: Track<Option<f32>>,
+    channels: Vec<(Channel, Track<f32>)>,
     duration: Option<f32>,
     delay: f32,
     stagger: f32,
@@ -108,6 +292,9 @@ impl Clip {
             motion: Track(Vec::new()),
             alpha: Track::default(),
             glow: Track::default(),
+            formulas: Vec::new(),
+            timing: Default::default(),
+            channels: Vec::new(),
             weight: Track::default(),
             duration: None,
             delay: 0.,
@@ -152,13 +339,43 @@ impl Clip {
                 clip.motion.push(at, (!transform.is_empty()).then(|| Motion::parse(&transform)), easing);
                 clip.alpha.push(at, number(&get("opacity")), easing);
                 clip.glow.push(at, number(&get("--blyrics-glow-multiplier")), easing);
-                clip.weight.push(at, number(&get("font-weight")).map(Some), easing);
+                if let Some(value) = key.values.get("font-weight").filter(|v| !v.starts_with('+')) {
+                    clip.weight.push(at, number(value).map(Some), easing);
+                }
+                for (name, raw) in &key.values {
+                    if let Some(p) = Program::parse(raw) {
+                        let index = clip.formulas.iter().position(|f| f.name == *name).unwrap_or_else(|| {
+                            clip.formulas.push(FormulaTrack {
+                                name: name.clone(),
+                                stops: Track::default(),
+                                values: Vec::new(),
+                            });
+                            clip.formulas.len() - 1
+                        });
+                        let track = &mut clip.formulas[index];
+                        track.stops.push(at, Some(Some(track.values.len())), easing);
+                        track.values.push(p);
+                        continue;
+                    }
+                    let Some((kind, value)) = Channel::parse(name, raw) else { continue };
+                    let idx = clip.channels.iter().position(|(k, _)| *k == kind).unwrap_or_else(|| {
+                        clip.channels.push((kind, Track::default()));
+                        clip.channels.len() - 1
+                    });
+                    clip.channels[idx].1.push(at, Some(value), easing);
+                }
             }
+        }
+        for track in &mut clip.formulas {
+            track.stops.finish(None);
         }
         clip.motion.finish(Motion::IDENTITY);
         clip.alpha.finish(1.);
         clip.glow.finish(1.);
         clip.weight.finish(None);
+        for (kind, track) in &mut clip.channels {
+            track.finish(kind.rest());
+        }
         Some(clip)
     }
 
@@ -183,14 +400,19 @@ impl Clip {
             };
             value.clamp(0., 1.)
         } else {
-            let t = (clock.elapsed - self.delay - self.stagger * clock.index as f32)
-                / self.duration.unwrap_or(clock.duration).max(0.001);
+            let seconds = |i: usize, default: f32| {
+                self.timing[i].as_ref().and_then(|p| p.eval(&clock.inputs)).map_or(default, |ms| ms * 0.001)
+            };
+            let t = (clock.elapsed - seconds(1, self.delay) - seconds(2, self.stagger) * clock.index as f32)
+                / seconds(0, self.duration.unwrap_or(clock.duration)).max(0.001);
             if !(0.0..=self.repeat as f32).contains(&t) {
                 return Pose::REST;
             }
             self.iteration_progress(t)
         };
-        self.at(progress, clock.weight)
+        self.formulas
+            .iter()
+            .fold(self.at(progress, clock.weight), |pose, track| pose.compose(track.sample(progress, clock)))
     }
 
     fn iteration_progress(&self, t: f32) -> f32 {
@@ -210,10 +432,10 @@ impl Clip {
             [a, b, ..] if progress == 0. && b.at > 0. && !matches!(a.easing, Easing::Stops(_)) => a.value,
             _ => self.motion.at(progress, Motion::lerp).unwrap_or(Motion::IDENTITY),
         };
-        if self.alpha.0.is_empty() && self.glow.0.is_empty() && self.weight.0.is_empty() {
+        if self.channels.is_empty() && self.alpha.0.is_empty() && self.glow.0.is_empty() && self.weight.0.is_empty() {
             return Pose { motion, ..Pose::REST };
         }
-        Pose {
+        let mut pose = Pose {
             motion,
             alpha: self.alpha.at(progress, mix).unwrap_or(1.).clamp(0., 1.),
             glow_radius: None,
@@ -222,7 +444,14 @@ impl Clip {
                 .weight
                 .at(progress, |a, b, t| Some(mix(a.unwrap_or(weight), b.unwrap_or(weight), t)))
                 .flatten(),
+            ..Pose::REST
+        };
+        for (kind, track) in &self.channels {
+            if let Some(v) = track.at(progress, mix) {
+                kind.apply(&mut pose, v);
+            }
         }
+        pose
     }
 }
 
@@ -249,7 +478,13 @@ impl Binding {
     fn uses_cues(&self) -> bool {
         match self {
             Self::Formula(p) => p.uses_cues,
-            Self::Keyframes(clip) => clip.timeline.iter().chain(&clip.condition).any(|p| p.uses_cues),
+            Self::Keyframes(clip) => clip
+                .timeline
+                .iter()
+                .chain(&clip.condition)
+                .chain(clip.timing.iter().flatten())
+                .chain(clip.formulas.iter().flat_map(|f| &f.values))
+                .any(|p| p.uses_cues),
         }
     }
 }
@@ -307,7 +542,46 @@ impl Schedule<'_> {
     }
 }
 
+pub(crate) struct AdvanceTrack<'a> {
+    weight: &'a Track<f32>,
+    width: &'a Track<f32>,
+}
+
+impl AdvanceTrack<'_> {
+    pub fn sample(&self, timing: Timing, elapsed: f32) -> [f32; 2] {
+        if timing.enabled == 0 {
+            return [0.; 2];
+        }
+        let Some(t) = timing.progress(elapsed) else { return [0.; 2] };
+        let index = self.width.0.partition_point(|s| s.at <= t).saturating_sub(1);
+        let start = &self.width.0[index];
+        let weight = self.weight.0[index].value;
+        let Some(end) = self.width.0.get(index + 1) else { return [weight, start.value] };
+        let u = segment(start.at, end.at - start.at, t, start.easing);
+        [mix(weight, self.weight.0[index + 1].value, u), mix(start.value, end.value, u)]
+    }
+}
+
 impl Clips {
+    pub(crate) fn advance_track(&self) -> Option<AdvanceTrack<'_>> {
+        let [Binding::Keyframes(clip)] = self.0.as_slice() else { return None };
+        if !clip.formulas.is_empty()
+            || !clip.motion.0.is_empty()
+            || !clip.weight.0.is_empty()
+            || !clip.glow.0.is_empty()
+            || !clip.alpha.0.is_empty()
+        {
+            return None;
+        }
+        let [(Channel::WeightDelta, weight), (Channel::Width, width)] = clip.channels.as_slice() else { return None };
+        if weight.0.len() != width.0.len()
+            || !weight.0.iter().zip(&width.0).all(|(a, b)| a.at == b.at && a.easing == b.easing)
+        {
+            return None;
+        }
+        Some(AdvanceTrack { weight, width })
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn empty_duration(&self) -> f32 {
         self.0.iter().fold(0., |end, binding| match binding {
@@ -334,7 +608,10 @@ impl Clips {
             let Binding::Keyframes(clip) = binding else {
                 return None;
             };
-            if clip.timeline != first.timeline || clip.condition.as_ref().is_some_and(|p| !p.fixed()) {
+            if !clip.formulas.is_empty()
+                || clip.timeline != first.timeline
+                || clip.condition.as_ref().is_some_and(|p| !p.fixed())
+            {
                 return None;
             }
         }
@@ -391,11 +668,24 @@ impl Clips {
 
     pub fn animates_weight(&self) -> bool {
         self.0.iter().any(|binding| match binding {
-            Binding::Keyframes(clip) => !clip.weight.0.is_empty(),
+            Binding::Keyframes(clip) => {
+                clip.formulas.iter().any(|f| f.name == "font-weight")
+                    || !clip.weight.0.is_empty()
+                    || clip.channels.iter().any(|(k, _)| *k == Channel::WeightDelta)
+            }
             Binding::Formula(program) => program.animates_weight(),
         })
     }
 
+    pub fn reflows(&self) -> bool {
+        self.0.iter().any(|b| match b {
+            Binding::Keyframes(clip) => {
+                clip.formulas.iter().any(|f| matches!(f.name.as_str(), "width" | "letter-spacing"))
+                    || clip.channels.iter().any(|(k, _)| matches!(k, Channel::Width | Channel::Spacing(_)))
+            }
+            Binding::Formula(p) => p.reflows(),
+        })
+    }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -403,6 +693,9 @@ impl Clips {
 
 #[derive(Clone, Debug, Default)]
 pub struct Animations {
+    pub focus: Clips,
+    pub before: Clips,
+    pub after: Clips,
     pub empty: Clips,
     pub line: Clips,
     pub word: Clips,
@@ -412,16 +705,22 @@ pub struct Animations {
 
 impl Animations {
     pub fn animates_weight(&self) -> bool {
-        [&self.line, &self.word, &self.syllable, &self.letter].into_iter().any(Clips::animates_weight)
+        self.targets().into_iter().any(Clips::animates_weight)
+    }
+    pub fn targets(&self) -> [&Clips; 7] {
+        [&self.focus, &self.before, &self.after, &self.line, &self.word, &self.syllable, &self.letter]
+    }
+    pub fn reflows(&self) -> bool {
+        self.targets().into_iter().any(Clips::reflows)
     }
 
     pub fn read(rules: &Keyframes, raw: impl Fn(&str) -> String) -> Self {
-        let names =
-            ["empty", "line", "word", "syllable", "letter"].map(|target| raw(&format!("--blyrics-{target}-animation")));
+        let names = ["focus", "focus-before", "focus-after", "empty", "line", "word", "syllable", "letter"]
+            .map(|target| raw(&format!("--blyrics-{target}-animation")));
         if names.iter().all(String::is_empty) {
             return Self::default();
         }
-        let [empty, line, word, syllable, letter] = names.map(|names| {
+        let [focus, before, after, empty, line, word, syllable, letter] = names.map(|names| {
             Clips(
                 names
                     .split(',')
@@ -434,6 +733,12 @@ impl Animations {
                         let mut args = parts.next()?.split_whitespace();
                         let mut clip = Clip::read(rules.get(args.next()?)?, args)?;
                         for part in parts {
+                            if let Some((name, body)) = part.split_once(' ') {
+                                if let Some(i) = ["duration", "delay", "stagger"].iter().position(|&k| k == name) {
+                                    clip.timing[i] = Some(Program::parse(&format!("formula(value {body}"))?);
+                                    continue;
+                                }
+                            }
                             let p = Program::parse(&format!("formula({part}"))?;
                             if p.timeline() && clip.timeline.is_none() {
                                 clip.timeline = Some(p);
@@ -448,7 +753,7 @@ impl Animations {
                     .collect(),
             )
         });
-        Self { empty, line, word, syllable, letter }
+        Self { focus, before, after, empty, line, word, syllable, letter }
     }
 }
 
@@ -470,6 +775,116 @@ impl Expression {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_weight_and_width_match_independent_sampling_on_seek() {
+        let frame = |offset: &str, weight: &str, width: &str| Keyframe {
+            offset: offset.into(),
+            values: [
+                ("font-weight".into(), weight.into()),
+                ("width".into(), width.into()),
+                ("animation-timing-function".into(), "ease-in-out".into()),
+            ]
+            .into(),
+        };
+        let keys = Keyframes::from([(
+            "expand".into(),
+            vec![
+                frame("from", "+0", "+0"),
+                frame("40%", "+400", "+0.125"),
+                frame("54%", "+400", "+0.125"),
+                frame("to", "+0", "+0"),
+            ],
+        )]);
+        let animations = Animations::read(&keys, |key| {
+            if key == "--blyrics-letter-animation" {
+                "expand formula(animation-timeline number highlight.progress)".into()
+            } else {
+                String::new()
+            }
+        });
+        let clips = &animations.letter;
+        let track = clips.advance_track().unwrap();
+        let timing = clips
+            .schedule()
+            .unwrap()
+            .prepare(&Inputs {
+                letter: crate::formula::LetterInputs { start: 200., duration: 1400., ..Default::default() },
+                ..Default::default()
+            })
+            .unwrap();
+        for t in [2000., 900., 0., 450., 1290., 760., 1600.] {
+            let pose = clips.sample_prepared(timing, t, 450.);
+            assert_eq!(track.sample(timing, t), [pose.weight_delta, pose.width]);
+        }
+    }
+
+    #[test]
+    fn formula_stops_keep_their_own_length_unit() {
+        let stop = |offset: &str, text: &str| Keyframe {
+            offset: offset.into(),
+            values: [("translate-y".into(), text.into())].into_iter().collect(),
+        };
+        let clip = Clip::read(
+            &[stop("from", "formula(translate-y px 0)"), stop("to", "formula(translate-y em -1 playback.rate mul)")],
+            "".split_whitespace(),
+        )
+        .unwrap();
+        let mut clock =
+            Clock { weight: 400., elapsed: 0.5, duration: 1., index: 0, expression: None, inputs: Default::default() };
+        clock.inputs.frame.rate = 2.;
+        let motion = clip.sample(&clock).motion;
+        assert_eq!((motion.ty_em, motion.ty_px), (-1., 0.));
+    }
+
+    #[test]
+    fn compose_focus_active_and_two_keyframes() {
+        let stop = |weight: &str| Keyframe {
+            offset: "to".into(),
+            values: [
+                ("font-weight", weight),
+                ("width", "+0.125"),
+                ("letter-spacing", "+1px"),
+                ("blur", "+2px"),
+                ("brightness", "1.5"),
+                ("saturate", "0.5"),
+                ("hue-rotate", "+30deg"),
+                ("glow-radius", "+3px"),
+                ("--blyrics-glow-multiplier", "1.5"),
+                ("opacity", "0.5"),
+                ("transform", "scaleX(1.25)"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        };
+        let keys = Keyframes::from([
+            ("a".into(), vec![stop("+100")]),
+            ("b".into(), vec![stop("formula(+font-weight number 200 playback.rate mul)")]),
+        ]);
+        let animations = Animations::read(&keys, |key| match key {
+            "--blyrics-focus-animation" => "formula(+font-weight number 50), formula(+width number 0.1)".into(),
+            "--blyrics-line-animation" => "formula(font-weight number 450)".into(),
+            "--blyrics-letter-animation" => "a, b formula(duration number 500 playback.rate mul)".into(),
+            _ => String::new(),
+        });
+        let mut clock =
+            Clock { weight: 300., elapsed: 1., duration: 1., index: 0, expression: None, inputs: Default::default() };
+        clock.inputs.frame.rate = 2.;
+        let pose = animations
+            .focus
+            .sample(clock)
+            .compose(animations.line.sample(clock))
+            .compose(animations.letter.sample(clock));
+        assert_eq!(pose.weight, Some(450.));
+        assert_eq!(pose.weight_delta, 550.);
+        assert!((pose.width - 0.35).abs() < 0.0001);
+        assert_eq!(pose.spacing, [2., 0.]);
+        assert_eq!((pose.radius_delta, pose.blur, pose.hue), (6., 4., 60.));
+        assert_eq!((pose.saturation, pose.brightness, pose.alpha, pose.glow), (0.25, 2.25, 0.25, 2.25));
+        assert_eq!(pose.motion.sx, 1.5625);
+        assert!(animations.reflows() && animations.animates_weight());
+    }
+
     #[test]
     fn formulas_mix_independent_clocks_and_cues_on_seek() {
         let program = Program::parse("formula(translate-y em 1 neg line.progress mul word.progress mul syllable.progress mul expression.intensity mul expression.stretch add)").unwrap();
@@ -502,6 +917,9 @@ mod tests {
             motion: Track(Vec::new()),
             alpha,
             glow: Track::default(),
+            formulas: Vec::new(),
+            timing: Default::default(),
+            channels: Vec::new(),
             weight: Track::default(),
             duration: None,
             delay: 0.,
@@ -561,6 +979,9 @@ mod tests {
             motion,
             alpha: Track::default(),
             glow: Track::default(),
+            formulas: Vec::new(),
+            timing: Default::default(),
+            channels: Vec::new(),
             weight: Track::default(),
             duration: None,
             delay: 0.,
@@ -635,6 +1056,9 @@ mod tests {
             motion: Track(Vec::new()),
             alpha: Track::default(),
             glow: Track::default(),
+            formulas: Vec::new(),
+            timing: Default::default(),
+            channels: Vec::new(),
             weight: Track::default(),
             duration: Some(1.),
             delay: 0.25,
@@ -655,6 +1079,9 @@ mod tests {
         assert_eq!(empty.empty_pose(0.75, 400.).alpha, 0.5);
         clip.weight.push(0.5, Some(Some(900.)), Easing::Linear);
         clip.weight.finish(None);
+        for (kind, track) in &mut clip.channels {
+            track.finish(kind.rest());
+        }
         let curve = Expression([("intensity".into(), vec![[0., 0.], [0.5, 1.], [1., 0.]])].into());
         let clock = |elapsed| Clock {
             inputs: Inputs::default(),
