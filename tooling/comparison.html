@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Braccato render comparison</title>
+<style>
+:root{color-scheme:dark;font:15px/1.5 system-ui,sans-serif;background:#141618;color:#f3f5f8}
+body{margin:32px auto;padding:0 4vw;max-width:1560px}
+h1{font-size:24px;margin-bottom:0}h2{font-size:18px;margin-top:2rem}
+nav,section{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
+nav{margin:1.6rem 0}select,button{font:inherit;background:#262b30;border:1px solid #58606b;border-radius:6px;padding:.35em .6em}
+input{accent-color:#88d6bb;flex:1}figure{flex:1 1 260px;margin:0}img,canvas{display:block;width:100%;margin-top:.45em;border-radius:8px}
+[hidden]{display:none}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:.45em;border-bottom:1px solid #363c42}td:first-child,th:first-child{text-align:left}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#222629;border-radius:8px;padding:1em}
+#warning{color:#f8c777}output{font-variant-numeric:tabular-nums;color:#99dec6}
+p,small{color:#bac4d2}small{display:block}details{margin-top:1rem}
+</style>
+<h1>Braccato render comparison</h1>
+<p id="warning"></p>
+<nav>
+<select id="scenario" aria-label="Scenario"></select>
+<button id="play">Play</button>
+<input type="range" id="frame" min="0" value="0" aria-label="Frame">
+<output id="time"></output>
+</nav>
+<section>
+<figure id="reference"><figcaption>Baseline</figcaption><img id="before" alt="Baseline rendering"></figure>
+<figure><figcaption>Current</figcaption><img id="after" alt="Current rendering"></figure>
+<figure id="difference"><figcaption>Absolute difference × 8</figcaption><canvas id="diff"></canvas></figure>
+</section>
+<p><output id="stats"></output></p>
+<h2>Frame cost and playback</h2>
+<p id="summary"></p>
+<div style="overflow:auto"><table>
+<thead><tr><th>Metric</th><th>Baseline</th><th>Current</th><th>Change</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<details open><summary>Builds and reproduction</summary><pre id="meta"></pre></details>
+<script>
+const {before,current}=/*CAPTURES*/;
+const $=id=>document.getElementById(id);
+const times=current.args.times.split(",");
+const compatible=!before || ["adapter","browser","software"].every(k=>before.comparison[k]===current.comparison[k]);
+$("reference").hidden=$("difference").hidden=!before;
+$("warning").textContent=[
+ !before && "First capture. Use its JSON as --baseline on the next run.",
+ !compatible && "The browser or GPU changed. Timing comparisons are disabled.",
+ current.comparison.software && "Software or headless run. Use for visual validation only."
+].filter(Boolean).join(" ");
+for(const name of Object.keys(current.report)) $("scenario").add(new Option(name,name));
+$("frame").max=times.length-1;
+let selection=0;
+async function draw(){
+  const token=++selection;
+  const name=$("scenario").value;
+  const i=Number($("frame").value);
+  $("time").textContent=times[i]+" s";
+  $("stats").textContent="";
+  const load=async (id,data)=>{
+    const img=$(id);
+    img.src="data:image/png;base64,"+data.comparison.frames[name][i];
+    await img.decode();
+    return img;
+  };
+  if(!before){await load("after",current);return;}
+  const [a,b]=await Promise.all([load("before",before),load("after",current)]);
+  if(token!==selection)return;
+  const canvas=$("diff");
+  const w=canvas.width=a.naturalWidth,h=canvas.height=a.naturalHeight;
+  if(w!==b.naturalWidth||h!==b.naturalHeight){$("stats").textContent="Frame dimensions differ";return;}
+  const ctx=canvas.getContext("2d",{willReadFrequently:true});
+  const pixels=img=>{ctx.drawImage(img,0,0);return ctx.getImageData(0,0,w,h)};
+  const left=pixels(a).data,out=pixels(b);
+  let peak=0,changed=0,aboveOne=0;
+  for(let p=0;p<left.length;p+=4){
+    let max=0;
+    for(let c=p;c<p+3;c++){
+      const delta=Math.abs(left[c]-out.data[c]);
+      max=Math.max(max,delta);
+      out.data[c]=delta*8;
+    }
+    peak=Math.max(peak,max);
+    if(max)changed++;
+    if(max>1)aboveOne++;
+  }
+  ctx.putImageData(out,0,0);
+  $("stats").textContent=changed.toLocaleString()+" of "+(w*h).toLocaleString()+" pixels changed · "+aboveOne.toLocaleString()+" above 1/255 · maximum difference "+peak+"/255";
+}
+const render=()=>draw().catch(e=>{if(e.name!=="EncodingError") $("stats").textContent=e.message});
+const fmt=n=>Number.isFinite(n)?+n.toFixed(3):"—";
+function update(){
+  const name=$("scenario").value, now=current.report[name],old=before?.report[name];
+  $("summary").textContent=now.setup.viewport+" · "+now.runs+" current runs · medians with min–max · missed refreshes estimated at "+current.args.hz+" Hz";
+  $("rows").replaceChildren();
+  for(const [key,n] of Object.entries(now.numbers)){
+    const b=old?.numbers[key],tr=$("rows").insertRow();
+    const unit=/^(frame|phase|gpu) /.test(key)?" (ms/frame)":/^(process|main) /.test(key)?" (ms/s)":"";
+    tr.insertCell().textContent=key+unit;
+    for(const v of [b,n]){
+      const cell=tr.insertCell();
+      cell.textContent=v?fmt(v.median):"—";
+      if(v){const range=document.createElement("small");range.textContent=fmt(v.min)+" – "+fmt(v.max);cell.append(range);}
+    }
+    const noisy=b && Math.abs(n.median-b.median)<=Math.max(n.max-n.min,b.max-b.min);
+    tr.insertCell().textContent=compatible && b?.median && !current.comparison.software?
+      ((n.median/b.median-1)*100).toFixed(1)+"%"+(noisy?" (within range)":""):"—";
+  }
+  const info=run=>[run.date,run.comparison.revision,run.comparison.wasm,run.comparison.browser,run.comparison.adapter].join("\n");
+  const options=["runs","seconds","warmup","start","window","scale","hz","times","timing","weight-stages"];
+  const quote=s=>"'"+String(s).replaceAll("'","'\\''")+"'";
+  const cmd=["pnpm compare","--scenarios "+quote(name.slice(0,-3)),...options.filter(k=>current.args[k]!=null).map(k=>"--"+k+" "+quote(current.args[k])),current.args.headless?"--headless":"",current.args.expressive?"--expressive":""].filter(Boolean).join(" ");
+  $("meta").textContent=(before?"Baseline\n"+info(before)+"\n\n":"")+"Current\n"+info(current)+"\n\n"+cmd;
+  render();
+}
+let timer;
+$("play").onclick=()=>{
+  if(timer){clearInterval(timer);timer=null;$("play").textContent="Play";return;}
+  $("play").textContent="Pause";
+  timer=setInterval(()=>{$("frame").value=(Number($("frame").value)+1)%times.length;render()},700);
+};
+$("scenario").onchange=update;
+$("frame").oninput=render;
+update();
+</script>
+</html>

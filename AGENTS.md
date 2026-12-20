@@ -70,8 +70,8 @@ On `master` it is still `@braccato/core` 1.x, where its fixes go.
   built `dist/`, and nothing watches core, so run `pnpm package` after each renderer edit and reload
   (`pnpm build` once in a fresh worktree). Its audio is synthesized from `demo/song.js` by its
   `predev`/`prebuild` and is gitignored.
-- For real-site proof, link this checkout into a Better Lyrics checkout with the `npm link` loop in
-  its CONTRIBUTING.md. That repo uses npm; this one uses pnpm.
+- For real-site proof, run `npm run bl -- dev` in the sibling Better Lyrics checkout. Set
+  `BRACCATO_DIR` to this root for other layouts. See its CONTRIBUTING.md for setup.
 - Core is built by `tooling/build-package.ts` with plain `tsc`, not Vite. Runtime files may import
   only their siblings, with extensionless relative specifiers (the build adds the extensions), plus
   `import type` from `@braccato/types`. The published leaves `constants`, `text`, `themeSettings`
@@ -120,6 +120,8 @@ with Rust installed, check that the notice did not appear.
   in step with core's renderer interface (`packages/core/src/types.ts`).
 
 ## Tests
+
+Use `pnpm selfcheck --jobs 1 boundary` for a focused run. See README.md for `pnpm compare`.
 
 Core has no test runner. `pnpm selfcheck` (`tooling/run-selfchecks.ts`) finds every
 `*.selfcheck.ts` under `packages/` and runs each as a standalone `tsx` script with
