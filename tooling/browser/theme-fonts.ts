@@ -89,7 +89,7 @@ runReport(`
     view.setTheme(direct);
     await wait(8);
     checks.cached = remote() && ink() && requests.length === 1;
-    const imported = '@import url("' + styles + '/family");' + family;
+    const imported = '/* header */ '.repeat(48) + '@import url("' + styles + '/family");' + '/* section */ '.repeat(48) + family;
     view.setTheme(imported);
     await wait(8);
     checks.imported = remote() && requests.slice(1).join() === [styles + "/family", cdn + "/static"].join();

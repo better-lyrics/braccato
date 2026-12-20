@@ -133,7 +133,7 @@ export function themeFonts(policy, createFace) {
 		const weight = Number(renderer.fontWeight) || 700;
 		const imports = [];
 		const sheet = new CSSStyleSheet();
-		const prefix = /(?:\s|\/\*[\s\S]*?\*\/)*@import\s+(?:url\(\s*)?["']?([^"'\s);]+)["']?\s*\)?\s*;/iy;
+		const prefix = /(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*@import\s+(?:url\(\s*)?["']?([^"'\s);]+)["']?\s*\)?\s*;/iy;
 		let start = 0;
 		for (let match = prefix.exec(css); match; match = prefix.exec(css)) {
 			const url = allowed(match[1], policy.stylesheetOrigins);
