@@ -525,7 +525,6 @@ impl View {
         set_style(&canvas, "height", "0px");
         let _ = canvas.set_attribute("aria-hidden", "true");
         let container = element(&doc, "div", "blyrics-container brs-layout");
-        dom::set_attr(&container, "data-waiting-for-fonts", "");
         host.append_child(&canvas).map_err(|_| "append canvas")?;
         host.append_child(&container).map_err(|_| "append container")?;
         let gpu = Gpu::new(&canvas)?;
@@ -1159,7 +1158,6 @@ impl View {
 
     pub fn fonts_changed(&mut self) {
         if !self.typesetter.has_fonts() {
-            dom::set_attr(&self.container, "data-waiting-for-fonts", "");
             self.measured = None;
             self.prior = None;
             self.gpu.reset_presentation();

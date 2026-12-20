@@ -25,6 +25,7 @@ struct Shared {
     view: RefCell<View>,
     frame: RefCell<Option<FrameCallback>>,
     scheduled: Cell<Option<i32>>,
+    font_wait: Cell<u32>,
     /// A host or input change must paint even if a clock tick is already queued.
     dirty: Cell<bool>,
     idle: RefCell<Option<IdleCallback>>,
@@ -78,6 +79,30 @@ fn listen(
 }
 
 impl Shared {
+    fn wait_for_fonts(self: &Rc<Self>, failed: bool) {
+        let ticket = self.font_wait.get().wrapping_add(1);
+        self.font_wait.set(ticket);
+        let view = self.view.borrow();
+        if view.typesetter.has_fonts() || !view.has_song() {
+            return;
+        }
+        if failed {
+            dom::set_attr(&view.container, "data-waiting-for-fonts", "");
+            return;
+        }
+        let _ = view.container.remove_attribute("data-waiting-for-fonts");
+        let weak = Rc::downgrade(self);
+        let reveal = Closure::once_into_js(move || {
+            if let Some(shared) = weak.upgrade().filter(|s| s.font_wait.get() == ticket) {
+                let view = shared.view.borrow();
+                if view.has_song() && !view.typesetter.has_fonts() {
+                    dom::set_attr(&view.container, "data-waiting-for-fonts", "");
+                }
+            }
+        });
+        let _ = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(reveal.unchecked_ref(), 400);
+    }
+
     fn request_frame(self: &Rc<Self>) {
         self.dirty.set(true);
         self.schedule();
@@ -199,6 +224,7 @@ impl Renderer {
             view: RefCell::new(view),
             frame: RefCell::new(None),
             scheduled: Cell::new(None),
+            font_wait: Cell::new(0),
             dirty: Cell::new(true),
             idle: RefCell::new(None),
             idle_id: Cell::new(None),
@@ -369,6 +395,7 @@ impl Renderer {
             serde_wasm_bindgen::from_value(options)?
         };
         let other_song = self.shared.view.borrow_mut().set_lyrics(lyrics, options);
+        self.shared.wait_for_fonts(false);
         self.observe_after_change();
         Ok(other_song)
     }
@@ -396,7 +423,12 @@ impl Renderer {
 
     /// Install ordered SFNT fonts. An empty array pauses layout until fonts arrive.
     #[wasm_bindgen(js_name=setFonts)]
-    pub fn set_fonts(&self, files: js_sys::Array, prefer_catalog: Option<bool>) -> Result<(), JsValue> {
+    pub fn set_fonts(
+        &self,
+        files: js_sys::Array,
+        prefer_catalog: Option<bool>,
+        failed: Option<bool>,
+    ) -> Result<(), JsValue> {
         let mut fonts = if files.length() == 0 {
             layout::native::Typesetter::default()
         } else {
@@ -421,6 +453,7 @@ impl Renderer {
         view.typesetter = fonts;
         view.fonts_changed();
         drop(view);
+        self.shared.wait_for_fonts(failed.unwrap_or_default());
         self.shared.request_frame();
         Ok(())
     }

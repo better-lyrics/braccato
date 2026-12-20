@@ -6,6 +6,11 @@ runCheck(async check => {
     const core = await import("/js/renderer.js");
     const create = () => core.createLyricsRenderer({ document, window, mount });
     const mount = document.getElementById("mount");
+    let flashed = false;
+    const observer = new MutationObserver(records => {
+      flashed ||= records.some(record => record.oldValue !== null || record.target.hasAttribute("data-waiting-for-fonts"));
+    });
+    observer.observe(mount, { attributes: true, attributeFilter: ["data-waiting-for-fonts"], attributeOldValue: true, subtree: true });
     const adapter = GPU.prototype.requestAdapter;
     const device = GPUAdapter.prototype.requestDevice;
     const choices = [], devices = [], failures = [], lose = [];
@@ -97,8 +102,9 @@ runCheck(async check => {
       await wait(() => failures.length);
       for (let i = 0; i < 5; i++) await frame();
       const terminal = failures.join() === "gpu" && view.renderer.backend === null;
-      return { lazy, unrelated, resumed, restored, stale, bounded, retry, switched, recovered, terminal };
+      return { flashed, lazy, unrelated, resumed, restored, stale, bounded, retry, switched, recovered, terminal };
     } finally {
+      observer.disconnect();
       view.destroy();
       HTMLCanvasElement.prototype.getContext = context;
       mount.removeEventListener("braccato:backend", onBackend);
@@ -107,6 +113,7 @@ runCheck(async check => {
       GPUAdapter.prototype.requestDevice = device;
     }
   })()`);
+  check.expect("Recovery keeps the transcript visually hidden", !result.flashed);
   check.expect("WebGPU needs no fallback assets", result.lazy);
   check.expect("Unrelated validation errors leave the device alone", result.unrelated);
   check.expect("Ordinary device loss preserves the low-power preference", result.retry);

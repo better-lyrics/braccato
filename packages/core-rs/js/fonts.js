@@ -90,16 +90,18 @@ function automatic(renderer, faces, options, inspect, subset) {
 	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
 
 	function apply(next) {
-		if (same(installed, next)) return;
+		if (options.readSubset) renderer.canvas.removeAttribute("data-fonts-pending");
+		if (next.length && same(installed, next)) return;
 		try {
 			renderer.setFonts(
 				next.map((face) => face.bytes),
 				true,
+				!next.length,
 			);
 			installed = next;
 		} catch (error) {
 			// A damaged file must never prevent the host from setting lyrics.
-			if (installed.length) renderer.setFonts([]);
+			renderer.setFonts([], false, true);
 			installed = [];
 			options.onError?.(error);
 		}
@@ -115,7 +117,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			const matches = (face) => !face.match || face.match.test(source);
 			const next = faces.filter((face) => !face.family && matches(face));
 			if (theme.family) next.unshift(...faces.filter((face) => face.family === theme.family && matches(face)));
-			if (!options.readSubset && !installed.length && next.every((face) => face.bytes)) apply(next);
+			if (!options.readSubset && !installed.length && next.length && next.every((face) => face.bytes)) apply(next);
 			const ready = async (faces) => {
 				const results = await Promise.allSettled(faces.map((face) => face.load()));
 				if (ticket === generation)
@@ -130,14 +132,25 @@ function automatic(renderer, faces, options, inspect, subset) {
 			const subsets = Promise.resolve(options.subsets?.(source, language))
 				.then(async (files) => {
 					const wanted = (files ?? []).slice(0, 256).map(subset);
+					if (options.readSubset) {
+						await Promise.all(wanted.map((face) => face.load()));
+						return wanted;
+					}
 					const loaded = await ready(wanted);
 					if (ticket === generation && loaded.length < wanted.length) {
 						window.addEventListener("online", update, { once: true });
-						if (options.readSubset) return null;
 					}
 					return loaded;
 				})
-				.catch(failed);
+				.catch((error) => {
+					if (!options.readSubset) return failed(error);
+					if (ticket === generation) {
+						window.addEventListener("online", update, { once: true });
+						apply([]);
+						options.onError?.(error);
+					}
+					return null;
+				});
 			const external = Promise.resolve(theme.remote?.(source))
 				.then((faces) => ready(faces ?? []))
 				.catch(failed);
@@ -147,7 +160,6 @@ function automatic(renderer, faces, options, inspect, subset) {
 			const selected = await subsets;
 			if (ticket !== generation) return;
 			if (!selected) {
-				apply([]);
 				if (retry && navigator.onLine) {
 					setTimeout(() => {
 						if (ticket === generation) void update(false);
@@ -175,6 +187,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			language = lang;
 			additions.clear();
 			source = noLyrics ? " " : songText(lyrics, decorations);
+			if (options.readSubset) renderer.canvas.toggleAttribute("data-fonts-pending", !!(installed.length && source));
 			dictionariesFor(source);
 			void update();
 		},
