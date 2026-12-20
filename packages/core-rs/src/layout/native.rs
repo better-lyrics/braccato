@@ -824,6 +824,7 @@ impl Typesetter {
         let mut layout = LineLayout {
             stages: theme.weight_stages,
             exact_weights: Vec::new(),
+            motion_end_s: 0.,
             timings: Vec::new(),
             flow: Vec::new(),
             effects: Vec::new(),
