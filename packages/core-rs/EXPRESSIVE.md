@@ -1,9 +1,14 @@
 # Expressive lyrics
 
 Rust shapes, wraps and paints glyphs for both web and [offscreen rendering](README.md#render-a-png-without-a-browser).
-Use WebGPU in a secure context for the web package.
+The web package prefers WebGPU in a secure context and falls back to WebGL2.
 
 ## Fonts
+
+The web renderer starts with no fonts. The transcript is always available to screen readers.
+It becomes visible in system fonts after 400 ms without fonts or immediately on a required
+subset failure. Passing an empty font array starts a new wait. Native and
+offscreen rendering still support the bundled Latin face.
 
 Supply ordered SFNT byte arrays through `element.fonts` or `createLyricsRenderer({ fonts, ... })`.
 For automatic loading, configure the host before creating views.
@@ -24,6 +29,12 @@ await load(undefined, {
 Requests for external theme fonts require explicit origins. Use an upright HTTPS `@font-face`
 or a leading `@import` and select the family with `--blyrics-font-family`.
 The host matches script coverage locally and reflows with available fonts as downloads finish.
+
+For a persistent cache, return stable slice keys from `subsets(text, language)` and supply
+`readSubset(key)` to return WOFF2 or decoded SFNT bytes. A cache owner can call
+`decodeWebFont(bytes)` after `load()` to store the decoded font. In the browser, missing
+characters use the system sans-serif font until the matching slice arrives. Failed slices
+retry when the browser comes online or a new song requests them.
 
 ## Theme keyframes
 

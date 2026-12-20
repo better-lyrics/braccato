@@ -32,12 +32,36 @@ runReport(`
     });
     const make = () => core.createLyricsRenderer({ document, window, mount });
     const song = [{ words: "office", startTimeMs: 0, durationMs: 3000 }];
+    const bare = new Renderer(mount);
+    bare.setLyrics(song, {});
+    bare.setTime(1, false);
+    const visible = () => {
+      const line = mount.querySelector(".blyrics--line");
+      return line.textContent === "office" && line.offsetHeight > 10 &&
+        getComputedStyle(line).color !== "rgba(0, 0, 0, 0)" && getComputedStyle(bare.canvas).display === "none";
+    };
+    const transcript = mount.querySelector(".blyrics--line");
+    const checks = { grace: transcript.textContent === "office" && !visible() };
+    await new Promise(resolve => setTimeout(resolve, 450));
+    checks.waiting = bare.fontCount === 0 && !bare.stats().drawnFrames && visible();
+    bare.setFonts([window.fixtureFont]);
+    await wait(8);
+    checks.started = bare.fontCount === 1 && bare.stats().drawnFrames > 0;
+    bare.setLayout("stage");
+    bare.setFonts([]);
+    checks.paused = !visible();
+    await new Promise(resolve => setTimeout(resolve, 450));
+    checks.cleared = bare.fontCount === 0 && visible();
+    bare.setFonts([window.fixtureFont]);
+    await wait(8);
+    checks.resumed = bare.stats().drawnFrames > 0 && getComputedStyle(bare.canvas).display !== "none";
+    bare.destroy();
     await setup();
     const first = make();
     first.setTheme(face("disabled") + family);
     first.setLyrics(song);
     await wait(8);
-    const checks = { optIn: first.renderer.fontCount===1 && !requests.length };
+    checks.optIn = first.renderer.fontCount===1 && !requests.length;
     first.destroy();
     await setup({fontOrigins:[cdn], stylesheetOrigins:[styles]});
     const view = make();
@@ -82,6 +106,32 @@ runReport(`
     await wait(8);
     checks.shared = next.renderer.fontCount===2 && requests.length === 6;
     next.destroy();
+    let resolveSlice;
+    const slice = new Promise(resolve => { resolveSlice = resolve; });
+    await core.load(undefined, {
+      fonts: [{url: "test:default"}],
+      subsets: text => text.includes("missing") ? ["missing"] : text.includes("second") ? ["slow"] : [],
+      readSubset: id => id === "slow" ? slice : Promise.reject(new Error("offline")),
+    });
+    const changing = make();
+    changing.setLyrics(song);
+    await wait(10);
+    const player = changing.renderer;
+    const fallback = () => player.container.hasAttribute("data-waiting-for-fonts");
+    const before = player.stats().drawnFrames;
+    changing.setLyrics([{...song[0], words: "second"}]);
+    await new Promise(resolve => setTimeout(resolve, 450));
+    checks.held = before > 0 && getComputedStyle(player.canvas).visibility === "hidden" && !fallback();
+    resolveSlice(bytes);
+    await wait(8);
+    checks.replaced = getComputedStyle(player.canvas).visibility === "visible" && player.fontCount === 2 && !fallback() && player.stats().drawnFrames > before;
+    changing.setLyrics([{...song[0], words: "missing"}]);
+    await wait(2);
+    checks.failure = fallback();
+    changing.setLyrics(song);
+    await wait(8);
+    checks.fresh = !fallback() && player.fontCount === 1;
+    changing.destroy();
     window.fetch = request;
     return checks;
 `);

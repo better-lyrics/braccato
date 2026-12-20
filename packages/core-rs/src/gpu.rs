@@ -20,7 +20,8 @@ pub struct Quad {
     pub ramp: [f32; 4],
     /// `wave[0..2]` as above. `wave[2]` says what the texel is: `TEXT` while painted,
     /// then a code for the page layer and kind (see `LineTexture::place`), or `BLURRED`. `wave[3]` is
-    /// the mip level read: 0 on the canvas.
+    /// the mip level read, 0 on the canvas. A negative value requests a box
+    /// average from level zero with that width in texels, for small blurs.
     pub wave: [f32; 4],
 }
 
@@ -38,6 +39,16 @@ impl Quad {
     pub const PLATE: f32 = -6.;
     pub const RADIAL: f32 = -5.;
     pub const RING: f32 = -3.0;
+
+    /// A placed text mask with a linear ramp and no sampled weight blend.
+    pub(crate) fn plain_mask(&self) -> bool {
+        self.wave[0] == 0. && self.ramp[3] == 0. && (self.wave[2] as u32) & 3 == 1
+    }
+
+    /// The canvas text shader also handles the already-coloured results of blur jobs.
+    fn text_or_blur(&self) -> bool {
+        self.wave[2] == Self::BLURRED || (self.wave[3] == 0. && self.plain_mask())
+    }
 }
 
 /// One region of the atlas to blur in one direction.
@@ -207,6 +218,28 @@ pub const MAX_ATLAS: u32 = 2048;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canvas_text_shader_only_reads_base_masks_and_finished_blurs() {
+        let mut q = Quad::default();
+        for code in [1., 9., Quad::BLURRED] {
+            q.wave[2] = code;
+            assert!(q.text_or_blur());
+        }
+        for code in [Quad::RING, Quad::BOX, Quad::TEXT, -2., 2., 10.] {
+            q.wave[2] = code;
+            assert!(!q.text_or_blur());
+        }
+        for blend in [-0.5, 0.5] {
+            q.wave = [blend, 0., 9., 0.];
+            assert!(!q.text_or_blur());
+        }
+        q.wave = [0., 0., 9., 1.];
+        assert!(!q.text_or_blur());
+        q.wave[3] = 0.;
+        q.ramp[3] = 0.1;
+        assert!(!q.text_or_blur());
+    }
+
     #[test]
     fn shelves_pack_lines_and_take_back_what_is_freed() {
         let mut shelves = Shelves::new(1024, 256, 1);

@@ -78,7 +78,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	tickOptions: LyricsElementTickOptions;
 	/** A stylesheet of `--blyrics-*` properties and `blyrics-*` comment settings. */
 	theme: string;
-	/** Ordered SFNT fonts. Empty restores the bundled face. */
+	/** Ordered SFNT fonts. Empty pauses layout until fonts arrive. */
 	fonts: Uint8Array[];
 	host: LyricsElementHost;
 	layout: LyricsLayout;

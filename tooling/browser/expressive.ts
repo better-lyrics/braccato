@@ -2,6 +2,7 @@ import { runReport } from "./harness";
 
 runReport(`
     const renderer = new Renderer(mount);
+    renderer.setFonts([window.fixtureFont]);
     const text = "office";
     const lyrics = (words, expression) => [{ startTimeMs: 0, durationMs: 4000, words, parts: [
       { startTimeMs: 0, durationMs: 4000, words, expression },

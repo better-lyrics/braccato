@@ -264,6 +264,28 @@ pub(crate) struct Timing {
     highlight: bool,
 }
 
+impl Timing {
+    fn progress(self, elapsed_ms: f32) -> Option<f32> {
+        let local = elapsed_ms - self.start;
+        let progress = if self.duration == 0. {
+            // An untimed highlight is a step at the word onset.
+            u8::from(local >= 0.) as f32
+        } else {
+            let t = local / self.duration;
+            if !self.highlight && (!t.is_finite() || t.abs() > 1e6) {
+                return None;
+            }
+            t.clamp(0., 1.)
+        };
+        Some(progress)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn held(self, elapsed_ms: f32, sung: bool) -> bool {
+        self.enabled == 0 || self.progress(elapsed_ms) == Some(u8::from(sung) as f32)
+    }
+}
+
 pub(crate) struct Schedule<'a> {
     bindings: &'a [Binding],
     window: Window<'a>,
@@ -320,20 +342,16 @@ impl Clips {
     }
 
     pub(crate) fn sample_prepared(&self, timing: Timing, elapsed_ms: f32, weight: f32) -> Pose {
-        let local = elapsed_ms - timing.start;
-        let progress = if timing.duration == 0. {
-            // An untimed highlight is a step at the word onset.
-            u8::from(local >= 0.) as f32
-        } else {
-            let t = local / timing.duration;
-            if !timing.highlight && (!t.is_finite() || t.abs() > 1e6) {
-                return Pose::REST;
-            }
-            t.clamp(0., 1.)
-        };
         let mut enabled = timing.enabled;
         if enabled == 0 {
             return Pose::REST;
+        }
+        let Some(progress) = timing.progress(elapsed_ms) else {
+            return Pose::REST;
+        };
+        if enabled == 1 {
+            let Binding::Keyframes(clip) = &self.0[0] else { unreachable!() };
+            return clip.at(progress, weight);
         }
         let sample = |mask: u16| {
             let index = mask.trailing_zeros() as usize;
@@ -515,6 +533,21 @@ mod tests {
         assert_eq!(at(0., 501.), 0.5);
         assert_eq!(at(950., 501.), 0.8);
         assert_eq!(at(0., 501.), 0.5);
+    }
+
+    #[test]
+    fn held_letters_follow_clamped_progress_including_steps_and_delays() {
+        let delay = Timing { start: -200., duration: 400., enabled: 1, highlight: false };
+        assert!(delay.held(-201., false));
+        assert!(!delay.held(-199., false));
+        assert!(!delay.held(199., true));
+        assert!(delay.held(200., true));
+        assert!(!delay.held(f32::MAX, true));
+        let step = Timing { duration: 0., ..delay };
+        assert!(step.held(-201., false));
+        assert!(!step.held(-200., false));
+        assert!(step.held(-200., true));
+        assert!(Timing { enabled: 0, ..delay }.held(0., false));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 // connects (or before the wasm has loaded) are kept and applied once the renderer exists.
 
 import { Renderer } from "../pkg/braccato_core_rs.js";
+import { recoverGpu } from "./fallback.js";
 import { newView } from "./fonts.js";
 import { load } from "./renderer.js";
 
@@ -58,22 +59,39 @@ export class BraccatoLyricsElement extends HTMLElement {
 		load().then(
 			() => {
 				if (this.#connecting !== generation || !this.isConnected || this.#renderer) return;
-				try {
-					const created = newView(Renderer, this, this.#fonts);
-					this.#renderer = created.renderer;
-					this.#automatic = created.automatic;
-				} catch (error) {
-					this.#emitError("connect", error);
-					return;
-				}
-				this.#applyAll();
+				this.#recover = recoverGpu((Fallback) => {
+					if (this.#connecting !== generation) return;
+					this.#release();
+					this.#create(Fallback);
+				});
+				this.addEventListener("braccato:error", this.#recover, true);
+				this.#create(Renderer);
 			},
 			(error) => this.#emitError("connect", error),
 		);
 	}
 
+	#recover;
+
+	#create(Backend) {
+		try {
+			const created = newView(Backend, this, this.#fonts);
+			this.#renderer = created.renderer;
+			this.#automatic = created.automatic;
+		} catch (error) {
+			this.#emitError("connect", error);
+			return;
+		}
+		this.#applyAll();
+	}
+
 	disconnectedCallback() {
 		this.#connecting = null;
+		this.removeEventListener("braccato:error", this.#recover, true);
+		this.#release();
+	}
+
+	#release() {
 		this.#automatic?.stop();
 		this.#automatic = undefined;
 		this.#renderer?.destroy();

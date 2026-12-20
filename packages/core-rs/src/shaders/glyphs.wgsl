@@ -1,7 +1,5 @@
-@group(0) @binding(0) var<storage, read> records: array<vec4<f32>>;
-
 fn record(index: u32) -> vec4<f32> {
-    return records[index];
+    return bitcast<vec4<f32>>(load_record(index));
 }
 
 fn clip_position(uv: vec2<f32>) -> vec2<f32> {
@@ -31,33 +29,43 @@ fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Ve
     return out;
 }
 
+fn contribution(edge: vec4<f32>, x: f32) -> f32 {
+    let l = edge.x - x;
+    let r = edge.y - x;
+    // The signed height times the average width of the trapezoid
+    // inside the pixel, corrected for its left and right overhang.
+    let mid = 1. - 0.5 * (clamp(l, 0., 1.) + clamp(r, 0., 1.));
+    let overhang = max(-l, 0.) * (1. - mid) - max(r - 1., 0.) * mid;
+    return edge.z * mid + edge.w * overhang;
+}
+
 @fragment
 fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
-    let band = vec2<u32>(record(in.edges.x + u32(-in.local.y * 0.25)).xy);
-    let first = in.edges.x + band.x;
+    // Record zero holds the page dimensions, never an outline. A zero
+    // reference clears this rectangle using the same blend as coverage.
+    if in.edges.x == 0u { return vec4(0.); }
+    let row = u32(-in.local.y);
+    // One word per row. Its low half is a record offset relative to the
+    // outline and the high half is the number of crossings on this row.
+    let band = load_record(in.edges.x + row / 4u)[row % 4u];
+    let first = in.edges.x + (band & 0xffffu);
     let channel = in.edges.y;
-    let pixel = floor(in.local) + in.origin;
+    let x = floor(in.local.x) + in.origin.x;
     var area = 0.;
-    for (var i = first; i < first + band.y; i++) {
-        let edge = record(i);
-        let a = edge.xy - pixel;
-        let b = edge.zw - pixel;
-        let lo = max(min(a.y, b.y), 0.);
-        let hi = min(max(a.y, b.y), 1.);
-        if hi <= lo { continue; }
-        // Integrate the signed area to the right of this edge inside the
-        // pixel. Opposite winding cancels counters, e.g. the hole in "o".
-        let xs = a.x + (vec2(lo, hi) - a.y) * ((b.x-a.x)/(b.y-a.y));
-        let l = min(xs.x, xs.y);
-        let r = max(xs.x, xs.y);
-        let span = max(r-l, 0.000001);
-        let before = clamp(-l / span, 0., 1.);
-        let after = clamp((r-1.) / span, 0., 1.);
-        let mid = 1. - 0.5 * (clamp(l, 0., 1.) + clamp(r, 0., 1.));
-        area += sign(b.y-a.y) * (hi-lo) * (before + (1.-before-after) * mid);
+    // Load two edges at a time but accumulate in contour order. A row can
+    // have an odd number of edges at a join or a horizontal tangent.
+    let end = first + (band >> 16u);
+    var i = first;
+    for (; i + 1u < end; i += 2u) {
+        area += contribution(record(i), x);
+        area += contribution(record(i + 1u), x);
+    }
+    if i < end {
+        area += contribution(record(i), x);
     }
     let coverage = abs(area);
-    if channel == 3u { return vec4(vec3(coverage), 1.); }
+    // The destination factor is src-alpha. An alpha of zero replaces old coverage.
+    if channel >= 3u { return vec4(vec3(coverage), select(1., 0., channel == 4u)); }
     var color = vec4(0., 0., 0., 1.);
     color[channel] = coverage;
     return color;

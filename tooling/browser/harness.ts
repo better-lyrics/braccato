@@ -33,6 +33,7 @@ const PAGE = `<!doctype html><meta charset="utf-8"><style id="theme"></style>
 <style>html,body{margin:0;background:#000}#scroller{height:700px;width:820px;overflow:auto;overflow-anchor:none}</style>
 <div id="scroller"><div id="mount"></div></div>
 <script>
+${process.env.BRACCATO_FORCE_WEBGL === "1" ? 'Object.defineProperty(navigator, "gpu", { value: undefined });' : ""}
 const realNow = performance.now.bind(performance);
 const realDate = Date.now.bind(Date);
 const realFrame = requestAnimationFrame.bind(window);
@@ -54,7 +55,10 @@ window.thaw = () => {
 </script>
 <script type="module">
 import * as core from "/js/renderer.js";
-await core.load();
+const fontUrl = "/fixture.woff2";
+await core.load(undefined, { fonts: [{ url: fontUrl }] });
+window.fixtureFont = core.decodeWebFont(new Uint8Array(await (await fetch(fontUrl)).arrayBuffer()));
+if (!navigator.gpu) await (await import("/pkg/webgl/braccato_gl.js")).default();
 let view, ticker, scroller, button, seeks;
 window.start = ({ hostFirst = false, playing = true, synced = true, words = false, lines = 40, at = 24 }) => {
   clearInterval(ticker);
@@ -70,6 +74,13 @@ window.start = ({ hostFirst = false, playing = true, synced = true, words = fals
     setResumeAffordanceVisible: visible => { button = visible },
     seek: timeS => seeks.push(timeS),
   } });
+  if (window.identifyRows) {
+    view.setTheme("", {
+      rules: [{ conditions: [], values: window.identifyRows }],
+      sync: !synced ? "none" : words ? "richsync" : "synced",
+      playing, host: { mode: "scroll", root: 16 },
+    });
+  }
   const report = () => view.noteUserScroll();
   if (hostFirst) scroller.addEventListener("scroll", report);
   const step = synced ? ${STEP_S * 1000} : 0;
@@ -177,7 +188,7 @@ window.elementAt = async seconds => {
 // \`<braccato-lyrics>\` that is its own scroller, as 1.x's element could be, paused at a time. With
 // early, its properties are written before the element is defined, as a page that imports it lazily
 // does. Answers where it scrolled to and where line \`line\`'s box is on the screen.
-window.selfScrolling = async ({ seconds, line, early = false }) => {
+window.selfScrolling = async ({ seconds, line, early = false, theme }) => {
   clearInterval(ticker);
   view?.destroy();
   view = null;
@@ -188,6 +199,7 @@ window.selfScrolling = async ({ seconds, line, early = false }) => {
   if (!early) defineLyricsElement(tag);
   const element = document.createElement(tag);
   element.style.cssText = "display:block;overflow-y:auto;height:700px";
+  element.theme = theme;
   element.lyrics = Array.from({ length: 40 }, (_, i) => ({ startTimeMs: i * ${STEP_S * 1000}, durationMs: ${STEP_S * 1000},
     words: "line number " + i + " of the song" }));
   element.currentTime = seconds;
@@ -258,7 +270,7 @@ export function testFont() {
 export function runReport(body: string) {
   return runCheck(async check => {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
-      const { Renderer, decodeWebFont } = await import("/pkg/braccato_core_rs.js");
+      const { Renderer, decodeWebFont } = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
       const mount = document.getElementById("mount");
       const wait = async (count = 1) => {
         for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);
@@ -315,6 +327,10 @@ export async function runCheck(body: (check: Check) => Promise<void>): Promise<v
   const server = createServer(async (request, response) => {
     const path = normalize(new URL(request.url ?? "/", "http://localhost").pathname);
     if (path === "/") return response.writeHead(200, { "content-type": "text/html" }).end(PAGE);
+    if (path === "/fixture.woff2") {
+      const font = new URL("../../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url);
+      return response.writeHead(200).end(await readFile(font));
+    }
     const file = /^\/(js|pkg)\//.test(path) ? await readFile(join(root, path)).catch(() => null) : null;
     if (!file) return response.writeHead(404).end();
     response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "text/plain" }).end(file);

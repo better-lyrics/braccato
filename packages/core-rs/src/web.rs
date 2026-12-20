@@ -25,6 +25,9 @@ struct Shared {
     view: RefCell<View>,
     frame: RefCell<Option<FrameCallback>>,
     scheduled: Cell<Option<i32>>,
+    font_wait: Cell<u32>,
+    /// A host or input change must paint even if a clock tick is already queued.
+    dirty: Cell<bool>,
     idle: RefCell<Option<IdleCallback>>,
     idle_id: Cell<Option<u32>>,
     listeners: RefCell<Vec<Listener>>,
@@ -76,7 +79,36 @@ fn listen(
 }
 
 impl Shared {
+    fn wait_for_fonts(self: &Rc<Self>, failed: bool) {
+        let ticket = self.font_wait.get().wrapping_add(1);
+        self.font_wait.set(ticket);
+        let view = self.view.borrow();
+        if view.typesetter.has_fonts() || !view.has_song() {
+            return;
+        }
+        if failed {
+            dom::set_attr(&view.container, "data-waiting-for-fonts", "");
+            return;
+        }
+        let _ = view.container.remove_attribute("data-waiting-for-fonts");
+        let weak = Rc::downgrade(self);
+        let reveal = Closure::once_into_js(move || {
+            if let Some(shared) = weak.upgrade().filter(|s| s.font_wait.get() == ticket) {
+                let view = shared.view.borrow();
+                if view.has_song() && !view.typesetter.has_fonts() {
+                    dom::set_attr(&view.container, "data-waiting-for-fonts", "");
+                }
+            }
+        });
+        let _ = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(reveal.unchecked_ref(), 400);
+    }
+
     fn request_frame(self: &Rc<Self>) {
+        self.dirty.set(true);
+        self.schedule();
+    }
+
+    fn schedule(self: &Rc<Self>) {
         if self.scheduled.get().is_some() {
             return;
         }
@@ -92,7 +124,7 @@ impl Shared {
         self.scheduled.set(None);
         self.view.borrow_mut().profile.begin();
         let started = self.now.ms();
-        let again = self.view.borrow_mut().frame(now_ms);
+        let again = self.view.borrow_mut().frame(now_ms, !self.dirty.take());
         {
             let mut view = self.view.borrow_mut();
             let spent = self.now.ms() - started;
@@ -125,7 +157,7 @@ impl Shared {
             }
         }
         if again {
-            self.request_frame();
+            self.schedule();
         }
     }
 
@@ -192,6 +224,8 @@ impl Renderer {
             view: RefCell::new(view),
             frame: RefCell::new(None),
             scheduled: Cell::new(None),
+            font_wait: Cell::new(0),
+            dirty: Cell::new(true),
             idle: RefCell::new(None),
             idle_id: Cell::new(None),
             listeners: RefCell::new(Vec::new()),
@@ -361,6 +395,7 @@ impl Renderer {
             serde_wasm_bindgen::from_value(options)?
         };
         let other_song = self.shared.view.borrow_mut().set_lyrics(lyrics, options);
+        self.shared.wait_for_fonts(false);
         self.observe_after_change();
         Ok(other_song)
     }
@@ -370,11 +405,32 @@ impl Renderer {
         self.shared.view.borrow().typesetter.font_count()
     }
 
-    /// Install ordered SFNT fonts. An empty array restores the bundled typeface.
+    #[wasm_bindgen(js_name=missingDictionaries)]
+    pub fn missing_dictionaries(&self, text: &str) -> Vec<String> {
+        self.shared.view.borrow().typesetter.dictionaries.missing(text)
+    }
+
+    #[wasm_bindgen(js_name=addDictionary)]
+    pub fn add_dictionary(&self, name: &str, bytes: Box<[u8]>) -> Result<(), JsValue> {
+        let mut view = self.shared.view.borrow_mut();
+        view.typesetter.dictionaries.insert(name, bytes)?;
+        view.typesetter.clear();
+        view.fonts_changed();
+        drop(view);
+        self.shared.request_frame();
+        Ok(())
+    }
+
+    /// Install ordered SFNT fonts. An empty array pauses layout until fonts arrive.
     #[wasm_bindgen(js_name=setFonts)]
-    pub fn set_fonts(&self, files: js_sys::Array, prefer_catalog: Option<bool>) -> Result<(), JsValue> {
-        let fonts = if files.length() == 0 {
-            layout::native::Typesetter::bundled()
+    pub fn set_fonts(
+        &self,
+        files: js_sys::Array,
+        prefer_catalog: Option<bool>,
+        failed: Option<bool>,
+    ) -> Result<(), JsValue> {
+        let mut fonts = if files.length() == 0 {
+            layout::native::Typesetter::default()
         } else {
             let mut bytes = vec![];
             let mut total = 0u64;
@@ -393,9 +449,11 @@ impl Renderer {
             fonts
         };
         let mut view = self.shared.view.borrow_mut();
+        fonts.dictionaries = std::mem::take(&mut view.typesetter.dictionaries);
         view.typesetter = fonts;
         view.fonts_changed();
         drop(view);
+        self.shared.wait_for_fonts(failed.unwrap_or_default());
         self.shared.request_frame();
         Ok(())
     }
@@ -596,6 +654,11 @@ impl Renderer {
         out.into()
     }
 
+    #[wasm_bindgen(getter, unchecked_return_type = "'webgpu' | 'webgl2' | null")]
+    pub fn backend(&self) -> JsValue {
+        self.shared.view.borrow().gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL)
+    }
+
     /// `{ frames, cpuMs, maxCpuMs, maxIdleMs, gpuMs, quads, residentLines, textureBytes }`: averages over recent frames, and
     /// the slowest frame and idle slice since the last call.
     pub fn stats(&self) -> JsValue {
@@ -632,7 +695,7 @@ impl Renderer {
     #[wasm_bindgen(js_name = setSnapshot)]
     pub fn set_snapshot(&self, seconds: f64, playing: bool, event_ms: f64) {
         if self.shared.view.borrow_mut().set_snapshot(seconds, playing, event_ms) {
-            self.shared.request_frame();
+            self.shared.schedule();
         }
     }
 
@@ -782,7 +845,17 @@ impl Renderer {
     /// The canvas the view draws on.
     #[wasm_bindgen(getter)]
     pub fn canvas(&self) -> HtmlCanvasElement {
-        self.shared.view.borrow().canvas.clone()
+        let mut view = self.shared.view.borrow_mut();
+        if view.gpu.single_canvas() {
+            view.frame(self.shared.now.ms(), false);
+        }
+        view.canvas.clone()
+    }
+
+    /// Match a snapshot request without handing out other views' live canvases.
+    #[wasm_bindgen(js_name = ownsCanvas)]
+    pub fn owns_canvas(&self, canvas: &HtmlCanvasElement) -> bool {
+        self.shared.view.borrow().canvas.is_same_node(Some(canvas))
     }
 
     /// A copy of what the view shows now, on a 2D canvas the same size, styled like the view's: for
@@ -791,16 +864,20 @@ impl Renderer {
     pub fn snapshot(&self) -> Option<HtmlCanvasElement> {
         let now = self.shared.now.ms();
         self.shared.view.borrow_mut().gpu.redraw();
-        self.shared.view.borrow_mut().frame(now);
+        self.shared.view.borrow_mut().frame(now, false);
         let view = self.shared.view.borrow();
         let source = &view.canvas;
         let copy: HtmlCanvasElement = view.doc.create_element("canvas").ok()?.unchecked_into();
         copy.set_width(source.width());
-        copy.set_height(source.height());
+        let skip = view.gpu.skipped_rows();
+        copy.set_height(source.height() + skip);
         let _ = copy.set_attribute("style", &source.get_attribute("style").unwrap_or_default());
         copy.set_class_name(&source.class_name());
+        if skip != 0 {
+            let _ = copy.style().remove_property("padding-top");
+        }
         let context: web_sys::CanvasRenderingContext2d = copy.get_context("2d").ok()??.unchecked_into();
-        context.draw_image_with_html_canvas_element(source, 0.0, 0.0).ok()?;
+        context.draw_image_with_html_canvas_element(source, 0.0, skip as f64).ok()?;
         Some(copy)
     }
 

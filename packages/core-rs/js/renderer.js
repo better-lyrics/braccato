@@ -8,7 +8,10 @@
 // `injectRomanization` rather than written into its element.
 
 import init, { initSync, Renderer } from "../pkg/braccato_core_rs.js";
+import { configureFallback, recoverGpu } from "./fallback.js";
 import { configureFonts, newView } from "./fonts.js";
+
+export { decodeWebFont } from "../pkg/braccato_core_rs.js";
 
 // -- Loading --------------------------------------------
 
@@ -20,7 +23,8 @@ let loaded = false;
  * to this module), a `Response`, bytes or a compiled `WebAssembly.Module`. Resolves once renderers can
  * be created; later calls return the same promise.
  */
-export function load(source, fonts) {
+export function load(source, fonts, webglModule) {
+	configureFallback(webglModule);
 	ready ??= init(source === undefined ? undefined : { module_or_path: source }).then(() => {
 		loaded = true;
 	});
@@ -28,7 +32,8 @@ export function load(source, fonts) {
 }
 
 /** Loads the wasm from bytes or a compiled module without waiting. */
-export function loadSync(module, fonts) {
+export function loadSync(module, fonts, webglModule) {
+	configureFallback(webglModule);
 	if (!loaded) {
 		initSync({ module });
 		loaded = true;
@@ -79,7 +84,7 @@ function owner(lyricElement) {
  */
 export function snapshotCanvas(canvas) {
 	for (const view of live) {
-		if (view.canvas() === canvas) return view.snapshot();
+		if (view.ownsCanvas(canvas)) return view.snapshot();
 	}
 	return null;
 }
@@ -110,22 +115,26 @@ function normalizeLanguage(language) {
 
 /** Hangs a translation on a line. A translation that only repeats the line is not shown. */
 export function injectTranslation(_doc, lyricElement, text, language) {
-	owner(lyricElement)?.view.hangTranslation(lyricElement, text, normalizeLanguage(language));
+	const match = owner(lyricElement);
+	if (match) match.view.hangTranslation(match.index, text, normalizeLanguage(language));
 }
 
 /** Hangs a romanization on a line, swept by `timedRomanization` when it has timed parts. */
 export function injectRomanization(_doc, lyricElement, _lineData, text, timedRomanization = null) {
-	owner(lyricElement)?.view.hangRomanization(lyricElement, text, timedRomanization);
+	const match = owner(lyricElement);
+	if (match) match.view.hangRomanization(match.index, text, timedRomanization);
 }
 
 /** Takes a line's translation off. Answers whether it had one. */
 export function removeTranslation(lyricElement) {
-	return owner(lyricElement)?.view.hangTranslation(lyricElement, null) ?? false;
+	const match = owner(lyricElement);
+	return match ? match.view.hangTranslation(match.index, null) : false;
 }
 
 /** Takes a line's romanization off. Answers whether it had one. */
 export function removeRomanization(lyricElement, _lineData) {
-	return owner(lyricElement)?.view.hangRomanization(lyricElement, null) ?? false;
+	const match = owner(lyricElement);
+	return match ? match.view.hangRomanization(match.index, null) : false;
 }
 
 // -- Line records --------------------------------------------
@@ -248,6 +257,26 @@ export function createLyricsRenderer(rendererOptions) {
 	const given = rendererOptions.host ?? {};
 	let mount = rendererOptions.mount ?? null;
 	let rust = null;
+	let Backend = Renderer;
+	let song;
+	let tickOptions;
+	const edits = new Map();
+	const recover = recoverGpu((Fallback) => {
+		if (destroyed) return;
+		Backend = Fallback;
+		automatic?.stop();
+		rust.destroy();
+		rust.free();
+		rust = null;
+		recordsGeneration = -1;
+		if (!attached || !song) return;
+		ensure(mount);
+		applySong();
+		for (const [method, ...args] of edits.values()) rust[method](...args);
+		if (tickOptions) rust.setTickOptions(tickOptions);
+		if (sent) rust.setSnapshot(sent.timeS, sent.isPlaying, sent.eventCreationTime);
+		rust.setHidden(!host.isViewVisible());
+	});
 	let automatic;
 
 	let attached = false;
@@ -307,8 +336,10 @@ export function createLyricsRenderer(rendererOptions) {
 
 	function listenOn(element) {
 		if (listening === element) return;
+		listening?.removeEventListener("braccato:error", recover, true);
 		for (const name of EVENTS) listening?.removeEventListener(name, onEvent);
 		listening = element;
+		element.addEventListener("braccato:error", recover, true);
 		for (const name of EVENTS) element.addEventListener(name, onEvent);
 	}
 
@@ -325,7 +356,7 @@ export function createLyricsRenderer(rendererOptions) {
 			throw new Error("@braccato/core: a renderer stays in the document it was created for");
 		}
 		if (!rust) {
-			const created = newView(Renderer, nextMount, rendererOptions.fonts);
+			const created = newView(Backend, nextMount, rendererOptions.fonts);
 			const next = created.renderer;
 			automatic = created.automatic;
 			if (rendererOptions.fonts?.length) {
@@ -389,17 +420,20 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		setStart(lyricElement, part, value) {
 			const index = indexOf(lyricElement);
-			if (index >= 0 && Number.isFinite(value)) rust.setStart(index, part, value);
+			if (index >= 0 && Number.isFinite(value)) {
+				rust.setStart(index, part, value);
+				edits.set(`time:${index}:${part}`, ["setStart", index, part, value]);
+			}
 		},
-		hangTranslation(lyricElement, text, language) {
-			const index = indexOf(lyricElement);
-			if (index >= 0) automatic?.decoration(text);
-			return index >= 0 ? rust.hangTranslation(index, text ?? undefined, language ?? undefined) : false;
+		hangTranslation(index, text, language) {
+			automatic?.decoration(text);
+			edits.set(`hangTranslation:${index}`, ["hangTranslation", index, text ?? undefined, language ?? undefined]);
+			return rust.hangTranslation(index, text ?? undefined, language ?? undefined);
 		},
-		hangRomanization(lyricElement, text, timed) {
-			const index = indexOf(lyricElement);
-			if (index >= 0) automatic?.decoration(text);
-			return index >= 0 ? rust.hangRomanization(index, text ?? undefined, timed ?? null) : false;
+		hangRomanization(index, text, timed) {
+			automatic?.decoration(text);
+			edits.set(`hangRomanization:${index}`, ["hangRomanization", index, text ?? undefined, timed ?? null]);
+			return rust.hangRomanization(index, text ?? undefined, timed ?? null);
 		},
 		resetClock() {
 			sent = null;
@@ -407,6 +441,9 @@ export function createLyricsRenderer(rendererOptions) {
 		},
 		canvas() {
 			return rust?.canvas ?? null;
+		},
+		ownsCanvas(canvas) {
+			return rust?.ownsCanvas(canvas) ?? false;
 		},
 		container() {
 			return rust && attached ? rust.container : null;
@@ -467,11 +504,24 @@ export function createLyricsRenderer(rendererOptions) {
 		]);
 		if (key !== tickKey) {
 			tickKey = key;
+			tickOptions = resolved;
 			rust.setTickOptions(resolved);
 		}
 		rust.setSnapshot(currentTimeS, resolved.isPlaying, resolved.eventCreationTime);
 		sent = { timeS: currentTimeS, isPlaying: resolved.isPlaying, eventCreationTime: resolved.eventCreationTime };
 		return "ok";
+	}
+
+	function applySong() {
+		const { lyrics, options } = song;
+		rust.container.dataset.loaderVisible = String(options.loaderVisible ?? false);
+		automatic?.song(lyrics, options.noLyrics, undefined, options.language);
+		return rust.setLyrics(lyrics, {
+			noLyrics: options.noLyrics ?? false,
+			language: normalizeLanguage(options.language) || undefined,
+			songwriters: options.songwriters ? [...options.songwriters] : undefined,
+			songKey: options.songKey,
+		});
 	}
 
 	return {
@@ -485,19 +535,15 @@ export function createLyricsRenderer(rendererOptions) {
 				throw new Error("A lyrics renderer needs a mount: give one to createLyricsRenderer or to setLyrics");
 			}
 			ensure(nextMount);
-			automatic?.song(lyrics, options.noLyrics, undefined, options.language);
-			const otherSong = rust.setLyrics(lyrics, {
-				noLyrics: options.noLyrics ?? false,
-				language: normalizeLanguage(options.language) || undefined,
-				songwriters: options.songwriters ? [...options.songwriters] : undefined,
-				songKey: options.songKey,
-			});
+			song = { lyrics, options };
+			edits.clear();
+			const otherSong = applySong();
 			// The last snapshot was the old song's. Carried forward, or held by a stop at zero (the
 			// player between songs), it would scroll the new song to wherever the old one had got to.
 			if (otherSong) view.resetClock();
-			rust.container.dataset.loaderVisible = String(options.loaderVisible ?? false);
 		},
 		setLanguage(language) {
+			if (song) song.options = { ...song.options, language };
 			if (!destroyed) rust?.setLanguage(normalizeLanguage(language));
 		},
 		setTheme(css, input) {
@@ -516,6 +562,8 @@ export function createLyricsRenderer(rendererOptions) {
 		clear() {
 			if (destroyed || !rust) return;
 			automatic?.stop();
+			song = null;
+			edits.clear();
 			rust.clear();
 			attached = false;
 			sent = null;
@@ -524,8 +572,11 @@ export function createLyricsRenderer(rendererOptions) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			song = null;
+			edits.clear();
 			automatic?.stop();
 			live.delete(view);
+			listening?.removeEventListener("braccato:error", recover, true);
 			for (const name of EVENTS) listening?.removeEventListener(name, onEvent);
 			if (pendingPosition !== null) win.cancelAnimationFrame(pendingPosition.frame);
 			rust?.destroy();
@@ -545,6 +596,8 @@ export function createLyricsRenderer(rendererOptions) {
 		clearOnScreenLyrics() {
 			if (destroyed || !rust || !attached) return false;
 			automatic?.stop();
+			song = null;
+			edits.clear();
 			const had = rust.clearOnScreen();
 			syncRecords();
 			return had;

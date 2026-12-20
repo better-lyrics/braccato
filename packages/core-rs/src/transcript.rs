@@ -2,6 +2,7 @@
 use crate::dom::{append, element, set_attr, text_node};
 use crate::song::{Line, Song};
 use crate::theme::Theme;
+use std::cell::OnceCell;
 use web_sys::{Document, Element, HtmlElement};
 
 pub struct LineDom {
@@ -11,6 +12,27 @@ pub struct LayoutDom {
     pub container: HtmlElement,
     pub lines: Vec<LineDom>,
     pub credits: Option<HtmlElement>,
+    indices: OnceCell<js_sys::WeakMap>,
+}
+
+impl LayoutDom {
+    pub fn new(container: HtmlElement, lines: Vec<LineDom>, credits: Option<HtmlElement>) -> Self {
+        Self { container, lines, credits, indices: OnceCell::new() }
+    }
+
+    /// Index the actual nodes, including detached lines. A batch of translations
+    /// changes the contents of those nodes, but only a new transcript can
+    /// reorder or replace them. Plain playback never needs the map.
+    pub fn line_index(&self, element: &Element) -> Option<usize> {
+        let indices = self.indices.get_or_init(|| {
+            let indices = js_sys::WeakMap::new();
+            for (i, line) in self.lines.iter().enumerate() {
+                indices.set(&line.element, &(i as u32).into());
+            }
+            indices
+        });
+        indices.get(element).as_f64().map(|i| i as usize)
+    }
 }
 // -- Building --------------------------------------------
 
@@ -43,7 +65,7 @@ pub fn build_dom(doc: &Document, container: &HtmlElement, song: &Song, theme: &T
     if let Some(credits) = &credits {
         place(credits);
     }
-    LayoutDom { container: container.clone(), lines, credits }
+    LayoutDom::new(container.clone(), lines, credits)
 }
 
 /// What the host put in the credits, besides the renderer's own text.

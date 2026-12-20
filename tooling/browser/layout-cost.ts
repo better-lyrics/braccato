@@ -3,9 +3,10 @@ import { runCheck } from "./harness";
 
 runCheck(async check => {
   const result = await check.evaluate<{ nodes: number; samples: unknown[] }>(`(async () => {
-    const { Renderer } = await import("/pkg/braccato_core_rs.js");
+    const { Renderer } = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const mount = document.getElementById("mount");
     const renderer = new Renderer(mount);
+    renderer.setFonts([window.fixtureFont]);
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     const measure = async action => {
       renderer.stats();

@@ -2,12 +2,16 @@
 import type { Lyric, LyricPart, LyricSyncType } from "@braccato/types";
 import type { Renderer } from "../pkg/braccato_core_rs.js";
 
+export { decodeWebFont } from "../pkg/braccato_core_rs.js";
 export type { Lyric, LyricPart, LyricSyncType };
 
 /** What `load` and `loadSync` take: an address, a response, bytes, or a compiled module. */
 export type WasmSource = string | URL | Request | Response | BufferSource | WebAssembly.Module;
 
 export interface FontOptions {
+	readThemeFont?: (url: string) => Promise<Uint8Array> | undefined;
+	readSubset?: (url: string) => Promise<Uint8Array>;
+	dictionaryUrl?: (name: string) => string;
 	fonts: { url: string; match?: RegExp; family?: string }[];
 	themeFonts?: { fontOrigins: string[]; stylesheetOrigins: string[] };
 	/** Resolve packaged unicode subsets locally. Text must never be sent to a font provider. */
@@ -16,9 +20,9 @@ export interface FontOptions {
 }
 
 /** Loads the wasm. Resolves once renderers can be created; later calls return the same promise. */
-export function load(source?: WasmSource, fonts?: FontOptions): Promise<void>;
+export function load(source?: WasmSource, fonts?: FontOptions, webglModule?: string): Promise<void>;
 /** Loads the wasm from bytes or a compiled module, without waiting. */
-export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions): void;
+export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions, webglModule?: string): void;
 /** Whether `createLyricsRenderer` can be called. */
 export function isLoaded(): boolean;
 

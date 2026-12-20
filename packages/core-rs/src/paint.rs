@@ -401,6 +401,32 @@ struct WordLook {
 
 const ALL_LIT: f32 = 1e6;
 
+fn swept(part: &Part) -> bool {
+    !part.line_synced && part.duration_s > 0.
+}
+
+fn swipe_time(t: f32, d: f32, theme: &Theme) -> f32 {
+    let lead = theme.settings.swipe_lead_ratio * d;
+    let span = (theme.settings.swipe_duration_ratio * d).max(1e-4);
+    (t + lead) / span
+}
+
+fn glow_span(part: &Part, theme: &Theme) -> f32 {
+    if swept(part) {
+        (part.duration_s * theme.glow_duration_ratio).max(theme.glow_min_s)
+    } else {
+        theme.glow_min_s
+    }
+}
+
+fn rise_span(part: &Part, theme: &Theme) -> f32 {
+    (part.duration_s + theme.word_rise_extra_s).max(1e-3)
+}
+
+fn wobble_span(duration: f32, theme: &Theme) -> f32 {
+    theme.wobble_s + theme.wobble_duration_ratio * duration.max(0.)
+}
+
 fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_color: Rgba) -> WordLook {
     let none = WordLook { lit: 0.0, edge: ALL_LIT, glow: 0.0, glow_alpha: 0.0 };
     if moment.sync == SyncType::None {
@@ -424,7 +450,7 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             if t < 0.0 {
                 return none;
             }
-            let swept = !part.line_synced && part.duration_s > 0.0;
+            let swept = swept(part);
             let lit = if swept {
                 1.0
             } else if theme.animate_fade {
@@ -433,20 +459,13 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
                 1.0
             };
             let edge = if swept && theme.animate_swipe {
-                let d = part.duration_s;
-                let lead = theme.settings.swipe_lead_ratio * d;
-                let swipe = (theme.settings.swipe_duration_ratio * d).max(1e-4);
-                let progress = theme.swipe_easing.at((t + lead) / swipe);
+                let progress = theme.swipe_easing.at(swipe_time(t, part.duration_s, theme));
                 theme.swipe_start_from + (theme.swipe_start_to - theme.swipe_start_from) * progress
             } else {
                 ALL_LIT
             };
             // The glow: one drop shadow on the lit word, shrinking from its full radius.
-            let span = if swept {
-                (part.duration_s * theme.glow_duration_ratio).max(theme.glow_min_s)
-            } else {
-                theme.glow_min_s
-            };
+            let span = glow_span(part, theme);
             let (glow, glow_alpha) =
                 if theme.animate_glow && glow_color[3] > 0.0 && (t < span || !theme.glow_rests_invisible) {
                     let shrink = theme.glow_easing.at(t / span);
@@ -483,7 +502,7 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
     if t < 0.0 {
         return Motion::IDENTITY;
     }
-    let length = theme.wobble_s + theme.wobble_duration_ratio * duration_s.max(0.0);
+    let length = wobble_span(duration_s, theme);
     let progress = theme.wobble_easing.at(t / length);
     let settle = theme.wobble_settle_offset.max(theme.wobble_peak_offset);
     keyframes(
@@ -516,7 +535,7 @@ fn highlight_window(theme: &Theme, d: f32, index: u16, count: u16) -> (f32, f32)
 
 /// Whether a part is timed word by word, which the rest pose and the past opacity need.
 fn word_timed(part: &Part, moment: Moment) -> bool {
-    moment.sync == SyncType::Richsync && !part.line_synced && part.duration_s > 0.0
+    moment.sync == SyncType::Richsync && swept(part)
 }
 
 /// How far a word has risen out of its rest pose at lyric time `lyric`, in its line being sung.
@@ -525,7 +544,7 @@ fn rise(part: &Part, lyric: f32, theme: &Theme) -> f32 {
     if t < 0.0 {
         return 0.0;
     }
-    theme.word_rise_easing.at(t / (part.duration_s + theme.word_rise_extra_s).max(1e-3))
+    theme.word_rise_easing.at(t / rise_span(part, theme))
 }
 
 /// The word's rest pose (`--blyrics-word-rest-transform`), as far as it holds this moment: whole
@@ -683,6 +702,117 @@ pub struct Blur {
     pub sigma: f32,
 }
 
+impl Blur {
+    /// Some themes use nearly transparent glows on short words. Even if
+    /// every letter overlaps, a sum below a quarter of one 8-bit step
+    /// cannot light a pixel. A normalized blur only averages that source.
+    /// Check the final premultiplied colours, including per-letter gains.
+    fn visible(&self, hdr: bool) -> bool {
+        if hdr {
+            return true;
+        }
+        let mut budget = 1. / 1024.;
+        for quad in &self.quads {
+            if quad.lit[3] > budget || quad.wave[2] != Quad::TEXT || quad.unlit != [0.; 4] {
+                return true;
+            }
+            let mut peak = 0f32;
+            for value in quad.lit {
+                if !(0.0..=budget).contains(&value) {
+                    return true;
+                }
+                peak = peak.max(value);
+            }
+            budget -= peak;
+        }
+        false
+    }
+}
+
+/// A lyric can hold its first or last pose for several seconds between phrases.
+/// Check the same part and letter clocks as paint_line. An early letter
+/// timeline can start moving while the line itself is still in lookahead.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, last_lyric: f32) -> bool {
+    let tracks = &theme.animations;
+    if line.instrumental
+        || !layout.flow.is_empty()
+        || !tracks.line.is_empty()
+        || !tracks.word.is_empty()
+        || !tracks.syllable.is_empty()
+        || (!tracks.letter.is_empty() && layout.timings.is_empty())
+        || theme.pulse.width != 0.
+        || theme.pulse.weight != 0.
+        || line.parts.len() != layout.parts.len()
+    {
+        return false;
+    }
+    let sung = lyric >= line.start_s;
+    let text = &theme.typography;
+    let fading_shadow = !theme.reduced_motion
+        && (!text.active_shadows.is_empty() || !text.hot_shadows.is_empty())
+        && lyric - line.start_s < theme.shadow_duration;
+    if sung && (lyric - line.start_s < theme.scale_duration_s.max(0.001) || fading_shadow) {
+        return false;
+    }
+    for (part, style) in line.parts.iter().zip(&layout.parts) {
+        let t = lyric - part.start_s;
+        let started = t >= 0.;
+        if part.expression.is_some()
+            || !part.duration_s.is_finite()
+            || part.duration_s < 0.
+            || !t.is_finite()
+            || (started && !sung)
+            // A seek or clock correction can cross an entire word between two gaps.
+            || started != (last_lyric >= part.start_s)
+        {
+            return false;
+        }
+        if started {
+            let d = part.duration_s;
+            if t < d
+                || (theme.animate_wobble && t < wobble_span(d, theme))
+                || (theme.animate_glow && t < glow_span(part, theme))
+            {
+                return false;
+            }
+            if swept(part) {
+                if (theme.animate_swipe && swipe_time(t, d, theme) < 1.)
+                    || (style.rest != Motion::IDENTITY && t < rise_span(part, theme))
+                    || (style.past_opacity != theme.typography.active_opacity
+                        && (t <= d || (theme.animate_fade && t - d < theme.fade_out_s)))
+                {
+                    return false;
+                }
+            } else if theme.animate_fade && t < theme.fade_in_s {
+                return false;
+            }
+        }
+        if !tracks.letter.is_empty() {
+            let Some(times) = layout.timings.get(style.timing_base..style.timing_base + style.letters as usize) else {
+                return false;
+            };
+            if !times.iter().all(|clock| clock.held(t * 1000., started)) {
+                return false;
+            }
+        }
+    }
+    // A joined word can wobble for longer than any of its parts.
+    if sung && theme.animate_wobble && theme.wobble_duration_ratio != 0. {
+        for group in &line.groups {
+            if let (Some(&first), Some(&last)) = (group.parts.first(), group.parts.last()) {
+                let start = line.parts[first].start_s;
+                let duration = line.parts[last].end_s() - start;
+                if lyric >= start && lyric - start < wobble_span(duration, theme) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Evaluate the motions once. Direct rendering resolves weights before
 /// rasterization, since changing the outline can change its atlas bounds.
 pub(crate) struct Frame<'a> {
@@ -785,26 +915,25 @@ impl<'a> Frame<'a> {
         for slot in &layout.slots {
             let Owner::Part(index) = slot.owner else { continue };
             let style = &layout.parts[index];
-            for glyph in &slot.glyphs {
-                let change = changes.next();
-                if !slot.weighted() {
-                    continue;
-                }
-                let pulse = change.map_or_else(|| self.pulse(index), |change| change.share);
-                let custom = if letter_weight {
-                    let group = layout.groups.get(self.line.parts[index].group).copied().unwrap_or(slot.rect);
-                    self.letter(index, glyph, style, group, &layout.timings)
-                } else {
-                    Pose::REST
-                };
-                let target = self.target(index, style, placement, custom, pulse);
-                if i == layout.exact_weights.len() {
-                    layout.exact_weights.push(style.weight);
-                }
-                dirty |= layout.exact_weights[i] != target;
-                layout.exact_weights[i] = target;
-                i += 1;
+            let glyph = &slot.glyph;
+            let change = changes.next();
+            if !slot.weighted() {
+                continue;
             }
+            let pulse = change.map_or_else(|| self.pulse(index), |change| change.share);
+            let custom = if letter_weight {
+                let group = layout.groups.get(self.line.parts[index].group).copied().unwrap_or(slot.rect);
+                self.letter(index, glyph, style, group, &layout.timings)
+            } else {
+                Pose::REST
+            };
+            let target = self.target(index, style, placement, custom, pulse);
+            if i == layout.exact_weights.len() {
+                layout.exact_weights.push(style.weight);
+            }
+            dirty |= layout.exact_weights[i] != target;
+            layout.exact_weights[i] = target;
+            i += 1;
         }
         dirty
     }
@@ -939,7 +1068,7 @@ pub(crate) fn paint_line(
     for slot in &layout.slots {
         if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
             if matches!(slot.owner, Owner::Part(_)) {
-                changes.by_ref().take(slot.glyphs.len()).for_each(drop);
+                changes.next();
             }
             continue;
         }
@@ -1037,66 +1166,65 @@ pub(crate) fn paint_line(
                             * line_pose.glow,
                     });
                 }
-                for glyph in &slot.glyphs {
-                    let custom = frame.letter(index, glyph, style, group_rect, &layout.timings);
-                    let (affine, pulse) = if let Some(change) = changes.next() {
-                        (word_affine.then(change.transform()), change.share)
-                    } else {
-                        (word_affine, pulse)
-                    };
-                    let affine = affine.then(Affine::about(centre(&glyph.rect), custom.motion, style.em));
-                    let fade_letter =
-                        |color: [f32; 4]| if custom.alpha == 1. { color } else { color.map(|v| v * custom.alpha) };
-                    let (strip, weight) = if slot.weighted() && layout.stages != crate::weights::Stages::Exact {
-                        let target = frame.target(index, style, &placement, custom, pulse);
-                        layout.stages.select(style.weight.clamp(100., 900.), target)
-                    } else {
-                        (0, 0.)
-                    };
-                    let rect = glyph.visible_rect(slot);
-                    let mut uv = uv_of(slot, rect, dpr);
-                    let offset = strip as f32 * slot.placement.weight_stride;
-                    uv[1] += offset;
-                    uv[3] += offset;
-                    let quad = Quad {
-                        rect: to_canvas(affine.rect(rect), &placement),
-                        uv,
-                        unlit: fade_letter(unlit),
-                        lit: fade_letter(lit),
-                        ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
-                        wave: [weight, 0.0, Quad::TEXT, 0.0],
-                    };
-                    if shadow_mix > 0. && group.kind == RowKind::Main {
-                        let mut i = accent_start;
-                        for (layers, alpha) in accent_layers {
-                            if alpha <= 0. {
-                                continue;
-                            }
-                            for &(color, x, y, _) in layers.iter().rev() {
-                                let mut rect = quad.rect;
-                                rect[0] += x;
-                                rect[1] += y;
-                                let shadow = fade_letter(premultiply(color, opacity * alpha));
-                                blurs[i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
-                                i += 1;
-                            }
+                let glyph = &slot.glyph;
+                let custom = frame.letter(index, glyph, style, group_rect, &layout.timings);
+                let (affine, pulse) = if let Some(change) = changes.next() {
+                    (word_affine.then(change.transform()), change.share)
+                } else {
+                    (word_affine, pulse)
+                };
+                let affine = affine.then(Affine::about(centre(&glyph.rect), custom.motion, style.em));
+                let fade_letter =
+                    |color: [f32; 4]| if custom.alpha == 1. { color } else { color.map(|v| v * custom.alpha) };
+                let (strip, weight) = if slot.weighted() && layout.stages != crate::weights::Stages::Exact {
+                    let target = frame.target(index, style, &placement, custom, pulse);
+                    layout.stages.select(style.weight.clamp(100., 900.), target)
+                } else {
+                    (0, 0.)
+                };
+                let rect = glyph.visible_rect(slot);
+                let mut uv = uv_of(slot, rect, dpr);
+                let offset = strip as f32 * slot.placement.weight_stride;
+                uv[1] += offset;
+                uv[3] += offset;
+                let quad = Quad {
+                    rect: to_canvas(affine.rect(rect), &placement),
+                    uv,
+                    unlit: fade_letter(unlit),
+                    lit: fade_letter(lit),
+                    ramp: sweep_ramp(slot, glyph, look.edge, fade, dpr),
+                    wave: [weight, 0.0, Quad::TEXT, 0.0],
+                };
+                if shadow_mix > 0. && group.kind == RowKind::Main {
+                    let mut i = accent_start;
+                    for (layers, alpha) in accent_layers {
+                        if alpha <= 0. {
+                            continue;
                         }
-                    }
-                    if !shadows.is_empty() {
-                        for (i, &(color, x, y, _)) in shadows.iter().rev().enumerate() {
+                        for &(color, x, y, _) in layers.iter().rev() {
                             let mut rect = quad.rect;
                             rect[0] += x;
                             rect[1] += y;
-                            let shadow = fade_letter(premultiply(color, opacity));
-                            blurs[shadow_start + i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                            let shadow = fade_letter(premultiply(color, opacity * alpha));
+                            blurs[i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                            i += 1;
                         }
                     }
-                    if glowing {
-                        let lit = fade_letter(glow_color.map(|c| c * custom.glow));
-                        blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
-                    }
-                    out.push(quad);
                 }
+                if !shadows.is_empty() {
+                    for (i, &(color, x, y, _)) in shadows.iter().rev().enumerate() {
+                        let mut rect = quad.rect;
+                        rect[0] += x;
+                        rect[1] += y;
+                        let shadow = fade_letter(premultiply(color, opacity));
+                        blurs[shadow_start + i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
+                    }
+                }
+                if glowing {
+                    let lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                    blurs.last_mut().unwrap().quads.push(Quad { unlit: [0.0; 4], lit, ..quad });
+                }
+                out.push(quad);
             }
             Owner::Note => {
                 let swell =
@@ -1217,25 +1345,25 @@ pub(crate) fn paint_line(
                     );
                     continue;
                 }
-                for glyph in &slot.glyphs {
-                    let mut rect = glyph.visible_rect(slot);
-                    if entering && theme.decoration_reveal > 0. {
-                        let Some(crop) = reveal_rect(rect, top + theme.decoration_reveal * entry) else { continue };
-                        rect = crop;
-                    }
-                    let quad = Quad {
-                        rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
-                        uv: uv_of(slot, rect, dpr),
-                        unlit: flat,
-                        lit: flat,
-                        ramp: [0.0, 0.0, 1.0, 0.0],
-                        wave: [0.0, 0.0, Quad::TEXT, 0.0],
-                    };
-                    out.push(quad);
+                let glyph = &slot.glyph;
+                let mut rect = glyph.visible_rect(slot);
+                if entering && theme.decoration_reveal > 0. {
+                    let Some(crop) = reveal_rect(rect, top + theme.decoration_reveal * entry) else { continue };
+                    rect = crop;
                 }
+                let quad = Quad {
+                    rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
+                    uv: uv_of(slot, rect, dpr),
+                    unlit: flat,
+                    lit: flat,
+                    ramp: [0.0, 0.0, 1.0, 0.0],
+                    wave: [0.0, 0.0, Quad::TEXT, 0.0],
+                };
+                out.push(quad);
             }
         }
     }
+    blurs.retain(|blur| blur.visible(placement.hdr));
 }
 
 /// A single procedural quad follows the actual instrumental interval, even
@@ -1297,7 +1425,7 @@ fn push_note(
     theme: &Theme,
 ) {
     let dpr = placement.dpr;
-    let rect = slot.glyphs[0].rect;
+    let rect = slot.glyph.rect;
     let uv = uv_of(slot, rect, dpr);
     let canvas_rect = to_canvas(affine.rect(rect), placement);
     let base = premultiply(filtered(layout.inactive, placement), placement.opacity);
@@ -1533,16 +1661,15 @@ pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Them
         let group = layout.groups.get(line.parts[index].group).copied().unwrap_or(slot.rect);
         let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
         part_durations(line, index, &mut inputs);
-        for glyph in &slot.glyphs {
-            let Some(i) = glyph.letter else {
-                continue;
-            };
-            if i >= style.letters {
-                return None;
-            }
-            inputs.letter = letter_inputs(theme, &inputs, i, glyph.rect, style, group);
-            timings[style.timing_base + i as usize] = schedule.prepare(&inputs)?;
+        let glyph = &slot.glyph;
+        let Some(i) = glyph.letter else {
+            continue;
+        };
+        if i >= style.letters {
+            return None;
         }
+        inputs.letter = letter_inputs(theme, &inputs, i, glyph.rect, style, group);
+        timings[style.timing_base + i as usize] = schedule.prepare(&inputs)?;
     }
     Some(timings)
 }
@@ -1700,25 +1827,24 @@ pub(crate) fn paint_static(
     }
     let cy = layout.geometry.height / 2.0;
     for slot in &layout.slots {
-        for glyph in &slot.glyphs {
-            let r = glyph.rect;
-            let x = r.x * scale;
-            let y = cy + (r.y - cy) * scale;
-            let p = slot.placement;
-            out.push(Quad {
-                rect: [x + placement.x, y + placement.y, r.w * scale, r.h * scale],
-                uv: [
-                    r.x * placement.dpr - p.origin.0 + p.tex.0,
-                    r.y * placement.dpr - p.origin.1 + p.tex.1,
-                    r.right() * placement.dpr - p.origin.0 + p.tex.0,
-                    r.bottom() * placement.dpr - p.origin.1 + p.tex.1,
-                ],
-                unlit: flat,
-                lit: flat,
-                ramp: [0.0, 0.0, 1.0, 0.0],
-                wave: [0.0, 0.0, Quad::TEXT, 0.0],
-            });
-        }
+        let glyph = &slot.glyph;
+        let r = glyph.rect;
+        let x = r.x * scale;
+        let y = cy + (r.y - cy) * scale;
+        let p = slot.placement;
+        out.push(Quad {
+            rect: [x + placement.x, y + placement.y, r.w * scale, r.h * scale],
+            uv: [
+                r.x * placement.dpr - p.origin.0 + p.tex.0,
+                r.y * placement.dpr - p.origin.1 + p.tex.1,
+                r.right() * placement.dpr - p.origin.0 + p.tex.0,
+                r.bottom() * placement.dpr - p.origin.1 + p.tex.1,
+            ],
+            unlit: flat,
+            lit: flat,
+            ramp: [0.0, 0.0, 1.0, 0.0],
+            wave: [0.0, 0.0, Quad::TEXT, 0.0],
+        });
     }
 }
 #[cfg(test)]
@@ -1732,6 +1858,23 @@ mod tests {
         assert_eq!(shadow_weights(1., 1., true), [0., 1.]);
         assert_eq!(shadow_weights(0.5, 0., true), [0.5, 0.]);
         assert_eq!(shadow_weights(1., 0.5, true), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn only_skip_text_glows_that_stay_below_an_sdr_step_even_in_overlap() {
+        let faint = Quad { lit: [0.0001; 4], wave: [0., 0., Quad::TEXT, 0.], ..Default::default() };
+        let mut glow = Blur { quads: vec![faint; 8], sigma: 4. };
+        assert!(!glow.visible(false));
+        assert!(glow.visible(true));
+        glow.quads.extend([faint; 2]);
+        assert!(glow.visible(false));
+        glow.quads.truncate(1);
+        glow.quads[0].lit[1] = 0.01;
+        assert!(glow.visible(false));
+        glow.quads[0] = Quad { unlit: [1.; 4], ..faint };
+        assert!(glow.visible(false));
+        glow.quads[0] = Quad { wave: [0., 0., Quad::RING, 0.], ..faint };
+        assert!(glow.visible(false));
     }
 
     fn placement(saturate: f32, brightness: f32) -> Placement {

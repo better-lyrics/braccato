@@ -61,6 +61,9 @@ pub const CSS: &str = r#"
     -webkit-text-fill-color:transparent !important;
     text-shadow:none !important;
 }
+.brs-layout:not([data-waiting-for-fonts]) > :is(.blyrics--line,.blyrics-credits):not(:focus-visible) {
+    opacity:0 !important;
+}
 .brs-layout > .blyrics--line::before,
 .brs-layout > .blyrics--line::after,
 .brs-layout .blyrics-credits__text::before {content:none !important;}
@@ -78,6 +81,29 @@ pub const CSS: &str = r#"
     inset:0;
     padding:0 !important;
     pointer-events:none;
+}
+.brs-host > canvas.brs-canvas[data-fonts-pending] {
+    visibility:hidden !important;
+}
+.brs-host > canvas.brs-canvas:has(~ [data-waiting-for-fonts]) {
+    display:none !important;
+}
+.brs-layout.blyrics-container[data-waiting-for-fonts] {
+    position:relative !important;
+    padding:1rem !important;
+    pointer-events:auto;
+}
+.brs-layout.blyrics-container[data-waiting-for-fonts] > :is(.blyrics--line,.blyrics-credits),
+.brs-layout[data-waiting-for-fonts] .blyrics-credits__text {
+    position:static !important;
+    height:auto !important;
+    contain:none !important;
+    white-space:pre-wrap !important;
+    overflow-wrap:anywhere;
+    padding:.4em 0 !important;
+    font:600 1.5rem/1.4 system-ui,sans-serif !important;
+    color:var(--blyrics-lyric-active-color,white) !important;
+    -webkit-text-fill-color:currentColor !important;
 }
 @media (prefers-reduced-motion: reduce) {
   :where(:root) {

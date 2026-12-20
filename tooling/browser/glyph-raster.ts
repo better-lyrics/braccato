@@ -3,6 +3,7 @@ import { runReport } from "./harness";
 runReport(`
     const results = {};
     const view = new Renderer(mount);
+    view.setFonts([window.fixtureFont]);
 
     const pipeline = GPURenderPassEncoder.prototype.setPipeline;
     let blurs = 0;
@@ -62,6 +63,15 @@ runReport(`
       await wait(10);
       const delta = view.stats().lineUploads - before;
       results["only the singing line is uploaded"] = delta === 1;
+      // The first weight change can grow the cells. Revisit the same two
+      // weights so the test measures a patch in the existing allocation.
+      view.setTime(.15,false);
+      await wait(10);
+      const beforePatch = view.stats().gpuGlyphs;
+      view.setTime(.35,false);
+      await wait(10);
+      const changed = view.stats().gpuGlyphs - beforePatch;
+      results["an exact weight change redraws only the active word's glyphs"] = changed > 0 && changed <= "Glow".length;
       const frame = pixels(view);
       const passes = blurs;
       const drawn = view.stats().drawnFrames;
