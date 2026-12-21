@@ -1,6 +1,6 @@
 {
 	"name": "@braccato/core",
-	"version": "2.0.0-beta.29",
+	"version": "2.0.0-beta.30",
 	"description": "Synchronized lyrics renderer with word-by-word animations, in Rust and WebGPU",
 	"type": "module",
 	"license": "MIT",

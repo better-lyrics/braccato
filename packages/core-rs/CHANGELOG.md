@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.30
+
+### Minor Changes
+
+- 2acfc3d: Blend between competing animation values when a clip starts, stops or changes its condition. Themes can set the handoff duration and choose which contributions stack.
+
 ## 2.0.0-beta.29
 
 ### Minor Changes
