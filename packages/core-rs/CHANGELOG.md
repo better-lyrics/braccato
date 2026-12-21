@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.32
+
+### Minor Changes
+
+- 8ea2f24: Keep songwriter credits clear of the footer and fit the karaoke plate to the visible rows. Themes can space and highlight credits on hover, ease the lead blur, and finish upcoming filter ramps at focus activation.
+
 ## 2.0.0-beta.31
 
 ### Minor Changes
