@@ -825,6 +825,8 @@ impl Typesetter {
             stages: theme.weight_stages,
             exact_weights: Vec::new(),
             motion_end_s: 0.,
+            line_gains: crate::theme::LineGains::new(theme, line),
+            gains: Vec::new(),
             timings: Vec::new(),
             flow: Vec::new(),
             effects: Vec::new(),

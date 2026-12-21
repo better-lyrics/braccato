@@ -244,7 +244,7 @@ pub struct ThemeSource {
 }
 impl ThemeSource {
     pub fn select(&self, sync: crate::model::SyncType, playing: bool, fullscreen: bool) -> ThemeProgram {
-        self.select_matching(sync, playing, fullscreen, |_| false)
+        self.select_matching(sync, playing, fullscreen, false, |_| false)
     }
     pub fn select_at(
         &self,
@@ -253,13 +253,14 @@ impl ThemeSource {
         fullscreen: bool,
         size: (f32, f32),
     ) -> ThemeProgram {
-        self.select_matching(sync, playing, fullscreen, |term| viewport_matches(term, size))
+        self.select_matching(sync, playing, fullscreen, false, |term| viewport_matches(term, size))
     }
     pub(crate) fn select_matching(
         &self,
         sync: crate::model::SyncType,
         playing: bool,
         fullscreen: bool,
+        hdr: bool,
         matches: impl Fn(&str) -> bool,
     ) -> ThemeProgram {
         let mut program = self.base.clone();
@@ -267,6 +268,7 @@ impl ThemeSource {
             sync.as_str(),
             if playing { "playing" } else { "paused" },
             if fullscreen { "fullscreen" } else { "windowed" },
+            if hdr { "hdr" } else { "sdr" },
         ];
         for rule in &self.rules {
             if rule.conditions.iter().all(|term| state.contains(&term.as_str()) || matches(term)) {
@@ -376,6 +378,7 @@ impl ThemeProgram {
                     "paused" => !playing,
                     "fullscreen" => full,
                     "windowed" => !full,
+                    "sdr" => true,
                     other => other == sync || size.is_some_and(|s| viewport_matches(other, s)),
                 })
             })
@@ -402,6 +405,8 @@ impl ThemeProgram {
                     (r#"[data-lyrics-source-sync="none"]"#, "none"),
                     ("[data-lyrics-playing]", "playing"),
                     (":not([data-lyrics-playing])", "paused"),
+                    ("[data-lyrics-hdr]", "hdr"),
+                    (":not([data-lyrics-hdr])", "sdr"),
                     ("[data-lyrics-fullscreen]", "fullscreen"),
                     (":not([data-lyrics-fullscreen])", "windowed"),
                 ]

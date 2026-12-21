@@ -346,6 +346,7 @@ pub struct TickOptions {
 pub enum Event {
     GpuError(String),
     BackendChanged(&'static str),
+    DynamicRange(bool),
     LyricsLoaded {
         line_count: usize,
         sync: SyncType,
@@ -375,6 +376,9 @@ pub struct View {
     raster: Rasterizer,
     pub typesetter: layout::native::Typesetter,
     program: crate::program::ThemeProgram,
+    alternate: Option<crate::program::ThemeProgram>,
+    hdr_scope: bool,
+    reported_range: Option<bool>,
     environment: crate::program::Host,
 
     lyrics: Vec<Lyric>,
@@ -534,6 +538,9 @@ impl View {
             raster: Rasterizer::default(),
             typesetter: layout::native::Typesetter::default(),
             program: Default::default(),
+            alternate: None,
+            hdr_scope: false,
+            reported_range: None,
             environment: crate::program::Host { root: 16., ..Default::default() },
             doc,
             now: dom::Now::of(&win),
@@ -991,9 +998,21 @@ impl View {
             css,
             crate::program::ThemeProgram::from_stylesheet(css),
             crate::program::Host { root: 16., ..Default::default() },
+            None,
         );
     }
-    pub fn set_program(&mut self, css: &str, program: crate::program::ThemeProgram, environment: crate::program::Host) {
+    pub fn set_program(
+        &mut self,
+        css: &str,
+        program: crate::program::ThemeProgram,
+        environment: crate::program::Host,
+        alternate: Option<crate::program::ThemeProgram>,
+    ) {
+        if alternate.is_none() {
+            self.reported_range = None;
+        }
+        self.alternate = alternate;
+        self.hdr_scope = false;
         let key = "--blyrics-empty-animation";
         if self.program.values.get(key) != program.values.get(key) {
             self.empty_since = None;
@@ -1118,6 +1137,29 @@ impl View {
         song
     }
 
+    fn high_range(&self) -> bool {
+        self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches())
+    }
+
+    fn select_display(&mut self) {
+        let high = self.high_range();
+        if high {
+            self.gpu.set_hdr(true);
+        }
+        let hdr = high && self.gpu.hdr();
+        if self.reported_range != Some(hdr) {
+            self.events.push(Event::DynamicRange(hdr));
+            self.reported_range = Some(hdr);
+        }
+        if hdr != self.hdr_scope {
+            std::mem::swap(&mut self.program, self.alternate.as_mut().unwrap());
+            self.hdr_scope = hdr;
+            self.settings = self.program.settings.clone();
+            self.track_velocity = self.program.values.values().any(|v| v.contains("scroll.velocity"));
+            self.needs_build = true;
+        }
+    }
+
     fn read_theme(&mut self) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         use crate::program::LayoutMode;
@@ -1139,8 +1181,20 @@ impl View {
         self.theme =
             env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
         self.settings = self.theme.settings.clone();
-        self.theme.hdr_requested = (self.theme.active_gain > 1. || self.theme.glow_gain > 1. || self.theme.numeric.hdr)
-            && self.win.match_media("(dynamic-range: high)").ok().flatten().is_some_and(|m| m.matches());
+        self.theme.hdr_requested = ([
+            self.theme.active_gain,
+            self.theme.glow_gain,
+            self.theme.backing_gain,
+            self.theme.translation_gain,
+            self.theme.romanization_gain,
+            self.theme.instrumental_gain,
+            self.theme.ring_gain,
+        ]
+        .into_iter()
+        .any(|v| v > 1.)
+            || self.theme.numeric.hdr
+            || self.theme.animations.hdr())
+            && self.high_range();
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask);
     }
 
@@ -1925,6 +1979,9 @@ impl View {
             !self.on_page && self.fresh_song && !self.stage && self.measured.is_none() && self.host_translation() > 0.0;
         if self.hidden || (!self.on_page && !entering) {
             return false;
+        }
+        if self.alternate.is_some() && (self.needs_build || self.needs_layout || !ready) {
+            self.select_display();
         }
         if self.needs_build {
             // The same lyrics again (a theme, a decoration setting): what the host put in the
@@ -3118,6 +3175,10 @@ fn seek_time(start: f32, shift: f64) -> f64 {
 pub fn event_detail(event: &Event) -> (&'static str, JsValue) {
     let detail = js_sys::Object::new();
     let name = match event {
+        Event::DynamicRange(hdr) => {
+            dom::set(&detail, "hdr", &JsValue::from_bool(*hdr));
+            "braccato:dynamic-range"
+        }
         Event::BackendChanged(backend) => {
             dom::set(&detail, "backend", &JsValue::from_str(backend));
             "braccato:backend"

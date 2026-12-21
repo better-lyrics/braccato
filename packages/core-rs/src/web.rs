@@ -485,11 +485,19 @@ impl Renderer {
             _ => crate::model::SyncType::None,
         };
         let source = crate::program::ThemeSource { rules: input.rules, ..Default::default() };
-        let mut program = source.select_matching(sync, input.playing, input.host.fullscreen, |term| {
-            input.viewport.iter().any(|v| v == term)
-        });
-        program.values.extend(input.values);
-        self.shared.view.borrow_mut().set_program(css, program, input.host);
+        let select = |hdr| {
+            let mut program = source.select_matching(sync, input.playing, input.host.fullscreen, hdr, |term| {
+                input.viewport.iter().any(|v| v == term)
+            });
+            program.values.extend(input.values.clone());
+            program
+        };
+        let alternate = source
+            .rules
+            .iter()
+            .any(|rule| rule.conditions.iter().any(|s| matches!(s.as_str(), "hdr" | "sdr")))
+            .then(|| select(true));
+        self.shared.view.borrow_mut().set_program(css, select(false), input.host, alternate);
         self.shared.request_frame();
         Ok(())
     }

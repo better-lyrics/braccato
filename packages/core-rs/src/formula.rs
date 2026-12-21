@@ -241,6 +241,7 @@ enum Property {
     Weight,
     Opacity,
     Glow,
+    Gain,
     GlowRadius,
     Scale,
     ScaleX,
@@ -260,6 +261,7 @@ pub struct Program {
     relative: bool,
     ops: Vec<Op>,
     pub uses_cues: bool,
+    pub gain_slot: Option<usize>,
 }
 
 const STACK: usize = 64;
@@ -284,6 +286,7 @@ impl Program {
             ("font-weight", "number") => Weight,
             ("opacity", "number") => Opacity,
             ("glow", "number") => Glow,
+            ("hdr-gain", "number") => Gain,
             ("glow-radius", "px") => GlowRadius,
             ("scale", "number") => Scale,
             ("scale-x", "number") => ScaleX,
@@ -370,7 +373,7 @@ impl Program {
             }
             ops.push(op);
         }
-        (depth == 1).then_some(Self { property, relative, ops, uses_cues })
+        (depth == 1).then_some(Self { property, relative, ops, uses_cues, gain_slot: None })
     }
 
     pub fn timeline(&self) -> bool {
@@ -385,6 +388,14 @@ impl Program {
     }
     pub fn animates_weight(&self) -> bool {
         self.property == Property::Weight
+    }
+
+    pub fn gain(&self) -> bool {
+        self.property == Property::Gain
+    }
+    pub fn can_raise(&self) -> bool {
+        self.ops.iter().any(|op| op.arity() == 0 && !matches!(op, Op::Literal(_)))
+            || self.eval(&Inputs::default()).is_some_and(|v| v > 1.)
     }
 
     pub fn fixed(&self) -> bool {
@@ -507,6 +518,7 @@ impl Program {
             Weight | Blur | GlowRadius if self.relative => value,
             Weight => value.clamp(1., 1000.),
             Opacity => value.clamp(0., 1.),
+            Gain => value.clamp(1., 4.),
             Glow => value.clamp(0., 4.),
             Blur | GlowRadius => value.clamp(0., 128.),
             Sepia => value.clamp(0., 1.),
@@ -517,6 +529,7 @@ impl Program {
         })
     }
 
+    #[cfg(test)]
     pub fn pose(&self, inputs: &Inputs) -> Pose {
         let Some(v) = self.eval(inputs) else { return Pose::REST };
         self.with_value(v)
@@ -524,7 +537,7 @@ impl Program {
     pub(crate) fn neutral(&self, weight: f32) -> f32 {
         use Property::*;
         match self.property {
-            Scale | ScaleX | ScaleY | Opacity | Glow | Brightness | Saturate => 1.,
+            Scale | ScaleX | ScaleY | Opacity | Gain | Glow | Brightness | Saturate => 1.,
             Weight if !self.relative => weight,
             _ => 0.,
         }
@@ -543,6 +556,7 @@ impl Program {
             Hue => p.hue = v,
             GlowRadius if self.relative => p.radius_delta = v,
             Opacity => p.alpha = v,
+            Gain => p.gain = v,
             Glow => p.glow = v,
             GlowRadius => p.glow_radius = Some(v),
             Scale => {

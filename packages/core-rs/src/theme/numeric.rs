@@ -26,6 +26,7 @@ impl<T> Binding<T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Numeric {
     pub line: Vec<Binding<Theme>>,
+    gains: Vec<Binding<LineGains>>,
     pub part: Vec<Binding<Theme>>,
     layout: Vec<Binding<Theme>>,
     typography: Option<std::sync::Arc<LayoutInputs>>,
@@ -71,6 +72,45 @@ struct LayoutInputs {
     root: f32,
     literals: Properties,
     formulas: Vec<(String, Program, String)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineGains {
+    pub active_gain: f32,
+    pub backing_gain: f32,
+    pub translation_gain: f32,
+    pub romanization_gain: f32,
+    pub instrumental_gain: f32,
+    pub ring_gain: f32,
+}
+impl LineGains {
+    pub fn new(theme: &Theme, line: &Line) -> Self {
+        let mut out = Self {
+            active_gain: theme.active_gain,
+            backing_gain: theme.backing_gain,
+            translation_gain: theme.translation_gain,
+            romanization_gain: theme.romanization_gain,
+            instrumental_gain: theme.instrumental_gain,
+            ring_gain: theme.ring_gain,
+        };
+        if !theme.numeric.gains.is_empty() {
+            let inputs = Inputs::for_line(line, line.start_s, 0., false, Default::default());
+            for f in theme.numeric.gains.iter().filter(|f| f.fixed()) {
+                f.apply(&mut out, &inputs);
+            }
+        }
+        out
+    }
+    pub fn at(mut self, theme: &Theme, line: &Line, moment: Moment) -> Self {
+        let mut inputs = None;
+        for f in theme.numeric.gains.iter().filter(|f| !f.fixed()) {
+            f.apply(
+                &mut self,
+                inputs.get_or_insert_with(|| Inputs::for_line(line, moment.lyric, moment.distance, true, moment.frame)),
+            );
+        }
+        self
+    }
 }
 
 impl Numeric {
@@ -126,7 +166,7 @@ impl Numeric {
         macro_rules! bind {
             ($list:expr, $($key:literal => $set:expr),* $(,)?) => { $(
                 if let Some(program) = Program::parse(&raw(concat!("--blyrics-", $key))) {
-                    result.hdr |= $key.ends_with("-hdr-gain");
+                    result.hdr |= $key.ends_with("-hdr-gain") && program.can_raise();
                     result.credits |= $key.starts_with("credits-");
                     result.hover |= $key.starts_with("line-hover-");
                     result.browsing |= $key.contains("browsing");
@@ -241,6 +281,13 @@ impl Numeric {
             "lyric-highlight-fade-out-duration" => |t, v| t.fade_out_s = (v * 0.001).max(0.001),
             "line-shadow-duration" => |t, v| t.shadow_duration = (v * 0.001).max(0.001),
             "backing-opacity" => |t, v| t.typography.backing_opacity = v.clamp(0., 1.),
+        );
+        bind!(result.gains,
+            "backing-hdr-gain" => |t, v| t.backing_gain = v.clamp(1., 4.),
+            "translation-hdr-gain" => |t, v| t.translation_gain = v.clamp(1., 4.),
+            "romanization-hdr-gain" => |t, v| t.romanization_gain = v.clamp(1., 4.),
+            "instrumental-hdr-gain" => |t, v| t.instrumental_gain = v.clamp(1., 4.),
+            "ring-hdr-gain" => |t, v| t.ring_gain = v.clamp(1., 4.),
             "active-hdr-gain" => |t, v| t.active_gain = v.clamp(1., 4.),
         );
         result
