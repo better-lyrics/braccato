@@ -63,45 +63,93 @@ Set the following CSS through the element's `theme` or the adapter's `setTheme`.
 ```
 
 - The targets are `line`, `word` (a joined group of timed spans), `syllable` (one timed part) and `letter` (a grapheme where the script allows independent motion). Joined scripts keep word-level motion.
-- A reference takes a name, optional duration and delay in seconds or milliseconds, `stagger(time)`, repeat count from 1 to 256 and `alternate`. Without a duration, one cycle lasts as long as the target. A comma separates up to 16 clips per target. They run during the active line. The built-in motions still apply.
-- Each property has its own stops. Use translation in px or em, scale, opacity, numeric font weight or the glow multiplier. Per-stop timing accepts the existing CSS easing functions including cubic Béziers and linear stop lists. Missing endpoints rest at identity or the base weight. Stops default to linear interpolation. Prefer explicit values over CSS variables inside keyframes.
+- A reference takes a name, optional duration and delay in seconds or milliseconds, `stagger(time)`, repeat count from 1 to 256 and `alternate`. Without a duration, one cycle lasts as long as the target. A comma separates up to 16 clips per target. The first line change eases like later changes. A clip can finish after its line ends. The built-in motions still apply.
+- Each property has its own stops. For raw CSS, use transforms, opacity, numeric font weight or the glow multiplier. Per-stop timing accepts the existing CSS easing functions including cubic Béziers and linear stop lists. Missing endpoints rest at identity or the base weight. Stops default to linear interpolation. Prefer explicit values over CSS variables inside keyframes.
 - `expression(intensity)` replaces the time fraction with a cue value. It needs a timed part. A missing cue leaves the clip at rest. `--blyrics-expression-strength` scales the built-in interpretation from 0 to 2, with 1 as default. Zero disables authored input. Reduced motion disables custom clips and cues.
-- `compileRics(source, { animations: { word: [{ name: "float" }] } })` produces the same binding. Ordinary RICS can include the declarations directly. The companion `create-bl-theme migrate` command adds bindings for simple legacy rules, preserves CSS and flags ambiguous cases.
 
-### Combined theme inputs
+### Structure inputs in Better Lyrics
 
-The Better Lyrics compiler can put a `formula(…)` in a clip list or a line effect. For example, `word { scale-x: 1 + word.progress * line.progress; }` produces `--blyrics-word-animation: formula(scale-x number 1 word.progress line.progress mul add)`. The renderer validates the property, unit, operations and stack depth on theme load. It samples the expression from the current clocks without allocating a grid of keyframes.
+Follow **line → word → syllable → letter**. A syllable is a separately timed part of a word, not a linguistic syllable. A letter is one visible character (grapheme cluster). Indices start at zero. Each target can read its own inputs and those of its ancestors.
 
-Timing inputs include distance from focus and progress through the line, word and timed part. Frame inputs cover playback position in seconds, playback rate, viewport size in CSS pixels and each line’s scroll velocity in CSS pixels per second. Velocity samples the line’s current glide, with positive values for upward motion. Word and syllable formulas can supply a base glow radius in pixels before glow easing and multipliers.
+- `line.words` counts words across all wrapped rows.
+- `word.index` locates the word in the line. `word.syllables` and `word.letters` count its timed parts and letters.
+- `syllable.index` locates the part in the word. `syllable.letters` counts letters in that part.
+- `letter.index` counts from the start of the word. `letter.syllable-index` restarts at each part. In “Ne” + “ver”, the “v” has indices 2 and 0.
+- `letter.duration` divides `syllable.duration` by `syllable.letters` in milliseconds. Use `highlight.duration` for the visible sweep, which depends on the highlight settings.
 
-Each clock exposes signed elapsed time and duration in milliseconds. Letters also have a logical index and count both within their timed part and across the whole word, a visual position from −1 to 1 within the word, and the start, end, duration, elapsed time and progress of their nominal highlight. The highlight window follows the leading and trailing edges of the swipe in reading order. Intensity, emphasis, stretch and signed pitch default to zero in combined formulas. On a line they come from the first active main part with expression data. A focus formula interpolates the nearest two distance stops using the same step and easing as a list. Reduced motion disables runtime formulas.
+The editor suggests replacements for removed names. Review `letter.index` by hand because its spelling is still valid.
 
-A compiled keyframe binding can include `formula(animation-timeline number …)` and `formula(when number …)`. The timeline samples the stops directly at a fraction clamped to 0–1 while the line is live. It can anticipate a note or hold a pose after the note ends. A zero or invalid condition skips only that clip. Both programs use the same bounded evaluator as property formulas.
+| Previous spelling | Use now |
+| --- | --- |
+| `cluster` target | `letter` |
+| `cluster.index` | `letter.index` |
+| `cluster.count` | `word.letters` |
+| `cluster.progress` | `letter.progress` |
+| `letter.count` | `syllable.letters` |
+| `letter.index` within a timed part | `letter.syllable-index` |
 
-### Word pulses and line focus
+### Formula and effect timelines
 
-For a pulse that can outlast a word, set the following properties on the lyrics container. All weight and width effects here are opt-in and turn off with reduced motion.
+The Better Lyrics compiler translates `@lyrics` into the renderer’s CSS properties, keyframes and bounded `formula(…)` programs. Compile the Rics examples before calling `setTheme`. The renderer validates units, operations and stack depth at theme load.
+
+Numeric settings accept formulas using inputs available on the target. Times in formulas are milliseconds. Use `calc(…)` to group an expression, especially a duration, delay or stagger in an animation list. Geometry resolves at layout. Use motion for changes during playback.
+
+In `word`, `pulse` is shorthand for additive weight and width keyframes. Set `attack: letter.duration * 2;` in letter scope for a proportional rise. A pulse `timeline` drives the whole attack, hold and settle cycle from 0 to 1. Use explicit keyframes and `animation-timeline` for custom stops.
+
+Use `timeline` inside `highlight` or `glow`, `wobble-timeline` on `word`, `wave-timeline` on the instrumental ring and `dot-timeline` on the instrumental. Supply progress directly, for example `glow { timeline: syllable.progress; }`.
 
 ```css
-.blyrics-container {
-  --blyrics-font-weight: 500;
-  --blyrics-font-weight-stages: exact;
-  --blyrics-line-weight: 500 440 300 210;
-  --blyrics-line-scale-x: 1 0.96 0.78 0.72;
-  --blyrics-word-pulse-scope: letter;
-  --blyrics-word-pulse-start: 0%;
-  --blyrics-word-pulse-attack: 180ms;
-  --blyrics-word-pulse-attack-easing: ease-in-out;
-  --blyrics-word-pulse-weight: 400;
-  --blyrics-word-pulse-width: 0.125;
-  --blyrics-word-pulse-hold: 140ms;
-  --blyrics-word-pulse-settle: 680ms;
-  --blyrics-word-pulse-settle-easing: ease-in-out;
-  --blyrics-backing-color: #ecc280;
+@lyrics {
+  word {
+    pulse {
+      scope: letter;
+      weight: 180;
+      width: 0.08;
+      attack: letter.duration * 2;
+      hold: 100ms;
+      settle: 500ms;
+      timeline: syllable.elapsed / max(900, syllable.duration);
+    }
+  }
 }
 ```
 
-The two line lists share the distance, side, step and easing controls of `--blyrics-line-opacity`. Width scales around the alignment edge or center. The default `word` scope uses the first and last timed spans of a word. In `letter` scope each letter uses its fraction of the timed part, in reading order. Connected scripts keep one weight across the word. Start is a fraction of the cue duration. Short letters get the full attack duration, so neighbouring pulses can overlap. Word scope caps the attack at the remaining cue duration. The hold (default 0ms) starts once both the attack and the cue have finished. Attack and settle accept separate CSS easing functions. The defaults are `ease-out` for the attack and a quadratic ease-out for the return to rest. Weight adds to the current weight and clamps to the sampled range of 100–900. A width of `0.05` expands each non-joining part by 5% and shifts its neighbours. Wrapping stays fixed. Letter scope shifts neighbours in visual order and compresses only rows that would overflow. Allow room for expansion when using word scope. Browser layout samples alternate weights on its staging canvas. Use a variable face for the smoothest result.
+For a custom pulse, replace the shorthand with this clip. Its peak falls at 40% of a window that lasts at least 900 ms, giving even a short sweep a 360 ms rise.
+
+```css
+@lyrics {
+  @keyframes expand {
+    from { font-weight: +0; width: combine(0); easing: ease-in-out; }
+    40% { font-weight: +400; width: combine(0.125); }
+    to { font-weight: +0; width: combine(0); }
+  }
+  letter {
+    animation: expand;
+    animation-timeline: (syllable.elapsed - highlight.start) / max(900, highlight.duration / 0.4);
+  }
+}
+```
+
+Use line inputs for transitions and instrumental timing. Scroll durations can read signed `line.distance`. Each clock exposes signed elapsed time and duration in milliseconds. `letter.position` runs from −1 on the left to 1 on the right. Highlight start and end are offsets from the syllable onset.
+
+Timing-only pulse settings and eligible letter windows resolve at layout. Elapsed time, playback rate and expression cues can change each frame. A clip’s `animation-timeline` samples its stops at a fraction clamped to 0–1. A false `when(…)` skips just that clip. Reduced motion disables custom motion.
+
+Playback position is in seconds, viewport size in CSS pixels and scroll velocity in CSS pixels per second (positive upward). Intensity, emphasis, stretch and pitch default to zero in formulas. Line formulas read cues from the first active main part with expression data.
+
+Without a timeline, a letter pulse starts relative to its share of the timed part. Short letters get the full attack and can overlap. Word scope caps the attack at the remaining cue duration. Hold starts after both attack and cue finish. Attack and settle accept separate easing curves. Connected scripts keep one weight across the word.
+
+### Combining effects
+
+In keyframes, motion formulas and focus, `combine(…)` stacks with the underlying value. A leading plus is shorthand (`font-weight: +180`). Use `combine(-50)` to subtract weight. Plain weight and glow radius set a base, with the last assignment winning. Colors, easing names and compound transforms cannot combine.
+
+| Rule | Properties |
+| --- | --- |
+| Add | `font-weight` (weight units), `width` (fraction of original advance), `letter-spacing` and `translate-x` / `translate-y` (px or em), `blur` and `glow-radius` (px), `hue-rotate` (degrees) |
+| Multiply | `scale`, `scale-x`, `scale-y`, `opacity`, `glow`, `brightness`, `saturate` |
+
+Keyframe `width` and `letter-spacing` shift neighbors in visual order, anchor the alignment edge or center and compress a full row to fit without rewrapping. Use `scale-x` to stretch glyphs in place.
+
+For direct CSS, `--blyrics-line-weight` and `--blyrics-line-scale-x` use the distance, side, step and easing controls of `--blyrics-line-opacity`. A pulse adds weight to the focused or active weight within the 100–900 range.
 
 ### Font weight quality
 
