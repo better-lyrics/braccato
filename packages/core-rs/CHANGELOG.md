@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.31
+
+### Minor Changes
+
+- 670031d: Animate lyric colors in OKLab, variable font axes, rotation and skew, sepia, glow, shadows, highlight sweeps and line plates. Backing vocals, translations, romanization, credits and instrumental rows now accept motion tracks too.
+
 ## 2.0.0-beta.30
 
 ### Minor Changes
