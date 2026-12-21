@@ -179,6 +179,7 @@ impl Renderer {
         let stage = host.mode.stage();
         let mut measured = typesetter.measure(w as f32, stage, song, theme).ok_or("Cannot shape lyrics")?;
         gpu.set_sampled_masks(crate::layout::native::sampled_masks(song, theme));
+        gpu.set_affine(theme.animations.affine());
         let top = host.top(&measured, theme, h as f32);
         for g in measured.lines.iter_mut().chain(measured.credits.iter_mut().map(|c| &mut c.geometry)) {
             g.top += top

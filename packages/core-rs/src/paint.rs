@@ -9,7 +9,10 @@
 //! draws its glow: a drop shadow of the lit text whose radius shrinks to nothing, as the DOM renderer
 //! drew it before the halos were split out.
 
+mod effects;
+pub(crate) use effects::PaintState;
 pub(crate) mod flow;
+use crate::animation::Property as Fx;
 
 use crate::animation::{Clock, Pose, Timing};
 use crate::easing::Easing;
@@ -234,7 +237,9 @@ fn active_share(line: &Line, phase: Phase, moment: Moment, theme: &Theme) -> f32
 
 /// The box behind the line, under everything else of it, when it has one this moment.
 /// `active` is how far the line has eased into being sung.
+#[allow(clippy::too_many_arguments)]
 fn push_line_box(
+    (paint, hover_ink): (Option<&crate::animation::Paint>, Option<&crate::animation::Paint>),
     under: &mut Vec<Quad>,
     layout: &LineLayout,
     affine: Affine,
@@ -244,11 +249,30 @@ fn push_line_box(
     line: &Line,
 ) {
     let mut line_box = layout.line_box;
+    if let Some(p) = paint {
+        if let Some(c) = p.color(Fx::Background) {
+            line_box.fill = c;
+            line_box.active_fill = None;
+        }
+        if let Some(c) = p.color(Fx::Border) {
+            line_box.border = c;
+            line_box.active_border = None;
+        }
+        line_box.border_px = p.number(Fx::BorderWidth, line_box.border_px).max(0.);
+        line_box.radius = p.number(Fx::RadiusBox, line_box.radius).max(0.);
+    }
     if let (true, Some(border)) = (placement.browsing_sung, theme.browsing_active_border) {
         line_box.border = border;
         line_box.active_border = None;
     }
-    let hover = &theme.line_hover;
+    let mut hover = theme.line_hover;
+    if let Some(p) = hover_ink {
+        hover.bg = p.color(Fx::Background).or(hover.bg);
+        hover.border = p.color(Fx::Border).or(hover.border);
+        line_box.border_px = p.number(Fx::BorderWidth, line_box.border_px).max(0.);
+        line_box.radius = p.number(Fx::RadiusBox, line_box.radius).max(0.);
+    }
+    let paint = hover_ink.or(paint);
     if line_box.fill[3] <= 0.0
         && line_box.border[3] <= 0.0
         && (placement.hovered <= 0.0 || (hover.bg, hover.border) == (None, None))
@@ -281,10 +305,11 @@ fn push_line_box(
     let rect = Rect { x: 0.0, y: 0.0, w: layout.geometry.width, h: layout.geometry.height };
     let border_px = if border[3] > 0.0 { line_box.border_px } else { 0.0 };
     let affine = if show_hover
-        && placement.plate_progress != 1.
-        && line_box.fill[3] == 0.
-        && line_box.active_fill.is_none()
-        && line_box.border[3] == 0.
+        && (paint.is_some_and(|p| p.get(Fx::PlateX).is_some() || p.get(Fx::PlateY).is_some())
+            || (placement.plate_progress != 1.
+                && line_box.fill[3] == 0.
+                && line_box.active_fill.is_none()
+                && line_box.border[3] == 0.))
     {
         let pivot = theme
             .typography
@@ -298,10 +323,15 @@ fn push_line_box(
             } else {
                 0.
             });
+        let pivot = paint.map_or(pivot, |p| p.number(Fx::PlateOrigin, pivot));
         let t = placement.plate_progress;
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
         let start = [theme.hover_plate_scale, theme.hover_plate_scale_y];
-        let [sx, sy] = if let Some([at, x, y]) = theme.hover_keyframe.filter(|v| v[0] > 0. && v[0] < 1.) {
+        let stop = paint
+            .filter(|p| p.get(Fx::Stop(0)).is_some())
+            .map(|p| p.series(Fx::Stop, [0.5, 1., 1.]))
+            .or(theme.hover_keyframe);
+        let [sx, sy] = if let Some([at, x, y]) = stop.filter(|v| v[0] > 0. && v[0] < 1.) {
             let ease = theme.hover_plate_easing;
             if t < at {
                 let u = ease.at(t / at);
@@ -313,18 +343,24 @@ fn push_line_box(
         } else {
             start.map(|v| lerp(v, 1., t))
         };
+        let (sx, sy) = paint.map_or((sx, sy), |p| (p.number(Fx::PlateX, sx), p.number(Fx::PlateY, sy)));
         affine.then(Affine::about((rect.w * pivot, rect.h / 2.), Motion { sx, sy, ..Motion::IDENTITY }, 0.))
     } else {
         affine
     };
-    if let Some(clip) = theme.hover_clip.filter(|_| show_hover && placement.hovered > 0. && rect.w > 0.) {
+    let clip = paint
+        .filter(|p| p.get(Fx::Clip(0)).is_some())
+        .map(|p| p.series(Fx::Clip, [0., 0., 1., 0., 1., 1., 0., 1.]))
+        .or(theme.hover_clip);
+    if let Some(clip) = clip.filter(|_| show_hover && placement.hovered > 0. && rect.w > 0.) {
         let alpha = placement.hovered * placement.opacity;
         let tint = |color| premultiply(filtered(color, placement), alpha);
         let bands = theme.hover_bands.unwrap_or([1., 0., 0., 0.]);
+        let bands = paint.map_or(bands, |p| p.series(Fx::Band, bands));
         let slope = bands[1] * rect.h / rect.w;
         let em = layout.geometry.font_px / rect.w;
-        let tail = theme.hover_tail.map_or(fill, tint);
-        let accent = theme.hover_accent.map_or(fill, tint);
+        let tail = paint.and_then(|p| p.color(Fx::Tail)).or(theme.hover_tail).map_or(fill, tint);
+        let accent = paint.and_then(|p| p.color(Fx::Accent)).or(theme.hover_accent).map_or(fill, tint);
         let mut last = [0., 0.];
         let point = |a: usize, b: usize, t: f32| clip[a] + (clip[b] - clip[a]) * t;
         for (bound, delta, ink) in
@@ -744,6 +780,7 @@ impl Blur {
 pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, last_lyric: f32) -> bool {
     let tracks = &theme.animations;
     if line.instrumental
+        || !tracks.rows.is_empty()
         || !theme.numeric.part.is_empty()
         || !theme.numeric.line.is_empty()
         || !layout.flow.is_empty()
@@ -828,6 +865,7 @@ pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, 
 /// Evaluate the motions once. Direct rendering resolves weights before
 /// rasterization, since changing the outline can change its atlas bounds.
 pub(crate) struct Frame<'a> {
+    effects: Option<Box<effects::Effects>>,
     line: &'a Line,
     theme: &'a Theme,
     phase: Phase,
@@ -915,6 +953,7 @@ impl<'a> Frame<'a> {
                 .collect()
         };
         let mut frame = Self {
+            effects: None,
             line,
             theme,
             phase,
@@ -940,6 +979,9 @@ impl<'a> Frame<'a> {
             frame.advance_only = advance.is_some();
             frame.changes = flow::sample(&frame, layout, &mut letters, advance);
             frame.letters = letters;
+        }
+        if tracks.paint || !tracks.rows.is_empty() {
+            frame.effects = Some(frame.effects(layout));
         }
         frame
     }
@@ -992,13 +1034,14 @@ impl<'a> Frame<'a> {
     /// Keep the previous upload across pauses, seeks to the same pose and
     /// colour-only animation. Slots and graphemes stay in logical draw order.
     pub fn update_exact(&self, layout: &mut LineLayout, placement: &Placement) -> bool {
+        let axes = self.theme.animations.axes && self.effects.as_ref().is_some_and(|e| effects::axes(layout, e));
         if layout.stages != crate::weights::Stages::Exact {
-            return false;
+            return axes;
         }
         let letter_weight = self.live && self.theme.animations.letter.animates_weight();
         let mut changes = self.changes.iter();
         let mut letters = self.letters.iter();
-        let mut dirty = false;
+        let mut dirty = axes;
         let mut i = 0;
         for slot in &layout.slots {
             let Owner::Part(index) = slot.owner else { continue };
@@ -1045,6 +1088,21 @@ pub(crate) fn paint_line(
     placement: Placement,
     frame: Frame<'_>,
 ) {
+    if frame.effects.is_some() {
+        draw_line::<true>(out, under, blurs, layout, placement, frame)
+    } else {
+        draw_line::<false>(out, under, blurs, layout, placement, frame)
+    }
+}
+
+fn draw_line<const EFFECTS: bool>(
+    out: &mut Vec<Quad>,
+    under: &mut Vec<Quad>,
+    blurs: &mut Vec<Blur>,
+    layout: &LineLayout,
+    placement: Placement,
+    frame: Frame<'_>,
+) {
     let Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
@@ -1082,7 +1140,13 @@ pub(crate) fn paint_line(
     } else {
         theme.word_upcoming
     };
-    push_line_box(under, layout, line_affine, &placement, theme, active, line);
+    let hover = if EFFECTS { effects::hover(&frame, layout, &placement) } else { None };
+    let line_paint = if EFFECTS { frame.effects.as_ref().map(|e| &e.line) } else { None };
+    if let Some(c) = hover.as_ref().or(line_paint).and_then(|p| p.color(Fx::Backdrop)) {
+        let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
+        panel_quad(under, rect, line_affine, &placement, crate::layout::LineBox { fill: c, ..Default::default() });
+    }
+    push_line_box((line_paint, hover.as_ref()), under, layout, line_affine, &placement, theme, active, line);
     if active > 0. && !theme.typography.active_backdrop.is_empty() {
         let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
         crate::backdrop::paint(
@@ -1158,7 +1222,10 @@ pub(crate) fn paint_line(
     }
     let mut glow_part = None;
     let mut previous = None;
-    for slot in &layout.slots {
+    for (idx, slot) in layout.slots.iter().enumerate() {
+        let effect = if EFFECTS { frame.effects.as_ref().map(|e| &e.slots[idx]) } else { None };
+        let ink = effect.map(|e| &e.0);
+        let row = effect.map_or(Pose::REST, |e| e.1);
         if slot.placement.crop.is_some_and(|bounds| bounds.w == 0.) {
             if matches!(slot.owner, Owner::Part(_)) {
                 changes.next();
@@ -1262,6 +1329,40 @@ pub(crate) fn paint_line(
                     .next()
                     .copied()
                     .unwrap_or_else(|| frame.letter(index, &slot.glyph, style, group_rect, layout));
+                let mut custom = custom;
+                let mut unlit = unlit;
+                let mut lit = lit;
+                let mut glow_color = glow_color;
+                let mut look = look;
+                if let Some(p) = ink {
+                    custom = custom.compose(row);
+                    let base = p.color(Fx::Color);
+                    let state = if moment.lyric < line.start_s {
+                        Fx::Upcoming
+                    } else if moment.lyric >= line.end_s() {
+                        Fx::Past
+                    } else {
+                        Fx::Unsung
+                    };
+                    let backing = part.background.then(|| p.color(Fx::Backing)).flatten();
+                    if let Some(c) = backing.or(p.color(state)).or(base) {
+                        unlit = premultiply(filtered(c, &placement), opacity)
+                    }
+                    if let Some(c) = backing.or(p.color(Fx::Active)).or(base) {
+                        lit = mix(unlit, premultiply(highlight(c, &placement, gains.active_gain), opacity), look.lit);
+                    }
+                    if let Some(c) = group.long.then(|| p.color(Fx::LongColor)).flatten().or(p.color(Fx::GlowColor)) {
+                        glow_color = premultiply(
+                            highlight(c, &placement, theme.glow_gain),
+                            opacity * look.glow_alpha / style.glow[3].max(1e-6),
+                        );
+                    }
+                    glow_color = glow_color.map(|c| c * p.number(Fx::GlowOpacity, 1.).clamp(0., 1.));
+                    if let Some(r) = p.get(Fx::Radius) {
+                        custom.glow_radius = Some(theme.glow_radius_px * look.glow + r * (1. - look.glow));
+                        look.glow = 1.;
+                    }
+                }
                 let glowing = slot.halo && look.glow_alpha > 0.0 && look.glow > 0.0;
                 // Cluster slots in one timed span share a blur pass.
                 if glowing && (glow_part != Some(index) || custom.glow_radius.is_some() || custom.radius_delta != 0.) {
@@ -1311,10 +1412,14 @@ pub(crate) fn paint_line(
                     let saturation = line_pose.saturation * word.saturation * pose.saturation * custom.saturation;
                     let brightness = line_pose.brightness * word.brightness * pose.brightness * custom.brightness;
                     let hue = line_pose.hue + word.hue + pose.hue + custom.hue;
-                    if saturation == 1. && brightness == 1. && hue == 0. {
+                    let sepia = ink.map_or(0., |p| p.number(Fx::Sepia, 0.).clamp(0., 1.));
+                    if saturation == 1. && brightness == 1. && hue == 0. && sepia == 0. {
                         return c;
                     }
-                    filtered(c, &Placement { saturate: saturation, brightness, tint: Tint::new(0., hue), ..placement })
+                    filtered(
+                        c,
+                        &Placement { saturate: saturation, brightness, tint: Tint::new(sepia, hue), ..placement },
+                    )
                 };
                 let gain = if placement.hdr {
                     let row = match group.kind {
@@ -1326,7 +1431,7 @@ pub(crate) fn paint_line(
                 } else {
                     1.
                 };
-                let quad = Quad {
+                let mut quad = Quad {
                     rect: to_canvas(affine.rect(rect), &placement),
                     uv,
                     unlit: fade_letter(color(unlit)),
@@ -1334,6 +1439,19 @@ pub(crate) fn paint_line(
                     ramp: sweep_ramp(slot, glyph, look.edge, theme.swipe_fade(), dpr),
                     wave: [weight, 0.0, Quad::TEXT, 0.0],
                 };
+                if let Some(p) = ink {
+                    if let Some(f) = p.get(Fx::Feather) {
+                        quad.ramp = sweep_ramp(slot, glyph, look.edge, f.max(0.001), dpr)
+                    }
+                    if let Some(angle) = p.get(Fx::Direction) {
+                        let (sin, cos) = angle.to_radians().sin_cos();
+                        let k = quad.ramp[0];
+                        quad.ramp[0] = k * cos;
+                        quad.ramp[1] = k * sin;
+                        quad.ramp[2] += k * ((1. - cos) * (uv[0] + uv[2]) - sin * (uv[1] + uv[3])) * 0.5;
+                    }
+                    p.transform(&mut quad, affine, &placement);
+                }
                 if shadow_mix > 0. && group.kind == RowKind::Main {
                     let mut i = accent_start;
                     for (layers, alpha) in accent_layers {
@@ -1359,7 +1477,6 @@ pub(crate) fn paint_line(
                         blurs[shadow_start + i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
                     }
                 }
-                let mut quad = quad;
                 if gain > 1. {
                     quad.wave[1] = gain.min(4. / gains.active_gain);
                 }
@@ -1370,6 +1487,10 @@ pub(crate) fn paint_line(
                         halo.wave[1] = gain.min(4. / theme.glow_gain);
                     }
                     blurs.last_mut().unwrap().quads.push(halo);
+                }
+                if let Some(p) = ink.filter(|p| p.get(Fx::ShadowColor).is_some()) {
+                    p.shadow(quad, opacity * custom.alpha, blurs);
+                    glow_part = None;
                 }
                 let blur = (line_pose.blur + word.blur + pose.blur + custom.blur).clamp(0., 128.);
                 if blur > 0. {
@@ -1405,7 +1526,8 @@ pub(crate) fn paint_line(
                 };
                 let pulse =
                     Affine::scale_about(pivot, start_scale + (theme.instrumental_pulse_scale - start_scale) * swell);
-                let affine = line_affine.then(pulse);
+                let affine = line_affine.then(pulse).then(Affine::about(pivot, row.motion, layout.static_em));
+                let mark = out.len();
                 let idle = theme.instrumental_idle_opacity;
                 let shown = if placement.held_pulse.is_some() && theme.icon_browsing_opacity.is_some() {
                     theme.icon_browsing_opacity.unwrap_or(idle)
@@ -1424,7 +1546,10 @@ pub(crate) fn paint_line(
                     1.
                 };
                 let placement = Placement {
-                    opacity: placement.opacity * shown * (from + (theme.instrumental_pulse_opacity - from) * swell),
+                    opacity: placement.opacity
+                        * row.alpha
+                        * shown
+                        * (from + (theme.instrumental_pulse_opacity - from) * swell),
                     ..placement
                 };
                 if line.instrumental {
@@ -1460,6 +1585,12 @@ pub(crate) fn paint_line(
                 } else {
                     push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme, gains);
                 }
+                if let Some(c) = ink.and_then(|p| p.color(Fx::Color)) {
+                    for q in &mut out[mark..] {
+                        q.lit = premultiply(c, q.lit[3]);
+                        q.unlit = premultiply(c, q.unlit[3]);
+                    }
+                }
             }
             Owner::Pill | Owner::Translation | Owner::Romanization | Owner::Credits | Owner::Icon => {
                 let sung = |rest: Rgba, to: Option<Rgba>| match to {
@@ -1487,6 +1618,7 @@ pub(crate) fn paint_line(
                 if slot.owner == Owner::Translation {
                     slide.ty += placement.translation_dy;
                 }
+                let color = ink.map_or(color, |p| sung(p.color(Fx::Color).unwrap_or(color), p.color(Fx::Active)));
                 let flat = premultiply(filtered(color, &placement), placement.opacity * entry);
                 if let Ink::Pill { radius, solid } = slot.ink {
                     // The default 5% white fill has a 10% border over it (14.5% total).
@@ -1504,8 +1636,14 @@ pub(crate) fn paint_line(
                     let Some(crop) = reveal_rect(rect, top + theme.decoration_reveal * entry) else { continue };
                     rect = crop;
                 }
-                let quad = Quad {
-                    rect: to_canvas(line_affine.then(slide).rect(rect), &placement),
+                let mut quad = Quad {
+                    rect: to_canvas(
+                        line_affine
+                            .then(slide)
+                            .then(Affine::about(centre(&slot.rect), row.motion, layout.static_em))
+                            .rect(rect),
+                        &placement,
+                    ),
                     uv: uv_of(slot, rect, dpr),
                     unlit: flat,
                     lit: flat,
@@ -1525,7 +1663,25 @@ pub(crate) fn paint_line(
                         0.0,
                     ],
                 };
-                out.push(quad);
+                if let Some(p) = ink {
+                    p.transform(&mut quad, line_affine.then(slide), &placement);
+                    let tint = Tint::new(p.number(Fx::Sepia, 0.).clamp(0., 1.), row.hue);
+                    quad.unlit = filtered(
+                        quad.unlit,
+                        &Placement { saturate: row.saturation, brightness: row.brightness, tint, ..placement },
+                    )
+                    .map(|v| v * row.alpha);
+                    quad.lit = quad.unlit;
+                    if placement.hdr && row.gain > 1. {
+                        quad.wave[1] = (quad.wave[1].max(1.) * row.gain).min(4.);
+                    }
+                    p.shadow(quad, quad.lit[3], blurs);
+                }
+                if row.blur > 0. {
+                    blurs.push(Blur { sigma: row.blur, quads: vec![quad] })
+                } else {
+                    out.push(quad);
+                }
             }
         }
     }
@@ -1826,7 +1982,7 @@ pub(crate) fn motion_end(line: &Line, layout: &LineLayout, theme: &Theme) -> f32
         }
     }
     if tracks.letter.is_empty() && tracks.syllable.is_empty() && tracks.word.is_empty() {
-        return end;
+        return end.max(row_end(line, theme));
     }
     let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
     if !tracks.word.is_empty() || !tracks.syllable.is_empty() {
@@ -1856,7 +2012,20 @@ pub(crate) fn motion_end(line: &Line, layout: &LineLayout, theme: &Theme) -> f32
             end = end.max(part.start_s + tracks.letter.end_s(&inputs, part.duration_s, j as usize));
         }
     }
-    end
+    end.max(row_end(line, theme))
+}
+
+fn row_end(line: &Line, theme: &Theme) -> f32 {
+    if theme.animations.rows.is_empty() {
+        return 0.;
+    }
+    let inputs = Inputs::for_line(line, line.start_s, 0., false, Default::default());
+    theme
+        .animations
+        .rows
+        .iter()
+        .map(|(_, clips)| line.start_s + clips.end_s(&inputs, line.duration_s, 0))
+        .fold(0., f32::max)
 }
 
 /// Shaping fixes cluster indices, positions and sweep windows. Keep their timing

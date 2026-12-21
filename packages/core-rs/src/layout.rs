@@ -178,6 +178,7 @@ pub struct LineGeometry {
 
 #[derive(Clone, Debug)]
 pub struct LineLayout {
+    pub(crate) paint_state: Option<Box<crate::paint::PaintState>>,
     pub(crate) stages: crate::weights::Stages,
     /// Last rendered weights in timed glyph order, only in exact mode.
     pub(crate) exact_weights: Vec<f32>,

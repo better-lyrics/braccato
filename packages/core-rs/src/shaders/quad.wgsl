@@ -99,6 +99,24 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
 }
 
 @vertex
+fn vs_affine(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
+    var glyph = instance;
+    if instance.ramp.w <= -524288.0 && instance.wave.z > 0.0 {
+        let packed = u32(-instance.ramp.w);
+        let angle = f32(packed & 1023u) * 0.00613592315;
+        let skew = tan((vec2<f32>(f32((packed >> 10u) & 127u), f32(packed >> 17u)) - 64.0) * 0.0232710567);
+        let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
+        let d = (corner - 0.5) * instance.rect.zw;
+        let v = d + d.yx * skew;
+        let c = cos(angle);
+        let s = sin(angle);
+        glyph.rect = vec4<f32>(instance.rect.xy - d + vec2<f32>(c*v.x-s*v.y,s*v.x+c*v.y),instance.rect.zw);
+        glyph.ramp.w = 0.0;
+    }
+    return project(glyph, vertex);
+}
+
+@vertex
 fn vs_main(instance: Instance, @builtin(vertex_index) vertex: u32) -> Varyings {
     return project(instance, vertex);
 }
