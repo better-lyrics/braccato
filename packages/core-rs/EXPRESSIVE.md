@@ -145,7 +145,7 @@ In keyframes, motion formulas and focus, `combine(…)` stacks with the underlyi
 | Rule | Properties |
 | --- | --- |
 | Add | `font-weight` (weight units), `width` (fraction of original advance), `letter-spacing` and `translate-x` / `translate-y` (px or em), `blur` and `glow-radius` (px), `hue-rotate` (degrees) |
-| Multiply | `scale`, `scale-x`, `scale-y`, `opacity`, `glow`, `brightness`, `saturate` |
+| Multiply | `scale`, `scale-x`, `scale-y`, `opacity`, `glow`, `hdr-gain`, `brightness`, `saturate` |
 
 Keyframe `width` and `letter-spacing` shift neighbors in visual order, anchor the alignment edge or center and compress a full row to fit without rewrapping. Use `scale-x` to stretch glyphs in place.
 
@@ -196,17 +196,35 @@ pnpm bench --expressive --weight-stages exact --scenarios kettle --start 9 --run
 
 ### HDR highlights
 
-Set the gains independently on the container.
+Use `when hdr` when the display reports high dynamic range and the browser accepts extended WebGPU output. `when sdr` covers every other case, including WebGL2. Moving the window or changing display mode selects the matching rules live. Combine either condition with other groups, using one range per nesting path.
+
+Compile this Rics example and pass its rules to `setTheme`.
 
 ```css
-.blyrics-container {
-  --blyrics-active-hdr-gain: 1.5;
-  --blyrics-glow-hdr-gain: 2;
+@lyrics {
+  when hdr and richsync {
+    @keyframes flare {
+      40% { hdr-gain: 2.5; }
+    }
+    line:active { hdr-gain: 1.25; }
+    word {
+      hdr-gain: 1 + expression.intensity;
+      glow { enabled: true; hdr-gain: 1.5; }
+    }
+    letter { animation: flare when(letter.duration > 300ms); }
+  }
+  when sdr { line:active { color: #fff4dd; } }
 }
 ```
 
-Gains are linear-light multipliers from 1 to 4, defaulting to 1. The active gain covers the sung color and instrumental fills. The glow gain affects the light entering the blur. Neither changes alpha. Image colors and background colors stay unchanged.
+`hdr-gain` multiplies linear light. Values start at 1 and the product caps at 4. A letter at 2.5× on a 2× word reaches 4×. Opacity, backgrounds and images stay unchanged. SDR ignores gain.
 
-A gain above 1 requests an extended sRGB `rgba16float` canvas when the display matches `(dynamic-range: high)`. The renderer checks the browser's tone mapping configuration and falls back to its preferred SDR format if extended output is unavailable. Changing screens or themes updates the output. `renderer.stats().hdr` reports the selected canvas mode. The actual brightness depends on the OS and display. The 2D `snapshot()` API stays SDR.
+- Use motion formulas on `line`, `word`, `syllable` and `letter`, focus formulas or keyframes to brighten both text and its glow. A missing endpoint returns to 1. Timing-only gains resolve at layout. Live inputs such as intensity follow playback.
+- `line:active` controls the sung color and instrumental fill. `word { glow { … } }` controls light entering the blur. Each multiplies with motion on its own layer.
+- Set `hdr-gain` directly on `backing`, `translation`, `romanization`, `instrumental` or its `ring`. The ring multiplies the instrumental fill gain.
 
-Run `pnpm exec tsx tooling/browser/hdr.ts` after a build to check switching, fallback and the float values written to the canvas.
+A matching theme that can exceed 1 requests a 16-bit extended sRGB canvas, even between peaks. Neutral themes keep the preferred 8-bit format. Actual brightness depends on the display and OS.
+
+For direct CSS, the two independent base gains are `--blyrics-active-hdr-gain` and `--blyrics-glow-hdr-gain`. The vertex shader applies per-glyph motion gain to text and halo masks before filtering. With display-scoped rules, `braccato:dynamic-range` reports the selected scope in `event.detail.hdr`. Check `renderer.stats().hdr` for the actual canvas format. A 2D `snapshot()` stays SDR.
+
+Run `pnpm exec tsx tooling/browser/hdr.ts` after a build to check scope switching, fallback and the float values written to the canvas.

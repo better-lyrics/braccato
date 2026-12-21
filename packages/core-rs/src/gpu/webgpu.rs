@@ -476,6 +476,7 @@ impl BlurCache {
             let shift = (a.rect[0] - b.rect[0]).abs().max((a.rect[1] - b.rect[1]).abs());
             (a.wave[2] as u32) % 4 == 1
                 && a.ramp[3] == 0.
+                && a.wave[1] <= 1.
                 && a.unlit == a.lit
                 && b.unlit == b.lit
                 && a.uv == b.uv

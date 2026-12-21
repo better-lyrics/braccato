@@ -281,6 +281,12 @@ pub struct Theme {
     pub hdr_requested: bool,
     pub active_gain: f32,
     pub glow_gain: f32,
+    pub backing_gain: f32,
+    pub translation_gain: f32,
+    pub romanization_gain: f32,
+    pub instrumental_gain: f32,
+    pub ring_gain: f32,
+
     pub swipe_start_from: f32,
     pub swipe_start_to: f32,
     pub swipe_end_from: f32,
@@ -433,6 +439,7 @@ pub struct Theme {
 }
 
 mod numeric;
+pub(crate) use numeric::LineGains;
 use numeric::Numeric;
 
 pub(crate) fn plate_origin(v: &str) -> Option<f32> {
@@ -1218,6 +1225,11 @@ impl Theme {
 
             hdr_requested: false,
             active_gain: num("--blyrics-active-hdr-gain", 1.).clamp(1., 4.),
+            backing_gain: num("--blyrics-backing-hdr-gain", 1.).clamp(1., 4.),
+            translation_gain: num("--blyrics-translation-hdr-gain", 1.).clamp(1., 4.),
+            romanization_gain: num("--blyrics-romanization-hdr-gain", 1.).clamp(1., 4.),
+            instrumental_gain: num("--blyrics-instrumental-hdr-gain", 1.).clamp(1., 4.),
+            ring_gain: num("--blyrics-ring-hdr-gain", 1.).clamp(1., 4.),
             glow_gain: num("--blyrics-glow-hdr-gain", 1.).clamp(1., 4.),
             swipe_start_from: num("--blyrics-highlight-swipe-start-from", -0.2),
             swipe_start_to: num("--blyrics-highlight-swipe-start-to", 1.4),

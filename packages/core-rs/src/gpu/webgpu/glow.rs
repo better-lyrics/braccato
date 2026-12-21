@@ -44,9 +44,14 @@ pub(super) fn fits(regions: &[BlurInput], used: (u32, u32)) -> bool {
 fn monochrome(glyphs: &[Quad]) -> bool {
     !glyphs.is_empty()
         && glyphs.len() <= MAX_GLYPHS
-        && glyphs
-            .iter()
-            .all(|q| q.plain_mask() && q.unlit == [0.; 4] && q.lit == glyphs[0].lit && q.rect[2] > 0. && q.rect[3] > 0.)
+        && glyphs.iter().all(|q| {
+            q.plain_mask()
+                && q.wave[1] <= 1.
+                && q.unlit == [0.; 4]
+                && q.lit == glyphs[0].lit
+                && q.rect[2] > 0.
+                && q.rect[3] > 0.
+        })
 }
 
 impl Gpu {

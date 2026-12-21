@@ -57,6 +57,13 @@ struct Varyings {
     @location(5) fade: vec2<f32>,
 }
 
+fn amplify(color: vec4<f32>, gain: f32) -> vec4<f32> {
+    let rgb = color.rgb / max(color.a, 1e-8);
+    let linear = select(pow((rgb + 0.055) / 1.055, vec3<f32>(2.4)), rgb / 12.92, rgb <= vec3<f32>(0.04045)) * gain;
+    let encoded = select(1.055 * pow(linear, vec3<f32>(1.0 / 2.4)) - 0.055, linear * 12.92, linear <= vec3<f32>(0.0031308));
+    return vec4<f32>(encoded * color.a, color.a);
+}
+
 fn project(instance: Instance, vertex: u32) -> Varyings {
     let corner = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
     var out: Varyings;
@@ -70,6 +77,10 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
     out.texel = mix(instance.uv.xy, instance.uv.zw, corner);
     out.unlit = instance.unlit;
     out.lit = instance.lit;
+    if instance.wave.y > 1.0 && instance.ramp.w == 0.0 && (i32(instance.wave.z) & 3) == 1 && instance.wave.z > 0.0 {
+        out.unlit = amplify(instance.unlit, instance.wave.y);
+        out.lit = amplify(instance.lit, instance.wave.y);
+    }
     out.ramp = instance.ramp;
     out.wave = instance.wave;
     out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));

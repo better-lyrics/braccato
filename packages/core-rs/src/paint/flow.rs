@@ -180,7 +180,7 @@ pub(super) fn sample(
                 }
                 if let Some(letter) = letters.get_mut(cell.draw) {
                     let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-                    *letter = frame.letter(cell.part, &slot.glyph, style, rect, &layout.timings);
+                    *letter = frame.letter(cell.part, &slot.glyph, style, rect, layout);
                     apply(letter);
                 } else if let (Some(track), Some(i)) = (&advance, slot.glyph.letter) {
                     if let Some(timing) = layout.timings.get(style.timing_base + i as usize) {
