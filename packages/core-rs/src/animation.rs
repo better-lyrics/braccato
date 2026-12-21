@@ -12,6 +12,9 @@ pub struct Pose {
     pub glow: f32,
     pub glow_radius: Option<f32>,
     pub weight: Option<f32>,
+    pub envelope: f32,
+    pub pulse_weight: f32,
+    pub pulse_width: f32,
     pub weight_delta: f32,
     pub width: f32,
     pub spacing: [f32; 2],
@@ -30,6 +33,9 @@ impl Pose {
         glow: 1.,
         glow_radius: None,
         weight: None,
+        envelope: 1.,
+        pulse_weight: 1.,
+        pulse_width: 1.,
         weight_delta: 0.,
         width: 0.,
         spacing: [0.; 2],
@@ -50,6 +56,9 @@ impl Pose {
                 .or(b.glow_radius)
                 .map(|_| mix(a.glow_radius.unwrap_or(0.), b.glow_radius.unwrap_or(0.), t)),
             weight: a.weight.or(b.weight).map(|_| mix(a.weight.unwrap_or(weight), b.weight.unwrap_or(weight), t)),
+            envelope: mix(a.envelope, b.envelope, t),
+            pulse_weight: mix(a.pulse_weight, b.pulse_weight, t),
+            pulse_width: mix(a.pulse_width, b.pulse_width, t),
             weight_delta: mix(a.weight_delta, b.weight_delta, t),
             width: mix(a.width, b.width, t),
             spacing: std::array::from_fn(|i| mix(a.spacing[i], b.spacing[i], t)),
@@ -68,6 +77,9 @@ impl Pose {
             glow: self.glow * inner.glow,
             glow_radius: inner.glow_radius.or(self.glow_radius),
             weight: inner.weight.or(self.weight),
+            envelope: self.envelope * inner.envelope,
+            pulse_weight: self.pulse_weight * inner.pulse_weight,
+            pulse_width: self.pulse_width * inner.pulse_width,
             weight_delta: self.weight_delta + inner.weight_delta,
             width: self.width + inner.width,
             spacing: [self.spacing[0] + inner.spacing[0], self.spacing[1] + inner.spacing[1]],
@@ -384,36 +396,35 @@ impl Clip {
     }
 
     fn sample(&self, clock: &Clock<'_>) -> Pose {
+        self.active_sample(clock).unwrap_or(Pose::REST)
+    }
+    fn active_sample(&self, clock: &Clock<'_>) -> Option<Pose> {
         if let Some(condition) = &self.condition {
             if condition.eval(&clock.inputs).unwrap_or(0.) == 0. {
-                return Pose::REST;
+                return None;
             }
         }
         let progress = if let Some(timeline) = &self.timeline {
-            let Some(t) = timeline.eval(&clock.inputs) else {
-                return Pose::REST;
-            };
-            t
+            timeline.eval(&clock.inputs)?
         } else if let Some(name) = &self.channel {
             if !(0.0..=clock.duration).contains(&clock.elapsed) {
-                return Pose::REST;
+                return None;
             }
-            let Some(value) = clock.expression.and_then(|e| e.value(name, clock.elapsed / clock.duration.max(0.001)))
-            else {
-                return Pose::REST;
-            };
+            let value = clock.expression?.value(name, clock.elapsed / clock.duration.max(0.001))?;
             value.clamp(0., 1.)
         } else {
             let (delay, duration) = self.interval(&clock.inputs, clock.duration, clock.index);
             let t = (clock.elapsed - delay) / duration;
             if !(0.0..=self.repeat as f32).contains(&t) {
-                return Pose::REST;
+                return None;
             }
             self.iteration_progress(t)
         };
-        self.formulas
-            .iter()
-            .fold(self.at(progress, clock.weight), |pose, track| pose.compose(track.sample(progress, clock)))
+        Some(
+            self.formulas
+                .iter()
+                .fold(self.at(progress, clock.weight), |pose, track| pose.compose(track.sample(progress, clock))),
+        )
     }
 
     fn interval(&self, inputs: &Inputs, duration: f32, index: usize) -> (f32, f32) {
@@ -484,7 +495,9 @@ impl Clock<'_> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Clips(Vec<Binding>);
+pub struct Clips(Vec<Binding>, Option<Box<handoff::Plan>>);
+mod handoff;
+pub(crate) use handoff::History;
 
 #[derive(Clone, Debug)]
 enum Binding {
@@ -605,6 +618,9 @@ impl Clips {
     }
 
     pub(crate) fn advance_track(&self) -> Option<AdvanceTrack<'_>> {
+        if self.1.is_some() {
+            return None;
+        }
         let [Binding::Keyframes(clip)] = self.0.as_slice() else { return None };
         if !clip.formulas.is_empty()
             || !clip.motion.0.is_empty()
@@ -662,6 +678,9 @@ impl Clips {
     }
 
     pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
+        if self.1.is_some() {
+            return None;
+        }
         let Binding::Keyframes(first) = self.0.first()? else {
             return None;
         };
@@ -796,7 +815,7 @@ impl Animations {
         if names.iter().all(String::is_empty) {
             return Self::default();
         }
-        let [focus, before, after, empty, line, word, syllable, letter] = names.map(|names| {
+        let mut targets = names.map(|names| {
             Clips(
                 names
                     .split(',')
@@ -827,8 +846,18 @@ impl Animations {
                         Some(Binding::Keyframes(Box::new(clip)))
                     })
                     .collect(),
+                None,
             )
         });
+        for (target, clips) in ["focus", "focus-before", "focus-after", "empty", "line", "word", "syllable", "letter"]
+            .into_iter()
+            .zip(&mut targets)
+        {
+            if !clips.is_empty() {
+                clips.plan(&raw(&format!("--blyrics-{target}-layers")), &raw(&format!("--blyrics-{target}-handoff")));
+            }
+        }
+        let [focus, before, after, empty, line, word, syllable, letter] = targets;
         let mut tracks = Self { focus, before, after, empty, line, word, syllable, letter, ..Default::default() };
         for target in [&mut tracks.line, &mut tracks.focus, &mut tracks.before, &mut tracks.after] {
             target.cache_gains(&mut tracks.gains[0]);
@@ -1042,7 +1071,7 @@ mod tests {
     #[test]
     fn formulas_mix_independent_clocks_and_cues_on_seek() {
         let program = Program::parse("formula(translate-y em 1 neg line.progress mul word.progress mul syllable.progress mul expression.intensity mul expression.stretch add)").unwrap();
-        let clips = Clips(vec![Binding::Formula(program)]);
+        let clips = Clips(vec![Binding::Formula(program)], None);
         let curve = Expression([("intensity".into(), vec![[0., 0.], [1., 1.]])].into());
         let at = |elapsed| {
             clips
@@ -1087,7 +1116,7 @@ mod tests {
             ),
             condition: Some(Program::parse("formula(when number syllable.duration 500 gt)").unwrap()),
         };
-        let clips = Clips(vec![Binding::Keyframes(Box::new(clip))]);
+        let clips = Clips(vec![Binding::Keyframes(Box::new(clip))], None);
         let at = |ms, length| {
             let inputs = Inputs { part_ms: length, part_elapsed: ms, ..Default::default() };
             clips
@@ -1161,7 +1190,8 @@ mod tests {
             second.alpha.finish(1.);
             second.weight.push(0.5, Some(Some(820.)), Easing::Linear);
             second.weight.finish(None);
-            let clips = Clips(vec![Binding::Keyframes(Box::new(first.clone())), Binding::Keyframes(Box::new(second))]);
+            let clips =
+                Clips(vec![Binding::Keyframes(Box::new(first.clone())), Binding::Keyframes(Box::new(second))], None);
             let schedule = clips.schedule().unwrap();
             for length in [0., 500., 501.] {
                 let mut inputs = Inputs { part_ms: length, word_ms: 900., ..Default::default() };
@@ -1189,7 +1219,7 @@ mod tests {
             }
         }
         first.condition = Some(Program::parse("formula(when number expression.intensity 0 gt)").unwrap());
-        assert!(Clips(vec![Binding::Keyframes(Box::new(first))]).schedule().is_none());
+        assert!(Clips(vec![Binding::Keyframes(Box::new(first))], None).schedule().is_none());
         assert!(timeline("syllable.elapsed playback.rate div").window().is_none());
         assert!(timeline("syllable.elapsed 0 div").window().unwrap().resolve(&Inputs::default()).is_none());
     }
@@ -1228,7 +1258,7 @@ mod tests {
         };
         clip.alpha.push(0., Some(0.), Easing::Linear);
         clip.alpha.finish(1.);
-        let empty = Clips(vec![Binding::Keyframes(Box::new(clip.clone()))]);
+        let empty = Clips(vec![Binding::Keyframes(Box::new(clip.clone()))], None);
         assert_eq!(empty.empty_duration(), 2.25);
         assert_eq!(empty.empty_pose(0., 400.).alpha, 0.);
         assert_eq!(empty.empty_pose(1.25, 400.).alpha, 1.);

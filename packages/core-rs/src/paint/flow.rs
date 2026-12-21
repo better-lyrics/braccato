@@ -170,6 +170,7 @@ pub(super) fn sample(
                 let mut width = frame.line_pose.width;
                 let mut spacing = frame.line_pose.spacing;
                 let mut apply = |pose: &Pose| {
+                    change.extra *= pose.pulse_width;
                     width += pose.width;
                     spacing[0] += pose.spacing[0];
                     spacing[1] += pose.spacing[1];

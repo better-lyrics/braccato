@@ -1,0 +1,266 @@
+use super::{time, Binding, Clips, Clock, Pose};
+use std::{cell::RefCell, collections::HashMap};
+
+#[derive(Clone, Debug)]
+pub(super) struct Plan {
+    masks: Vec<u32>,
+    duration: f64,
+}
+
+#[derive(Clone, Debug)]
+struct Transition {
+    winners: u16,
+    from: Pose,
+    last: Pose,
+    start: f64,
+    time: f64,
+}
+
+type States = HashMap<(u8, usize, usize), Transition>;
+#[derive(Clone, Debug, Default)]
+pub(crate) struct History(RefCell<Option<Box<States>>>);
+
+impl Transition {
+    fn update(&mut self, winners: u16, value: Pose, now: f64, duration: f64, weight: f32) -> Pose {
+        if self.winners != winners {
+            self.from = self.last;
+            self.start = now;
+            self.winners = winners;
+        }
+        let t = ((now - self.start) / duration).clamp(0., 1.) as f32;
+        self.last = if t >= 1. || now < self.time { value } else { Pose::lerp(self.from, value, t, weight) };
+        self.time = now;
+        self.last
+    }
+}
+
+macro_rules! channels {
+    ($($key:literal => $flag:ident = $index:literal),*) => {
+        $(const $flag:u32=1<<$index;)*
+        fn mask(names:&str)->u32{
+            names.split('+').fold(0,|bits,name|bits|match name{
+                $($key=>$flag,)*
+                "scale"=>SCALE_X|SCALE_Y,
+                "transform"=>TRANSFORM,
+                _=>0,
+            })
+        }
+    }
+}
+channels! {"font-weight"=>FONT_WEIGHT=0,
+"width"=>WIDTH=1,
+"letter-spacing"=>LETTER_SPACING=2,
+"translate-x"=>TRANSLATE_X=3,
+"translate-y"=>TRANSLATE_Y=4,
+"scale-x"=>SCALE_X=5,
+"scale-y"=>SCALE_Y=6,
+"opacity"=>OPACITY=7,
+"glow"=>GLOW=8,
+"glow-radius"=>GLOW_RADIUS=9,
+"blur"=>BLUR=10,
+"brightness"=>BRIGHTNESS=11,
+"saturate"=>SATURATE=12,
+"hue-rotate"=>HUE_ROTATE=13,
+"hdr-gain"=>HDR_GAIN=14}
+const TRANSFORM: u32 = TRANSLATE_X | TRANSLATE_Y | SCALE_X | SCALE_Y;
+
+impl Pose {
+    fn reset(&mut self, bits: u32) {
+        if bits & FONT_WEIGHT != 0 {
+            self.weight = None;
+            self.weight_delta = 0.;
+            self.pulse_weight = 0.;
+        }
+        if bits & WIDTH != 0 {
+            self.width = 0.;
+            self.pulse_width = 0.;
+        }
+        if bits & LETTER_SPACING != 0 {
+            self.spacing = [0.; 2];
+        }
+        if bits & TRANSLATE_X != 0 {
+            self.motion.tx_px = 0.;
+            self.motion.tx_em = 0.;
+        }
+        if bits & TRANSLATE_Y != 0 {
+            self.motion.ty_px = 0.;
+            self.motion.ty_em = 0.;
+        }
+        if bits & SCALE_X != 0 {
+            self.motion.sx = 1.;
+        }
+        if bits & SCALE_Y != 0 {
+            self.motion.sy = 1.;
+        }
+        if bits & OPACITY != 0 {
+            self.alpha = 1.;
+        }
+        if bits & GLOW != 0 {
+            self.glow = 1.;
+            self.envelope = 0.;
+        }
+        if bits & GLOW_RADIUS != 0 {
+            self.glow_radius = None;
+            self.envelope = 0.;
+            self.radius_delta = 0.;
+        }
+        if bits & BLUR != 0 {
+            self.blur = 0.;
+        }
+        if bits & BRIGHTNESS != 0 {
+            self.brightness = 1.;
+        }
+        if bits & SATURATE != 0 {
+            self.saturation = 1.;
+        }
+        if bits & HUE_ROTATE != 0 {
+            self.hue = 0.;
+        }
+        if bits & HDR_GAIN != 0 {
+            self.gain = 1.;
+        }
+    }
+}
+
+impl Clips {
+    pub(crate) fn controls_motion(&self) -> bool {
+        self.1.as_ref().is_some_and(|plan| plan.masks.iter().any(|mask| mask & TRANSFORM != 0))
+    }
+
+    pub(super) fn plan(&mut self, names: &str, duration: &str) {
+        if names.is_empty() {
+            return;
+        }
+        let masks: Vec<_> = names.split_whitespace().map(mask).collect();
+        if masks.len() == self.0.len() {
+            self.1 =
+                Some(Box::new(Plan { masks, duration: 1000. * time(duration).unwrap_or(0.1).clamp(0., 5.) as f64 }));
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        mut clock: Clock<'_>,
+        history: &History,
+        key: (u8, usize, usize),
+        now: f64,
+        mut pose: Pose,
+    ) -> Pose {
+        let Some(plan) = &self.1 else { return pose.compose(self.sample(clock)) };
+        if self.uses_cues() && clock.expression.is_some() {
+            clock.inputs.cues = super::Inputs::channels(clock.expression, clock.elapsed / clock.duration.max(0.001));
+        }
+        let mut active = 0u16;
+        for (i, binding) in self.0.iter().enumerate() {
+            let sample = match binding {
+                Binding::Keyframes(c) => c.active_sample(&clock),
+                Binding::Formula(p) if (0.0..=clock.duration).contains(&clock.elapsed) => {
+                    clock.value(p).map(|v| p.with_value(v))
+                }
+                _ => None,
+            };
+            if let Some(sample) = sample {
+                active |= 1 << i;
+                pose.reset(plan.masks[i]);
+                pose = pose.compose(sample);
+            }
+        }
+        if plan.duration == 0. {
+            return pose;
+        }
+        let mut covered = 0;
+        let mut winners = 0;
+        for (i, &bits) in plan.masks.iter().enumerate().rev() {
+            if active & (1 << i) != 0 && (bits == 0 || bits & !covered != 0) {
+                winners |= 1 << i;
+                covered |= bits;
+            }
+        }
+        history
+            .0
+            .borrow_mut()
+            .get_or_insert_with(Default::default)
+            .entry(key)
+            .or_insert(Transition { winners, from: pose, last: pose, start: now - plan.duration, time: now })
+            .update(winners, pose, now, plan.duration, clock.weight)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        animation::Animations,
+        program::{Keyframe, Keyframes},
+    };
+    #[test]
+    fn live_guard_changes_are_continuous_even_when_reversed() {
+        let mut frames = Keyframes::default();
+        for (name, value) in [("first", "0.2"), ("last", "1")] {
+            frames.insert(
+                name.into(),
+                ["from", "to"]
+                    .map(|offset| Keyframe {
+                        offset: offset.into(),
+                        values: [("opacity".into(), value.into())].into_iter().collect(),
+                    })
+                    .to_vec(),
+            );
+        }
+        let tracks = Animations::read(&frames, |key| match key {
+            "--blyrics-letter-animation" => {
+                "first, last formula(when number playback.rate 1 gt), formula(opacity number 0.5)".into()
+            }
+            "--blyrics-letter-layers" => "opacity opacity -".into(),
+            "--blyrics-letter-handoff" => "100ms".into(),
+            _ => String::new(),
+        });
+        let history = History::default();
+        let mut last = 0.1_f32;
+        for tick in 0..50 {
+            let mut clock = Clock {
+                weight: 400.,
+                elapsed: 0.5,
+                duration: 1.,
+                index: 0,
+                expression: None,
+                inputs: Default::default(),
+                gains: &[],
+            };
+            clock.inputs.frame.rate = if (2..17).contains(&tick) || (22..28).contains(&tick) { 2. } else { 1. };
+            let pose = tracks.letter.resolve(clock, &history, (3, 0, 0), tick as f64 * 10., Pose::REST);
+            assert!((pose.alpha - last).abs() < 0.041, "{tick} {}", pose.alpha);
+            if tick == 15 {
+                assert_eq!(pose.alpha, 0.5);
+            }
+            last = pose.alpha;
+        }
+        assert_eq!(last, 0.1);
+    }
+    #[test]
+    fn plain_sets_replace_focus_and_pulse_before_relative_contributions() {
+        let tracks = Animations::read(&Keyframes::default(), |key| match key {
+            "--blyrics-line-animation" => "formula(font-weight number 700), formula(width number 0.1)".into(),
+            "--blyrics-line-layers" => "font-weight width".into(),
+            _ => String::new(),
+        });
+        let base = Pose { weight: Some(600.), width: 0.3, weight_delta: 40., ..Pose::REST };
+        let pose = tracks.line.resolve(
+            Clock {
+                weight: 400.,
+                elapsed: 0.5,
+                duration: 1.,
+                index: 0,
+                expression: None,
+                inputs: Default::default(),
+                gains: &[],
+            },
+            &History::default(),
+            (0, 0, 0),
+            0.,
+            base,
+        );
+        assert_eq!(pose.weight, Some(700.));
+        assert_eq!((pose.width, pose.weight_delta, pose.pulse_width, pose.pulse_weight), (0.1, 0., 0., 0.));
+    }
+}

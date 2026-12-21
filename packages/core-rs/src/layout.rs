@@ -182,6 +182,7 @@ pub struct LineLayout {
     /// Last rendered weights in timed glyph order, only in exact mode.
     pub(crate) exact_weights: Vec<f32>,
     pub(crate) motion_end_s: f32,
+    pub(crate) history: crate::animation::History,
     pub(crate) line_gains: crate::theme::LineGains,
     pub(crate) gains: Vec<f32>,
     pub(crate) timings: Vec<crate::animation::Timing>,

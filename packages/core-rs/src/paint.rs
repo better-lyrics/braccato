@@ -857,14 +857,14 @@ impl<'a> Frame<'a> {
                 || !tracks.syllable.is_empty()
                 || line.parts.iter().any(|p| p.expression.is_some()))
         {
-            part_poses(line, layout, theme, moment, weight)
+            part_poses(line, layout, theme, moment, weight, phase)
         } else {
             Vec::new()
         };
-        let line_pose = if let Some(elapsed) = moment.empty_elapsed {
-            tracks.empty.empty_pose(elapsed, weight)
+        let line_clock = if let Some(elapsed) = moment.empty_elapsed {
+            Ok(tracks.empty.empty_pose(elapsed, weight))
         } else if phase == Phase::Live && live && !tracks.line.is_empty() {
-            tracks.line.sample(Clock {
+            Err(Clock {
                 gains: &layout.gains,
                 weight,
                 elapsed: moment.lyric - line.start_s,
@@ -880,11 +880,11 @@ impl<'a> Frame<'a> {
                 ),
             })
         } else {
-            Pose::REST
+            Ok(Pose::REST)
         };
         let side = if moment.distance < 0. { &tracks.before } else { &tracks.after };
-        let line_pose = if tracks.focus.is_empty() && (moment.distance == 0. || side.is_empty()) {
-            line_pose
+        let base = if tracks.focus.is_empty() && (moment.distance == 0. || side.is_empty()) {
+            Pose::REST
         } else {
             let clock = Clock {
                 gains: &layout.gains,
@@ -896,7 +896,11 @@ impl<'a> Frame<'a> {
                 inputs: Inputs::for_line(line, moment.lyric, moment.distance, true, moment.frame),
             };
             let side_pose = if moment.distance == 0. { Pose::REST } else { side.sample(clock) };
-            tracks.focus.sample(clock).compose(side_pose).compose(line_pose)
+            tracks.focus.sample(clock).compose(side_pose)
+        };
+        let line_pose = match line_clock {
+            Ok(p) => base.compose(p),
+            Err(c) => tracks.line.resolve(c, &layout.history, (0, 0, 0), moment.now_ms, base),
         };
         let part_themes = if theme.numeric.part.iter().all(|field| field.fixed()) {
             Vec::new()
@@ -962,7 +966,7 @@ impl<'a> Frame<'a> {
             clock.gains = &layout.gains[offset..];
         }
         clock.index = i as usize;
-        clips.sample(clock)
+        clips.resolve(clock, &layout.history, (3, index, i as usize), self.moment.now_ms, Pose::REST)
     }
 
     fn pulse(&self, index: usize) -> f32 {
@@ -980,6 +984,8 @@ impl<'a> Frame<'a> {
         let part = self.poses.get(index).and_then(|(pose, word, _)| pose.weight.or(word.weight));
         let weight = custom.weight.or(part).or(self.line_pose.weight).unwrap_or(rest);
         let delta = self.poses.get(index).map_or(0., |(a, b, _)| a.weight_delta + b.weight_delta);
+        let pulse =
+            pulse * custom.pulse_weight * self.poses.get(index).map_or(1., |(a, b, _)| a.pulse_weight * b.pulse_weight);
         (weight + pulse + self.line_pose.weight_delta + delta + custom.weight_delta).clamp(100., 900.)
     }
 
@@ -1174,7 +1180,11 @@ pub(crate) fn paint_line(
                         result
                     }
                     _ => {
-                        let (wobble, wobble_centre) = if theme.wobble_per_syllable && !group.joining {
+                        let per_part = theme.wobble_per_syllable && !group.joining;
+                        let motion = if per_part { &theme.animations.syllable } else { &theme.animations.word };
+                        let (wobble, wobble_centre) = if motion.controls_motion() {
+                            (Motion::IDENTITY, centre(bounds))
+                        } else if per_part {
                             (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(bounds))
                         } else {
                             let first = &line.parts[group.parts[0]];
@@ -1200,7 +1210,13 @@ pub(crate) fn paint_line(
                             * pose.alpha
                             * word_opacity(part, style, phase, moment, theme)
                             * if part.background { theme.typography.backing_opacity } else { 1. };
-                        let look = word_look(part, phase, moment, theme, style.glow);
+                        let mut look = word_look(part, phase, moment, theme, style.glow);
+                        if theme.animate_glow && word.envelope < 1. {
+                            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                            look.glow = mix(1., look.glow, word.envelope);
+                            look.glow_alpha =
+                                mix(style.glow[3] * look.lit * theme.glow_opacity, look.glow_alpha, word.envelope);
+                        }
 
                         let pulse = frame.pulse(index);
                         let backing = theme.backing_color.filter(|_| part.background);
@@ -1939,7 +1955,14 @@ fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, moment: Moment, w
 
 /// Evaluate once per timed part, independent of the number of glyphs, masks
 /// and shadows it owns. Width changes propagate in visual order on each row.
-fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, weight: f32) -> Vec<(Pose, Pose, f32)> {
+fn part_poses(
+    line: &Line,
+    layout: &LineLayout,
+    theme: &Theme,
+    moment: Moment,
+    weight: f32,
+    phase: Phase,
+) -> Vec<(Pose, Pose, f32)> {
     let lyric = moment.lyric;
     let mut poses = Vec::with_capacity(line.parts.len());
     for (index, part) in line.parts.iter().enumerate() {
@@ -1957,14 +1980,28 @@ fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, w
                 let first = &line.parts[group.parts[0]];
                 let last = &line.parts[*group.parts.last().unwrap()];
                 let duration = last.end_s() - first.start_s;
-                word = tracks.word.sample(Clock {
-                    elapsed: lyric - first.start_s,
-                    duration: if duration > 0. { duration } else { line.duration_s },
-                    index: part.group,
-                    ..clock
-                });
+                let mut base = Pose::REST;
+                if tracks.word.controls_motion() && (!theme.wobble_per_syllable || group.joining) {
+                    base.motion = wobble(first.start_s, duration, group.long, phase, moment, theme);
+                }
+                word = tracks.word.resolve(
+                    Clock {
+                        elapsed: lyric - first.start_s,
+                        duration: if duration > 0. { duration } else { line.duration_s },
+                        index: part.group,
+                        ..clock
+                    },
+                    &layout.history,
+                    (1, part.group, 0),
+                    moment.now_ms,
+                    base,
+                );
             }
-            pose = tracks.syllable.sample(clock);
+            let mut base = Pose::REST;
+            if tracks.syllable.controls_motion() && theme.wobble_per_syllable && !group.joining {
+                base.motion = wobble(part.start_s, part.duration_s, group.long, phase, moment, theme);
+            }
+            pose = tracks.syllable.resolve(clock, &layout.history, (2, index, 0), moment.now_ms, base);
             // Preserve cursive connections across timed spans. A joined
             // word moves as one, while colour still follows each cue.
             if group.joining {
@@ -1994,7 +2031,8 @@ fn part_poses(line: &Line, layout: &LineLayout, theme: &Theme, moment: Moment, w
             && theme.pulse.width != 0.
             && !group.joining
         {
-            pose.motion.sx *= 1. + theme.pulse.width * word_pulse(line, group, lyric, theme.pulse);
+            pose.motion.sx *= 1.
+                + word.pulse_width * pose.pulse_width * theme.pulse.width * word_pulse(line, group, lyric, theme.pulse);
         }
         poses.push((pose, word, 0.));
     }
