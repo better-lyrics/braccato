@@ -191,6 +191,22 @@ Set `--blyrics-font-weight-stages` on `.blyrics-container`. This setting applies
 
 All modes keep the original shaping, line breaks and timing. Width pulses still shift neighbours within a row. Changing the stage count does not change the duration or easing of an animation.
 
+## Upcoming rows and credits
+
+In scroll mode, set `--blyrics-line-lead-blur` to the target radius. Add
+`--blyrics-line-lead-blur-duration` (for example `600ms` or a timing formula)
+and `--blyrics-line-lead-blur-easing` (for example `ease-out`) to ease from
+the current blur into that radius. The ramp ends when focus activates, by
+default 500ms before the lyric. Upcoming filter steps such as
+`--blyrics-line-blur-after-step: lines 600ms` count back from the same point.
+Without a duration, lead blur still switches on during the two-second lead.
+
+`--blyrics-credits-margin-top` adds space above the credits in the scroll flow.
+`--blyrics-credits-hover-color` and `--blyrics-credits-hover-opacity` override
+the corresponding values while the pointer is over the credits. Keep the footer
+inside the renderer host. For karaoke plates, use the stage layout event’s
+text bounds and add your own padding.
+
 ## Authoring TTML
 
 The experimental v1 namespace carries performance cues. It contains no CSS, shaders or executable code. Prefix spelling is arbitrary. Composer's timeline offers **Vocal expression** on a single timed syllable. Choose Swell, Stretch, Accent or Pitch rise. Cues on different channels combine. Clear expression removes all four from that span. Use TTML for custom curves.

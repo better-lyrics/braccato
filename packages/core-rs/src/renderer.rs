@@ -1256,7 +1256,7 @@ impl View {
     /// Where the canvas's top is in the lyrics, for a scroll position: it sticks to the view's top,
     /// within the lyrics.
     fn canvas_top_at(&self, scroll_top: f32) -> f32 {
-        let content = self.measured.as_ref().map(|m| m.content_height).unwrap_or(0.0);
+        let content = self.outer_sizes[0].1 as f32;
         (scroll_top - self.host_top_in_scroll).clamp(0.0, (content - self.canvas_size.1).max(0.0))
     }
 
@@ -1317,7 +1317,11 @@ impl View {
         let entered = self.pointer.is_some() != client.is_some();
         self.pointer = client;
         let Some(song) = &self.song else { return false };
-        if entered && self.theme.tracks_browsing() {
+        if self.theme.credits_hover_color.is_some()
+            || self.theme.credits_hover_opacity.is_some()
+            || self.theme.numeric.credits
+            || entered && self.theme.tracks_browsing()
+        {
             return true;
         }
         let previous = match &self.windows.paint {
@@ -1627,11 +1631,18 @@ impl View {
         };
         let sampled_masks = layout::native::sampled_masks(song, &self.theme);
         self.gpu.set_affine(self.theme.animations.affine());
-        for (shell, line) in dom_.lines.iter().zip(&measured.lines) {
-            set_style(&shell.element, "height", &format!("{}px", line.height));
-        }
-        if let (Some(shell), Some(credits)) = (&dom_.credits, &measured.credits) {
-            set_style(shell, "height", &format!("{}px", credits.geometry.height));
+        let mut cursor = 0.;
+        for (shell, line) in dom_
+            .lines
+            .iter()
+            .zip(&measured.lines)
+            .map(|(shell, line)| (&shell.element, line))
+            .chain(dom_.credits.iter().zip(&measured.credits).map(|(shell, credits)| (shell, &credits.geometry)))
+        {
+            let gap = (line.top - cursor).max(0.);
+            set_style(shell, "--brs-row-gap", &format!("{gap}px"));
+            set_style(shell, "height", &format!("{}px", line.height));
+            cursor = line.top + line.height;
         }
 
         let vh = self.viewport.height;
@@ -2468,6 +2479,7 @@ impl View {
             && playing
             && !moving
             && !effects_on
+            && self.theme.lead_blur_timing.0 == 0.
             && following
             && self.riders.is_empty()
             && self.pointer.is_none()
@@ -2685,8 +2697,11 @@ impl View {
                     rest_scale += (scale - rest_scale) * strength;
                 }
             }
-            if !self.stage && state.phase == Phase::Live && lyric < line.start_s {
-                look = theme.lead_in(look);
+            if !self.stage
+                && lyric < line.start_s
+                && (state.phase == Phase::Live || (playing && animating && theme.lead_blur_timing.0 > 0.))
+            {
+                look = theme.lead_in(look, line.start_s - lyric, state.phase == Phase::Live);
             }
             opacity *= look.opacity;
             let mut line_blur = look.blur;
@@ -2897,11 +2912,24 @@ impl View {
                 }
                 let eased = self.credits_focus.at(now_ms, credits_duration, Easing::EASE_IN_OUT);
                 let appearance = credits_theme.as_deref().unwrap_or(&self.theme);
+                let hovered = !self.stage
+                    && (appearance.credits_hover_color.is_some() || appearance.credits_hover_opacity.is_some())
+                    && self.pointer.is_some_and(|(px, py)| {
+                        let origin = self.container.get_bounding_client_rect();
+                        let left = origin.left() as f32 + credits.geometry.left;
+                        let top = origin.top() as f32 + canvas_top + y;
+                        (left..left + credits.geometry.width).contains(&px)
+                            && (top..top + credits.geometry.height).contains(&py)
+                    });
                 let (from, to) = (appearance.credits_opacity, appearance.credits_focused_opacity);
-                let opacity = from + (to - from) * eased;
+                let mut opacity = from + (to - from) * eased;
                 let (a, b) = (self.credits_color_from, credits.static_color);
                 let progress = if focused { eased } else { 1.0 - eased };
-                let color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * progress);
+                let mut color = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * progress);
+                if hovered {
+                    opacity = appearance.credits_hover_opacity.unwrap_or(opacity);
+                    color = appearance.credits_hover_color.unwrap_or(color);
+                }
                 moving |= self.credits_focus.moving(now_ms, credits_duration);
                 if let Some(texture) = &self.credits_texture {
                     let first = self.compositor.quads.len();
@@ -3109,8 +3137,14 @@ impl View {
             .filter_map(|(i, _)| {
                 let layout = measured.lines.get(i).or(measured.credits.as_ref().map(|c| &c.geometry))?;
                 let y = rests[i].0;
-                let (w, h) = (layout.width * scale, layout.height * scale);
-                Some([layout.left + layout.origin_x * (1.0 - scale), y + layout.height * (1.0 - scale) / 2.0, w, h])
+                let [start, end] = layout.stage_span.unwrap_or([0., layout.width]);
+                let (w, h) = ((end - start) * scale, layout.height * scale);
+                Some([
+                    layout.left + layout.origin_x * (1.0 - scale) + start * scale,
+                    y + layout.height * (1.0 - scale) / 2.0,
+                    w,
+                    h,
+                ])
             })
             .reduce(|a, b| {
                 let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));

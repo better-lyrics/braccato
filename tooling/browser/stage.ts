@@ -5,6 +5,8 @@ import { runReport } from "./harness";
 runReport(`
     mount.style.cssText = "width:640px;height:360px;position:relative";
     const view = new Renderer(mount);
+    let box;
+    mount.addEventListener("braccato:stage-layout", event => { box = event.detail.box; });
     view.setFonts([window.fixtureFont]);
     const current = () => Number(mount.querySelector('[data-stage-role="current"]')?.dataset.lineNumber);
     const ink = () => pixels(view).some((value,i) => i%4 === 3 && value > 100);
@@ -22,6 +24,8 @@ runReport(`
       for (let i=0; i<120 && !view.stats().drawnFrames; i++) await wait(1);
       await wait(24);
       const results = {};
+      results["the karaoke plate hugs the centered text"] =
+        box?.width > 0 && box.width < 600 && Math.abs(box.x + box.width / 2 - 320) < 1;
       results["only nearby stage lines become resident"] =
         current() === 10 && ink() && view.stats().residentLines <= 5;
       view.setTime(644.5, false);

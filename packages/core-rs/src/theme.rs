@@ -327,6 +327,8 @@ pub struct Theme {
     /// How long each line's autoscroll glide takes, and its easing.
     pub line_scroll: LineScrollTimings,
     /// What the stylesheet paints behind romanizations.
+    pub credits_hover_color: Option<[f32; 4]>,
+    pub credits_hover_opacity: Option<f32>,
     pub credits_opacity: f32,
     pub credits_focused_opacity: f32,
     pub credits_fade_s: f32,
@@ -364,6 +366,7 @@ pub struct Theme {
     pub line_blur_browsing: Option<f32>,
     pub lead_opacity: Option<f32>,
     pub lead_blur: Option<f32>,
+    pub lead_blur_timing: (f32, Easing),
     pub browsing_scale_timing: (f32, Easing),
     pub browsing_blur_timing: (f32, Easing),
     pub browsing_timing: (f32, Easing),
@@ -452,9 +455,23 @@ pub(crate) fn plate_origin(v: &str) -> Option<f32> {
 }
 
 impl Theme {
-    pub(crate) fn lead_in(&self, mut look: LineLook) -> LineLook {
-        look.opacity = self.lead_opacity.unwrap_or(look.opacity);
-        look.blur = self.lead_blur.unwrap_or(look.blur);
+    pub(crate) fn lead_in(&self, mut look: LineLook, until: f32, prepared: bool) -> LineLook {
+        if prepared {
+            look.opacity = self.lead_opacity.unwrap_or(look.opacity);
+        }
+        if let Some(blur) = self.lead_blur {
+            let (duration, easing) = self.lead_blur_timing;
+            if duration > 0. {
+                let left = until - self.scroll_offset_s.max(0.);
+                if left <= 0. {
+                    look.blur = blur;
+                } else if left < duration && !self.reduced_motion {
+                    look.blur += (blur - look.blur) * easing.at(1. - left / duration);
+                }
+            } else if prepared {
+                look.blur = blur;
+            }
+        }
         look
     }
 
@@ -611,6 +628,7 @@ impl LineHover {
 /// A theme's distance curves (see `Theme::line_effects`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineEffects {
+    filter_lead_s: f32,
     pub opacity: Effect,
     /// Standard deviation, CSS pixels.
     pub blur: Effect,
@@ -806,13 +824,20 @@ impl LineEffects {
 
     /// The look at `distance`.
     pub fn at(&self, distance: LineDistance) -> LineLook {
+        let filter = |effect: &Effect| {
+            let mut d = distance;
+            if d.seconds > 0. && matches!(effect.after.step, Step::Nearer(_)) {
+                d.seconds = (d.seconds - self.filter_lead_s).max(0.);
+            }
+            effect.at(d)
+        };
         LineLook {
             opacity: self.opacity.at(distance).unwrap_or(1.0),
-            blur: self.blur.at(distance).unwrap_or(0.0),
-            sepia: self.sepia.at(distance).unwrap_or(0.).clamp(0., 1.),
-            hue: self.hue.at(distance).unwrap_or(0.),
-            saturate: self.saturate.at(distance).unwrap_or(1.0),
-            brightness: self.brightness.at(distance).unwrap_or(1.0),
+            blur: filter(&self.blur).unwrap_or(0.0),
+            sepia: filter(&self.sepia).unwrap_or(0.).clamp(0., 1.),
+            hue: filter(&self.hue).unwrap_or(0.),
+            saturate: filter(&self.saturate).unwrap_or(1.0),
+            brightness: filter(&self.brightness).unwrap_or(1.0),
         }
     }
 
@@ -1177,6 +1202,7 @@ impl Theme {
         let glow_rests_invisible = glow_to.is_empty() || length_px("--blyrics-highlight-glow-radius-to", 0.0) == 0.0;
 
         let mut numeric = Numeric::read(raw, reduced_motion);
+        let scroll_offset_s = parse_seconds(&raw("--blyrics-scroll-timing-offset")).unwrap_or(0.5);
         let typography = numeric.typography(raw, root_font_px, viewport);
         Theme {
             numeric,
@@ -1261,7 +1287,7 @@ impl Theme {
 
             richsync_offset_s: parse_seconds(&raw("--blyrics-richsync-timing-offset")).unwrap_or(0.150),
             line_offset_s: parse_seconds(&raw("--blyrics-timing-offset")).unwrap_or(0.115),
-            scroll_offset_s: parse_seconds(&raw("--blyrics-scroll-timing-offset")).unwrap_or(0.5),
+            scroll_offset_s,
             line_scroll: if settings.line_scroll.is_empty()
                 && LINE_SCROLL_SETTINGS
                     .iter()
@@ -1275,6 +1301,8 @@ impl Theme {
                 read_line_scroll(raw, &settings, !reduced_motion, lyric_easing, scroll_easing)
             },
 
+            credits_hover_color: read_color(&raw("--blyrics-credits-hover-color")),
+            credits_hover_opacity: fraction(&raw("--blyrics-credits-hover-opacity")),
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
             credits_fade_s: parse_seconds(&raw("--blyrics-credits-fade-duration"))
@@ -1314,6 +1342,7 @@ impl Theme {
                 };
                 let effect = |name: &str| Effect { before: list(name, "before"), after: list(name, "after") };
                 LineEffects {
+                    filter_lead_s: scroll_offset_s.max(0.),
                     opacity: effect("opacity"),
                     blur: effect("blur"),
                     sepia: effect("sepia"),
@@ -1357,6 +1386,10 @@ impl Theme {
                     root_font_px,
                 )
             },
+            lead_blur_timing: (
+                parse_seconds(&raw("--blyrics-line-lead-blur-duration")).unwrap_or(0.).max(0.),
+                ease("--blyrics-line-lead-blur-easing", Easing::EASE),
+            ),
             lead_opacity: fraction(&raw("--blyrics-line-lead-opacity")),
             lead_blur: parse_list(&raw("--blyrics-line-lead-blur"), root_font_px)
                 .first()
@@ -1716,6 +1749,28 @@ mod tests {
     }
 
     #[test]
+    fn upcoming_filters_and_timed_lead_finish_at_focus() {
+        let mut p = crate::program::ThemeProgram::default();
+        for (key, value) in [
+            ("blur-after", "0px 8px"),
+            ("blur-after-step", "lines 1s"),
+            ("blur-after-easing", "linear"),
+            ("lead-blur", "0px"),
+            ("lead-blur-duration", "1s"),
+            ("lead-blur-easing", "linear"),
+        ] {
+            p.values.insert(format!("--blyrics-line-{key}"), value.into());
+        }
+        let theme = p.theme(10.);
+        for (until, expected) in [(1.5, 8.), (1., 4.), (0.5, 0.), (0.25, 0.)] {
+            let distance = LineDistance::new(1., 4., 6., 4. - until);
+            let look = LineLook { blur: 8., ..LineLook::PLAIN };
+            assert!((theme.lead_in(look, until, true).blur - expected).abs() < 0.01);
+            assert!((theme.line_effects.at(distance).blur - expected).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn lead_in_and_browsing_channels_are_independent() {
         let mut p = crate::program::ThemeProgram::default();
         for (key, value) in [
@@ -1727,7 +1782,7 @@ mod tests {
             p.values.insert(format!("--blyrics-line-{key}"), value.into());
         }
         let theme = p.theme(10.);
-        let lead = theme.lead_in(LineLook::PLAIN);
+        let lead = theme.lead_in(LineLook::PLAIN, 1., true);
         assert_eq!((lead.opacity, lead.blur), (0.8, 3.));
         assert_eq!((theme.browsing_timing.0, theme.browsing_blur_timing.0), (0.2, 0.35));
     }

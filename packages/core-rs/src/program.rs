@@ -691,6 +691,7 @@ pub struct Typography {
     pub credit_align: Option<Align>,
     pub credit_family: String,
     pub credit_leading: f32,
+    pub credit_margin_top: f32,
     pub credit_padding: [f32; 3],
     pub backing_size: f32,
     pub paired_size: Option<f32>,
@@ -902,6 +903,7 @@ impl Typography {
             credit_align: align(&prop("credits-align")),
             credit_family: prop("credits-font-family"),
             credit_leading: num("credits-line-height", leading),
+            credit_margin_top: len("credits-margin-top", credit_size, 0.).max(0.),
             credit_padding: [
                 len("credits-padding-top", credit_size, root),
                 len("credits-padding-bottom", credit_size, root),
