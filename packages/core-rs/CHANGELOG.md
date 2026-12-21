@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.28
+
+### Patch Changes
+
+- 69e3888: Update the expressive lyrics guide for word-relative letter indices, formula timelines and stacking weight and width animations.
+
 ## 2.0.0-beta.27
 
 ### Minor Changes
