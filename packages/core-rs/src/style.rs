@@ -42,7 +42,7 @@ pub const CSS: &str = r#"
     display:block !important;
     box-sizing:border-box !important;
     width:100% !important;
-    margin:0 !important;
+    margin:var(--brs-row-gap, 0px) 0 0 !important;
     padding:0 !important;
     border:0 !important;
     background:transparent !important;

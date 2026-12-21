@@ -391,8 +391,8 @@ impl Renderer {
             d.inputs = Inputs::for_line(line, lyric, distance, effects.uses_cues(), frame);
             let look = if plain {
                 crate::theme::LineLook::PLAIN
-            } else if phase == Phase::Live && lyric < line.start_s {
-                theme.lead_in(effects.at(d))
+            } else if lyric < line.start_s && (phase == Phase::Live || self.playing && theme.lead_blur_timing.0 > 0.) {
+                theme.lead_in(effects.at(d), line.start_s - lyric, phase == Phase::Live)
             } else {
                 effects.at(d)
             };

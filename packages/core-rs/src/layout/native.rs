@@ -503,7 +503,12 @@ impl Typesetter {
             self.lines.push(Some(pending));
         }
         let credits = if let Some(names) = &song.credits {
+            let resolved = song.lines.last().and_then(|last| theme.numeric.for_layout(theme, last));
+            let theme = resolved.as_deref().unwrap_or(theme);
             let style = &theme.typography;
+            if !stage {
+                y += style.credit_margin_top;
+            }
             let line = Line {
                 start_s: 0.,
                 duration_s: 0.,
@@ -621,6 +626,7 @@ impl Typesetter {
             height: 0.,
             decoration_heights: [0.; 2],
             scroll_height: None,
+            stage_span: None,
             font_px: size,
             origin_x: match align {
                 Align::Left => 0.,
@@ -762,7 +768,19 @@ impl Typesetter {
                 paragraph.variations = &axes;
             }
             let available = paragraph.width;
+            let row_align = paragraph.align;
             let (ink, metrics) = self.shape(paragraph);
+            if stage.is_some() && metrics.width > 0. {
+                let free = (available - metrics.width).max(0.);
+                let start = x + match row_align {
+                    Align::Left => 0.,
+                    Align::Center => free * 0.5,
+                    Align::Right => free,
+                };
+                let end = start + metrics.width;
+                let [lo, hi] = geometry.stage_span.unwrap_or([start, end]);
+                geometry.stage_span = Some([start.min(lo), end.max(hi)]);
+            }
             if kind == RowKind::Romanization {
                 let [l, t, r, b] = style.romanization.padding;
                 let space = (available - metrics.width).max(0.);
@@ -1112,6 +1130,31 @@ mod tests {
         assert!(sampled_masks(&song, &theme));
         theme.weight_stages = crate::weights::Stages::Exact;
         assert!(!sampled_masks(&song, &theme));
+    }
+
+    #[test]
+    fn credits_gap_survives_wrapping_and_stage_uses_the_text_span() {
+        let mut p = crate::program::ThemeProgram::default();
+        p.values.insert("--blyrics-credits-margin-top".into(), "32px".into());
+        let theme = p.theme(10.);
+        let mut song = crate::song::build_song(
+            &[crate::model::Lyric { words: "Hello".into(), duration_ms: 1000., ..Default::default() }],
+            &[],
+            &Default::default(),
+            &theme.settings,
+            Default::default(),
+        );
+        song.credits = Some("A songwriter and another songwriter".into());
+        let mut engine = Typesetter::bundled();
+        for width in [180., 960.] {
+            let measured = engine.measure(width, false, &song, &theme).unwrap();
+            let line = &measured.lines[0];
+            let top = measured.credits.unwrap().geometry.top;
+            assert!((top - line.top - line.height - 32.).abs() < 0.01);
+        }
+        let stage = engine.measure(960., true, &song, &theme).unwrap();
+        let [start, end] = stage.lines[0].stage_span.unwrap();
+        assert!(end > start && end - start < 480.);
     }
 
     #[test]

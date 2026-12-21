@@ -169,6 +169,7 @@ pub struct LineGeometry {
     /// where lines settle depends on it, so it is kept.
     pub decoration_heights: [f32; 2],
     pub scroll_height: Option<f32>,
+    pub stage_span: Option<[f32; 2]>,
     pub left: f32,
     pub width: f32,
     /// The scale origin's x, in line coordinates.
