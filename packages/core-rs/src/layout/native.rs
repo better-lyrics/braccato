@@ -656,7 +656,7 @@ impl Typesetter {
                 rect,
                 margin: HALO_MARGIN,
                 halo: true,
-                glyph: Glyph { rect, letter: None, sweep: Default::default() },
+                glyph: Glyph { rect, letter: None, grapheme: 0, sweep: Default::default() },
                 placement: Default::default(),
             });
             y += size * leading.max(1.);
@@ -779,7 +779,7 @@ impl Typesetter {
                         rect,
                         margin: 1.,
                         halo: false,
-                        glyph: Glyph { rect, letter: None, sweep: SweepMap::default() },
+                        glyph: Glyph { rect, letter: None, grapheme: 0, sweep: SweepMap::default() },
                         placement: Placement::default(),
                     });
                 }
@@ -839,8 +839,6 @@ impl Typesetter {
                     em: size,
                     letters: 0,
                     timing_base: 0,
-                    cluster_start: 0,
-                    cluster_count: 0,
                     past_opacity,
                     rest
                 };
@@ -890,14 +888,19 @@ impl Typesetter {
         for PendingRow { ink, row, owner, x: inset, y, em } in rows {
             let resolved = self.resolve(ink);
             let RowClusters { atoms: clusters, runs } = &*resolved;
+            let mut starts = Vec::new();
             let mut ranges = Vec::with_capacity(if row.is_some() { line.parts.len() } else { 0 });
             if let Some(row) = row.map(|i| &line.rows[i]) {
                 let mut start = 0;
                 for (g, &index) in row.groups.iter().enumerate() {
                     start += usize::from(row.spaced_before[g]);
                     for &i in &line.groups[index].parts {
-                        start += line.parts[i].text.len();
-                        ranges.push((start, i));
+                        let text = &line.parts[i].text;
+                        if !text.is_ascii() {
+                            starts.extend(crate::text::grapheme_ranges(text).into_iter().map(|(byte, _)| start + byte));
+                        }
+                        start += text.len();
+                        ranges.push((start, (i, start - text.len())));
                     }
                 }
             }
@@ -910,7 +913,7 @@ impl Typesetter {
             let pieces = |start: usize,
                           advance: f32,
                           continuations: &[(usize, f32)],
-                          visit: &mut dyn FnMut(Option<usize>, f32, f32)| {
+                          visit: &mut dyn FnMut(Option<(usize, usize)>, f32, f32)| {
                 let mut part = part_for(start);
                 let mut from = 0.;
                 for &(offset, at) in continuations {
@@ -926,7 +929,7 @@ impl Typesetter {
             if !ranges.is_empty() {
                 for c in clusters {
                     pieces(c.start, c.advance, &c.continuations, &mut |part, from, to| {
-                        if let Some(i) = part {
+                        if let Some((i, _)) = part {
                             sweeps[i].0 += to - from;
                         }
                     });
@@ -943,8 +946,9 @@ impl Typesetter {
                     let cell = Rect { x: x + left, y: baseline - em, w: right - left, h: em * 1.35 };
                     let mut sweep = SweepMap::default();
                     let mut letter = None;
+                    let mut grapheme = 0;
                     let mut slot_owner = owner;
-                    if let Some(i) = part {
+                    if let Some((i, start)) = part {
                         let part = &line.parts[i];
                         let ps = &mut layout.parts[i];
                         ps.em = em;
@@ -954,6 +958,14 @@ impl Typesetter {
                             || ((theme.pulse.letter || !theme.numeric.pulse.fields.is_empty())
                                 && !line.groups[part.group].joining)
                         {
+                            grapheme = if part.structure.syllable_letters as usize == part.text.len() {
+                                c.start.saturating_sub(start) as u32
+                            } else {
+                                (starts
+                                    .partition_point(|&b| b <= c.start)
+                                    .saturating_sub(starts.partition_point(|&b| b < start) + 1))
+                                    as u32
+                            };
                             letter = Some(ps.letters);
                             ps.letters = ps.letters.saturating_add(1);
                         }
@@ -986,7 +998,7 @@ impl Typesetter {
                         baseline,
                         owner: slot_owner,
                         rect,
-                        glyph: Glyph { rect: glyph_rect, letter, sweep },
+                        glyph: Glyph { rect: glyph_rect, letter, grapheme, sweep },
                     };
                     if letter.is_none() && layout.slots.last_mut().is_some_and(|prev| join(prev, &piece)) {
                         return;

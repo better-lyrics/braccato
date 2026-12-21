@@ -951,14 +951,8 @@ impl<'a> Frame<'a> {
             return clips.sample_prepared(*timing, elapsed, self.weight, self.release);
         }
         let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
-        clock.inputs.letter = letter_inputs(
-            self.part_themes.get(index).unwrap_or(self.theme),
-            &clock.inputs,
-            i,
-            glyph.rect,
-            style,
-            group,
-        );
+        clock.inputs.letter =
+            letter_inputs(self.part_themes.get(index).unwrap_or(self.theme), &clock.inputs, glyph, style, group);
         clock.index = i as usize;
         clips.sample(clock)
     }
@@ -1732,30 +1726,16 @@ fn word_pulse(line: &Line, group: &crate::song::Group, lyric: f32, pulse: crate:
     pulse.share(lyric - first.start_s, last.end_s() - first.start_s)
 }
 
-fn letter_inputs(
-    theme: &Theme,
-    inputs: &Inputs,
-    index: u16,
-    rect: Rect,
-    style: &PartStyle,
-    group: Rect,
-) -> LetterInputs {
+fn letter_inputs(theme: &Theme, inputs: &Inputs, glyph: &Glyph, style: &PartStyle, group: Rect) -> LetterInputs {
+    let index = glyph.letter.unwrap_or(0);
+    let rect = glyph.rect;
     let count = style.letters;
     let reach = ((group.w - rect.w) / 2.).max(1e-3);
     let position = ((centre(&rect).0 - centre(&group).0) / reach).clamp(-1., 1.);
     let (start, duration) = highlight_window(theme, inputs.part_ms, index, count);
     let elapsed = inputs.part_elapsed - start;
     let progress = if duration > 0. { (elapsed / duration).clamp(0., 1.) } else { u8::from(elapsed >= 0.) as f32 };
-    LetterInputs {
-        index,
-        count,
-        cluster: style.cluster_start + u32::from(index),
-        clusters: style.cluster_count,
-        position,
-        start,
-        duration,
-        progress,
-    }
+    LetterInputs { grapheme: glyph.grapheme, position, start, duration, progress }
 }
 
 pub(crate) fn motion_end(line: &Line, layout: &LineLayout, theme: &Theme) -> f32 {
@@ -1799,14 +1779,8 @@ pub(crate) fn motion_end(line: &Line, layout: &LineLayout, theme: &Theme) -> f32
             let part = &line.parts[i];
             part_durations(line, i, &mut inputs);
             let group = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-            inputs.letter = letter_inputs(
-                layout.effects.get(i).unwrap_or(theme),
-                &inputs,
-                j,
-                slot.glyph.rect,
-                &layout.parts[i],
-                group,
-            );
+            inputs.letter =
+                letter_inputs(layout.effects.get(i).unwrap_or(theme), &inputs, &slot.glyph, &layout.parts[i], group);
             end = end.max(part.start_s + tracks.letter.end_s(&inputs, part.duration_s, j as usize));
         }
     }
@@ -1841,7 +1815,7 @@ pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Them
         if i >= style.letters {
             return None;
         }
-        inputs.letter = letter_inputs(layout.effects.get(index).unwrap_or(theme), &inputs, i, glyph.rect, style, group);
+        inputs.letter = letter_inputs(layout.effects.get(index).unwrap_or(theme), &inputs, glyph, style, group);
         timings[style.timing_base + i as usize] = schedule.prepare(&inputs)?;
     }
     Some(timings)
@@ -1853,6 +1827,8 @@ pub(crate) fn part_durations(line: &Line, index: usize, inputs: &mut Inputs) -> 
     let first = &line.parts[group.parts[0]];
     let last = &line.parts[*group.parts.last().unwrap()];
     let span = last.end_s() - first.start_s;
+    inputs.words = line.groups.len() as u32;
+    inputs.structure = part.structure;
     inputs.part_ms = if part.line_synced { 0. } else { part.duration_s * 1000. };
     inputs.word_ms = span.max(0.) * 1000.;
     (first.start_s, span)

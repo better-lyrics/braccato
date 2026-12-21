@@ -28,15 +28,25 @@ pub struct Inputs {
     pub word_elapsed: f32,
     pub part_ms: f32,
     pub part_elapsed: f32,
+    pub words: u32,
+    pub structure: Structure,
     pub letter: LetterInputs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Structure {
+    pub word: u32,
+    pub syllables: u32,
+    pub syllable: u32,
+    pub word_letters: u32,
+    pub syllable_letters: u32,
+    pub offset: u32,
+    pub letter_ms: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LetterInputs {
-    pub index: u16,
-    pub cluster: u32,
-    pub clusters: u32,
-    pub count: u16,
+    pub grapheme: u32,
     pub position: f32,
     pub start: f32,
     pub duration: f32,
@@ -48,6 +58,7 @@ impl Inputs {
         let elapsed = lyric - line.start_s;
         let mut inputs = Self {
             frame,
+            words: line.groups.len() as u32,
             line_ms: line.duration_s * 1000.,
             line_elapsed: elapsed * 1000.,
             distance: distance.clamp(-32., 32.),
@@ -87,16 +98,21 @@ enum Op {
     Height,
     Rate,
     Velocity,
-    ClusterIndex,
-    ClusterCount,
+    Words,
+    WordIndex,
+    Syllables,
+    SyllableIndex,
+    WordLetters,
+    SyllableLetters,
+    LetterDuration,
+    WordLetter,
+    SyllableLetter,
     LineDuration,
     LineElapsed,
     WordDuration,
     WordElapsed,
     PartDuration,
     PartElapsed,
-    Index,
-    Count,
     Position,
     Start,
     End,
@@ -139,13 +155,18 @@ impl Op {
             || matches!(
                 self,
                 Literal(_)
-                    | ClusterIndex
-                    | ClusterCount
+                    | Words
+                    | WordIndex
+                    | Syllables
+                    | SyllableIndex
+                    | WordLetters
+                    | SyllableLetters
+                    | LetterDuration
+                    | WordLetter
+                    | SyllableLetter
                     | LineDuration
                     | WordDuration
                     | PartDuration
-                    | Index
-                    | Count
                     | Position
                     | Start
                     | End
@@ -288,22 +309,27 @@ impl Program {
                 "line.distance" => Distance,
                 "line.progress" => Line,
                 "word.progress" => Word,
-                "syllable.progress" | "cluster.progress" | "letter.progress" => Part,
+                "syllable.progress" | "letter.progress" => Part,
                 "time" => Time,
                 "viewport.width" => Width,
                 "viewport.height" => Height,
                 "playback.rate" => Rate,
                 "scroll.velocity" => Velocity,
-                "cluster.index" => ClusterIndex,
-                "cluster.count" => ClusterCount,
+                "line.words" => Words,
+                "word.index" => WordIndex,
+                "word.syllables" => Syllables,
+                "syllable.index" => SyllableIndex,
+                "word.letters" => WordLetters,
+                "syllable.letters" => SyllableLetters,
+                "letter.duration" => LetterDuration,
+                "letter.index" => WordLetter,
+                "letter.syllable-index" => SyllableLetter,
                 "line.duration" => LineDuration,
                 "line.elapsed" => LineElapsed,
                 "word.duration" => WordDuration,
                 "word.elapsed" => WordElapsed,
                 "syllable.duration" => PartDuration,
                 "syllable.elapsed" => PartElapsed,
-                "letter.index" => Index,
-                "letter.count" => Count,
                 "letter.position" => Position,
                 "highlight.start" => Start,
                 "highlight.end" => End,
@@ -409,16 +435,21 @@ impl Program {
                 Height => inputs.frame.viewport.1,
                 Rate => inputs.frame.rate,
                 Velocity => inputs.frame.velocity,
-                ClusterIndex => inputs.letter.cluster as f32,
-                ClusterCount => inputs.letter.clusters as f32,
+                Words => inputs.words as f32,
+                WordIndex => inputs.structure.word as f32,
+                Syllables => inputs.structure.syllables as f32,
+                SyllableIndex => inputs.structure.syllable as f32,
+                WordLetters => inputs.structure.word_letters as f32,
+                SyllableLetters => inputs.structure.syllable_letters as f32,
+                LetterDuration => inputs.structure.letter_ms,
+                WordLetter => (inputs.structure.offset + inputs.letter.grapheme) as f32,
+                SyllableLetter => inputs.letter.grapheme as f32,
                 LineDuration => inputs.line_ms,
                 LineElapsed => inputs.line_elapsed,
                 WordDuration => inputs.word_ms,
                 WordElapsed => inputs.word_elapsed,
                 PartDuration => inputs.part_ms,
                 PartElapsed => inputs.part_elapsed,
-                Index => inputs.letter.index as f32,
-                Count => inputs.letter.count as f32,
                 Position => inputs.letter.position,
                 Start => inputs.letter.start,
                 End => inputs.letter.start + inputs.letter.duration,
@@ -558,24 +589,16 @@ mod tests {
         let inputs = Inputs {
             part: 0.2,
             part_elapsed: 120.,
-            letter: LetterInputs {
-                index: 0,
-                count: 4,
-                cluster: 3,
-                clusters: 7,
-                position: 1.,
-                start: 100.,
-                duration: 80.,
-                progress: 0.25,
-            },
+            structure: Structure { offset: 3, word_letters: 7, syllable_letters: 4, ..Default::default() },
+            letter: LetterInputs { grapheme: 0, position: 1., start: 100., duration: 80., progress: 0.25 },
             cues: [0., 0., 0., -3.],
             ..Default::default()
         };
         for (code, expected) in [
-            ("letter.index letter.count div", 0.),
+            ("letter.syllable-index syllable.letters div", 0.),
             ("letter.position", 1.),
-            ("cluster.index", 3.),
-            ("cluster.count", 7.),
+            ("letter.index", 3.),
+            ("word.letters", 7.),
             ("letter.progress", 0.2),
             ("highlight.end", 180.),
             ("highlight.elapsed", 20.),

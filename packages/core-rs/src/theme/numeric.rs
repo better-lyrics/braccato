@@ -294,12 +294,12 @@ impl Numeric {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{formula::LetterInputs, program::ThemeProgram};
+    use crate::{formula::Structure, program::ThemeProgram};
     #[test]
     fn prepare_the_attack_once_and_follow_playback_rate_live() {
         let mut source = ThemeProgram::default();
         for (name, value) in [
-            ("word-pulse-attack", "formula(value number syllable.duration letter.count div 2 mul)"),
+            ("word-pulse-attack", "formula(value number letter.duration 2 mul)"),
             ("word-pulse-weight", "formula(value number 120 playback.rate mul)"),
             ("highlight-glow-min-duration", "formula(value number word.duration 2 div)"),
             ("highlight-swipe-start-from", "formula(value number 0.2 word.progress mul)"),
@@ -312,7 +312,7 @@ mod tests {
             line_ms: 6000.,
             word_ms: 1200.,
             part_ms: 900.,
-            letter: LetterInputs { count: 5, ..Default::default() },
+            structure: Structure { letter_ms: 180., ..Default::default() },
             ..Default::default()
         };
         let pulse = &theme.numeric.pulse;

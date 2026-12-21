@@ -24,6 +24,7 @@ pub enum RowKind {
 /// A timed word: one whitespace-free piece of a provider part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
+    pub structure: crate::formula::Structure,
     pub text: String,
     pub start_s: f32,
     pub duration_s: f32,
@@ -513,6 +514,7 @@ impl<'s> RowBuilder<'s> {
                 let start_s = (token.start_ms / 1000.0) as f32;
                 let duration_s = (token.duration_ms / 1000.0) as f32;
                 line.parts.push(Part {
+                    structure: Default::default(),
                     text: token.text.to_string(),
                     start_s,
                     duration_s,
@@ -550,7 +552,7 @@ impl<'s> RowBuilder<'s> {
             row.text = text;
         }
         let threshold = self.settings.long_word_wrap_threshold.max(1);
-        for group in &mut line.groups {
+        for (word, group) in line.groups.iter_mut().enumerate() {
             let text: String = group.parts.iter().map(|&p| line.parts[p].text.as_str()).collect();
             let units = text.encode_utf16().count();
             group.long = units > 2 * threshold && text::grapheme_ranges(&text).len() > 2 * threshold;
@@ -560,10 +562,25 @@ impl<'s> RowBuilder<'s> {
             let max_letters = self.settings.long_word_max_letters;
             let capped = max_letters > 0 && text::grapheme_ranges(text.trim()).len() > max_letters;
             let can_split = !joining && !mixed;
-            for &p in &group.parts {
+            let mut offset = 0;
+            for (syllable, &p) in group.parts.iter().enumerate() {
                 let part = &mut line.parts[p];
+                let letters = text::letter_count(&part.text);
+                part.structure = crate::formula::Structure {
+                    word: word as u32,
+                    syllables: group.parts.len() as u32,
+                    syllable: syllable as u32,
+                    offset,
+                    syllable_letters: letters,
+                    letter_ms: if part.line_synced { 0. } else { part.duration_s * 1000. / letters.max(1) as f32 },
+                    ..Default::default()
+                };
+                offset += letters;
                 part.long_word &= !capped;
                 part.can_split = can_split;
+            }
+            for &p in &group.parts {
+                line.parts[p].structure.word_letters = offset;
             }
         }
     }

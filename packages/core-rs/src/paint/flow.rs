@@ -54,8 +54,7 @@ pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell
             inputs.letter = super::letter_inputs(
                 layout.effects.get(part).unwrap_or(theme),
                 &inputs,
-                glyph.letter.unwrap_or(0),
-                glyph.rect,
+                glyph,
                 &layout.parts[part],
                 rect,
             );
@@ -139,8 +138,7 @@ pub(super) fn sample(
                     clock.inputs.letter = super::letter_inputs(
                         frame.part_themes.get(cell.part).or_else(|| layout.effects.get(cell.part)).unwrap_or(theme),
                         &clock.inputs,
-                        slot.glyph.letter.unwrap_or(0),
-                        slot.glyph.rect,
+                        &slot.glyph,
                         &layout.parts[cell.part],
                         rect,
                     );
@@ -241,6 +239,67 @@ fn place(row: &[Cell], changes: &mut [Change], width: f32, origin: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_and_syllable_indices_survive_shaping() {
+        use crate::formula::{Inputs, Program};
+        use crate::layout::native::Typesetter;
+        use crate::model::{Lyric, LyricPart};
+        let lyric = Lyric {
+            words: "I Never".into(),
+            duration_ms: 1200.,
+            parts: Some(
+                [("I ", 0., 200.), ("Ne", 200., 400.), ("ver", 600., 600.)]
+                    .into_iter()
+                    .map(|(words, start_time_ms, duration_ms)| LyricPart {
+                        words: words.into(),
+                        start_time_ms,
+                        duration_ms,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let mut source = crate::program::ThemeProgram::default();
+        source.values.insert("--blyrics-word-pulse-scope".into(), "letter".into());
+        let theme = source.theme(10.);
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let line = &song.lines[0];
+        let mut engine = Typesetter::bundled();
+        engine.measure(640., false, &song, &theme).unwrap();
+        let layout = engine.take_line(0, line, &theme).unwrap();
+        let mut inputs = Inputs::for_line(line, 0., 0., false, Default::default());
+        assert_eq!(inputs.words, 2);
+        let mut seen = Vec::new();
+        for slot in &layout.slots {
+            let Owner::Part(i) = slot.owner else { continue };
+            if i == 0 {
+                continue;
+            }
+            super::super::part_durations(line, i, &mut inputs);
+            inputs.letter =
+                super::super::letter_inputs(&theme, &inputs, &slot.glyph, &layout.parts[i], layout.groups[1]);
+            let n = seen.len();
+            for (name, value) in [
+                ("line.words", 2),
+                ("word.index", 1),
+                ("word.syllables", 2),
+                ("syllable.index", i - 1),
+                ("word.letters", 5),
+                ("syllable.letters", if i == 1 { 2 } else { 3 }),
+                ("letter.index", n),
+                ("letter.syllable-index", if i == 1 { n } else { n - 2 }),
+                ("letter.duration", 200),
+            ] {
+                let program = Program::parse(&format!("formula(value number {name})")).unwrap();
+                assert!(program.fixed());
+                assert!((program.eval(&inputs).unwrap() - value as f32).abs() < 0.001, "{name} {n}");
+            }
+            seen.push(i);
+        }
+        assert_eq!(seen, [1, 1, 2, 2, 2]);
+    }
 
     #[test]
     fn last_letter_finishes_on_song_time_after_focus_moves() {
