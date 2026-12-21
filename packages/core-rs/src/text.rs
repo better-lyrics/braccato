@@ -65,6 +65,14 @@ pub fn has_joining_script(text: &str) -> bool {
     })
 }
 
+pub fn letter_count(text: &str) -> u32 {
+    if text.is_ascii() {
+        text.len() as u32
+    } else {
+        text.graphemes(true).count() as u32
+    }
+}
+
 /// Byte ranges of the grapheme clusters in `text`.
 pub fn grapheme_ranges(text: &str) -> Vec<(usize, usize)> {
     text.grapheme_indices(true).map(|(start, g)| (start, start + g.len())).collect()

@@ -102,6 +102,7 @@ pub struct Glyph {
     pub rect: Rect,
     /// Logical letter index within the timed part.
     pub letter: Option<u16>,
+    pub grapheme: u32,
     pub sweep: SweepMap,
 }
 
@@ -151,8 +152,6 @@ pub struct PartStyle {
     pub em: f32,
     pub letters: u16,
     pub timing_base: usize,
-    pub cluster_start: u32,
-    pub cluster_count: u32,
     /// The opacity the word eases to once it has been sung (`--blyrics-word-past-opacity`).
     pub past_opacity: f32,
     /// The pose the word waits in until it is sung (`--blyrics-word-rest-transform`).
@@ -248,23 +247,7 @@ impl Slot {
 }
 
 impl LineLayout {
-    // Count shaped clusters in logical order once, even for words made of several timed parts.
     fn finish_parts(&mut self, line: &Line, theme: &Theme) {
-        if !theme.animations.letter.is_empty()
-            || !theme.numeric.pulse.fields.is_empty()
-            || theme.numeric.pulse.timeline.is_some()
-        {
-            for group in &line.groups {
-                let mut total = 0;
-                for &i in &group.parts {
-                    self.parts[i].cluster_start = total;
-                    total += u32::from(self.parts[i].letters);
-                }
-                for &i in &group.parts {
-                    self.parts[i].cluster_count = total;
-                }
-            }
-        }
         if theme.numeric.part.iter().any(|field| field.fixed()) {
             self.effects = (0..line.parts.len())
                 .map(|i| {
