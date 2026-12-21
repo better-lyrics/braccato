@@ -138,9 +138,28 @@ Playback position is in seconds, viewport size in CSS pixels and scroll velocity
 
 Without a timeline, a letter pulse starts relative to its share of the timed part. Short letters get the full attack and can overlap. Word scope caps the attack at the remaining cue duration. Hold starts after both attack and cue finish. Attack and settle accept separate easing curves. Connected scripts keep one weight across the word.
 
+### When animations overlap
+
+Start with the line, active and focus values. Apply pulse, wobble and the glow envelope next. Then read motion formulas and clips on the same target in declaration order, left to right within an animation list. A plain value replaces the earlier value for that property. `combine(…)` adds or multiplies using the table below. A later plain value can replace that contribution too.
+
+```css
+@lyrics {
+  @keyframes lift { 50% { translate-y: -0.04em; } }
+  @keyframes accent { 50% { translate-y: combine(-0.02em); } }
+  letter {
+    animation: lift, accent when(playback.rate > 1);
+    handoff: 120ms;
+  }
+}
+```
+
+When a guard changes or a competing clip starts or ends, the renderer blends from the last visible pose for 100ms by default. Set `handoff` on the target from `0ms` (instant) to `5s`. The first sample starts at the current pose.
+
+The editor warns about overlapping plain values and offers a `combine()` fix. Apply it at each stop that should stack. Compound transforms and easing names cannot combine. Use separate time windows or complementary guards. A definite collision is an error, and uncertain overlap gets a warning and a handoff. Easing curves on independent properties can differ.
+
 ### Combining effects
 
-In keyframes, motion formulas and focus, `combine(…)` stacks with the underlying value. A leading plus is shorthand (`font-weight: +180`). Use `combine(-50)` to subtract weight. Plain weight and glow radius set a base, with the last assignment winning. Colors, easing names and compound transforms cannot combine.
+In keyframes, motion formulas and focus, `combine(…)` stacks with the underlying value. A leading plus is shorthand (`font-weight: +180`). Use `combine(-50)` to subtract weight. Colors, easing names and compound transforms cannot combine.
 
 | Rule | Properties |
 | --- | --- |
