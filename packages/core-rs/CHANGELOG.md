@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.29
+
+### Minor Changes
+
+- 6dc3cc0: Animate HDR gain on individual letters, words and lines, including their glow. Themes can switch between HDR and SDR rules when the window moves to another display. Existing static gains still work.
+
 ## 2.0.0-beta.28
 
 ### Patch Changes
