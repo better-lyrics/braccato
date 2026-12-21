@@ -288,6 +288,7 @@ pub struct Gpu {
     /// next frame, at least this large.
     pages_wanted: Option<(u32, u32)>,
     sampled_masks: bool,
+    affine: bool,
     pages_generation: u32,
     /// The lines' places are gone with a lost device's pages: the renderer releases every line.
     reset_wanted: bool,
@@ -517,7 +518,7 @@ struct Context {
     config: wgpu::SurfaceConfiguration,
     #[cfg(not(target_arch = "wasm32"))]
     config: OutputSize,
-    #[cfg(target_arch = "wasm32")]
+    affine: bool,
     sdr_format: wgpu::TextureFormat,
     #[cfg(target_arch = "wasm32")]
     can_hdr: bool,
@@ -701,6 +702,103 @@ async fn request_device(
     Ok(Connected { instance, adapter, device, queue, surface })
 }
 
+struct Spec<'a> {
+    label: &'static str,
+    layout: Option<&'a wgpu::PipelineLayout>,
+    module: &'a wgpu::ShaderModule,
+    vertex: &'static str,
+    fragment: &'static str,
+    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    strip: bool,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+}
+fn render_pipeline(device: &wgpu::Device, spec: Spec) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(spec.label),
+        layout: spec.layout,
+        vertex: wgpu::VertexState {
+            module: spec.module,
+            entry_point: Some(spec.vertex),
+            compilation_options: Default::default(),
+            buffers: spec.buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: if spec.strip {
+                wgpu::PrimitiveTopology::TriangleStrip
+            } else {
+                wgpu::PrimitiveTopology::TriangleList
+            },
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: spec.module,
+            entry_point: Some(spec.fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: spec.format,
+                blend: spec.blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+fn quad_pipelines(
+    device: &wgpu::Device,
+    group: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    atlas_format: wgpu::TextureFormat,
+    affine: bool,
+) -> [wgpu::RenderPipeline; 3] {
+    let vertex = if affine { "vs_affine" } else { "vs_main" };
+    let quad_module = &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("quad"),
+        #[cfg(not(feature = "webgl"))]
+        source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
+        #[cfg(feature = "webgl")]
+        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(postcard::from_bytes(QUAD_SHADER).unwrap())),
+    });
+    let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("quad"),
+        bind_group_layouts: &[Some(group)],
+        immediate_size: 0,
+    });
+    let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+    ];
+
+    let quad_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: QUAD_BYTES,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &QUAD,
+    })];
+    let quad_pipeline = |label, format, vertex, fragment| {
+        render_pipeline(
+            device,
+            Spec {
+                label,
+                layout: Some(&quad_pipeline_layout),
+                module: quad_module,
+                vertex,
+                fragment,
+                buffers: &quad_buffers,
+                strip: true,
+                format,
+                blend: over,
+            },
+        )
+    };
+    let quad_to_canvas = quad_pipeline("quads onto the canvas", format, vertex, "fs_main");
+    let text_to_canvas = quad_pipeline("text onto the canvas", format, "vs_text", "fs_text");
+    let quad_to_atlas = quad_pipeline("quads into the atlas", atlas_format, vertex, "fs_main");
+
+    [quad_to_canvas, text_to_canvas, quad_to_atlas]
+}
 impl Context {
     fn new(connected: Connected, #[cfg(target_arch = "wasm32")] wake: Rc<dyn Fn()>) -> Result<Context, String> {
         let Connected {
@@ -808,7 +906,7 @@ impl Context {
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(postcard::from_bytes(source).unwrap())),
             })
         };
-        let quad_module = module("quad", QUAD_SHADER);
+
         let blur_module = module("blur", BLUR_SHADER);
         let pages_module = module("pages", PAGES_SHADER);
         let layout = |label: &'static str, group: &wgpu::BindGroupLayout| {
@@ -818,83 +916,19 @@ impl Context {
                 immediate_size: 0,
             })
         };
-        let quad_pipeline_layout = layout("quad", &quad_layout);
+
         let blur_pipeline_layout = layout("blur", &blur_layout);
-        const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
-            1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
-        ];
         const REGION: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
         let instances = |stride: u64, attributes: &'static [wgpu::VertexAttribute]| wgpu::VertexBufferLayout {
             array_stride: stride,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes,
         };
-        let quad_buffers = [Some(instances(QUAD_BYTES, &QUAD))];
+        let pipeline = |spec| render_pipeline(&device, spec);
         let region_buffers = [Some(instances(REGION_BYTES, &REGION))];
 
-        struct Spec<'a> {
-            label: &'static str,
-            layout: Option<&'a wgpu::PipelineLayout>,
-            module: &'a wgpu::ShaderModule,
-            vertex: &'static str,
-            fragment: &'static str,
-            buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
-            strip: bool,
-            format: wgpu::TextureFormat,
-            blend: Option<wgpu::BlendState>,
-        }
-        let pipeline = |spec: Spec| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(spec.label),
-                layout: spec.layout,
-                vertex: wgpu::VertexState {
-                    module: spec.module,
-                    entry_point: Some(spec.vertex),
-                    compilation_options: Default::default(),
-                    buffers: spec.buffers,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: if spec.strip {
-                        wgpu::PrimitiveTopology::TriangleStrip
-                    } else {
-                        wgpu::PrimitiveTopology::TriangleList
-                    },
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: spec.module,
-                    entry_point: Some(spec.fragment),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: spec.format,
-                        blend: spec.blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // Colours are premultiplied throughout.
-        let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let quad_pipeline = |label, format, vertex, fragment| {
-            pipeline(Spec {
-                label,
-                layout: Some(&quad_pipeline_layout),
-                module: &quad_module,
-                vertex,
-                fragment,
-                buffers: &quad_buffers,
-                strip: true,
-                format,
-                blend: over,
-            })
-        };
-        let quad_to_canvas = quad_pipeline("quads onto the canvas", format, "vs_main", "fs_main");
-        let text_to_canvas = quad_pipeline("text onto the canvas", format, "vs_text", "fs_text");
-        let quad_to_atlas = quad_pipeline("quads into the atlas", atlas_format, "vs_main", "fs_main");
+        let [quad_to_canvas, text_to_canvas, quad_to_atlas] =
+            quad_pipelines(&device, &quad_layout, format, atlas_format, false);
         let blur_pipeline = |label, fragment| {
             pipeline(Spec {
                 label,
@@ -1025,7 +1059,7 @@ impl Context {
             surface,
             #[cfg(target_arch = "wasm32")]
             config,
-            #[cfg(target_arch = "wasm32")]
+            affine: false,
             sdr_format: format,
             #[cfg(target_arch = "wasm32")]
             can_hdr: half_float
@@ -1531,6 +1565,7 @@ impl Gpu {
             single_canvas: cfg!(feature = "webgl"),
             pages_wanted: None,
             sampled_masks: false,
+            affine: false,
             pages_generation: 0,
             reset_wanted: false,
             profiling: false,
@@ -1842,6 +1877,9 @@ impl Gpu {
 
     /// Return true if the caller must release resident lines. Rebuild them
     /// in the new format before drawing, including on a theme-only change.
+    pub fn set_affine(&mut self, affine: bool) {
+        self.affine = affine;
+    }
     pub fn set_sampled_masks(&mut self, sampled: bool) -> bool {
         if self.sampled_masks == sampled {
             return false;
@@ -1924,6 +1962,16 @@ impl Gpu {
         let size = (self.canvas_px.0, self.canvas_px.1 - self.skip);
         let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
+        if self.affine != context.affine {
+            [context.quad_to_canvas, context.text_to_canvas, context.quad_to_atlas] = quad_pipelines(
+                &context.device,
+                &context.quad_layout,
+                context.sdr_format,
+                context.atlas_format,
+                self.affine,
+            );
+            context.affine = self.affine;
+        }
         #[cfg(target_arch = "wasm32")]
         let kept = std::mem::take(&mut context.kept);
         let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();

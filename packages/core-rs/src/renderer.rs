@@ -1626,6 +1626,7 @@ impl View {
             return;
         };
         let sampled_masks = layout::native::sampled_masks(song, &self.theme);
+        self.gpu.set_affine(self.theme.animations.affine());
         for (shell, line) in dom_.lines.iter().zip(&measured.lines) {
             set_style(&shell.element, "height", &format!("{}px", line.height));
         }

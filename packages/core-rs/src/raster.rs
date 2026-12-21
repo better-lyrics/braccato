@@ -36,6 +36,9 @@ impl Rasterizer {
         gpu: &mut crate::gpu::Gpu,
         texture: &mut crate::gpu::LineTexture,
     ) -> bool {
+        if layout.paint_state.is_some() && layout.slots.iter().any(|s| s.placement.mask_weight.is_nan()) {
+            return false;
+        }
         if !layout.slots.iter().any(|s| s.placement.cell.0 != 0) {
             return false;
         }

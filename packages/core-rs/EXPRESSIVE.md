@@ -165,6 +165,17 @@ In keyframes, motion formulas and focus, `combine(…)` stacks with the underlyi
 | --- | --- |
 | Add | `font-weight` (weight units), `width` (fraction of original advance), `letter-spacing` and `translate-x` / `translate-y` (px or em), `blur` and `glow-radius` (px), `hue-rotate` (degrees) |
 | Multiply | `scale`, `scale-x`, `scale-y`, `opacity`, `glow`, `hdr-gain`, `brightness`, `saturate` |
+| Add | `rotate`, `skew-x`, `skew-y`, `direction` (degrees), `sepia` (0–1), `feather`, `radius-to`, `shadow-x`, `shadow-y`, `shadow-blur`, `border-width`, `border-radius` (px) |
+| Multiply | `glow-opacity`, `plate-scale`, `plate-scale-y` |
+| Replace | Text, glow, box, backdrop and shadow colors, `text-shadow`, origins, font axes, plate bands, clip and keyframe |
+
+### Paint tracks
+
+Use `letter { active-color: mix-color(#f60, #0cf, letter.progress); }` inside `@lyrics` for an OKLab transition. Choose unsung, active, upcoming, past or backing ink separately. The shader blends the two sides of each letter’s sweep. Animate glow color, long color, opacity and end radius separately from the text. A shadow takes X, Y, blur and color. Rotation and skew use a two-coordinate `transform-origin`, centered by default.
+
+Use `axis-wdth`, `axis-ROND`, `axis-opsz`, `axis-slnt` or a custom four-character tag in font design units. Up to four axes per glyph share the mask cache with weight. Each axis has 17 stages and missing tags emit a browser warning. Use scale for motion that would otherwise change font size or line height.
+
+Backing, translation, romanization, credits and instrumental clips use the line clock. On a line, animate background, border, radius and solid backdrop color. On hover, drive plate scale, origin, bands, polygon or accent and tail colors from plate progress. Themes without paint tracks retain the ordinary glyph pipeline and instance format.
 
 Keyframe `width` and `letter-spacing` shift neighbors in visual order, anchor the alignment edge or center and compress a full row to fit without rewrapping. Use `scale-x` to stretch glyphs in place.
 

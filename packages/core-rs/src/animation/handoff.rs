@@ -123,6 +123,9 @@ impl Pose {
 }
 
 impl Clips {
+    pub(super) fn paint_handoff(&self) -> Option<f64> {
+        self.1.as_ref().map(|plan| plan.duration).filter(|duration| *duration > 0.)
+    }
     pub(crate) fn controls_motion(&self) -> bool {
         self.1.as_ref().is_some_and(|plan| plan.masks.iter().any(|mask| mask & TRANSFORM != 0))
     }

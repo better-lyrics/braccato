@@ -285,6 +285,7 @@ impl FormulaTrack {
 
 #[derive(Clone, Debug)]
 struct Clip {
+    paint: Vec<paint_tracks::PaintTrack>,
     formulas: Vec<FormulaTrack>,
     timing: [Option<Program>; 3],
     motion: Track<Motion>,
@@ -305,6 +306,7 @@ struct Clip {
 impl Clip {
     fn read(rule: &[Keyframe], mut args: std::str::SplitWhitespace<'_>) -> Option<Self> {
         let mut clip = Self {
+            paint: Vec::new(),
             motion: Track(Vec::new()),
             alpha: Track::default(),
             glow: Track::default(),
@@ -359,6 +361,9 @@ impl Clip {
                     clip.weight.push(at, number(value).map(Some), easing);
                 }
                 for (name, raw) in &key.values {
+                    if paint_tracks::PaintTrack::add(&mut clip.paint, name, raw, at, easing).is_some() {
+                        continue;
+                    }
                     if let Some(p) = Program::parse(raw) {
                         let index = clip.formulas.iter().position(|f| f.name == *name).unwrap_or_else(|| {
                             clip.formulas.push(FormulaTrack {
@@ -382,6 +387,9 @@ impl Clip {
                 }
             }
         }
+        for track in &mut clip.paint {
+            track.finish()
+        }
         for track in &mut clip.formulas {
             track.stops.finish(None);
         }
@@ -398,7 +406,7 @@ impl Clip {
     fn sample(&self, clock: &Clock<'_>) -> Pose {
         self.active_sample(clock).unwrap_or(Pose::REST)
     }
-    fn active_sample(&self, clock: &Clock<'_>) -> Option<Pose> {
+    fn progress(&self, clock: &Clock<'_>) -> Option<f32> {
         if let Some(condition) = &self.condition {
             if condition.eval(&clock.inputs).unwrap_or(0.) == 0. {
                 return None;
@@ -420,6 +428,10 @@ impl Clip {
             }
             self.iteration_progress(t)
         };
+        Some(progress)
+    }
+    fn active_sample(&self, clock: &Clock<'_>) -> Option<Pose> {
+        let progress = self.progress(clock)?;
         Some(
             self.formulas
                 .iter()
@@ -497,7 +509,9 @@ impl Clock<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct Clips(Vec<Binding>, Option<Box<handoff::Plan>>);
 mod handoff;
+mod paint_tracks;
 pub(crate) use handoff::History;
+pub(crate) use paint_tracks::{Paint, PaintBlend, Property};
 
 #[derive(Clone, Debug)]
 enum Binding {
@@ -775,6 +789,9 @@ impl Clips {
 
 #[derive(Clone, Debug, Default)]
 pub struct Animations {
+    pub(crate) paint: bool,
+    pub(crate) axes: bool,
+    pub(crate) rows: Vec<(String, Clips)>,
     pub focus: Clips,
     pub before: Clips,
     pub after: Clips,
@@ -787,8 +804,17 @@ pub struct Animations {
 }
 
 impl Animations {
+    pub(crate) fn affine(&self) -> bool {
+        self.paint
+            && self
+                .targets()
+                .into_iter()
+                .chain(self.rows.iter().map(|(_, c)| c))
+                .flat_map(Clips::paint_keys)
+                .any(|v| matches!(v, Property::Rotate | Property::SkewX | Property::SkewY))
+    }
     pub fn hdr(&self) -> bool {
-        self.targets().into_iter().chain([&self.empty]).any(|clips| {
+        self.targets().into_iter().chain(self.rows.iter().map(|(_, c)| c)).chain([&self.empty]).any(|clips| {
             clips.0.iter().any(|b| match b {
                 Binding::Formula(p) => p.gain() && p.can_raise(),
                 Binding::Keyframes(c) => {
@@ -810,8 +836,23 @@ impl Animations {
     }
 
     pub fn read(rules: &Keyframes, raw: impl Fn(&str) -> String) -> Self {
-        let names = ["focus", "focus-before", "focus-after", "empty", "line", "word", "syllable", "letter"]
-            .map(|target| raw(&format!("--blyrics-{target}-animation")));
+        let keys = [
+            "focus",
+            "focus-before",
+            "focus-after",
+            "empty",
+            "line",
+            "word",
+            "syllable",
+            "letter",
+            "backing",
+            "romanization",
+            "translation",
+            "credits",
+            "instrumental",
+            "line-hover",
+        ];
+        let names = keys.map(|target| raw(&format!("--blyrics-{target}-animation")));
         if names.iter().all(String::is_empty) {
             return Self::default();
         }
@@ -849,16 +890,23 @@ impl Animations {
                 None,
             )
         });
-        for (target, clips) in ["focus", "focus-before", "focus-after", "empty", "line", "word", "syllable", "letter"]
-            .into_iter()
-            .zip(&mut targets)
-        {
+        for (target, clips) in keys.into_iter().zip(&mut targets) {
             if !clips.is_empty() {
                 clips.plan(&raw(&format!("--blyrics-{target}-layers")), &raw(&format!("--blyrics-{target}-handoff")));
             }
         }
-        let [focus, before, after, empty, line, word, syllable, letter] = targets;
-        let mut tracks = Self { focus, before, after, empty, line, word, syllable, letter, ..Default::default() };
+        let paint = targets.iter().any(|t| t.paint_keys().next().is_some());
+        let axes = targets.iter().flat_map(Clips::paint_keys).any(|p| matches!(p, Property::Axis(_)));
+        let [focus, before, after, empty, line, word, syllable, letter, backing, romanization, translation, credits, instrumental, hover] =
+            targets;
+        let rows = keys[8..]
+            .iter()
+            .zip([backing, romanization, translation, credits, instrumental, hover])
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let mut tracks =
+            Self { paint, axes, rows, focus, before, after, empty, line, word, syllable, letter, ..Default::default() };
         for target in [&mut tracks.line, &mut tracks.focus, &mut tracks.before, &mut tracks.after] {
             target.cache_gains(&mut tracks.gains[0]);
         }
@@ -1098,6 +1146,7 @@ mod tests {
         alpha.push(0., Some(0.2), Easing::Linear);
         alpha.push(1., Some(0.8), Easing::Linear);
         let clip = Clip {
+            paint: Vec::new(),
             motion: Track(Vec::new()),
             alpha,
             glow: Track::default(),
@@ -1161,6 +1210,7 @@ mod tests {
         motion.push(0.35, Some(Motion { ty_em: -0.2, ..Motion::IDENTITY }), Easing::EASE_OUT);
         motion.finish(Motion::IDENTITY);
         let mut first = Clip {
+            paint: Vec::new(),
             motion,
             alpha: Track::default(),
             glow: Track::default(),
@@ -1240,6 +1290,7 @@ mod tests {
     #[test]
     fn clocks_seek_repeat_and_sample_expression_without_history() {
         let mut clip = Clip {
+            paint: Vec::new(),
             motion: Track(Vec::new()),
             alpha: Track::default(),
             glow: Track::default(),

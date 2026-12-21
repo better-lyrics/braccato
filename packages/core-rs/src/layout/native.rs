@@ -822,7 +822,8 @@ impl Typesetter {
         let (past_opacity, rest) = (style.past_opacity, style.rest);
         let paired = line.romanization.is_some();
         let mut layout = LineLayout {
-            stages: theme.weight_stages,
+            paint_state: theme.animations.paint.then(Default::default),
+            stages: if theme.animations.axes { crate::weights::Stages::Exact } else { theme.weight_stages },
             exact_weights: Vec::new(),
             motion_end_s: 0.,
             history: Default::default(),
@@ -887,7 +888,7 @@ impl Typesetter {
                 }
             }
         }
-        let dynamic_weight = theme.dynamic_weight() || varies_weight(line);
+        let dynamic_weight = theme.animations.axes || theme.dynamic_weight() || varies_weight(line);
         for PendingRow { ink, row, owner, x: inset, y, em } in rows {
             let resolved = self.resolve(ink);
             let RowClusters { atoms: clusters, runs } = &*resolved;

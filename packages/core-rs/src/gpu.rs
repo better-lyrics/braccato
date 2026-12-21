@@ -122,7 +122,7 @@ impl LineTexture {
             q.uv[3] += y;
             // The ramp and the wave are in the line's texels; they move with it.
             q.ramp[2] -= x * q.ramp[0] + y * q.ramp[1];
-            if q.ramp[3] != 0. {
+            if q.ramp[3] != 0. && q.ramp[3] > -524288. {
                 q.wave[1] -= x * q.wave[0];
             }
             q.wave[2] = layer * 4.0 + 1.0;
