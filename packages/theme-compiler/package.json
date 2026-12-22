@@ -1,0 +1,21 @@
+{
+	"name": "@braccato/theme-compiler",
+	"version": "0.0.0",
+	"description": "Better Lyrics @lyrics compiler and editor tooling for browsers and Node",
+	"license": "GPL-3.0-only",
+	"type": "module",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/better-lyrics/braccato",
+		"directory": "packages/theme-compiler"
+	},
+	"exports": {
+		".": { "node": { "types": "./node.d.ts", "default": "./node.js" }, "default": "./dist/lyrics_theme.js" },
+		"./web": "./dist/lyrics_theme.js",
+		"./lyrics_theme_bg.wasm": "./dist/lyrics_theme_bg.wasm",
+		"./reference.json": "./dist/reference.json"
+	},
+	"files": ["dist", "node.js", "node.d.ts"],
+	"publishConfig": { "access": "public" },
+	"scripts": { "build": "node run.mjs build", "lint": "node run.mjs lint", "test": "node run.mjs test" }
+}

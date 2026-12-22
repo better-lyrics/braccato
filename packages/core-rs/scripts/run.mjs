@@ -12,8 +12,8 @@
 // Turbo does not cache these (see turbo.json): a run that skipped would be replayed as a success
 // once Rust is installed, and Cargo already rebuilds only what changed.
 
-import { spawnSync } from "node:child_process";
-import { cpSync, rmSync } from "node:fs";
+import { cpSync } from "node:fs";
+import { runRust } from "../../../scripts/rust.mjs";
 
 const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--no-pack", "--out-dir"];
 
@@ -62,30 +62,7 @@ const STEPS = {
 	},
 };
 
-const step = STEPS[process.argv[2]];
-if (!step) {
-	console.error(`usage: node scripts/run.mjs ${Object.keys(STEPS).join(" | ")}`);
-	process.exit(2);
-}
-
-const missing = step.needs.filter((tool) => spawnSync(tool, ["--version"], { stdio: "ignore" }).error);
-if (missing.length > 0) {
-	const message = `@braccato/core (packages/core-rs): ${missing.join(" and ")} not installed. See packages/core-rs/README.md.`;
-	if (process.env.BRACCATO_REQUIRE_RUST) {
-		console.error(message);
-		process.exit(1);
-	}
-	console.warn(`${message} Skipped.`);
-	process.exit(0);
-}
-
-for (const [command, ...args] of step.run) {
-	const result = spawnSync(command, args, { stdio: "inherit" });
-	if (result.status !== 0) process.exit(result.status ?? 1);
-	// wasm-pack adds a nested "*" ignore file that strips the binaries
-	// from npm pack. The package's own .gitignore already excludes pkg/.
-	if (command === "wasm-pack") rmSync(`${args[args.indexOf("--out-dir") + 1]}/.gitignore`, { force: true });
-}
+runRust(STEPS);
 
 if (process.argv[2].startsWith("build")) {
 	cpSync("target/dictionaries", "pkg/dictionaries", { recursive: true });

@@ -2,7 +2,7 @@
 //! The stylesheet reader only consumes renderer rules emitted by the RICS compiler.
 use crate::layout::{LineBox, Rgba};
 use crate::song::Align;
-use crate::theme::{fraction, split_top_level, CommentSettings, Motion, Theme};
+use crate::theme::{fraction, CommentSettings, Motion, Theme};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -86,8 +86,9 @@ impl Host {
     pub fn resolve(&self, program: &ThemeProgram, viewport: (f32, f32)) -> Theme {
         let root = self.root.clamp(1., 256.);
         let page = (self.page_width.filter(|w| w.is_finite() && *w > 0.).unwrap_or(viewport.0), viewport.1);
-        let size =
-            |key: &str, default: f32| distance(&resolve(&program.values, key), root, root, page).unwrap_or(default);
+        let size = |key: &str, default: f32| {
+            length(&resolve(&program.values, key), Some(root), root, Some(page)).unwrap_or(default)
+        };
         let mut theme =
             Theme::resolve(program.settings.clone(), root, page, self.reduced_motion, &program.keyframes, |key| {
                 if self.mode != LayoutMode::Scroll
@@ -130,7 +131,7 @@ impl Host {
                             if self.mode != LayoutMode::Stage
                                 && matches!(suffix, "font-size" | "translated-font-size" | "padding")
                             {
-                                if let Some(n) = distance(&v, root, root, viewport) {
+                                if let Some(n) = length(&v, Some(root), root, Some(viewport)) {
                                     let scale = if self.mode.stage() && suffix != "padding" {
                                         self.stage_scale.clamp(0.1, 4.)
                                     } else {
@@ -180,10 +181,11 @@ impl Host {
             let singer = theme.typography.singers.entry(id.to_owned()).or_default();
             match field {
                 "plate-origin" => singer.plate_origin = crate::theme::plate_origin(&value),
-                "icon-origin" => singer.icon_origin = value.parse::<f32>().ok().filter(|n| (-4.0..=4.).contains(n)),
+                "icon-origin" => singer.icon_origin = lyrics_values::scalar(&value).filter(|n| (-4.0..=4.).contains(n)),
                 "icon-margin-right" => {
-                    singer.icon_margin_right = distance(&value, theme.typography.instrumental_size, root, viewport)
-                        .map(|x| x.clamp(-4096., 4096.))
+                    singer.icon_margin_right =
+                        length(&value, Some(theme.typography.instrumental_size), root, Some(viewport))
+                            .map(|x| x.clamp(-4096., 4096.))
                 }
                 "align" => singer.align = align(&value),
                 "active-color" => singer.active = read_color(&value),
@@ -500,167 +502,8 @@ pub(crate) fn resolve(values: &Properties, key: &str) -> String {
     values.get(key).and_then(|v| expand(v, values, &mut 32)).unwrap_or_default()
 }
 
-pub(crate) fn duration_ms(expression: &str) -> Option<f64> {
-    eval(expression, 24, &|expr| {
-        if let Some(ms) = expr.strip_suffix("ms") {
-            ms.parse().ok()
-        } else if let Some(s) = expr.strip_suffix('s') {
-            Some(s.parse::<f64>().ok()? * 1000.)
-        } else {
-            expr.parse().ok()
-        }
-    })
-}
-fn distance(expression: &str, em: f32, root: f32, viewport: (f32, f32)) -> Option<f32> {
-    let mut expression = expression;
-    if let Some(args) = expression.strip_prefix("responsive(").and_then(|v| v.strip_suffix(')')) {
-        let parts = split_top_level(args, ',');
-        expression = parts.first()?;
-        for pair in &parts[1..] {
-            let (limit, value) = pair.split_once(' ')?;
-            let maximum = limit.starts_with("<=");
-            let limit = limit.trim_start_matches("<=").strip_suffix("px")?.parse::<f32>().ok()?;
-            if if maximum { viewport.0 <= limit } else { viewport.0 >= limit } {
-                expression = value.trim();
-            }
-        }
-    }
-    eval(expression, 24, &|expr| {
-        for (suffix, multiplier) in [
-            ("rem", root),
-            ("em", em),
-            ("px", 1.),
-            ("%", em * 0.01),
-            ("cqw", viewport.0 * 0.01),
-            ("vw", viewport.0 * 0.01),
-            ("vh", viewport.1 * 0.01),
-        ] {
-            if let Some(n) = expr.strip_suffix(suffix) {
-                return Some(n.parse::<f64>().ok()? * multiplier as f64);
-            }
-        }
-        expr.parse().ok()
-    })
-    .map(|v| v as f32)
-    .filter(|v| v.is_finite())
-}
-fn eval(expr: &str, depth: u8, literal: &impl Fn(&str) -> Option<f64>) -> Option<f64> {
-    let next = depth.checked_sub(1)?;
-    let expr = expr.trim();
-    for operators in ["+-", "*/"] {
-        let mut n = 0;
-        for (i, c) in expr.char_indices().rev() {
-            if c == ')' {
-                n += 1;
-            } else if c == '(' {
-                n -= 1;
-            } else if n == 0 && i > 0 && operators.contains(c) {
-                let a = eval(&expr[..i], next, literal)?;
-                let b = eval(&expr[i + 1..], next, literal)?;
-                return Some(match c {
-                    '+' => a + b,
-                    '-' => a - b,
-                    '*' => a * b,
-                    _ => a / b,
-                });
-            }
-        }
-    }
-    if let Some((func, args)) = expr.strip_suffix(')').and_then(|s| s.split_once('(')) {
-        let mut parts = split_top_level(args, ',').into_iter().map(|s| eval(s, next, literal));
-        let a = parts.next()??;
-        return match func {
-            "" | "calc" => Some(a),
-            "min" => Some(a.min(parts.next()??)),
-            "max" => Some(a.max(parts.next()??)),
-            "clamp" => Some(parts.next()??.min(parts.next()??).max(a)),
-            "hypot" => Some(a.hypot(parts.next()??)),
-            "log" => Some(a.log(parts.next()??)),
-            _ => None,
-        };
-    }
-    literal(expr)
-}
-
-pub(crate) fn read_color(text: &str) -> Option<Rgba> {
-    fn parse(text: &str, depth: u8) -> Option<Rgba> {
-        let next = depth.checked_sub(1)?;
-        if let Some(inner) = text.strip_prefix("light-dark(").and_then(|v| v.strip_suffix(')')) {
-            let parts = split_top_level(inner, ',');
-            if parts.len() != 2 {
-                return None;
-            }
-            return parse(parts[1], next);
-        }
-        if text.starts_with("oklab(from ") || text.starts_with("oklch(from ") {
-            let lab = text.starts_with("oklab(");
-            let inner = text[11..].strip_suffix(')')?;
-            let pieces = split_top_level(inner, '/');
-            let args = split_top_level(pieces.first()?, ' ');
-            if args.len() != 4 || pieces.len() > 2 {
-                return None;
-            }
-            let base = color::AlphaColor::<color::Srgb>::new(parse(args[0], next)?);
-            let [l, a, b, alpha] =
-                if lab { base.convert::<color::Oklab>().components } else { base.convert::<color::Oklch>().components };
-            let channel = |expr: &str| {
-                let n = eval(expr, 32, &|key| match key {
-                    "l" => Some(l as f64),
-                    "a" if lab => Some(a as f64),
-                    "b" if lab => Some(b as f64),
-                    "c" if !lab => Some(a as f64),
-                    "h" if !lab => Some(b as f64),
-                    "alpha" => Some(alpha as f64),
-                    n => n.parse().ok(),
-                })? as f32;
-                n.is_finite().then_some(n)
-            };
-            let rgba = [
-                channel(args[1])?,
-                channel(args[2])?,
-                channel(args[3])?,
-                channel(pieces.get(1).copied().unwrap_or("alpha"))?,
-            ];
-            return Some(if lab {
-                color::AlphaColor::<color::Oklab>::new(rgba).convert::<color::Srgb>().components
-            } else {
-                color::AlphaColor::<color::Oklch>::new(rgba).convert::<color::Srgb>().components
-            });
-        }
-        if let Some(inner) = text.strip_prefix("color-mix(").and_then(|v| v.strip_suffix(')')) {
-            let parts = split_top_level(inner, ',');
-            let color = |v: &str| {
-                let (c, w) = v
-                    .rsplit_once(' ')
-                    .and_then(|(c, w)| Some((c, Some(w.strip_suffix('%')?.parse::<f32>().ok()? / 100.))))
-                    .unwrap_or((v, None));
-                Some((parse(c, next)?, w))
-            };
-            let (a, x) = color(parts.get(1)?)?;
-            let (b, y) = color(parts.get(2)?)?;
-            let x = x.unwrap_or(1. - y.unwrap_or(0.5));
-            let y = y.unwrap_or(1. - x);
-            let alpha = a[3] * x + b[3] * y;
-            let mut rgba = [0.; 4];
-            if alpha > 0. {
-                for i in 0..3 {
-                    rgba[i] = (a[i] * a[3] * x + b[i] * b[3] * y) / alpha;
-                }
-            }
-            rgba[3] = alpha / (x + y).max(1.);
-            return Some(rgba);
-        }
-        if let Some(rest) = text.strip_prefix("color(from ").and_then(|v| v.strip_suffix(')')) {
-            let (c, alpha) = rest.rsplit_once('/')?;
-            let mut value = parse(split_top_level(c, ' ').first()?, next)?;
-            value[3] = fraction(alpha.trim())?;
-            return Some(value);
-        }
-        Some(color::parse_color(text).ok()?.to_alpha_color::<color::Srgb>().components.map(|v| v.clamp(0., 1.)))
-    }
-    let value = parse(text.trim(), 12)?;
-    value.iter().all(|n| n.is_finite()).then(|| value.map(|n| n.clamp(0., 1.)))
-}
+use lyrics_values::length;
+pub(crate) use lyrics_values::read_color;
 
 #[derive(Clone, Debug, Default)]
 pub struct Singer {
@@ -787,14 +630,13 @@ impl Typography {
 
     pub(crate) fn read(raw: impl Fn(&str) -> String, root: f32, viewport: (f32, f32)) -> Self {
         let prop = |name: &str| raw(&format!("--blyrics-{name}"));
-        let num =
-            |name: &str, default: f32| prop(name).parse::<f32>().ok().filter(|n| n.is_finite()).unwrap_or(default);
+        let num = |name: &str, default: f32| lyrics_values::scalar(&prop(name)).unwrap_or(default);
         let len = |name: &str, em: f32, default: f32| {
             let s = prop(name);
             if s.is_empty() {
                 default
             } else {
-                distance(&s, em, root, viewport).unwrap_or(default)
+                length(&s, Some(em), root, Some(viewport)).unwrap_or(default)
             }
         };
         let size = len("font-size", root, 3. * root).clamp(1., 256.);
@@ -822,9 +664,8 @@ impl Typography {
             };
             let edges = |key: &str, default: [f32; 4]| {
                 let value = prop(&field(key));
-                let sizes = split_top_level(&value, ' ')
-                    .iter()
-                    .filter_map(|s| distance(s, em, root, viewport))
+                let sizes = lyrics_values::parts(&value, ' ')
+                    .filter_map(|s| length(s, Some(em), root, Some(viewport)))
                     .collect::<Vec<_>>();
                 match sizes.as_slice() {
                     [x] => [*x; 4],
@@ -886,7 +727,7 @@ impl Typography {
         };
         Self {
             singers: BTreeMap::new(),
-            paired_size: distance(&prop("paired-font-size"), size, root, viewport).map(|v| v.clamp(1., 256.)),
+            paired_size: length(&prop("paired-font-size"), Some(size), root, Some(viewport)).map(|v| v.clamp(1., 256.)),
             shadows: shadows("word-text-shadow"),
             active_shadows: shadows("line-active-shadow"),
             hot_shadows: shadows("line-hover-active-shadow"),
@@ -897,8 +738,8 @@ impl Typography {
             word_spacing: len("word-spacing", size, 0.).clamp(-size, size * 4.),
             optical: prop("font-optical-sizing") != "none",
             backing_opacity: num("backing-opacity", 1.).clamp(0., 1.),
-            backing_leading: prop("backing-line-height").parse::<f32>().ok().filter(|n| (0.1..=10.).contains(n)),
-            backing_spacing: distance(&prop("backing-letter-spacing"), backing_size, root, viewport),
+            backing_leading: lyrics_values::scalar(&prop("backing-line-height")).filter(|n| (0.1..=10.).contains(n)),
+            backing_spacing: length(&prop("backing-letter-spacing"), Some(backing_size), root, Some(viewport)),
             paired_color: color("paired-color"),
             credit_align: align(&prop("credits-align")),
             credit_family: prop("credits-font-family"),
@@ -911,7 +752,9 @@ impl Typography {
             ],
 
             long_glow: color("long-glow-color"),
-            long_threshold: num("long-glow-threshold", 1500.) * 0.001,
+            long_threshold: lyrics_values::time(&prop("long-glow-threshold"))
+                .map(lyrics_values::seconds)
+                .unwrap_or(1.5),
             family: prop("font-family"),
             size,
             weight: num("font-weight", 700.),
@@ -929,8 +772,8 @@ impl Typography {
             instrumental_color: color("instrumental-lyric-inactive-color"),
             credit_color: color("credits-color").unwrap_or(active),
             inset: len("line-inset", size, size * 0.25).max(0.),
-            content_top: distance(&prop("content-top"), size, root, viewport).map(|v| v.max(0.)),
-            content_bottom: distance(&prop("content-bottom"), size, root, viewport).map(|v| v.max(0.)),
+            content_top: length(&prop("content-top"), Some(size), root, Some(viewport)).map(|v| v.max(0.)),
+            content_bottom: length(&prop("content-bottom"), Some(size), root, Some(viewport)).map(|v| v.max(0.)),
             content_left: len("content-left", size, 0.).max(0.),
             content_right: len("content-right", size, 0.).max(0.),
             padding: len("padding", size, 2. * root).max(0.),
@@ -944,12 +787,12 @@ impl Typography {
             upcoming_opacity: fraction(&prop("word-upcoming-opacity")).unwrap_or(1.).clamp(0., 1.),
             active_opacity: fraction(&prop("word-active-opacity")).unwrap_or(1.).clamp(0., 1.),
             past_opacity: fraction(&prop("word-past-opacity")).unwrap_or(1.),
-            rest: Motion::parse(&prop("word-rest-transform")),
+            rest: Motion::parse(&prop("word-rest-transform"), root),
             backdrop: crate::backdrop::layers(&prop("backdrop")),
             active_backdrop: crate::backdrop::layers(&prop("line-active-backdrop")),
             backdrop_opacity: num("line-active-backdrop-opacity", 1.).clamp(0., 1.),
             margin_inline: len("line-margin-inline", size, 0.),
-            margin_top: distance(&prop("line-margin-top"), size, root, viewport).map(|v| v.max(0.)),
+            margin_top: length(&prop("line-margin-top"), Some(size), root, Some(viewport)).map(|v| v.max(0.)),
             margin_block: len("line-margin-block", size, 0.).max(0.),
             stage_box: {
                 let fill = color("line-stage-background");
@@ -1127,7 +970,7 @@ mod tests {
 
     #[test]
     fn responsive_size_and_singer_overrides() {
-        assert_eq!(distance("responsive(1rem, <=900px 2rem)", 16., 10., (900., 700.)), Some(20.));
+        assert_eq!(length("responsive(1rem, <=900px 2rem)", Some(16.), 10., Some((900., 700.))), Some(20.));
         let mut p = ThemeProgram::default();
         for (k, v) in [
             ("font-size", "responsive(3rem, 1200px 4rem, 1600px 5rem)"),
@@ -1171,7 +1014,7 @@ mod tests {
         let p: ThemeProgram = serde_json::from_str(&json).unwrap();
         let t = p.for_viewport(10., (800., 600.));
         assert_eq!(t.line_scroll.at(Side::Below, 3).0, 1185.);
-        assert_eq!(distance(&p.values["--blyrics-font-size"], 16., 10., (800., 600.)), Some(40.));
+        assert_eq!(length(&p.values["--blyrics-font-size"], Some(16.), 10., Some((800., 600.))), Some(40.));
         let p = ThemeProgram::from_stylesheet_for(source, SyncType::Richsync, true, true);
         assert_eq!(p.values["--test"], "red");
         assert!(!p.settings.hide_credits);

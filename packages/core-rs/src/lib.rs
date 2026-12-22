@@ -5,7 +5,7 @@ pub mod clock;
 mod compositor;
 #[cfg(target_arch = "wasm32")]
 pub mod dom;
-pub mod easing;
+pub use lyrics_values::easing;
 mod formula;
 pub mod gpu;
 pub mod layout;

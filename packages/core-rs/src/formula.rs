@@ -85,96 +85,7 @@ impl Inputs {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Op {
-    Literal(f32),
-    Distance,
-    Line,
-    Word,
-    Part,
-    Cue(usize),
-    Time,
-    Width,
-    Height,
-    Rate,
-    Velocity,
-    Words,
-    WordIndex,
-    Syllables,
-    SyllableIndex,
-    WordLetters,
-    SyllableLetters,
-    LetterDuration,
-    WordLetter,
-    SyllableLetter,
-    LineDuration,
-    LineElapsed,
-    WordDuration,
-    WordElapsed,
-    PartDuration,
-    PartElapsed,
-    Position,
-    Start,
-    End,
-    Duration,
-    Elapsed,
-    Highlight,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
-
-    Neg,
-    Abs,
-    Sin,
-    Cos,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Min,
-    Max,
-}
-
-impl Op {
-    fn arity(self) -> usize {
-        use Op::*;
-        match self {
-            Neg | Abs | Sin | Cos => 1,
-            Add | Sub | Mul | Div | Min | Max | Lt | Le | Gt | Ge | Eq | Ne => 2,
-            _ => 0,
-        }
-    }
-
-    // Only these operands are fixed until the timed line is laid out again.
-    fn fixed(self) -> bool {
-        use Op::*;
-        self.arity() > 0
-            || matches!(
-                self,
-                Literal(_)
-                    | Words
-                    | WordIndex
-                    | Syllables
-                    | SyllableIndex
-                    | WordLetters
-                    | SyllableLetters
-                    | LetterDuration
-                    | WordLetter
-                    | SyllableLetter
-                    | LineDuration
-                    | WordDuration
-                    | PartDuration
-                    | Position
-                    | Start
-                    | End
-                    | Duration
-            )
-    }
-}
-
+use lyrics_values::formula::{Code, Op, Property, STACK};
 /// Split a validated postfix binary expression at its two argument trees.
 fn binary(ops: &[Op]) -> Option<(&[Op], Op, &[Op])> {
     let (&op, args) = ops.split_last()?;
@@ -231,183 +142,32 @@ impl Window<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Property {
-    Scalar,
-    Advance,
-    Spacing(bool),
-    Timeline,
-    Condition,
-    Weight,
-    Opacity,
-    Glow,
-    Gain,
-    GlowRadius,
-    Scale,
-    ScaleX,
-    ScaleY,
-    X(bool),
-    Y(bool),
-    Blur,
-    Sepia,
-    Hue,
-    Saturate,
-    Brightness,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
-    property: Property,
-    relative: bool,
-    ops: Vec<Op>,
-    pub uses_cues: bool,
+    pub code: Code,
     pub gain_slot: Option<usize>,
 }
 
-const STACK: usize = 64;
-
 impl Program {
     pub fn parse(text: &str) -> Option<Self> {
-        if text.len() > 4096 {
-            return None;
-        }
-        let mut tokens = text.trim().strip_prefix("formula(")?.strip_suffix(')')?.split_whitespace();
-        let name = tokens.next()?;
-        let relative = name.starts_with('+');
-        let name = name.strip_prefix('+').unwrap_or(name);
-        let unit = tokens.next()?;
-        use Property::*;
-        let property = match (name, unit) {
-            ("animation-timeline", "number") => Timeline,
-            ("value", "number" | "px" | "em") => Scalar,
-            ("width", "number") => Advance,
-            ("letter-spacing", "px" | "em") => Spacing(unit == "em"),
-            ("when", "number") => Condition,
-            ("font-weight", "number") => Weight,
-            ("opacity", "number") => Opacity,
-            ("glow", "number") => Glow,
-            ("hdr-gain", "number") => Gain,
-            ("glow-radius", "px") => GlowRadius,
-            ("scale", "number") => Scale,
-            ("scale-x", "number") => ScaleX,
-            ("scale-y", "number") => ScaleY,
-            ("translate-x", "px" | "em") => X(unit == "em"),
-            ("translate-y", "px" | "em") => Y(unit == "em"),
-            ("blur", "px" | "number") => Blur,
-            ("sepia", "number") => Sepia,
-            ("hue-rotate", "number") => Hue,
-            ("saturate", "number") => Saturate,
-            ("brightness", "number") => Brightness,
-            _ => return None,
-        };
-        let mut ops = Vec::new();
-        let mut depth = 0;
-        let mut uses_cues = false;
-        use Op::*;
-        for token in tokens {
-            if ops.len() >= 128 {
-                return None;
-            }
-            let op = match token {
-                "line.distance" => Distance,
-                "line.progress" => Line,
-                "word.progress" => Word,
-                "syllable.progress" | "letter.progress" => Part,
-                "time" => Time,
-                "viewport.width" => Width,
-                "viewport.height" => Height,
-                "playback.rate" => Rate,
-                "scroll.velocity" => Velocity,
-                "line.words" => Words,
-                "word.index" => WordIndex,
-                "word.syllables" => Syllables,
-                "syllable.index" => SyllableIndex,
-                "word.letters" => WordLetters,
-                "syllable.letters" => SyllableLetters,
-                "letter.duration" => LetterDuration,
-                "letter.index" => WordLetter,
-                "letter.syllable-index" => SyllableLetter,
-                "line.duration" => LineDuration,
-                "line.elapsed" => LineElapsed,
-                "word.duration" => WordDuration,
-                "word.elapsed" => WordElapsed,
-                "syllable.duration" => PartDuration,
-                "syllable.elapsed" => PartElapsed,
-                "letter.position" => Position,
-                "highlight.start" => Start,
-                "highlight.end" => End,
-                "highlight.duration" => Duration,
-                "highlight.elapsed" => Elapsed,
-                "highlight.progress" | "letter.highlight" => Highlight,
-                "lt" => Lt,
-                "le" => Le,
-                "gt" => Gt,
-                "ge" => Ge,
-                "eq" => Eq,
-                "ne" => Ne,
-                "expression.pitch" => Cue(3),
-                "expression.intensity" => Cue(0),
-                "expression.emphasis" => Cue(1),
-                "expression.stretch" => Cue(2),
-                "neg" => Neg,
-                "abs" => Abs,
-                "sin" => Sin,
-                "cos" => Cos,
-                "add" => Add,
-                "sub" => Sub,
-                "mul" => Mul,
-                "div" => Div,
-                "min" => Min,
-                "max" => Max,
-                "pi" => Literal(std::f32::consts::PI),
-                _ => Literal(token.parse::<f32>().ok().filter(|n| n.is_finite())?),
-            };
-            uses_cues |= matches!(op, Cue(_));
-            let arity = op.arity();
-            if depth < arity {
-                return None;
-            }
-            depth = depth - arity + 1;
-            if depth > STACK {
-                return None;
-            }
-            ops.push(op);
-        }
-        (depth == 1).then_some(Self { property, relative, ops, uses_cues, gain_slot: None })
+        Some(Self { code: Code::parse(text)?, gain_slot: None })
     }
 
-    pub fn timeline(&self) -> bool {
-        self.property == Property::Timeline
-    }
-    pub fn condition(&self) -> bool {
-        self.property == Property::Condition
-    }
-
-    pub fn reflows(&self) -> bool {
-        matches!(self.property, Property::Advance | Property::Spacing(_))
-    }
-    pub fn animates_weight(&self) -> bool {
-        self.property == Property::Weight
-    }
-
-    pub fn gain(&self) -> bool {
-        self.property == Property::Gain
-    }
     pub fn can_raise(&self) -> bool {
-        self.ops.iter().any(|op| op.arity() == 0 && !matches!(op, Op::Literal(_)))
+        self.code.ops.iter().any(|op| op.arity() == 0 && !matches!(op, Op::Literal(_)))
             || self.eval(&Inputs::default()).is_some_and(|v| v > 1.)
     }
 
     pub fn fixed(&self) -> bool {
-        self.ops.iter().all(|op| op.fixed())
+        self.code.ops.iter().all(|op| op.fixed())
     }
 
     pub(crate) fn window(&self) -> Option<Window<'_>> {
         use Op::*;
-        if self.ops == [Highlight] {
+        if self.code.ops == [Highlight] {
             return Some(Window { start: Origin::Sweep, duration: None });
         }
-        let (numerator, Div, duration) = binary(&self.ops)? else {
+        let (numerator, Div, duration) = binary(&self.code.ops)? else {
             return None;
         };
         if !duration.iter().all(|op| op.fixed()) {
@@ -468,33 +228,10 @@ impl Program {
                 Elapsed => inputs.part_elapsed - inputs.letter.start,
                 Highlight => inputs.letter.progress,
 
-                Neg | Abs | Sin | Cos => {
-                    n -= 1;
-                    let x = stack[n];
-                    match op {
-                        Neg => -x,
-                        Abs => x.abs(),
-                        Sin => x.sin(),
-                        _ => x.cos(),
-                    }
-                }
                 _ => {
-                    n -= 2;
-                    let (a, b) = (stack[n], stack[n + 1]);
-                    match op {
-                        Add => a + b,
-                        Sub => a - b,
-                        Mul => a * b,
-                        Div => a / b,
-                        Lt => u8::from(a < b) as f32,
-                        Le => u8::from(a <= b) as f32,
-                        Gt => u8::from(a > b) as f32,
-                        Ge => u8::from(a >= b) as f32,
-                        Eq => u8::from(a == b) as f32,
-                        Ne => u8::from(a != b) as f32,
-                        Min => a.min(b),
-                        _ => a.max(b),
-                    }
+                    let right = stack[n - 1];
+                    n -= op.arity();
+                    op.evaluate(stack[n], right)
                 }
             };
             if !value.is_finite() {
@@ -507,15 +244,15 @@ impl Program {
     }
 
     pub fn eval(&self, inputs: &Inputs) -> Option<f32> {
-        let value = Self::run(&self.ops, inputs)?;
+        let value = Self::run(&self.code.ops, inputs)?;
         if value.abs() > 1e6 {
             return None;
         }
         use Property::*;
-        Some(match self.property {
+        Some(match self.code.property {
             Timeline => value.clamp(0., 1.),
-            Condition | Scalar | Advance | Spacing(_) => value,
-            Weight | Blur | GlowRadius if self.relative => value,
+            Condition | Scalar | Timing(_) | Advance | Spacing(_) => value,
+            Weight | Blur | GlowRadius if self.code.relative => value,
             Weight => value.clamp(1., 1000.),
             Opacity => value.clamp(0., 1.),
             Gain => value.clamp(1., 4.),
@@ -536,17 +273,17 @@ impl Program {
     }
     pub(crate) fn neutral(&self, weight: f32) -> f32 {
         use Property::*;
-        match self.property {
+        match self.code.property {
             Scale | ScaleX | ScaleY | Opacity | Gain | Glow | Brightness | Saturate => 1.,
-            Weight if !self.relative => weight,
+            Weight if !self.code.relative => weight,
             _ => 0.,
         }
     }
     pub(crate) fn with_value(&self, v: f32) -> Pose {
         let mut p = Pose::REST;
         use Property::*;
-        match self.property {
-            Weight if self.relative => p.weight_delta = v,
+        match self.code.property {
+            Weight if self.code.relative => p.weight_delta = v,
             Weight => p.weight = Some(v),
             Advance => p.width = v,
             Spacing(em) => p.spacing[em as usize] = v,
@@ -554,7 +291,7 @@ impl Program {
             Brightness => p.brightness = v,
             Saturate => p.saturation = v,
             Hue => p.hue = v,
-            GlowRadius if self.relative => p.radius_delta = v,
+            GlowRadius if self.code.relative => p.radius_delta = v,
             Opacity => p.alpha = v,
             Gain => p.gain = v,
             Glow => p.glow = v,

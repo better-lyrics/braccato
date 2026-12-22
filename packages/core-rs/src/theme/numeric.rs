@@ -163,14 +163,25 @@ impl Numeric {
 
     pub(super) fn read(raw: impl Fn(&str) -> String, reduced: bool) -> Self {
         let mut result = Self::default();
+        #[inline(never)]
+        fn bind<T>(
+            raw: &dyn Fn(&str) -> String,
+            key: &str,
+            list: &mut Vec<Binding<T>>,
+            set: fn(&mut T, f32),
+        ) -> Option<bool> {
+            let program = Program::parse(&raw(key))?;
+            let hdr = key.ends_with("-hdr-gain") && program.can_raise();
+            list.push(Binding { program, set });
+            Some(hdr)
+        }
         macro_rules! bind {
             ($list:expr, $($key:literal => $set:expr),* $(,)?) => { $(
-                if let Some(program) = Program::parse(&raw(concat!("--blyrics-", $key))) {
-                    result.hdr |= $key.ends_with("-hdr-gain") && program.can_raise();
+                if let Some(hdr) = bind(&raw, concat!("--blyrics-", $key), &mut $list, $set) {
+                    result.hdr |= hdr;
                     result.credits |= $key.starts_with("credits-");
                     result.hover |= $key.starts_with("line-hover-");
                     result.browsing |= $key.contains("browsing");
-                    $list.push(Binding { program, set: $set });
                 }
             )*};
         }
