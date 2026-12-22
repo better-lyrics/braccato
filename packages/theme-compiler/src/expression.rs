@@ -19,6 +19,7 @@ pub fn needs_program(value: &str, axis: &str) -> bool {
 // In program mode a constant has one value and a dynamic operand has
 // none. This keeps constant arithmetic available for compile-time diagnostics.
 struct Term {
+    at: crate::diagnostic::Span,
     values: Vec<f64>,
     unit: &'static str,
 }
@@ -54,16 +55,30 @@ impl Evaluate for Formula<'_> {
     type Error = Issue;
 
     fn error(&self, rest: &str, msg: &str) -> Issue {
-        let start = self.field.at.end.saturating_sub(rest.len());
+        let at = self.field.span_of(rest);
+        let start = at.start;
         let len = rest.chars().next().map_or(0, char::len_utf8);
-        error(&(start..start + len), "LY006", msg)
+        if rest.is_empty() {
+            return error(
+                &(start..start),
+                "LY006",
+                format!("{msg}, found end of formula"),
+            );
+        }
+        let token = &rest[..len];
+        error(
+            &(start..(start + len).min(at.end)),
+            "LY006",
+            format!("{msg}, found `{token}`"),
+        )
     }
-    fn atom(&mut self, token: &str, rest: &str) -> Result<Term> {
+    fn atom(&mut self, token: &str, _rest: &str) -> Result<Term> {
         if self.axis == Some(token)
             || self.axis.is_none() && inputs(self.target).any(|name| name == token)
         {
             self.emit(token);
             return Ok(Term {
+                at: self.field.span_of(token),
                 values: self.samples.into(),
                 unit: "",
             });
@@ -71,26 +86,34 @@ impl Evaluate for Formula<'_> {
         if token == "pi" {
             self.emit(token);
             return Ok(Term {
+                at: self.field.span_of(token),
                 values: vec![std::f64::consts::PI; self.samples.len().max(1)],
                 unit: "",
             });
         }
         if token.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            let end = self.field.at.end.saturating_sub(rest.len());
-            return Err(error(
-                &(end.saturating_sub(token.len())..end),
-                "LY006",
-                format!("Unknown input or function “{token}”"),
+            let choices = inputs(self.target)
+                .chain(["min", "max", "clamp", "sin", "cos", "abs", "calc", "pi"]);
+            let failure = lyrics_values::diagnostic::Failure::new(
+                token,
+                format!("Unknown input or function `{token}`"),
             )
-            .help(format!(
-                "Available inputs are {}.",
-                inputs(self.target).collect::<Vec<_>>().join(", ")
-            )));
+            .suggest(lyrics_values::diagnostic::closest(token, choices));
+            return Err(self.field.failure("LY006", failure));
         }
-        let (n, unit) = lyrics_values::dimension(token)
-            .ok_or_else(|| self.error(rest, "Number out of range"))?;
+        let (n, unit) = lyrics_values::dimension(token).ok_or_else(|| {
+            error(
+                &self.field.span_of(token),
+                "LY006",
+                format!("Number `{token}` out of range"),
+            )
+        })?;
         if n.abs() > f32::MAX as f64 || n != 0. && n as f32 == 0. {
-            return Err(self.error(rest, "Number out of range"));
+            return Err(error(
+                &self.field.span_of(token),
+                "LY006",
+                format!("Number `{token}` out of range"),
+            ));
         }
         let (n, unit) = match unit {
             "deg" | "" => (n, ""),
@@ -99,9 +122,13 @@ impl Evaluate for Formula<'_> {
             "px" => (n, "px"),
             "em" => (n, "em"),
             _ => {
-                return Err(self.error(
-                    &self.field.value[self.field.value.len() - rest.len() - unit.len()..],
-                    "Unexpected formula token",
+                return Err(self.field.failure(
+                    "LY006",
+                    lyrics_values::diagnostic::Failure::unit(
+                        token,
+                        "a formula unit",
+                        &["ms", "s", "deg", "px", "em", "%"],
+                    ),
                 ))
             }
         };
@@ -114,16 +141,17 @@ impl Evaluate for Formula<'_> {
             self.code.push((n as f32).to_string())
         }
         Ok(Term {
+            at: self.field.span_of(token),
             values: vec![n; self.samples.len().max(1)],
             unit,
         })
     }
 
-    fn apply(&mut self, op: &str, mut lhs: Term, rhs: Option<Term>, rest: &str) -> Result<Term> {
+    fn apply(&mut self, op: &str, mut lhs: Term, rhs: Option<Term>, _rest: &str) -> Result<Term> {
         self.emit(op);
         let Some(rhs) = rhs else {
             if matches!(op, "sin" | "cos") && !lhs.unit.is_empty() {
-                return Err(self.error(rest, "Angles must be unitless"));
+                return Err(error(&lhs.at, "LY006", "Angles must be unitless"));
             }
             for a in &mut lhs.values {
                 *a = math::calculate(op, *a, 0.);
@@ -134,17 +162,22 @@ impl Evaluate for Formula<'_> {
             "mul" | "div" => {
                 if !rhs.unit.is_empty() {
                     if op == "div" || !lhs.unit.is_empty() {
-                        return Err(self.error(rest, "Use a unitless factor or divisor"));
+                        return Err(error(
+                            &rhs.at,
+                            "LY006",
+                            "Expected a unitless factor or divisor",
+                        ));
                     }
                     lhs.unit = rhs.unit;
                 }
                 if op == "div" && self.axis.is_none() && rhs.values.first() == Some(&0.) {
-                    return Err(self.error(rest, "Division by zero"));
+                    return Err(error(&rhs.at, "LY006", "Division by zero"));
                 }
             }
             _ if lhs.unit != rhs.unit => {
-                return Err(self.error(
-                    rest,
+                return Err(error(
+                    &rhs.at,
+                    "LY006",
                     match op {
                         "add" | "sub" => "Use matching units for addition and subtraction",
                         "min" | "max" => "Use matching units for function arguments",
@@ -155,6 +188,7 @@ impl Evaluate for Formula<'_> {
             "add" | "sub" | "min" | "max" => {}
             _ => lhs.unit = "",
         }
+        lhs.at.end = rhs.at.end;
         if rhs.values.is_empty() {
             lhs.values.clear()
         }
@@ -209,6 +243,7 @@ impl Field {
         program(
             &Field {
                 name: name.into(),
+                at: self.span_of(value),
                 value: value.into(),
                 ..self.clone()
             },

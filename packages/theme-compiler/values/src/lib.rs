@@ -1,3 +1,4 @@
+pub mod diagnostic;
 pub mod easing;
 pub mod formula;
 pub mod gradient;
@@ -376,23 +377,34 @@ pub fn focus_value(v: &str, blur: bool) -> bool {
 }
 
 pub fn responsive(expression: &str, width: f32) -> Option<&str> {
-    let args = expression.strip_prefix("responsive(")?.strip_suffix(')')?;
+    checked_responsive(expression, width).ok()
+}
+
+pub fn checked_responsive(expression: &str, width: f32) -> Result<&str, diagnostic::Failure<'_>> {
+    use diagnostic::Failure;
+    let args = expression
+        .strip_prefix("responsive(")
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| Failure::expected(expression, "responsive(default, breakpoint size)"))?;
     let mut pairs = parts(args, ',');
-    let mut selected = pairs.next().filter(|v| !v.is_empty())?;
-    let mut pairs = pairs.peekable();
-    pairs.peek()?;
+    let mut selected =
+        pairs.next().filter(|v| !v.is_empty()).ok_or_else(|| Failure::expected(args, "a default size"))?;
+    let mut count = 0;
     for pair in pairs {
-        let (limit, value) = pair.split_once(char::is_whitespace)?;
+        count += 1;
+        let (limit, value) =
+            pair.split_once(char::is_whitespace).ok_or_else(|| Failure::expected(pair, "a breakpoint and size"))?;
         let maximum = limit.starts_with("<=");
-        let (n, "px") = dimension(limit.strip_prefix("<=").unwrap_or(limit))? else { return None };
+        let raw = limit.strip_prefix("<=").unwrap_or(limit);
+        let Some((n, "px")) = dimension(raw) else { return Err(Failure::unit(raw, "a breakpoint in px", &["px"])) };
         if n < 0. || value.trim().is_empty() {
-            return None;
+            return Err(Failure::expected(pair, "a nonnegative breakpoint and size"));
         }
         if if maximum { width <= n as f32 } else { width >= n as f32 } {
             selected = value.trim()
         }
     }
-    Some(selected)
+    (count > 0).then_some(selected).ok_or_else(|| Failure::expected(args, "a default and at least one breakpoint"))
 }
 
 pub fn motion_value(name: &str, value: &str) -> Option<f64> {

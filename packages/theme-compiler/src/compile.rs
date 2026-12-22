@@ -115,7 +115,7 @@ impl Style {
                 if !time(value).is_some_and(|v| v >= 0.)
                     && !(value.starts_with("calc(") && value.ends_with(')'))
                 {
-                    return Err(f.invalid("Use a duration in ms or s, or calc(…)."));
+                    return Err(f.bad_time(value));
                 }
                 v = value
                     .replace(
@@ -141,7 +141,7 @@ impl Style {
             )
         {
             let Some(ms) = time(value).filter(|ms| *ms >= 0.) else {
-                return Err(f.invalid("Use a nonnegative time in milliseconds or seconds."));
+                return Err(f.bad_time(value));
             };
             if key != "line-synced-animation-delay" {
                 v = (ms / 1000.).to_string();
@@ -279,7 +279,7 @@ impl Style {
             "long-glow-threshold"
                 if !time(value).is_some_and(|n| (0.0..=3600000.).contains(&n)) =>
             {
-                return Err(f.invalid("Use a time from 0 to 3600000ms."))
+                return Err(f.bad_time(value))
             }
             "lyric-highlight-fade-in-duration"
             | "lyric-highlight-fade-out-duration"
@@ -299,7 +299,7 @@ impl Style {
                 ))
                 && !time(value).is_some_and(|n| n >= 0.) =>
             {
-                return Err(f.invalid("Use a nonnegative time in milliseconds or seconds."))
+                return Err(f.bad_time(value))
             }
             _ if key.ends_with("color") && value.contains("gradient(") => {
                 return Err(f.invalid("Use a solid lyric color. Text gradients are unavailable."))
@@ -389,9 +389,18 @@ impl Style {
             }
             for v in parts(value, ',').flat_map(|v| parts(v, ' ')) {
                 if !lyrics_values::focus_value(v, name == "blur") {
-                    return Err(
-                        f.invalid("Use space-separated numbers. Blur also accepts px and rem.")
-                    );
+                    return Err(f.failure(
+                        "LY003",
+                        lyrics_values::diagnostic::Failure::unit(
+                            v,
+                            if name == "blur" {
+                                "a number or length in px or rem"
+                            } else {
+                                "a number"
+                            },
+                            if name == "blur" { &["px", "rem"] } else { &[] },
+                        ),
+                    ));
                 }
             }
             self.put(&format!("{}{side}", key(name)), value);
@@ -444,6 +453,54 @@ impl Style {
     ) -> Result<()> {
         let name = f.name.as_str();
         let v = f.value.as_str();
+        if name == "easing" || name.ends_with("-easing") {
+            f.check_easing(v)?;
+        }
+        if name == "transition" && path == "line" {
+            let mut args = parts(v, ' ');
+            if let Some(first) = args.next() {
+                if let Some(end) = args.last() {
+                    if time(first).is_some()
+                        || first.starts_with("calc(")
+                            && !v[first.len()..]
+                                .trim_start()
+                                .starts_with(['+', '-', '*', '/'])
+                        || lyrics_values::easing::is_easing(end)
+                    {
+                        f.check_easing(end)?;
+                    }
+                }
+            }
+        }
+        if name == "backdrop" && !v.contains("var(") && !v.contains('$') {
+            for layer in lyrics_values::parts(v, ',')
+                .filter(|s| s.starts_with("linear-gradient(") || s.starts_with("radial-gradient("))
+            {
+                lyrics_values::gradient::checked(layer).map_err(|e| f.failure("LY003", e))?;
+            }
+        }
+        if crate::schema::accepts_color(name)
+            && !v.contains("album-primary(")
+            && !v.contains("album.primary")
+            && (v.starts_with('#')
+                || v.bytes().all(|c| c.is_ascii_alphabetic())
+                || [
+                    "rgb(",
+                    "rgba(",
+                    "hsl(",
+                    "hsla(",
+                    "oklab(",
+                    "oklch(",
+                    "color-mix(",
+                ]
+                .iter()
+                .any(|prefix| v.starts_with(prefix)))
+            && !v.contains('$')
+            && !matches!(v, "none" | "inherit" | "initial" | "unset" | "auto")
+            && !crate::paint::literal_color(v)
+        {
+            return Err(f.failure("LY003", lyrics_values::diagnostic::color(v)));
+        }
         let formula = v.starts_with("calc(") || expression::needs_program(v, "");
         let step = name == "step" || name.ends_with("-step");
         if step
@@ -451,15 +508,19 @@ impl Style {
             && (!formula || v.starts_with("duration"))
             && lyrics_values::Step::<()>::parse(v).is_none()
         {
+            if let ["duration", ratio, delay] = parts(v, ' ').collect::<Vec<_>>().as_slice() {
+                if !lyrics_values::scalar(ratio).is_some_and(|r| r > 0.) {
+                    return Err(f.failure(
+                        "LY003",
+                        lyrics_values::diagnostic::Failure::expected(ratio, "a positive ratio"),
+                    ));
+                }
+                return Err(f.bad_time(delay));
+            }
             return Err(f.invalid("Use lines, a positive time, or duration with a positive ratio and nonnegative delay."));
         }
-        if name == "font-size"
-            && v.starts_with("responsive(")
-            && lyrics_values::responsive(v, 0.).is_none()
-        {
-            return Err(f.invalid(
-                "Use a default size and breakpoint pairs, e.g. responsive(2rem, 900px 3rem).",
-            ));
+        if name == "font-size" && v.starts_with("responsive(") {
+            lyrics_values::checked_responsive(v, 0.).map_err(|e| f.failure("LY003", e))?;
         }
         if let Some(id) = singer(path) {
             if name == "plate-origin" && !matches!(v, "left" | "center" | "right") {
@@ -633,7 +694,17 @@ impl Style {
             let scroll_calc = path.starts_with("scroll")
                 && v.starts_with("calc(")
                 && !expression::inputs("line").any(|i| i != "line.distance" && v.contains(i));
-            let uses_input = v.contains("letter.syllable-index")
+            let uses_input = [
+                "letter.",
+                "line.",
+                "word.",
+                "syllable.",
+                "highlight.",
+                "expression.",
+            ]
+            .iter()
+            .any(|prefix| v.starts_with(prefix))
+                || v.contains("letter.syllable-index")
                 || v.split(|c: char| !c.is_ascii_alphabetic() && c != '.')
                     .any(|token| {
                         !token.is_empty() && expression::inputs("letter").any(|name| name == token)
@@ -692,7 +763,7 @@ impl Style {
                     let t = parts(v, ' ').next().unwrap_or_default();
                     let easing = v[t.len()..].trim_start();
                     if !time(t).is_some_and(|n| n >= 0.) {
-                        return Err(f.invalid("Use a duration followed by an optional easing."));
+                        return Err(f.bad_time(t));
                     }
                     self.put("scale-transition-duration", t);
                     if !easing.is_empty() {

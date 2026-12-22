@@ -100,7 +100,9 @@ impl<'a, E: Evaluate> Parser<'a, '_, E> {
                 }
             }
             let unit = self.rest.trim_start();
-            if ["deg", "ms", "s", "px", "em", "rem", "cqw", "vw", "vh", "%"].iter().any(|u| unit.starts_with(u)) {
+            if unit.len() == self.rest.len()
+                || ["deg", "ms", "s", "px", "em", "rem", "cqw", "vw", "vh", "%"].iter().any(|u| unit.starts_with(u))
+            {
                 self.rest = unit.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
             }
             return self.backend.atom(&start[..start.len() - self.rest.len()], self.rest);

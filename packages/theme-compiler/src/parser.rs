@@ -9,6 +9,47 @@ pub struct Field {
     pub at: Span,
 }
 impl Field {
+    pub fn span_of(&self, token: &str) -> Span {
+        let Some(start) = (token.as_ptr() as usize).checked_sub(self.value.as_ptr() as usize)
+        else {
+            return self.at.clone();
+        };
+        if start + token.len() > self.value.len() || self.value.len() != self.at.len() {
+            return self.at.clone();
+        }
+        let from = self.at.start + start;
+        from..from + token.len()
+    }
+
+    pub fn failure(&self, code: &str, failure: lyrics_values::diagnostic::Failure<'_>) -> Issue {
+        let span = self.span_of(failure.token);
+        let issue = error(&span, code, failure.message);
+        match failure.replacement {
+            Some(s) if self.value.len() == self.at.len() => issue.fix(&s),
+            _ => issue,
+        }
+    }
+
+    pub fn bad_time(&self, value: &str) -> Issue {
+        self.failure(
+            "LY003",
+            lyrics_values::diagnostic::Failure::unit(
+                value,
+                "a time like `200ms` or a formula",
+                &["ms", "s"],
+            ),
+        )
+    }
+
+    pub fn check_easing(&self, value: &str) -> Result<()> {
+        if value.contains("var(") || value.starts_with('$') {
+            return Ok(());
+        }
+        lyrics_values::easing::Easing::checked(value)
+            .map(|_| ())
+            .map_err(|e| self.failure("LY003", e))
+    }
+
     pub fn invalid(&self, help: impl ToString) -> Issue {
         error(
             &self.at,
@@ -20,7 +61,15 @@ impl Field {
     pub fn number(&self, min: f64, max: f64) -> Result<f64> {
         lyrics_values::number(&self.value)
             .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| self.invalid(format!("Use a number between {min} and {max}.")))
+            .ok_or_else(|| {
+                self.failure(
+                    "LY003",
+                    lyrics_values::diagnostic::Failure::expected(
+                        &self.value,
+                        &format!("a number between {min} and {max}"),
+                    ),
+                )
+            })
     }
 }
 pub struct Block {
@@ -84,7 +133,12 @@ impl Block {
 }
 
 fn renamed(span: Span, old: &str, new: &str) -> Issue {
-    error(&span, "LY006", format!("Replace “{old}” with “{new}”.")).fix(new)
+    error(
+        &span,
+        "LY006",
+        format!("`{old}` is no longer supported. Did you mean `{new}`?"),
+    )
+    .fix(new)
 }
 
 fn is_scalar(value: &str) -> bool {
@@ -308,10 +362,16 @@ pub fn parse(source: &str, partial: bool) -> Result<Document> {
         } else {
             "bracket"
         };
-        return Err(
-            error(&(open..open + 1), "LY001", format!("Unclosed {what}"))
-                .help(format!("Add a closing {what}.")),
-        );
+        return Err(error(
+            &(open..open + 1),
+            "LY001",
+            if colon && bytes[open] == b'(' {
+                "Unclosed `(` in formula or function".into()
+            } else {
+                format!("Unclosed {what}")
+            },
+        )
+        .help(format!("Add a closing {what}.")));
     } else if let Some(&open) = page.last() {
         return Err(
             error(&(open..open + 1), "LY001", "Unclosed CSS block").help("Add a closing brace.")
