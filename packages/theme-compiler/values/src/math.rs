@@ -124,20 +124,37 @@ impl<'a, E: Evaluate> Parser<'a, '_, E> {
             return Err(self.error("Expected ( after function name"));
         }
         let mut arg = self.expression(0)?;
-        if arity == 1 {
-            arg = self.backend.apply(name, arg, None, self.rest)?
-        }
-        for pos in 1..arity {
+        if self.backend.host() && name == "clamp" {
             if !self.eat(",") {
-                return Err(self.error(&format!("{name} expects {arity} arguments")));
+                return Err(self.error("clamp expects three arguments"));
             }
-            let other = self.expression(0)?;
-            let op = match (name, pos) {
-                ("clamp", 1) => "max",
-                ("clamp", 2) => "min",
-                _ => name,
-            };
-            arg = self.backend.apply(op, arg, Some(other), self.rest)?;
+            let value = self.expression(0)?;
+            if !self.eat(",") {
+                return Err(self.error("clamp expects three arguments"));
+            }
+            let upper = self.expression(0)?;
+            let bounded = self.backend.apply("min", value, Some(upper), self.rest)?;
+            arg = self.backend.apply("max", arg, Some(bounded), self.rest)?;
+        } else if self.backend.host() && matches!(name, "min" | "max") {
+            while self.eat(",") {
+                let other = self.expression(0)?;
+                arg = self.backend.apply(name, arg, Some(other), self.rest)?;
+            }
+        } else if arity == 1 {
+            arg = self.backend.apply(name, arg, None, self.rest)?
+        } else {
+            for pos in 1..arity {
+                if !self.eat(",") {
+                    return Err(self.error(&format!("{name} expects {arity} arguments")));
+                }
+                let other = self.expression(0)?;
+                let op = match (name, pos) {
+                    ("clamp", 1) => "max",
+                    ("clamp", 2) => "min",
+                    _ => name,
+                };
+                arg = self.backend.apply(op, arg, Some(other), self.rest)?;
+            }
         }
         if !self.eat(")") {
             return Err(self.error("Expected ) after function arguments"));

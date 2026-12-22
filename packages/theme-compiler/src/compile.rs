@@ -281,6 +281,16 @@ impl Style {
             {
                 return Err(f.invalid("Use a time from 0 to 3600000ms."))
             }
+            "lyric-highlight-fade-in-duration"
+            | "lyric-highlight-fade-out-duration"
+            | "line-hover-duration"
+            | "word-rise-extra-duration"
+            | "wobble-duration"
+            | "instrumental-fill-fade-duration"
+            | "instrumental-wave-oscillation-duration"
+            | "instrumental-pulse-duration"
+            | "credits-fade-duration"
+                if deferred(value) => {}
             _ if (key.ends_with("-duration")
                 || key.ends_with("-delay")
                 || matches!(
@@ -437,6 +447,7 @@ impl Style {
         let formula = v.starts_with("calc(") || expression::needs_program(v, "");
         let step = name == "step" || name.ends_with("-step");
         if step
+            && !deferred(v)
             && (!formula || v.starts_with("duration"))
             && lyrics_values::Step::<()>::parse(v).is_none()
         {
@@ -979,4 +990,8 @@ impl Compiler {
         }
         style.finish(scope, &mut self.rules[slot]) + &variants
     }
+}
+
+fn deferred(value: &str) -> bool {
+    value.contains("var(") || value.contains('$')
 }

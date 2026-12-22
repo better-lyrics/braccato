@@ -108,3 +108,23 @@ fn percentages_and_nested_separators_have_one_meaning() {
         ["a", "calc(2 + 3)"]
     );
 }
+
+#[test]
+fn host_css_uses_css_bounds_and_resolves_tokens_after_compilation() {
+    let px = |v| length(v, None, 16., Some((1000., 600.)));
+    assert_eq!(px("clamp(3rem, 4vw, 30px)"), Some(48.));
+    assert_eq!(px("max(1rem, 2vw, 40px)"), Some(40.));
+    assert_eq!(px("min(3rem, 4vw, 30px)"), Some(30.));
+    let source = "@lyrics {
+        line { fade-in: var(--fade, 300ms); fade-out: $fade; focus { step: lines $b; before { filter-step: var(--s, 200ms); } } }
+        line:hover { duration: $fade; }
+        word { rise-extra-duration: $fade; wobble-duration: $fade; active-color: color-mix(in srgb, $accent 50%, red); }
+        instrumental { fade-duration: $fade; oscillation-duration: $fade; pulse-duration: $fade; }
+        credits { fade-duration: $fade; }
+    }";
+    assert!(
+        compile(source).errors.is_empty(),
+        "{}",
+        serde_json::json!(compile(source).errors)
+    );
+}

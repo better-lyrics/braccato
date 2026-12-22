@@ -99,7 +99,7 @@ fn color(f: &Field, v: &str, target: &str) -> Result<String> {
         !s.contains('|')
             && (s.eq_ignore_ascii_case("currentcolor")
                 || lyrics_values::read_color(s).is_some()
-                || s.ends_with(')') && s.contains("var("))
+                || s.ends_with(')') && (s.contains("var(") || s.contains('$')))
     };
     if let Some(inner) = v
         .strip_prefix("mix-color(")
