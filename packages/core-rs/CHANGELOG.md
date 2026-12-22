@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.34
+
+### Patch Changes
+
+- 1e06687: Size the `opsz` axis of variable fonts from each row's font size in CSS px, and do it by default as browsers do. Set `--blyrics-font-optical-sizing: none` to turn it off.
+
 ## 2.0.0-beta.33
 
 ### Patch Changes
