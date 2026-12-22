@@ -2270,19 +2270,12 @@ pub(crate) fn paint_static(
     }
     let cy = layout.geometry.height / 2.0;
     for slot in &layout.slots {
-        let glyph = &slot.glyph;
-        let r = glyph.rect;
+        let r = slot.glyph.visible_rect(slot);
         let x = r.x * scale;
         let y = cy + (r.y - cy) * scale;
-        let p = slot.placement;
         out.push(Quad {
             rect: [x + placement.x, y + placement.y, r.w * scale, r.h * scale],
-            uv: [
-                r.x * placement.dpr - p.origin.0 + p.tex.0,
-                r.y * placement.dpr - p.origin.1 + p.tex.1,
-                r.right() * placement.dpr - p.origin.0 + p.tex.0,
-                r.bottom() * placement.dpr - p.origin.1 + p.tex.1,
-            ],
+            uv: uv_of(slot, r, placement.dpr),
             unlit: flat,
             lit: flat,
             ramp: [0.0, 0.0, 1.0, 0.0],
@@ -2346,6 +2339,26 @@ mod tests {
             weight: None,
             snap: true,
         }
+    }
+
+    #[test]
+    fn credits_sample_only_their_packed_mask() {
+        let theme = crate::program::ThemeProgram::default().theme(10.);
+        let song = crate::song::Song {
+            sync: SyncType::None,
+            lines: vec![],
+            credits: Some("A songwriter".into()),
+            no_lyrics: false,
+        };
+        let mut engine = crate::layout::native::Typesetter::bundled();
+        let mut credits = engine.measure(640., false, &song, &theme).unwrap().credits.unwrap();
+        let slot = &mut credits.slots[0];
+        let crop = Rect { x: slot.glyph.rect.x.ceil() + 2., y: 8., w: 80., h: 12. };
+        slot.placement.crop = Some(crop);
+        slot.placement.origin = (crop.x, crop.y);
+        let mut quads = Vec::new();
+        paint_static(&mut quads, &credits, [1.; 4], placement(1., 1.), 1., &theme.typography);
+        assert_eq!(quads[0].uv, [0., 0., crop.w, crop.h]);
     }
 
     #[test]
