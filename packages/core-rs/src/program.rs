@@ -895,7 +895,7 @@ impl Typography {
             backing_size,
             balance: prop("text-wrap") == "balance",
             word_spacing: len("word-spacing", size, 0.).clamp(-size, size * 4.),
-            optical: prop("font-optical-sizing") == "auto",
+            optical: prop("font-optical-sizing") != "none",
             backing_opacity: num("backing-opacity", 1.).clamp(0., 1.),
             backing_leading: prop("backing-line-height").parse::<f32>().ok().filter(|n| (0.1..=10.).contains(n)),
             backing_spacing: distance(&prop("backing-letter-spacing"), backing_size, root, viewport),

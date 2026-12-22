@@ -146,6 +146,12 @@ pub fn decode_web_font(mut bytes: &[u8]) -> Option<Vec<u8>> {
     woff2_patched::convert_woff2_to_ttf(&mut bytes).ok().filter(|out| out.len() <= LIMIT)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn bundled_font() -> Vec<u8> {
+    thread_local! {static FONT:Vec<u8>=decode_web_font(include_bytes!("../../fonts/noto-sans-latin-wght-normal.woff2")).expect("bundled font");}
+    FONT.with(Clone::clone)
+}
+
 impl Typesetter {
     pub fn font_count(&self) -> usize {
         self.families.split_terminator(',').count()
@@ -156,8 +162,7 @@ impl Typesetter {
 
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn bundled() -> Self {
-        thread_local! {static FONT:Vec<u8>=decode_web_font(include_bytes!("../../fonts/noto-sans-latin-wght-normal.woff2")).expect("bundled font");}
-        Self::new(vec![FONT.with(Clone::clone)]).expect("bundled font")
+        Self::new(vec![bundled_font()]).expect("bundled font")
     }
 
     pub fn new(files: Vec<Vec<u8>>) -> Option<Self> {
@@ -762,9 +767,9 @@ impl Typesetter {
                 paragraph.spacing = style.backing_spacing.unwrap_or(paragraph.spacing);
             }
             let axes;
-            if style.optical && !paragraph.variations.contains("opsz") {
-                let separator = if paragraph.variations.is_empty() { "" } else { ", " };
-                axes = format!("{}{separator}'opsz' {}", paragraph.variations, paragraph.size * 0.75);
+            if style.optical {
+                // First, so that a valid explicit `opsz` overrides it and an invalid list cannot drop it.
+                axes = format!("'opsz' {}, {}", paragraph.size, paragraph.variations);
                 paragraph.variations = &axes;
             }
             let available = paragraph.width;
@@ -1262,6 +1267,113 @@ mod tests {
         assert_eq!(engine.resolve(other).atoms.len(), engine.resolve(overflow).atoms.len());
         engine.select_family("serif");
         assert!(engine.cache.is_empty());
+    }
+
+    /// The bundled variable face with its only axis relabelled as optical size, 10 to 90.
+    fn optical_font() -> Vec<u8> {
+        let mut font = bundled_font();
+        let record = font.windows(4).position(|tag| tag == b"fvar").unwrap();
+        let table = u32::from_be_bytes(font[record + 8..record + 12].try_into().unwrap()) as usize;
+        let axis = table + usize::from(u16::from_be_bytes([font[table + 4], font[table + 5]]));
+        assert_eq!(&font[axis..axis + 4], b"wght");
+        font[axis..axis + 4].copy_from_slice(b"opsz");
+        for (at, value) in [(4, 10_i32), (8, 40), (12, 90)] {
+            font[axis + at..axis + at + 4].copy_from_slice(&(value << 16).to_be_bytes());
+        }
+        font
+    }
+
+    fn axis_by_size(font: Vec<u8>, stage: bool, theme: &Theme) -> Vec<(f32, i16)> {
+        use crate::model::{Lyric, LyricPart};
+        let part = |words: &str, is_background| LyricPart {
+            words: words.into(),
+            duration_ms: 400.,
+            is_background,
+            ..Default::default()
+        };
+        let song = crate::song::build_song(
+            &[Lyric {
+                words: "Paper lanterns (drifting)".into(),
+                duration_ms: 1000.,
+                parts: Some(vec![part("Paper lanterns ", false), part("(drifting)", true)]),
+                ..Default::default()
+            }],
+            &[crate::song::Hung {
+                translation: Some(("Farolillos de papel".into(), "es".into())),
+                romanization: Some(("peipeo raenteon".into(), None)),
+            }],
+            &crate::model::LyricsOptions { songwriters: Some(vec!["A Writer".into()]), ..Default::default() },
+            &theme.settings,
+            crate::song::Decorations { translations: true, romanizations: true },
+        );
+        let mut engine = Typesetter::new(vec![font]).unwrap();
+        let credits = engine.measure(960., stage, &song, theme).unwrap().credits.unwrap();
+        let line = engine.take_line(0, &song.lines[0], theme).unwrap();
+        let mut runs = Vec::new();
+        for slot in line.slots.iter().chain(&credits.slots) {
+            let Ink::Native(shape, ..) = &slot.ink else { continue };
+            let run = (shape.size, shape.coords.first().copied().unwrap_or(0));
+            if !runs.contains(&run) {
+                runs.push(run);
+            }
+        }
+        runs
+    }
+
+    fn sized_program() -> crate::program::ThemeProgram {
+        let mut p = crate::program::ThemeProgram::default();
+        for (key, value) in [
+            ("font-size", "100px"),
+            ("backing-font-size", "60px"),
+            ("translated-font-size", "50px"),
+            ("romanized-font-size", "30px"),
+            ("credits-font-size", "20px"),
+            ("pip-font-size", "70px"),
+            ("pip-translated-font-size", "45px"),
+        ] {
+            p.values.insert(format!("--blyrics-{key}"), value.into());
+        }
+        p
+    }
+
+    #[test]
+    fn regression_optical_size_defaults_to_each_rows_css_px() {
+        use crate::program::{Host, LayoutMode};
+        let font = optical_font();
+        let axis = swash::FontRef::from_index(&font, 0).unwrap().variations().next().unwrap();
+        let program = sized_program();
+        for mode in [LayoutMode::Scroll, LayoutMode::Stage, LayoutMode::Pip, LayoutMode::PipStage] {
+            let theme = Host { mode, ..Default::default() }.resolve(&program, (960., 540.));
+            let runs = axis_by_size(font.clone(), mode.stage(), &theme);
+            for size in [theme.typography.size, 60., theme.typography.translation.size, 30., 20.] {
+                assert!(runs.iter().any(|run| run.0 == size), "{mode:?} has no {size}px run in {runs:?}");
+            }
+            for (size, coord) in runs {
+                assert_eq!(coord, axis.normalize(size), "{mode:?} row at {size}px");
+            }
+        }
+    }
+
+    #[test]
+    fn optical_size_yields_to_the_theme_and_to_fonts_without_the_axis() {
+        let font = optical_font();
+        let axis = swash::FontRef::from_index(&font, 0).unwrap().variations().next().unwrap();
+        let theme = |key: &str, value: &str| {
+            let mut p = sized_program();
+            p.values.insert(format!("--blyrics-{key}"), value.into());
+            p.theme(10.)
+        };
+        let off = theme("font-optical-sizing", "none");
+        assert!(axis_by_size(font.clone(), false, &off).iter().all(|run| run.1 == 0));
+        let main = |theme: &Theme| axis_by_size(font.clone(), false, theme)[0];
+        assert_eq!(main(&theme("font-variation-settings", "\"opsz\" 25")), (100., axis.normalize(25.)));
+        for unusable in ["normal", "\"opsz\" large"] {
+            assert_eq!(main(&theme("font-variation-settings", unusable)), (100., axis.normalize(100.)));
+        }
+
+        let plain = bundled_font();
+        let auto = theme("font-optical-sizing", "auto");
+        assert_eq!(axis_by_size(plain.clone(), false, &auto), axis_by_size(plain, false, &off));
     }
 
     // Exercise real font tables without shipping or depending on system fonts in CI.
