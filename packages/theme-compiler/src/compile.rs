@@ -500,6 +500,31 @@ impl Style {
         if name == "font-size" && v.starts_with("responsive(") {
             lyrics_values::checked_responsive(v, 0.).map_err(|e| f.failure("LY003", e))?;
         }
+        let spec = fields(path);
+        let field = spec.iter().find(|(n, _)| *n == name);
+        if !matches!(field, Some((_, Output::Css(_))))
+            && crate::schema::accepts_color(name)
+            && !v.contains("album-primary(")
+            && !v.contains("album.primary")
+            && (v.starts_with('#')
+                || v.bytes().all(|c| c.is_ascii_alphabetic())
+                || [
+                    "rgb(",
+                    "rgba(",
+                    "hsl(",
+                    "hsla(",
+                    "oklab(",
+                    "oklch(",
+                    "color-mix(",
+                ]
+                .iter()
+                .any(|prefix| v.starts_with(prefix)))
+            && !v.contains('$')
+            && !matches!(v, "none" | "inherit" | "initial" | "unset" | "auto")
+            && !crate::paint::literal_color(v)
+        {
+            return Err(f.failure("LY003", lyrics_values::diagnostic::color(v)));
+        }
         if let Some(id) = singer(path) {
             if name == "plate-origin" && !matches!(v, "left" | "center" | "right") {
                 return Err(f.invalid("Choose left, center or right."));
@@ -529,8 +554,7 @@ impl Style {
         if moving && crate::paint::axis(name) {
             return self.motion.paint(&target, f);
         }
-        let spec = fields(path);
-        let Some((_, output)) = spec.iter().find(|(n, _)| *n == name) else {
+        let Some((_, output)) = field else {
             if let Some(new) = crate::schema::renamed_time(path, name) {
                 let issue = error(
                     &(f.span.start..f.at.end),
@@ -556,29 +580,6 @@ impl Style {
                 spec.iter().map(|x| x.0),
             ));
         };
-        if !matches!(output, Output::Css(_))
-            && crate::schema::accepts_color(name)
-            && !v.contains("album-primary(")
-            && !v.contains("album.primary")
-            && (v.starts_with('#')
-                || v.bytes().all(|c| c.is_ascii_alphabetic())
-                || [
-                    "rgb(",
-                    "rgba(",
-                    "hsl(",
-                    "hsla(",
-                    "oklab(",
-                    "oklch(",
-                    "color-mix(",
-                ]
-                .iter()
-                .any(|prefix| v.starts_with(prefix)))
-            && !v.contains('$')
-            && !matches!(v, "none" | "inherit" | "initial" | "unset" | "auto")
-            && !crate::paint::literal_color(v)
-        {
-            return Err(f.failure("LY003", lyrics_values::diagnostic::color(v)));
-        }
         if moving
             && crate::paint::accepts(name)
             && !(name == "sepia" && path.starts_with("line") && !animated)
