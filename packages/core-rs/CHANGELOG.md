@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.33
+
+### Patch Changes
+
+- 9feaadc: Prevent fragments of other lyrics from appearing above the songwriter credits.
+
 ## 2.0.0-beta.32
 
 ### Minor Changes
