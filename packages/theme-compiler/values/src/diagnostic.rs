@@ -29,7 +29,13 @@ impl<'a> Failure<'a> {
         if unit.is_empty() || units.contains(&unit) {
             return Self::expected(value, expected);
         }
-        Self::expected(unit, expected).suggest(closest(unit, units.iter().copied()))
+        let failure = Self::expected(unit, expected);
+        let typo = closest(unit, units.iter().copied()).filter(|name| {
+            unit.len() >= 2
+                && (unit.len() == name.len() && name.bytes().all(|b| unit.as_bytes().contains(&b))
+                    || unit.len() > name.len() && unit.as_bytes().windows(2).any(|pair| pair[0] == pair[1]))
+        });
+        failure.suggest(typo)
     }
 }
 

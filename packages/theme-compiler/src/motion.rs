@@ -343,6 +343,7 @@ impl Motion {
                     span: f.span.clone(),
                     value: value.into(),
                     at: start..start + value.len(),
+                    substituted: f.substituted,
                 };
                 guard = format!(" {}", expression::program(&field, target)?);
                 clip = head.trim();

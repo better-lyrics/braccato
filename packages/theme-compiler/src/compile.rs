@@ -479,28 +479,6 @@ impl Style {
                 lyrics_values::gradient::checked(layer).map_err(|e| f.failure("LY003", e))?;
             }
         }
-        if crate::schema::accepts_color(name)
-            && !v.contains("album-primary(")
-            && !v.contains("album.primary")
-            && (v.starts_with('#')
-                || v.bytes().all(|c| c.is_ascii_alphabetic())
-                || [
-                    "rgb(",
-                    "rgba(",
-                    "hsl(",
-                    "hsla(",
-                    "oklab(",
-                    "oklch(",
-                    "color-mix(",
-                ]
-                .iter()
-                .any(|prefix| v.starts_with(prefix)))
-            && !v.contains('$')
-            && !matches!(v, "none" | "inherit" | "initial" | "unset" | "auto")
-            && !crate::paint::literal_color(v)
-        {
-            return Err(f.failure("LY003", lyrics_values::diagnostic::color(v)));
-        }
         let formula = v.starts_with("calc(") || expression::needs_program(v, "");
         let step = name == "step" || name.ends_with("-step");
         if step
@@ -578,6 +556,29 @@ impl Style {
                 spec.iter().map(|x| x.0),
             ));
         };
+        if !matches!(output, Output::Css(_))
+            && crate::schema::accepts_color(name)
+            && !v.contains("album-primary(")
+            && !v.contains("album.primary")
+            && (v.starts_with('#')
+                || v.bytes().all(|c| c.is_ascii_alphabetic())
+                || [
+                    "rgb(",
+                    "rgba(",
+                    "hsl(",
+                    "hsla(",
+                    "oklab(",
+                    "oklch(",
+                    "color-mix(",
+                ]
+                .iter()
+                .any(|prefix| v.starts_with(prefix)))
+            && !v.contains('$')
+            && !matches!(v, "none" | "inherit" | "initial" | "unset" | "auto")
+            && !crate::paint::literal_color(v)
+        {
+            return Err(f.failure("LY003", lyrics_values::diagnostic::color(v)));
+        }
         if moving
             && crate::paint::accepts(name)
             && !(name == "sepia" && path.starts_with("line") && !animated)

@@ -7,6 +7,7 @@ pub struct Field {
     pub span: Span,
     pub value: String,
     pub at: Span,
+    pub substituted: bool,
 }
 impl Field {
     pub fn span_of(&self, token: &str) -> Span {
@@ -14,7 +15,10 @@ impl Field {
         else {
             return self.at.clone();
         };
-        if start + token.len() > self.value.len() || self.value.len() != self.at.len() {
+        if self.substituted
+            || start + token.len() > self.value.len()
+            || self.value.len() != self.at.len()
+        {
             return self.at.clone();
         }
         let from = self.at.start + start;
@@ -25,7 +29,7 @@ impl Field {
         let span = self.span_of(failure.token);
         let issue = error(&span, code, failure.message);
         match failure.replacement {
-            Some(s) if self.value.len() == self.at.len() => issue.fix(&s),
+            Some(s) if !self.substituted && self.value.len() == self.at.len() => issue.fix(&s),
             _ => issue,
         }
     }
@@ -42,7 +46,7 @@ impl Field {
     }
 
     pub fn check_easing(&self, value: &str) -> Result<()> {
-        if value.contains("var(") || value.starts_with('$') {
+        if value.contains("var(") || value.contains('$') {
             return Ok(());
         }
         lyrics_values::easing::Easing::checked(value)
@@ -111,7 +115,7 @@ impl Block {
             return Err(syntax());
         }
         let at = span.end - value.len()..span.end;
-        let value = scalars.get(value).map_or(value, String::as_str);
+        let scalar = scalars.get(value);
         let key_span = span.start..span.start + name.len();
         if let Some(first) = self.field(name) {
             return Err(
@@ -125,7 +129,8 @@ impl Block {
         self.fields.push(Field {
             name: name.into(),
             span: key_span,
-            value: value.into(),
+            value: scalar.cloned().unwrap_or_else(|| value.into()),
+            substituted: scalar.is_some(),
             at,
         });
         Ok(())

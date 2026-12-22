@@ -38,7 +38,7 @@ test("diagnostics select only the invalid token in UTF-16 and offer safe edits",
 			"Unknown color",
 			"orange",
 		],
-		["@keyframes a { to { transform: scale(1) translateX(3pt); } }", "pt", "LY003", "a length", "px"],
+		["@keyframes a { to { transform: scale(1) translateX(3pt); } }", "pt", "LY003", "a length", null],
 	];
 	for (const [body, token, code, message, fix] of cases) {
 		const source = `/* 🎵 */\r\n@lyrics { ${body} }`;
