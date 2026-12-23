@@ -5,138 +5,7 @@ use crate::layout::Rgba;
 use crate::program::{read_color, Keyframes, Typography};
 use crate::scroll::{LineScrollTimings, Side};
 
-/// A 2D transform made of translations and scales only, which is all the word and letter keyframes
-/// use. Translations are kept in both em and px so they can be resolved against each word's size.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Motion {
-    pub tx_em: f32,
-    pub ty_em: f32,
-    pub tx_px: f32,
-    pub ty_px: f32,
-    pub sx: f32,
-    pub sy: f32,
-}
-
-impl Motion {
-    pub const IDENTITY: Motion = Motion { tx_em: 0.0, ty_em: 0.0, tx_px: 0.0, ty_px: 0.0, sx: 1.0, sy: 1.0 };
-
-    pub fn lerp(a: Motion, b: Motion, t: f32) -> Motion {
-        let mix = |x: f32, y: f32| x + (y - x) * t;
-        Motion {
-            tx_em: mix(a.tx_em, b.tx_em),
-            ty_em: mix(a.ty_em, b.ty_em),
-            tx_px: mix(a.tx_px, b.tx_px),
-            ty_px: mix(a.ty_px, b.ty_px),
-            sx: mix(a.sx, b.sx),
-            sy: mix(a.sy, b.sy),
-        }
-    }
-
-    /// Composes `self` after `inner` (both about the same origin).
-    pub fn then(self, inner: Motion) -> Motion {
-        Motion {
-            tx_em: self.tx_em + inner.tx_em * self.sx,
-            ty_em: self.ty_em + inner.ty_em * self.sy,
-            tx_px: self.tx_px + inner.tx_px * self.sx,
-            ty_px: self.ty_px + inner.ty_px * self.sy,
-            sx: self.sx * inner.sx,
-            sy: self.sy * inner.sy,
-        }
-    }
-
-    pub fn offset_px(&self, em: f32) -> (f32, f32) {
-        (self.tx_em * em + self.tx_px, self.ty_em * em + self.ty_px)
-    }
-
-    /// Reads a CSS transform list of translate and scale functions, the way it composes: each
-    /// function applies inside the ones before it. Anything else (rotations, matrices) is ignored.
-    pub fn parse(text: &str) -> Motion {
-        let mut motion = Motion::IDENTITY;
-        let mut rest = text.trim();
-        while let Some(open) = rest.find('(') {
-            let name = rest[..open].trim();
-            let Some(close) = rest[open..].find(')') else { break };
-            let args: Vec<&str> = rest[open + 1..open + close].split(',').map(str::trim).collect();
-            rest = &rest[open + close + 1..];
-            let step = match name {
-                "translateX" => translation(args.first(), None),
-                "translateY" => translation(None, args.first()),
-                "translate" => translation(args.first(), args.get(1)),
-                "scaleX" => scale(number(args.first(), 1.0), 1.0),
-                "scaleY" => scale(1.0, number(args.first(), 1.0)),
-                "scale" => {
-                    let x = number(args.first(), 1.0);
-                    scale(x, number(args.get(1), x))
-                }
-                _ => Motion::IDENTITY,
-            };
-            motion = motion.then(step);
-        }
-        motion
-    }
-}
-
-fn number(arg: Option<&&str>, fallback: f32) -> f32 {
-    arg.and_then(|a| a.trim().parse().ok()).unwrap_or(fallback)
-}
-
-fn scale(sx: f32, sy: f32) -> Motion {
-    Motion { sx, sy, ..Motion::IDENTITY }
-}
-
-fn translation(x: Option<&&str>, y: Option<&&str>) -> Motion {
-    let mut motion = Motion::IDENTITY;
-    if let Some(x) = x {
-        let (em, px) = length(x);
-        motion.tx_em = em;
-        motion.tx_px = px;
-    }
-    if let Some(y) = y {
-        let (em, px) = length(y);
-        motion.ty_em = em;
-        motion.ty_px = px;
-    }
-    motion
-}
-
-/// A length as (em, px). Rem is folded into px at 16px, which only themes that use rem in a
-/// transform would notice.
-fn length(text: &str) -> (f32, f32) {
-    let text = text.trim();
-    if let Some(value) = text.strip_suffix("rem") {
-        return (0.0, value.parse::<f32>().unwrap_or(0.0) * 16.0);
-    }
-    if let Some(value) = text.strip_suffix("em") {
-        return (value.parse().unwrap_or(0.0), 0.0);
-    }
-    if let Some(value) = text.strip_suffix("px") {
-        return (0.0, value.parse().unwrap_or(0.0));
-    }
-    (0.0, text.parse().unwrap_or(0.0))
-}
-
-/// A length in px, em and rem lengths resolved against `em_px` and `root_px`.
-pub fn length_px(text: &str, em_px: f32, root_px: f32) -> f32 {
-    match text.trim().strip_suffix("rem") {
-        Some(rem) => rem.trim().parse::<f32>().unwrap_or(0.0) * root_px,
-        None => {
-            let (em, px) = length(text);
-            em * em_px + px
-        }
-    }
-}
-
-/// Seconds from a CSS time ("0.166s", "750ms").
-pub fn parse_seconds(text: &str) -> Option<f32> {
-    let text = text.trim();
-    if let Some(ms) = text.strip_suffix("ms") {
-        return ms.trim().parse::<f32>().ok().map(|v| v / 1000.0);
-    }
-    if let Some(s) = text.strip_suffix('s') {
-        return s.trim().parse().ok();
-    }
-    None
-}
+pub use lyrics_values::{length, seconds, time, Motion};
 
 /// The `blyrics-key = value;` settings in a theme's comments.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -204,25 +73,26 @@ impl CommentSettings {
     }
 
     pub(crate) fn apply(&mut self, key: &str, value: &str) {
-        let float = |fallback: f32| value.parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(fallback);
+        let float = |fallback: f32| lyrics_values::scalar(value).unwrap_or(fallback);
+        let duration = |fallback| lyrics_values::scalar(value).or_else(|| time(value).map(seconds)).unwrap_or(fallback);
         let flag = value.eq_ignore_ascii_case("true");
         match key {
             "blyrics-target-scroll-pos-ratio" => self.target_scroll_ratio = float(0.37).clamp(0.0, 1.0),
-            "blyrics-early-scroll-consider-s" => self.early_scroll_consider_s = float(0.54),
-            "blyrics-lyric-ending-threshold-s" => self.lyric_ending_threshold_s = float(0.5),
-            "blyrics-long-word-threshold" => self.long_word_threshold_ms = float(1500.0),
+            "blyrics-early-scroll-consider-s" => self.early_scroll_consider_s = duration(0.54),
+            "blyrics-lyric-ending-threshold-s" => self.lyric_ending_threshold_s = duration(0.5),
+            "blyrics-long-word-threshold" => self.long_word_threshold_ms = time(value).unwrap_or(1500.0) as f32,
             "blyrics-long-word-wrap-threshold" => self.long_word_wrap_threshold = float(10.0).max(1.0) as usize,
             "blyrics-long-word-max-letters" => self.long_word_max_letters = float(0.0).max(0.0) as usize,
             "blyrics-disable-richsync" => self.disable_richsync = flag,
-            "blyrics-line-synced-animation-delay" => self.line_synced_delay_ms = float(50.0),
+            "blyrics-line-synced-animation-delay" => self.line_synced_delay_ms = time(value).unwrap_or(50.0) as f32,
             "blyrics-hide-credits" => self.hide_credits = flag,
             "blyrics-swipe-lead-ratio" => self.swipe_lead_ratio = float(0.1),
             "blyrics-swipe-duration-ratio" => self.swipe_duration_ratio = float(1.6),
             "blyrics-passive-scroll-enabled" => self.passive_scroll_enabled = flag,
-            "blyrics-passive-scroll-seconds-per-line" => self.passive_seconds_per_line = float(3.5),
-            "blyrics-passive-scroll-bottom-pause-s" => self.passive_bottom_pause_s = float(1.5),
-            "blyrics-passive-scroll-reset-duration-s" => self.passive_reset_s = float(0.6),
-            "blyrics-passive-scroll-top-pause-s" => self.passive_top_pause_s = float(0.8),
+            "blyrics-passive-scroll-seconds-per-line" => self.passive_seconds_per_line = duration(3.5),
+            "blyrics-passive-scroll-bottom-pause-s" => self.passive_bottom_pause_s = duration(1.5),
+            "blyrics-passive-scroll-reset-duration-s" => self.passive_reset_s = duration(0.6),
+            "blyrics-passive-scroll-top-pause-s" => self.passive_top_pause_s = duration(0.8),
             _ if LINE_SCROLL_SETTINGS.iter().any(|(name, _)| *name == key) => {
                 self.line_scroll.retain(|(name, _)| name != key);
                 self.line_scroll.push((key.to_string(), value.to_string()));
@@ -601,21 +471,13 @@ impl LineHover {
 
     /// Reads the hover variables from their raw values. A blur may be written as `blur(4px)`.
     pub fn parse(opacity: &str, blur: &str, scale: &str, duration_s: f32, easing: Easing, root_font_px: f32) -> Self {
-        let number = |value: &str| {
-            let value = value.trim();
-            let parsed = match value.strip_suffix('%') {
-                Some(percent) => percent.trim().parse::<f32>().map(|v| v / 100.0),
-                None => value.parse::<f32>(),
-            };
-            parsed.ok().filter(|v| v.is_finite())
-        };
         let blur = blur.trim();
         let blur = blur.strip_prefix("blur(").and_then(|b| b.strip_suffix(')')).unwrap_or(blur);
         let blur_px = if blur == "none" { Some(0.0) } else { parse_list(blur, root_font_px).first().copied() };
         LineHover {
-            opacity: number(opacity).map(|v| v.clamp(0.0, 1.0)),
+            opacity: fraction(opacity),
             blur_px: blur_px.map(|v| v.max(0.0)),
-            scale: number(scale).filter(|v| *v > 0.0),
+            scale: lyrics_values::ratio(scale).filter(|v| *v > 0.0),
             color: None,
             bg: None,
             border: None,
@@ -661,22 +523,7 @@ pub struct EffectList {
     pub easing: Easing,
 }
 
-/// What one step of a list is.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Step {
-    Formula(Program),
-    /// One line from the followed lines.
-    #[default]
-    Lines,
-    /// This many seconds of song.
-    Time(f32),
-    Relative {
-        ratio: f32,
-        delay: f32,
-    },
-    /// Lines, or this many seconds of song where that puts the line nearer to being sung.
-    Nearer(f32),
-}
+pub type Step = lyrics_values::Step<Program>;
 
 /// Where a line is from being sung, in both measures a list can count in.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -812,8 +659,8 @@ impl LineEffects {
     pub fn uses_cues(&self) -> bool {
         self.channels().into_iter().any(|effect| {
             [&effect.before, &effect.after].iter().any(|list| {
-                list.program.as_ref().is_some_and(|p| p.uses_cues)
-                    || matches!(&list.step, Step::Formula(p) if p.uses_cues)
+                list.program.as_ref().is_some_and(|p| p.code.uses_cues)
+                    || matches!(&list.step, Step::Formula(p) if p.code.uses_cues)
             })
         })
     }
@@ -862,147 +709,13 @@ fn sample(values: &[f32], d: f32, easing: Easing, toward_sung: bool) -> f32 {
     from + (to - from) * easing.at(progress)
 }
 
-/// A number or a percentage, as an opacity: `0.5` or `50%`, clamped to 0 to 1. `None` when unset or
-/// unreadable.
-pub fn fraction(value: &str) -> Option<f32> {
-    let value = value.trim();
-    let parsed = match value.strip_suffix('%') {
-        Some(percent) => percent.trim().parse::<f32>().map(|v| v / 100.0),
-        None => value.parse::<f32>(),
-    };
-    parsed.ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
-}
-
-/// One shadow of a `text-shadow` list, lengths in CSS pixels.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TextShadow {
-    /// As the theme wrote it, for the canvas to parse; black when it gave none.
-    pub color: String,
-    pub x: f32,
-    pub y: f32,
-    pub blur: f32,
-}
-
-/// A `text-shadow` value: comma-separated shadows of an optional colour and two or three lengths in
-/// px, em or rem. A shadow the renderer cannot read is left out. `none` and the empty value give none.
-pub fn parse_text_shadows(value: &str, em_px: f32, root_font_px: f32, current_color: &str) -> Vec<TextShadow> {
-    let value = value.trim();
-    if value.is_empty() || value == "none" {
-        return Vec::new();
-    }
-    let length = |token: &str| -> Option<f32> {
-        let parsed = if let Some(rem) = token.strip_suffix("rem") {
-            rem.parse::<f32>().ok().map(|v| v * root_font_px)
-        } else if let Some(em) = token.strip_suffix("em") {
-            em.parse::<f32>().ok().map(|v| v * em_px)
-        } else if let Some(px) = token.strip_suffix("px") {
-            px.parse::<f32>().ok()
-        } else {
-            token.parse::<f32>().ok().filter(|v| *v == 0.0)
-        };
-        parsed.filter(|v| v.is_finite())
-    };
-    split_top_level(value, ',')
-        .into_iter()
-        .filter_map(|shadow| {
-            let mut lengths = Vec::new();
-            let mut color = None;
-            for token in split_top_level(shadow, ' ') {
-                match length(token) {
-                    Some(v) => lengths.push(v),
-                    None if color.is_none() && token.eq_ignore_ascii_case("currentcolor") => {
-                        color = Some(current_color.to_string())
-                    }
-                    None if color.is_none() => color = Some(token.to_string()),
-                    None => return None,
-                }
-            }
-            if !(2..=3).contains(&lengths.len()) {
-                return None;
-            }
-            Some(TextShadow {
-                color: color.unwrap_or_else(|| current_color.to_string()),
-                x: lengths[0],
-                y: lengths[1],
-                blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
-            })
-        })
-        .collect()
-}
-
-/// `text` cut at `separator` (or any whitespace, for a space) outside parentheses, pieces trimmed
-/// and empty ones dropped.
-pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    let (mut depth, mut start) = (0i32, 0usize);
-    for (i, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if depth == 0 && (c == separator || (separator == ' ' && c.is_whitespace())) => {
-                pieces.push(&text[start..i]);
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    pieces.push(&text[start..]);
-    pieces.into_iter().map(str::trim).filter(|p| !p.is_empty()).collect()
-}
-
-/// A list of numbers or lengths, as `1 0.88 0.72` or `0 1.125px 2.5px`, separated by spaces or
-/// commas. Lengths are px or rem; anything else ends the list where it is.
-pub fn parse_list(value: &str, root_font_px: f32) -> Vec<f32> {
-    let mut out = Vec::new();
-    for token in value.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
-        let parsed = if let Some(rem) = token.strip_suffix("rem") {
-            rem.parse::<f32>().map(|v| v * root_font_px)
-        } else if let Some(px) = token.strip_suffix("px") {
-            px.parse::<f32>()
-        } else {
-            token.parse::<f32>()
-        };
-        match parsed {
-            Ok(v) if v.is_finite() => out.push(v),
-            _ => break,
-        }
-    }
-    out
-}
+pub use lyrics_values::{fraction, parse_list, parse_text_shadows, TextShadow};
 
 /// A list's step from its settings, most specific first: the first readable one decides, and unset
 /// or unreadable ones are passed over. `none` or `lines` counts lines, a positive time counts that
 /// much song time, and `lines` with a time counts whichever of the two puts a line nearer.
 pub fn resolve_step(settings: &[&str]) -> Step {
-    let time = |text: &str| parse_seconds(text).filter(|s| s.is_finite() && *s > 0.0);
-    for setting in settings {
-        if let Some(program) = Program::parse(setting) {
-            return Step::Formula(program);
-        }
-        let words: Vec<&str> = setting.split_whitespace().collect();
-        match words.as_slice() {
-            ["duration", ratio, delay] => {
-                if let (Ok(ratio), Some(delay)) = (ratio.parse::<f32>(), parse_seconds(delay)) {
-                    if ratio.is_finite() && ratio > 0. && delay.is_finite() && delay >= 0. {
-                        return Step::Relative { ratio, delay };
-                    }
-                }
-            }
-            ["none" | "lines"] => return Step::Lines,
-            [one] => {
-                if let Some(step) = time(one) {
-                    return Step::Time(step);
-                }
-            }
-            ["lines", other] => {
-                if let Some(step) = time(other) {
-                    return Step::Nearer(step);
-                }
-            }
-            _ => {}
-        }
-    }
-    Step::Lines
+    settings.iter().find_map(|s| Program::parse(s).map(Step::Formula).or_else(|| Step::parse(s))).unwrap_or_default()
 }
 
 /// A list's easing from its settings, most specific first: the first that is set, else `linear`.
@@ -1067,7 +780,7 @@ fn read_line_scroll(
         let duration = program
             .and_then(|p| p.eval(&Inputs { distance: signed as f32, ..Default::default() }))
             .map(f64::from)
-            .or_else(|| crate::program::duration_ms(&text))
+            .or_else(|| time(&text))
             .filter(|ms| ms.is_finite() && *ms > 0.)
             .unwrap_or(750.);
         let easing = read("start-easing");
@@ -1153,12 +866,11 @@ impl Theme {
             match value.as_str() {
                 "" => true,
                 "0" | "false" | "off" | "none" => false,
-                other => other.parse::<f32>().map(|n| n > 0.0).unwrap_or(true),
+                other => lyrics_values::scalar(other).map(|n| n > 0.0).unwrap_or(true),
             }
         };
-        let num =
-            |name: &str, fallback: f32| raw(name).parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(fallback);
-        let secs = |name: &str, fallback: f32| parse_seconds(&raw(name)).map(|s| s.max(0.001)).unwrap_or(fallback);
+        let num = |name: &str, fallback: f32| lyrics_values::scalar(&raw(name)).unwrap_or(fallback);
+        let secs = |name: &str, fallback: f32| time(&raw(name)).map(seconds).map(|s| s.max(0.001)).unwrap_or(fallback);
         let ease = |name: &str, fallback: Easing| {
             let value = raw(name);
             if value.is_empty() {
@@ -1173,36 +885,33 @@ impl Theme {
         );
         let motion = |name: &str, fallback: &str| {
             let value = raw(name);
-            Motion::parse(if value.is_empty() { fallback } else { &value })
+            Motion::parse(if value.is_empty() { fallback } else { &value }, root_font_px)
         };
         let length_px = |name: &str, fallback: f32| {
             let value = raw(name);
-            if let Some(rem) = value.strip_suffix("rem") {
-                return rem.parse::<f32>().map(|v| v * root_font_px).unwrap_or(fallback);
-            }
-            if let Some(px) = value.strip_suffix("px") {
-                return px.parse().unwrap_or(fallback);
-            }
-            value.parse().unwrap_or(fallback)
+            length(&value, None, root_font_px, None).unwrap_or(fallback)
         };
 
         // A length or a percentage of the view's height, as (px, fraction), never below 0.
         let fade = |name: &str| {
             let value = raw(name);
             let value = if value.is_empty() { raw("--blyrics-fade") } else { value };
-            match value.trim().strip_suffix('%') {
-                Some(percent) => (0.0, (percent.trim().parse::<f32>().unwrap_or(0.0) / 100.0).max(0.0)),
-                None => (self::length_px(&value, root_font_px, root_font_px).max(0.0), 0.0),
+            if value.trim_end().ends_with('%') {
+                (0., lyrics_values::ratio(&value).unwrap_or_default().max(0.))
+            } else {
+                (length(&value, Some(root_font_px), root_font_px, None).unwrap_or_default().max(0.0), 0.0)
             }
         };
 
+        let blur = |name: &str| parse_list(&raw(name), root_font_px).first().copied().map(|v| v.clamp(0., 128.));
+        let delay = |name: &str| time(&raw(name)).map(seconds).unwrap_or_default().max(0.);
         let scroll_easing = ease("--blyrics-lyric-scroll-timing-function", Easing::Bezier(0.86, 0.0, 0.2, 1.0));
-        let target_override = raw("--blyrics-target-scroll-pos-ratio").parse::<f32>().ok().filter(|v| v.is_finite());
+        let target_override = lyrics_values::scalar(&raw("--blyrics-target-scroll-pos-ratio"));
         let glow_to = raw("--blyrics-highlight-glow-radius-to");
         let glow_rests_invisible = glow_to.is_empty() || length_px("--blyrics-highlight-glow-radius-to", 0.0) == 0.0;
 
         let mut numeric = Numeric::read(raw, reduced_motion);
-        let scroll_offset_s = parse_seconds(&raw("--blyrics-scroll-timing-offset")).unwrap_or(0.5);
+        let scroll_offset_s = time(&raw("--blyrics-scroll-timing-offset")).map(seconds).unwrap_or(0.5);
         let typography = numeric.typography(raw, root_font_px, viewport);
         Theme {
             numeric,
@@ -1214,7 +923,11 @@ impl Theme {
             ring_progress: None,
             dot_progress: None,
             typography,
-            animations: if reduced_motion { Default::default() } else { crate::animation::Animations::read(keys, raw) },
+            animations: if reduced_motion {
+                Default::default()
+            } else {
+                crate::animation::Animations::read(root_font_px, keys, raw)
+            },
             expression_strength: if reduced_motion {
                 0.
             } else {
@@ -1234,7 +947,7 @@ impl Theme {
             decoration_flow: matches!(raw("--blyrics-decoration-flow").as_str(), "true" | "1"),
             decoration_reveal: length_px("--blyrics-decoration-reveal", 0.).clamp(0., 10000.),
             decoration_offset: motion("--blyrics-decoration-from", "translateY(-0.4em)"),
-            translation_delay_s: parse_seconds(&raw("--blyrics-translation-delay")).unwrap_or(0.).max(0.),
+            translation_delay_s: delay("--blyrics-translation-delay"),
             animate_decoration_entry: raw("--blyrics-animate-decoration-entry") != "0",
             reduced_motion,
 
@@ -1285,8 +998,8 @@ impl Theme {
             instrumental_fill_fade_easing: ease("--blyrics-instrumental-fill-fade-easing", Easing::EASE),
             instrumental_oscillation_s: secs("--blyrics-instrumental-wave-oscillation-duration", 1.25),
 
-            richsync_offset_s: parse_seconds(&raw("--blyrics-richsync-timing-offset")).unwrap_or(0.150),
-            line_offset_s: parse_seconds(&raw("--blyrics-timing-offset")).unwrap_or(0.115),
+            richsync_offset_s: time(&raw("--blyrics-richsync-timing-offset")).map(seconds).unwrap_or(0.150),
+            line_offset_s: time(&raw("--blyrics-timing-offset")).map(seconds).unwrap_or(0.115),
             scroll_offset_s,
             line_scroll: if settings.line_scroll.is_empty()
                 && LINE_SCROLL_SETTINGS
@@ -1305,7 +1018,8 @@ impl Theme {
             credits_hover_opacity: fraction(&raw("--blyrics-credits-hover-opacity")),
             credits_opacity: num("--blyrics-credits-opacity", 0.2),
             credits_focused_opacity: num("--blyrics-credits-focused-opacity", 0.85),
-            credits_fade_s: parse_seconds(&raw("--blyrics-credits-fade-duration"))
+            credits_fade_s: time(&raw("--blyrics-credits-fade-duration"))
+                .map(seconds)
                 .filter(|s| s.is_finite() && *s >= 0.0)
                 .unwrap_or(0.3),
             line_effects: {
@@ -1387,14 +1101,11 @@ impl Theme {
                 )
             },
             lead_blur_timing: (
-                parse_seconds(&raw("--blyrics-line-lead-blur-duration")).unwrap_or(0.).max(0.),
+                delay("--blyrics-line-lead-blur-duration"),
                 ease("--blyrics-line-lead-blur-easing", Easing::EASE),
             ),
             lead_opacity: fraction(&raw("--blyrics-line-lead-opacity")),
-            lead_blur: parse_list(&raw("--blyrics-line-lead-blur"), root_font_px)
-                .first()
-                .copied()
-                .map(|v| v.clamp(0., 128.)),
+            lead_blur: blur("--blyrics-line-lead-blur"),
             browsing_timing,
             browsing_scale_timing: (
                 secs("--blyrics-line-browsing-scale-duration", 0.),
@@ -1405,20 +1116,15 @@ impl Theme {
                 ease("--blyrics-line-browsing-blur-easing", browsing_timing.1),
             ),
             browsing_active_border: read_color(&raw("--blyrics-line-browsing-active-border-color")),
-            browsing_scale: raw("--blyrics-line-browsing-scale")
-                .parse::<f32>()
-                .ok()
+            browsing_scale: lyrics_values::scalar(&raw("--blyrics-line-browsing-scale"))
                 .filter(|v| v.is_finite() && *v > 0.)
                 .map(|v| v.clamp(0.1, 4.)),
-            line_blur_browsing: parse_list(&raw("--blyrics-line-blur-browsing"), root_font_px)
-                .first()
-                .copied()
-                .map(|v| v.clamp(0., 128.)),
+            line_blur_browsing: blur("--blyrics-line-blur-browsing"),
             line_opacity_browsing: fraction(&raw("--blyrics-line-opacity-browsing")),
             mask: crate::backdrop::mask(&raw("--blyrics-mask")),
             fade_top: fade("--blyrics-fade-top"),
             fade_bottom: fade("--blyrics-fade-bottom"),
-            word_rise_extra_s: parse_seconds(&raw("--blyrics-word-rise-extra-duration")).unwrap_or(0.2).max(0.0),
+            word_rise_extra_s: time(&raw("--blyrics-word-rise-extra-duration")).map(seconds).unwrap_or(0.2).max(0.0),
             word_rise_easing: ease("--blyrics-word-rise-easing", Easing::EASE),
             weight_stages: crate::weights::Stages::parse(&raw("--blyrics-font-weight-stages")),
             pulse: WordPulse {
@@ -1428,7 +1134,7 @@ impl Theme {
                 start: fraction(&raw("--blyrics-word-pulse-start")).unwrap_or(0.).min(0.99),
                 attack_s: secs("--blyrics-word-pulse-attack", 0.085),
                 attack_easing: ease("--blyrics-word-pulse-attack-easing", Easing::EASE_OUT),
-                hold_s: parse_seconds(&raw("--blyrics-word-pulse-hold")).unwrap_or_default().max(0.),
+                hold_s: delay("--blyrics-word-pulse-hold"),
                 settle_s: secs("--blyrics-word-pulse-settle", 0.6),
                 settle_easing: match raw("--blyrics-word-pulse-settle-easing").as_str() {
                     "" => None,
@@ -1443,19 +1149,23 @@ impl Theme {
             ring_gap: num("--blyrics-ring-gap", 3.6).clamp(0., 20.),
             ring_stroke: num("--blyrics-ring-stroke-width", 2.).clamp(0.1, 2.5),
             ring_reverse: matches!(raw("--blyrics-ring-reverse").as_str(), "true" | "1"),
-            ring_delay: parse_seconds(&raw("--blyrics-ring-delay")).unwrap_or(0.).max(0.),
-            ring_trim: parse_seconds(&raw("--blyrics-ring-trim")).unwrap_or(0.).max(0.),
+            ring_delay: delay("--blyrics-ring-delay"),
+            ring_trim: delay("--blyrics-ring-trim"),
             ring_scale: num("--blyrics-ring-duration-scale", 1.).clamp(0.01, 100.),
-            ring_margin: self::length_px(&raw("--blyrics-ring-margin-block"), root_font_px, root_font_px).max(0.),
+            ring_margin: length(&raw("--blyrics-ring-margin-block"), Some(root_font_px), root_font_px, None)
+                .unwrap_or_default()
+                .max(0.),
             pause_pulse_browsing: raw("--blyrics-instrumental-pause-pulse-browsing") == "true",
             instrumental_pulse_from: num("--blyrics-instrumental-pulse-from-opacity", 1.).clamp(0., 1.),
             instrumental_pulse_bottom: raw("--blyrics-instrumental-pulse-origin") == "bottom",
             instrumental_pulse_glow: crate::program::read_color(&raw("--blyrics-instrumental-pulse-glow-color")),
-            instrumental_pulse_radius: self::length_px(
+            instrumental_pulse_radius: length(
                 &raw("--blyrics-instrumental-pulse-glow-radius"),
+                Some(root_font_px),
                 root_font_px,
-                root_font_px,
+                None,
             )
+            .unwrap_or_default()
             .clamp(0., 128.),
             blank_icon: css_string(&raw("--blyrics-instrumental-blank-icon")).filter(|s| !s.trim().is_empty()),
             blank_leading: num("--blyrics-instrumental-blank-line-height", 1.5).clamp(0.5, 5.),
@@ -1466,9 +1176,10 @@ impl Theme {
             instrumental_pulse_scale: num("--blyrics-instrumental-pulse-scale", 1.0).max(0.0),
             instrumental_pulse_opacity: num("--blyrics-instrumental-pulse-opacity", 1.0).clamp(0.0, 1.0),
             instrumental_pulse_s: secs("--blyrics-instrumental-pulse-duration", 1.5),
-            icon_enter_delay: parse_seconds(&raw("--blyrics-instrumental-enter-delay")).unwrap_or(0.).max(0.),
-            icon_exit_delay: parse_seconds(&raw("--blyrics-instrumental-exit-delay")).unwrap_or(0.).max(0.),
-            icon_fade: parse_seconds(&raw("--blyrics-instrumental-opacity-duration"))
+            icon_enter_delay: delay("--blyrics-instrumental-enter-delay"),
+            icon_exit_delay: delay("--blyrics-instrumental-exit-delay"),
+            icon_fade: time(&raw("--blyrics-instrumental-opacity-duration"))
+                .map(seconds)
                 .or_else(|| {
                     (!raw("--blyrics-instrumental-enter-delay").is_empty()
                         || !raw("--blyrics-instrumental-exit-delay").is_empty())
@@ -1476,12 +1187,10 @@ impl Theme {
                 })
                 .map(|s| s.max(0.001)),
             icon_ease: ease("--blyrics-instrumental-opacity-easing", Easing::EASE),
-            pulse_delay: parse_seconds(&raw("--blyrics-instrumental-pulse-delay")).unwrap_or(0.).max(0.),
+            pulse_delay: delay("--blyrics-instrumental-pulse-delay"),
             icon_origin: num("--blyrics-instrumental-icon-origin", 0.5).clamp(-4., 4.),
             pulse_from_scale: num("--blyrics-instrumental-pulse-from-scale", 1.).clamp(0.01, 4.),
-            icon_browsing_opacity: raw("--blyrics-instrumental-browsing-opacity")
-                .parse::<f32>()
-                .ok()
+            icon_browsing_opacity: lyrics_values::scalar(&raw("--blyrics-instrumental-browsing-opacity"))
                 .filter(|n| (0.0..=1.).contains(n)),
             dot_wave: num("--blyrics-instrumental-dot-wave", 0.).clamp(0., 6.),
             dot_wavelength: num("--blyrics-instrumental-dot-wavelength", 12.).clamp(1., 96.),
@@ -1838,10 +1547,10 @@ mod tests {
 
     #[test]
     fn transforms_compose_in_order() {
-        let m = Motion::parse("translateX(0.05em) scaleX(1.025)");
+        let m = Motion::parse("translateX(0.05em) scaleX(1.025)", 16.);
         assert!((m.tx_em - 0.05).abs() < 1e-6);
         assert!((m.sx - 1.025).abs() < 1e-6);
-        let lift = Motion::parse("translateY(-0.0375em)");
+        let lift = Motion::parse("translateY(-0.0375em)", 16.);
         assert!((lift.ty_em + 0.0375).abs() < 1e-6);
     }
 
@@ -1874,8 +1583,64 @@ mod tests {
     }
 
     #[test]
-    fn seconds() {
-        assert_eq!(parse_seconds("750ms"), Some(0.75));
-        assert_eq!(parse_seconds("0.166s"), Some(0.166));
+    fn literal_times_match_in_settings_effects_and_steps() {
+        for t in ["125", "125ms", "0.125s", "calc(250ms / 2)"] {
+            let mut settings = CommentSettings::default();
+            settings.apply("blyrics-line-synced-animation-delay", t);
+            let theme = Theme::resolve(settings, 20., (800., 600.), false, &Default::default(), |key| match key {
+                "--blyrics-word-pulse-attack"
+                | "--blyrics-word-pulse-hold"
+                | "--blyrics-scroll-timing-offset"
+                | "--blyrics-translation-delay"
+                | "--blyrics-ring-wave-duration"
+                | "--blyrics-highlight-glow-min-duration" => t.into(),
+                _ => String::new(),
+            });
+            assert_eq!(theme.settings.line_synced_delay_ms, 125.);
+            for seconds in [
+                theme.pulse.attack_s,
+                theme.pulse.hold_s,
+                theme.scroll_offset_s,
+                theme.translation_delay_s,
+                theme.ring_wave_s,
+                theme.glow_min_s,
+            ] {
+                assert_eq!(seconds, 0.125, "{t}");
+            }
+            assert_eq!(resolve_step(&[&format!("lines {t}")]), Step::Nearer(0.125));
+        }
+    }
+
+    #[test]
+    fn seconds_settings_preserve_store_theme_timing() {
+        for value in ["0.67", "0.67s", "670ms"] {
+            let mut settings = CommentSettings::default();
+            for key in [
+                "blyrics-early-scroll-consider-s",
+                "blyrics-lyric-ending-threshold-s",
+                "blyrics-passive-scroll-seconds-per-line",
+                "blyrics-passive-scroll-bottom-pause-s",
+                "blyrics-passive-scroll-reset-duration-s",
+                "blyrics-passive-scroll-top-pause-s",
+            ] {
+                settings.apply(key, value);
+            }
+            for actual in [
+                settings.early_scroll_consider_s,
+                settings.lyric_ending_threshold_s,
+                settings.passive_seconds_per_line,
+                settings.passive_bottom_pause_s,
+                settings.passive_reset_s,
+                settings.passive_top_pause_s,
+            ] {
+                assert_eq!(actual, 0.67, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn time_units() {
+        assert_eq!(time("750ms").map(seconds), Some(0.75));
+        assert_eq!(time("0.166s").map(seconds), Some(0.166));
     }
 }

@@ -136,8 +136,7 @@ impl Clips {
         }
         let masks: Vec<_> = names.split_whitespace().map(mask).collect();
         if masks.len() == self.0.len() {
-            self.1 =
-                Some(Box::new(Plan { masks, duration: 1000. * time(duration).unwrap_or(0.1).clamp(0., 5.) as f64 }));
+            self.1 = Some(Box::new(Plan { masks, duration: time(duration).unwrap_or(100.).clamp(0., 5000.) }));
         }
     }
 
@@ -210,7 +209,7 @@ mod tests {
                     .to_vec(),
             );
         }
-        let tracks = Animations::read(&frames, |key| match key {
+        let tracks = Animations::read(16., &frames, |key| match key {
             "--blyrics-letter-animation" => {
                 "first, last formula(when number playback.rate 1 gt), formula(opacity number 0.5)".into()
             }
@@ -242,7 +241,7 @@ mod tests {
     }
     #[test]
     fn plain_sets_replace_focus_and_pulse_before_relative_contributions() {
-        let tracks = Animations::read(&Keyframes::default(), |key| match key {
+        let tracks = Animations::read(16., &Keyframes::default(), |key| match key {
             "--blyrics-line-animation" => "formula(font-weight number 700), formula(width number 0.1)".into(),
             "--blyrics-line-layers" => "font-weight width".into(),
             _ => String::new(),

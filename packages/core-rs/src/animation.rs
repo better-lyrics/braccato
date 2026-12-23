@@ -3,6 +3,7 @@
 use crate::formula::{Inputs, Program, Window};
 use crate::program::{Keyframe, Keyframes};
 use crate::{easing::Easing, theme::Motion};
+use lyrics_values::formula::Property as FormulaProperty;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -197,16 +198,8 @@ impl<T: Copy> Track<T> {
     }
 }
 
-fn number(s: &str) -> Option<f32> {
-    s.trim().parse::<f32>().ok().filter(|x| x.is_finite())
-}
-
-fn time(s: &str) -> Option<f32> {
-    if let Some(ms) = s.strip_suffix("ms") {
-        return number(ms).map(|v| v / 1000.);
-    }
-    number(s.strip_suffix('s')?)
-}
+use lyrics_values::scalar as number;
+use lyrics_values::{parts, seconds, time};
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -240,7 +233,7 @@ impl Channel {
             "hue-rotate" => Self::Hue,
             _ => return None,
         };
-        Some((kind, number(value.trim_end_matches(|c: char| c.is_ascii_alphabetic()))?))
+        Some((kind, lyrics_values::motion_value(name, value)? as f32))
     }
     fn rest(self) -> f32 {
         if matches!(self, Self::Gain | Self::Brightness | Self::Saturation) {
@@ -304,7 +297,7 @@ struct Clip {
 }
 
 impl Clip {
-    fn read(rule: &[Keyframe], mut args: std::str::SplitWhitespace<'_>) -> Option<Self> {
+    fn read<'a>(root: f32, rule: &[Keyframe], args: impl Iterator<Item = &'a str>) -> Option<Self> {
         let mut clip = Self {
             paint: Vec::new(),
             motion: Track(Vec::new()),
@@ -324,23 +317,21 @@ impl Clip {
             condition: None,
         };
         let mut times = 0;
-        for arg in args.by_ref() {
+        for arg in args {
             if let Some(s) = arg.strip_prefix("stagger(").and_then(|s| s.strip_suffix(')')) {
-                clip.stagger = time(s)?;
+                clip.stagger = seconds(time(s)?);
             } else if let Some(s) = arg.strip_prefix("expression(").and_then(|s| s.strip_suffix(')')) {
                 clip.channel = Some(s.to_owned());
             } else if arg == "alternate" {
                 clip.alternate = true;
-            } else if let Ok(n) = arg.parse::<u16>() {
-                clip.repeat = n.clamp(1, 256);
+            } else if times == 2 {
+                clip.repeat = arg.parse::<u16>().ok()?.clamp(1, 256);
             } else if times == 0 {
-                clip.duration = Some(time(arg)?.max(0.001));
-                times += 1;
-            } else if times == 1 {
-                clip.delay = time(arg)?;
+                clip.duration = Some(seconds(time(arg)?).max(0.001));
                 times += 1;
             } else {
-                return None;
+                clip.delay = seconds(time(arg)?);
+                times += 1;
             }
         }
         for key in rule.iter().take(256) {
@@ -348,13 +339,9 @@ impl Clip {
             let ease = get("animation-timing-function");
             let easing = if ease.is_empty() { Easing::Linear } else { Easing::parse(&ease) };
             let transform = get("transform");
-            for offset in key.offset.split(',').take(64) {
-                let at = match offset.trim() {
-                    "from" => 0.,
-                    "to" => 1.,
-                    value => number(value.strip_suffix('%')?)? / 100.,
-                };
-                clip.motion.push(at, (!transform.is_empty()).then(|| Motion::parse(&transform)), easing);
+            for offset in parts(&key.offset, ',').take(64) {
+                let at = lyrics_values::offset(offset)?;
+                clip.motion.push(at, (!transform.is_empty()).then(|| Motion::parse(&transform, root)), easing);
                 clip.alpha.push(at, number(&get("opacity")), easing);
                 clip.glow.push(at, number(&get("--blyrics-glow-multiplier")), easing);
                 if let Some(value) = key.values.get("font-weight").filter(|v| !v.starts_with('+')) {
@@ -522,14 +509,14 @@ enum Binding {
 impl Binding {
     fn uses_cues(&self) -> bool {
         match self {
-            Self::Formula(p) => p.uses_cues,
+            Self::Formula(p) => p.code.uses_cues,
             Self::Keyframes(clip) => clip
                 .timeline
                 .iter()
                 .chain(&clip.condition)
                 .chain(clip.timing.iter().flatten())
                 .chain(clip.formulas.iter().flat_map(|f| &f.values))
-                .any(|p| p.uses_cues),
+                .any(|p| p.code.uses_cues),
         }
     }
 }
@@ -618,7 +605,7 @@ impl AdvanceTrack<'_> {
 impl Clips {
     fn cache_gains(&mut self, programs: &mut Vec<Program>) {
         let mut register = |p: &mut Program| {
-            if p.gain() && p.fixed() {
+            if p.code.property == FormulaProperty::Gain && p.fixed() {
                 p.gain_slot = Some(programs.len());
                 programs.push(p.clone());
             }
@@ -769,7 +756,7 @@ impl Clips {
                     || !clip.weight.0.is_empty()
                     || clip.channels.iter().any(|(k, _)| *k == Channel::WeightDelta)
             }
-            Binding::Formula(program) => program.animates_weight(),
+            Binding::Formula(program) => program.code.property == FormulaProperty::Weight,
         })
     }
 
@@ -779,7 +766,7 @@ impl Clips {
                 clip.formulas.iter().any(|f| matches!(f.name.as_str(), "width" | "letter-spacing"))
                     || clip.channels.iter().any(|(k, _)| matches!(k, Channel::Width | Channel::Spacing(_)))
             }
-            Binding::Formula(p) => p.reflows(),
+            Binding::Formula(p) => matches!(p.code.property, FormulaProperty::Advance | FormulaProperty::Spacing(_)),
         })
     }
     pub fn is_empty(&self) -> bool {
@@ -816,10 +803,12 @@ impl Animations {
     pub fn hdr(&self) -> bool {
         self.targets().into_iter().chain(self.rows.iter().map(|(_, c)| c)).chain([&self.empty]).any(|clips| {
             clips.0.iter().any(|b| match b {
-                Binding::Formula(p) => p.gain() && p.can_raise(),
+                Binding::Formula(p) => p.code.property == FormulaProperty::Gain && p.can_raise(),
                 Binding::Keyframes(c) => {
                     c.channels.iter().any(|(k, t)| *k == Channel::Gain && t.0.iter().any(|s| s.value > 1.))
-                        || c.formulas.iter().any(|f| f.values.iter().any(|p| p.gain() && p.can_raise()))
+                        || c.formulas
+                            .iter()
+                            .any(|f| f.values.iter().any(|p| p.code.property == FormulaProperty::Gain && p.can_raise()))
                 }
             })
         })
@@ -835,7 +824,7 @@ impl Animations {
         self.targets().into_iter().any(Clips::reflows)
     }
 
-    pub fn read(rules: &Keyframes, raw: impl Fn(&str) -> String) -> Self {
+    pub fn read(root: f32, rules: &Keyframes, raw: impl Fn(&str) -> String) -> Self {
         let keys = [
             "focus",
             "focus-before",
@@ -858,30 +847,22 @@ impl Animations {
         }
         let mut targets = names.map(|names| {
             Clips(
-                names
-                    .split(',')
+                parts(&names, ',')
                     .take(16)
                     .filter_map(|spec| {
                         if spec.trim_start().starts_with("formula(") {
                             return Program::parse(spec).map(Binding::Formula);
                         }
                         let mut parts = spec.split("formula(");
-                        let mut args = parts.next()?.split_whitespace();
-                        let mut clip = Clip::read(rules.get(args.next()?)?, args)?;
+                        let mut args = lyrics_values::parts(parts.next()?, ' ');
+                        let mut clip = Clip::read(root, rules.get(args.next()?)?, args)?;
                         for part in parts {
-                            if let Some((name, body)) = part.split_once(' ') {
-                                if let Some(i) = ["duration", "delay", "stagger"].iter().position(|&k| k == name) {
-                                    clip.timing[i] = Some(Program::parse(&format!("formula(value {body}"))?);
-                                    continue;
-                                }
-                            }
                             let p = Program::parse(&format!("formula({part}"))?;
-                            if p.timeline() && clip.timeline.is_none() {
-                                clip.timeline = Some(p);
-                            } else if p.condition() && clip.condition.is_none() {
-                                clip.condition = Some(p);
-                            } else {
-                                return None;
+                            match p.code.property {
+                                FormulaProperty::Timing(i) => clip.timing[i] = Some(p),
+                                FormulaProperty::Timeline if clip.timeline.is_none() => clip.timeline = Some(p),
+                                FormulaProperty::Condition if clip.condition.is_none() => clip.condition = Some(p),
+                                _ => return None,
                             }
                         }
                         Some(Binding::Keyframes(Box::new(clip)))
@@ -945,7 +926,7 @@ mod tests {
             ("lift".into(), vec![transform("to", "translateY(-0.2em)")]),
             ("swell".into(), vec![transform("50%", "scale(1.2)")]),
         ]);
-        let tracks = Animations::read(&rules, |key| {
+        let tracks = Animations::read(16., &rules, |key| {
             match key {
             "--blyrics-letter-animation" => "lift formula(animation-timeline number syllable.elapsed 2000 div), swell formula(animation-timeline number syllable.elapsed 2000 div)".into(),
             "--blyrics-word-animation" => "swell 1s 250ms stagger(125ms) 2".into(),
@@ -982,7 +963,7 @@ mod tests {
                 frame("to", "+0", "+0"),
             ],
         )]);
-        let animations = Animations::read(&keys, |key| {
+        let animations = Animations::read(16., &keys, |key| {
             if key == "--blyrics-letter-animation" {
                 "expand formula(animation-timeline number highlight.progress)".into()
             } else {
@@ -1006,12 +987,25 @@ mod tests {
     }
 
     #[test]
+    fn clip_time_slots_and_root_match_theme_units() {
+        let frame =
+            Keyframe { offset: "to".into(), values: [("transform".into(), "translateY(1.5rem)".into())].into() };
+        for t in ["125", "125ms", "0.125s"] {
+            let spec = format!("{t} {t} stagger({t}) 2");
+            let clip = Clip::read(20., std::slice::from_ref(&frame), parts(&spec, ' ')).unwrap();
+            assert_eq!((clip.duration, clip.delay, clip.stagger, clip.repeat), (Some(0.125), 0.125, 0.125, 2));
+            assert_eq!(clip.motion.0.last().unwrap().value.ty_px, 30.);
+        }
+    }
+
+    #[test]
     fn formula_stops_keep_their_own_length_unit() {
         let stop = |offset: &str, text: &str| Keyframe {
             offset: offset.into(),
             values: [("translate-y".into(), text.into())].into_iter().collect(),
         };
         let clip = Clip::read(
+            16.,
             &[stop("from", "formula(translate-y px 0)"), stop("to", "formula(translate-y em -1 playback.rate mul)")],
             "".split_whitespace(),
         )
@@ -1032,7 +1026,7 @@ mod tests {
 
     #[test]
     fn gain_programs_prepare_only_fixed_inputs() {
-        let tracks = Animations::read(&Keyframes::default(), |key| match key {
+        let tracks = Animations::read(16., &Keyframes::default(), |key| match key {
             "--blyrics-letter-animation" => "formula(hdr-gain number 1 letter.duration 400 div add)".into(),
             "--blyrics-word-animation" => "formula(hdr-gain number 1 expression.intensity add)".into(),
             _ => String::new(),
@@ -1053,7 +1047,7 @@ mod tests {
             inputs: Inputs::default(),
         };
         assert_eq!(tracks.letter.sample(clock).gain, gain);
-        let neutral = Animations::read(&Keyframes::default(), |_| "formula(hdr-gain number 1)".into());
+        let neutral = Animations::read(16., &Keyframes::default(), |_| "formula(hdr-gain number 1)".into());
         assert!(!neutral.hdr());
     }
 
@@ -1083,7 +1077,7 @@ mod tests {
             ("a".into(), vec![stop("+100")]),
             ("b".into(), vec![stop("formula(+font-weight number 200 playback.rate mul)")]),
         ]);
-        let animations = Animations::read(&keys, |key| match key {
+        let animations = Animations::read(16., &keys, |key| match key {
             "--blyrics-focus-animation" => "formula(+font-weight number 50), formula(+width number 0.1)".into(),
             "--blyrics-line-animation" => "formula(font-weight number 450)".into(),
             "--blyrics-letter-animation" => "a, b formula(duration number 500 playback.rate mul)".into(),

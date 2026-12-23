@@ -297,7 +297,7 @@ mod tests {
     }
     #[test]
     fn ordinary_motion_keeps_the_text_pipeline() {
-        let a = Animations::read(&Keyframes::default(), |key| {
+        let a = Animations::read(16., &Keyframes::default(), |key| {
             if key == "--blyrics-line-animation" {
                 "formula(opacity number 0.5)".into()
             } else {
@@ -317,17 +317,13 @@ mod tests {
                 stop("from, to", &[("shadow-color", "#f00|#00f|formula(value number 0.5)")]),
             ],
         )]);
-        let a =
-            Animations::read(
-                &rules,
-                |key| {
-                    if key == "--blyrics-letter-animation" {
-                        "ink".into()
-                    } else {
-                        String::new()
-                    }
-                },
-            );
+        let a = Animations::read(16., &rules, |key| {
+            if key == "--blyrics-letter-animation" {
+                "ink".into()
+            } else {
+                String::new()
+            }
+        });
         assert!(a.paint && !a.axes && !a.affine());
         let mut p = Paint::default();
         p.apply(&a.letter, clock());
@@ -345,7 +341,7 @@ mod tests {
             "a".into(),
             vec![stop("from, to", &[("rotate", "+20"), ("glow-opacity", "+0.5"), ("axis-ROND", "80")])],
         )]);
-        let a = Animations::read(&rules, |key| {
+        let a = Animations::read(16., &rules, |key| {
             if key == "--blyrics-translation-animation" {
                 "a, a".into()
             } else {

@@ -7,6 +7,7 @@
 			".claude/**",
 			"demo/public/generated/**",
 			"packages/core-rs/target/**",
+			"packages/theme-compiler/target/**",
 			"packages/core-rs/pkg/**",
 			".bench/**",
 			".changeset/pre.json"

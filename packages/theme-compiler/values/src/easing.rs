@@ -1,5 +1,6 @@
 //! CSS timing functions, evaluated the way browsers evaluate them.
 
+use crate::diagnostic::{closest, Failure};
 use std::cell::RefCell;
 
 /// A `linear()` curve's (input, output) stops.
@@ -22,6 +23,36 @@ thread_local! {
     static STOPS: RefCell<Vec<Stops>> = const { RefCell::new(Vec::new()) };
 }
 
+enum Curve<'a> {
+    Named(Easing),
+    Linear(&'a str),
+    Bezier(&'a str),
+    Steps,
+}
+
+fn curve(text: &str) -> Option<Curve<'_>> {
+    Some(match text.trim() {
+        "linear" => Curve::Named(Easing::Linear),
+        "ease" => Curve::Named(Easing::EASE),
+        "ease-in" => Curve::Named(Easing::EASE_IN),
+        "ease-out" => Curve::Named(Easing::EASE_OUT),
+        "ease-in-out" => Curve::Named(Easing::EASE_IN_OUT),
+        function => {
+            let (name, args) = function.strip_suffix(')')?.split_once('(')?;
+            match name {
+                "linear" => Curve::Linear(args),
+                "cubic-bezier" => Curve::Bezier(args),
+                "steps" => Curve::Steps,
+                _ => return None,
+            }
+        }
+    })
+}
+
+pub fn is_easing(text: &str) -> bool {
+    curve(text).is_some()
+}
+
 impl Easing {
     pub const EASE: Easing = Easing::Bezier(0.25, 0.1, 0.25, 1.0);
     pub const EASE_IN: Easing = Easing::Bezier(0.42, 0.0, 1.0, 1.0);
@@ -31,25 +62,40 @@ impl Easing {
     /// Reads a CSS timing function. Anything it does not understand is `ease`, which is what the
     /// browser would fall back to for an invalid value too.
     pub fn parse(text: &str) -> Easing {
-        let text = text.trim();
-        match text {
-            "linear" => return Easing::Linear,
-            "ease" | "" => return Easing::EASE,
-            "ease-in" => return Easing::EASE_IN,
-            "ease-out" => return Easing::EASE_OUT,
-            "ease-in-out" => return Easing::EASE_IN_OUT,
-            _ => {}
-        }
-        if let Some(args) = text.strip_prefix("linear(").and_then(|rest| rest.strip_suffix(')')) {
-            return linear_stops(args).map(intern).unwrap_or(Easing::EASE);
-        }
-        if let Some(args) = text.strip_prefix("cubic-bezier(").and_then(|rest| rest.strip_suffix(')')) {
-            let numbers: Vec<f32> = args.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-            if numbers.len() == 4 {
-                return Easing::Bezier(numbers[0].clamp(0.0, 1.0), numbers[1], numbers[2].clamp(0.0, 1.0), numbers[3]);
+        Self::checked(text).unwrap_or(Self::EASE)
+    }
+
+    pub fn checked(text: &str) -> Result<Self, Failure<'_>> {
+        let name = text.split('(').next().unwrap_or(text);
+        match curve(text) {
+            Some(Curve::Named(value)) => Ok(value),
+            Some(Curve::Linear(args)) => {
+                linear_stops(args).map(intern).ok_or_else(|| Failure::expected(args, "at least two linear stops"))
+            }
+            Some(Curve::Bezier(args)) => {
+                let parts: Vec<_> = crate::parts(args, ',').collect();
+                if parts.len() != 4 {
+                    return Err(Failure::new(
+                        name,
+                        format!(
+                            "Easing `{name}` takes 4 numbers, got {}",
+                            if args.trim().is_empty() { 0 } else { parts.len() }
+                        ),
+                    ));
+                }
+                let mut points = [0.; 4];
+                for (point, arg) in points.iter_mut().zip(parts) {
+                    *point = crate::scalar(arg).ok_or_else(|| Failure::expected(arg, "a number"))?;
+                }
+                let [x, y, u, v] = points;
+                Ok(Self::Bezier(x.clamp(0., 1.), y, u.clamp(0., 1.), v))
+            }
+            Some(Curve::Steps) => Ok(Self::EASE),
+            None => {
+                let names = ["ease", "linear", "ease-in", "ease-out", "ease-in-out", "cubic-bezier", "steps"];
+                Err(Failure::new(name, format!("Unknown easing `{name}`")).suggest(closest(name, names.into_iter())))
             }
         }
-        Easing::EASE
     }
 
     /// Eased progress for linear progress `t`, clamped to 0..1 on the way in.
@@ -97,24 +143,24 @@ fn intern(stops: Vec<(f32, f32)>) -> Easing {
 /// one is raised to it, and the inputs still missing are spread evenly between their neighbours.
 fn linear_stops(args: &str) -> Option<Vec<(f32, f32)>> {
     let mut stops: Vec<(f32, Option<f32>)> = Vec::new();
-    for arg in args.split(',') {
+    for arg in crate::parts(args, ',') {
         let mut output = None;
-        let mut inputs = Vec::new();
-        for token in arg.split_whitespace() {
-            if let Some(percent) = token.strip_suffix('%') {
-                inputs.push(percent.parse::<f32>().ok().filter(|v| v.is_finite())? / 100.0);
-            } else if output.is_none() {
-                output = Some(token.parse::<f32>().ok().filter(|v| v.is_finite())?);
-            } else {
+        let start = stops.len();
+        for token in crate::parts(arg, ' ') {
+            let percent = token.ends_with('%');
+            let n = crate::ratio(token)?;
+            if percent && stops.len() < start + 2 {
+                stops.push((0., Some(n)));
+            } else if percent || output.replace(n).is_some() {
                 return None;
             }
         }
         let output = output?;
-        match inputs[..] {
-            [] => stops.push((output, None)),
-            [x] => stops.push((output, Some(x))),
-            [a, b] => stops.extend([(output, Some(a)), (output, Some(b))]),
-            _ => return None,
+        if start == stops.len() {
+            stops.push((output, None));
+        }
+        for stop in &mut stops[start..] {
+            stop.0 = output;
         }
     }
     if stops.len() < 2 {

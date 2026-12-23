@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/.."
 
 # types first: @braccato/core and @braccato/parsers both depend on it.
-PACKAGES=(types parsers highlight rics provider-blyrics core)
+PACKAGES=(types parsers highlight rics provider-blyrics core theme-compiler)
 
 bash scripts/release-guard.sh "${PACKAGES[@]}" || exit 1
 

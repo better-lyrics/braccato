@@ -14,6 +14,7 @@ webgl = ["wgpu/webgl", "wgpu/naga-ir", "dep:naga", "dep:postcard", "naga/seriali
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+lyrics-values = { path = "../theme-compiler/values" }
 foldhash = "0.2"
 smallvec = "1.15"
 serde = { version = "1", features = ["derive"] }
