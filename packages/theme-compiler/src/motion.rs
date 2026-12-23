@@ -132,13 +132,30 @@ fn frame<'a>(
                 continue;
             }
             "easing" => {
+                field.check_easing(v)?;
                 put("animation-timing-function", v.into());
                 continue;
             }
             "transform" => {
-                if !parts(v, ' ').all(valid_transform) {
-                    return Err(field.invalid(
-                        "Use translateX/Y in px, em or rem and numeric scale, scaleX or scaleY.",
+                if let Some(bad) = parts(v, ' ').find(|s| !valid_transform(s)) {
+                    if let Some(("translateX" | "translateY", arg)) =
+                        bad.strip_suffix(')').and_then(|v| v.split_once('('))
+                    {
+                        return Err(field.failure(
+                            "LY003",
+                            lyrics_values::diagnostic::Failure::unit(
+                                arg,
+                                "a length in px, em or rem",
+                                &["px", "em", "rem"],
+                            ),
+                        ));
+                    }
+                    return Err(field.failure(
+                        "LY003",
+                        lyrics_values::diagnostic::Failure::expected(
+                            bad,
+                            "translateX/Y in px, em or rem or a numeric scale",
+                        ),
                     ));
                 }
                 motion.push(v.to_owned());
@@ -326,6 +343,7 @@ impl Motion {
                     span: f.span.clone(),
                     value: value.into(),
                     at: start..start + value.len(),
+                    substituted: f.substituted,
                 };
                 guard = format!(" {}", expression::program(&field, target)?);
                 clip = head.trim();
@@ -421,7 +439,16 @@ impl Motion {
                 {
                     "stagger"
                 } else {
-                    return Err(f.invalid(format!("Unknown animation option “{arg}”.")));
+                    if lyrics_values::dimension(value).is_some() {
+                        return Err(f.bad_time(value));
+                    }
+                    return Err(f.failure(
+                        "LY003",
+                        lyrics_values::diagnostic::Failure::expected(
+                            arg,
+                            "a duration, delay, repeat count, alternate or stagger",
+                        ),
+                    ));
                 };
                 if !seen.insert(kind) {
                     return Err(f.invalid(format!("Duplicate {kind}.")));

@@ -1,5 +1,6 @@
 //! CSS timing functions, evaluated the way browsers evaluate them.
 
+use crate::diagnostic::{closest, Failure};
 use std::cell::RefCell;
 
 /// A `linear()` curve's (input, output) stops.
@@ -61,18 +62,39 @@ impl Easing {
     /// Reads a CSS timing function. Anything it does not understand is `ease`, which is what the
     /// browser would fall back to for an invalid value too.
     pub fn parse(text: &str) -> Easing {
+        Self::checked(text).unwrap_or(Self::EASE)
+    }
+
+    pub fn checked(text: &str) -> Result<Self, Failure<'_>> {
+        let name = text.split('(').next().unwrap_or(text);
         match curve(text) {
-            Some(Curve::Named(value)) => value,
-            Some(Curve::Linear(args)) => linear_stops(args).map(intern).unwrap_or(Easing::EASE),
-            Some(Curve::Bezier(args)) => {
-                let numbers: Vec<f32> =
-                    crate::parts(args, ',').map(crate::scalar).collect::<Option<_>>().unwrap_or_default();
-                match numbers.as_slice() {
-                    [x1, y1, x2, y2] => Easing::Bezier(x1.clamp(0., 1.), *y1, x2.clamp(0., 1.), *y2),
-                    _ => Easing::EASE,
-                }
+            Some(Curve::Named(value)) => Ok(value),
+            Some(Curve::Linear(args)) => {
+                linear_stops(args).map(intern).ok_or_else(|| Failure::expected(args, "at least two linear stops"))
             }
-            Some(Curve::Steps) | None => Easing::EASE,
+            Some(Curve::Bezier(args)) => {
+                let parts: Vec<_> = crate::parts(args, ',').collect();
+                if parts.len() != 4 {
+                    return Err(Failure::new(
+                        name,
+                        format!(
+                            "Easing `{name}` takes 4 numbers, got {}",
+                            if args.trim().is_empty() { 0 } else { parts.len() }
+                        ),
+                    ));
+                }
+                let mut points = [0.; 4];
+                for (point, arg) in points.iter_mut().zip(parts) {
+                    *point = crate::scalar(arg).ok_or_else(|| Failure::expected(arg, "a number"))?;
+                }
+                let [x, y, u, v] = points;
+                Ok(Self::Bezier(x.clamp(0., 1.), y, u.clamp(0., 1.), v))
+            }
+            Some(Curve::Steps) => Ok(Self::EASE),
+            None => {
+                let names = ["ease", "linear", "ease-in", "ease-out", "ease-in-out", "cubic-bezier", "steps"];
+                Err(Failure::new(name, format!("Unknown easing `{name}`")).suggest(closest(name, names.into_iter())))
+            }
         }
     }
 

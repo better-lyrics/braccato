@@ -7,8 +7,53 @@ pub struct Field {
     pub span: Span,
     pub value: String,
     pub at: Span,
+    pub substituted: bool,
 }
 impl Field {
+    pub fn span_of(&self, token: &str) -> Span {
+        let Some(start) = (token.as_ptr() as usize).checked_sub(self.value.as_ptr() as usize)
+        else {
+            return self.at.clone();
+        };
+        if self.substituted
+            || start + token.len() > self.value.len()
+            || self.value.len() != self.at.len()
+        {
+            return self.at.clone();
+        }
+        let from = self.at.start + start;
+        from..from + token.len()
+    }
+
+    pub fn failure(&self, code: &str, failure: lyrics_values::diagnostic::Failure<'_>) -> Issue {
+        let span = self.span_of(failure.token);
+        let issue = error(&span, code, failure.message);
+        match failure.replacement {
+            Some(s) if !self.substituted && self.value.len() == self.at.len() => issue.fix(&s),
+            _ => issue,
+        }
+    }
+
+    pub fn bad_time(&self, value: &str) -> Issue {
+        self.failure(
+            "LY003",
+            lyrics_values::diagnostic::Failure::unit(
+                value,
+                "a time like `200ms` or a formula",
+                &["ms", "s"],
+            ),
+        )
+    }
+
+    pub fn check_easing(&self, value: &str) -> Result<()> {
+        if value.contains("var(") || value.contains('$') {
+            return Ok(());
+        }
+        lyrics_values::easing::Easing::checked(value)
+            .map(|_| ())
+            .map_err(|e| self.failure("LY003", e))
+    }
+
     pub fn invalid(&self, help: impl ToString) -> Issue {
         error(
             &self.at,
@@ -20,7 +65,15 @@ impl Field {
     pub fn number(&self, min: f64, max: f64) -> Result<f64> {
         lyrics_values::number(&self.value)
             .filter(|n| (min..=max).contains(n))
-            .ok_or_else(|| self.invalid(format!("Use a number between {min} and {max}.")))
+            .ok_or_else(|| {
+                self.failure(
+                    "LY003",
+                    lyrics_values::diagnostic::Failure::expected(
+                        &self.value,
+                        &format!("a number between {min} and {max}"),
+                    ),
+                )
+            })
     }
 }
 pub struct Block {
@@ -62,7 +115,7 @@ impl Block {
             return Err(syntax());
         }
         let at = span.end - value.len()..span.end;
-        let value = scalars.get(value).map_or(value, String::as_str);
+        let scalar = scalars.get(value);
         let key_span = span.start..span.start + name.len();
         if let Some(first) = self.field(name) {
             return Err(
@@ -76,7 +129,8 @@ impl Block {
         self.fields.push(Field {
             name: name.into(),
             span: key_span,
-            value: value.into(),
+            value: scalar.cloned().unwrap_or_else(|| value.into()),
+            substituted: scalar.is_some(),
             at,
         });
         Ok(())
@@ -84,7 +138,12 @@ impl Block {
 }
 
 fn renamed(span: Span, old: &str, new: &str) -> Issue {
-    error(&span, "LY006", format!("Replace “{old}” with “{new}”.")).fix(new)
+    error(
+        &span,
+        "LY006",
+        format!("`{old}` is no longer supported. Did you mean `{new}`?"),
+    )
+    .fix(new)
 }
 
 fn is_scalar(value: &str) -> bool {
@@ -308,10 +367,16 @@ pub fn parse(source: &str, partial: bool) -> Result<Document> {
         } else {
             "bracket"
         };
-        return Err(
-            error(&(open..open + 1), "LY001", format!("Unclosed {what}"))
-                .help(format!("Add a closing {what}.")),
-        );
+        return Err(error(
+            &(open..open + 1),
+            "LY001",
+            if colon && bytes[open] == b'(' {
+                "Unclosed `(` in formula or function".into()
+            } else {
+                format!("Unclosed {what}")
+            },
+        )
+        .help(format!("Add a closing {what}.")));
     } else if let Some(&open) = page.last() {
         return Err(
             error(&(open..open + 1), "LY001", "Unclosed CSS block").help("Add a closing brace.")

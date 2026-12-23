@@ -128,3 +128,30 @@ fn host_css_uses_css_bounds_and_resolves_tokens_after_compilation() {
         serde_json::json!(compile(source).errors)
     );
 }
+
+#[test]
+fn diagnostics_keep_host_css_and_authored_tokens_intact() {
+    let source = r#"@lyrics {
+        panel { background: #111 url("cover.jpg") center / cover no-repeat; }
+        line { transition: 200ms cubic-bezier($x1, 0, 0.2, 1); }
+    }"#;
+    assert!(compile(source).errors.is_empty());
+    for (field, token) in [
+        ("fade-in: 50%", "%"),
+        ("fade-in: 2h", "h"),
+        ("focus { blur: 2em; }", "em"),
+        ("focus { blur: $bd; }", "$bd"),
+        ("fade-in: $typo", "$typo"),
+    ] {
+        let text = format!("$bd: 5em; $typo: 200px; @lyrics {{ line {{ {field}; }} }}");
+        let errors = serde_json::json!(compile(&text).errors);
+        let issue = &errors[0];
+        assert_eq!(
+            issue["from"],
+            text.rfind(token).unwrap(),
+            "{field} {errors}"
+        );
+        assert_eq!(issue["to"], text.rfind(token).unwrap() + token.len());
+        assert!(issue["replacement"].is_null());
+    }
+}

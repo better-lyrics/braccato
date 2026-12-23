@@ -94,29 +94,33 @@ fn scalar(f: &Field, v: &str, target: &str) -> Result<String> {
     }
     f.program("value", v, target)
 }
+pub fn literal_color(s: &str) -> bool {
+    !s.contains('|')
+        && (s.eq_ignore_ascii_case("currentcolor")
+            || lyrics_values::read_color(s).is_some()
+            || s.ends_with(')') && (s.contains("var(") || s.contains('$')))
+}
+
 fn color(f: &Field, v: &str, target: &str) -> Result<String> {
-    let literal = |s: &str| {
-        !s.contains('|')
-            && (s.eq_ignore_ascii_case("currentcolor")
-                || lyrics_values::read_color(s).is_some()
-                || s.ends_with(')') && (s.contains("var(") || s.contains('$')))
-    };
     if let Some(inner) = v
         .strip_prefix("mix-color(")
         .and_then(|s| s.strip_suffix(')'))
     {
         let args = parts(inner, ',').collect::<Vec<_>>();
         if let [a, b, t] = args.as_slice() {
-            if literal(a) && literal(b) {
-                return Ok(format!("{a}|{b}|{}", scalar(f, t, target)?));
+            for token in [a, b] {
+                if !literal_color(token) {
+                    return Err(f.failure("LY003", lyrics_values::diagnostic::color(token)));
+                }
             }
+            return Ok(format!("{a}|{b}|{}", scalar(f, t, target)?));
         }
         return Err(f.invalid("Use mix-color(color, color, fraction)."));
     }
-    if literal(v) {
+    if literal_color(v) {
         Ok(v.into())
     } else {
-        Err(f.invalid("Use a CSS color or mix-color(#ff8040, #80c0ff, line.progress)."))
+        Err(f.failure("LY003", lyrics_values::diagnostic::color(v)))
     }
 }
 
