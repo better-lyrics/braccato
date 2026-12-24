@@ -581,6 +581,7 @@ pub struct Typography {
     pub credit_leading: f32,
     pub credit_margin_top: f32,
     pub credit_padding: [f32; 3],
+    pub credit_stage_padding: [f32; 2],
     pub backing_size: f32,
     pub paired_size: Option<f32>,
     pub long_glow: Option<Rgba>,
@@ -659,6 +660,10 @@ pub struct DecorationStyle {
     pub margin: [f32; 4],
     pub padding: [f32; 4],
 }
+pub(crate) fn stage_row_padding(size: f32) -> f32 {
+    0.1 * size
+}
+
 fn align(value: &str) -> Option<Align> {
     match value {
         "start" | "left" => Some(Align::Left),
@@ -698,6 +703,7 @@ impl Typography {
         let icon_size = len("icon-size", size, size).clamp(1., 256.);
         let secondary_size = len("translated-font-size", size, 2. * root).clamp(1., 256.);
         let credit_size = len("credits-font-size", size, (0.4 * size).max(12.)).max(12.);
+        let padding = len("padding", size, 2. * root).max(0.);
         let backing_size = len("backing-font-size", size, 0.75 * size).clamp(1., 256.);
         let instrumental_size = len("instrumental-font-size", size, size).clamp(1., 256.);
         let decoration = |name: &str, roman: bool| {
@@ -745,7 +751,7 @@ impl Typography {
                     .or_else(|| color("translated-active-color"))
                     .or_else(|| if roman { color("word-active-color") } else { None })
                     .map(fade),
-                margin: edges("margin", [0., 0.2 * em, 0., 0.]),
+                margin: edges("margin", [0., 8., 0., 0.]),
                 padding: edges(
                     "padding",
                     if roman { [0.75 * root, 0.25 * root, 0.75 * root, 0.25 * root] } else { [0.; 4] },
@@ -794,9 +800,13 @@ impl Typography {
             credit_leading: num("credits-line-height", leading),
             credit_margin_top: len("credits-margin-top", credit_size, 0.).max(0.),
             credit_padding: [
-                len("credits-padding-top", credit_size, root),
-                len("credits-padding-bottom", credit_size, root),
+                len("credits-padding-top", credit_size, padding),
+                len("credits-padding-bottom", credit_size, padding),
                 len("credits-padding-inline", credit_size, 0.0),
+            ],
+            credit_stage_padding: [
+                len("credits-padding-top", credit_size, stage_row_padding(size)),
+                len("credits-padding-bottom", credit_size, stage_row_padding(size)),
             ],
 
             long_glow: color("long-glow-color"),
@@ -824,7 +834,7 @@ impl Typography {
             content_bottom: length(&prop("content-bottom"), Some(size), root, Some(viewport)).map(|v| v.max(0.)),
             content_left: len("content-left", size, 0.).max(0.),
             content_right: len("content-right", size, 0.).max(0.),
-            padding: len("padding", size, 2. * root).max(0.),
+            padding,
             instrumental_align: align(&raw("--blyrics-instrumental-align")),
             instrumental_size,
             instrumental_leading: num("instrumental-line-height", leading),

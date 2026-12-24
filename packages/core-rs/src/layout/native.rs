@@ -533,16 +533,18 @@ impl Typesetter {
             small.typography.size = style.credit_size;
             small.typography.weight = style.credit_weight;
             small.typography.spacing = style.credit_spacing;
-            small.typography.padding = style.credit_padding[0].max(0.);
+            let [pad_top, pad_bottom] =
+                if stage { style.credit_stage_padding } else { [style.credit_padding[0], style.credit_padding[1]] };
+            small.typography.padding = pad_top.max(0.);
             small.typography.leading = style.credit_leading;
-            small.typography.align = style.credit_align.or(Some(Align::Center));
+            small.typography.align =
+                style.credit_align.or(if stage { Some(Align::Center) } else { small.typography.align });
             if !style.credit_family.is_empty() {
                 small.typography.family.clone_from(&style.credit_family);
             }
             let inset = style.credit_padding[2].max(0.).min(width * 0.45);
             let mut pending = self.line(&line, None, left + inset, y, width - 2. * inset, &small)?;
-            pending.geometry.height =
-                (pending.geometry.height + style.credit_padding[1].max(0.) - small.typography.padding).max(1.);
+            pending.geometry.height = (pending.geometry.height + pad_bottom.max(0.) - small.typography.padding).max(1.);
             pending.geometry.scroll_height = Some(pending.geometry.height);
             y += pending.geometry.height;
             self.lines.push(Some(pending));
@@ -598,7 +600,7 @@ impl Typesetter {
         let weight = if self.no_lyrics { style.message_weight } else { style.weight };
         let families = &style.family;
         let mut y = if stage.is_some() {
-            0.1 * size
+            crate::program::stage_row_padding(size)
         } else if line.instrumental {
             style.instrumental_padding
                 + style.icon_padding
@@ -608,7 +610,7 @@ impl Typesetter {
             style.padding
         };
         let bottom = y;
-        let inset = if self.no_lyrics || line.instrumental || (line.icon.is_some() && line.rows.is_empty()) {
+        let inset = if self.no_lyrics || line.instrumental {
             size * 0.25 + if line.instrumental { style.icon_padding + style.icon_box.border_px } else { 0. }
         } else {
             style.inset.min(width * 0.45)
@@ -1158,6 +1160,36 @@ mod tests {
         let stage = engine.measure(960., true, &song, &theme).unwrap();
         let [start, end] = stage.lines[0].stage_span.unwrap();
         assert!(end > start && end - start < 480.);
+    }
+
+    #[test]
+    fn credits_sit_with_the_lyrics_in_scroll_and_centre_tightly_in_stage() {
+        let theme = crate::program::ThemeProgram::default().theme(16.);
+        let mut song = crate::song::build_song(
+            &[crate::model::Lyric { words: "Hello there".into(), duration_ms: 1000., ..Default::default() }],
+            &[],
+            &Default::default(),
+            &theme.settings,
+            Default::default(),
+        );
+        song.credits = Some("A songwriter".into());
+        let mut engine = Typesetter::bundled();
+        let pen = |line: &LineLayout, edge: fn(&Rect) -> f32| {
+            let em = line.geometry.font_px;
+            line.slots.iter().map(|s| edge(&s.glyph.rect.expand(-em * 0.35, -em * 0.35))).fold(f32::INFINITY, f32::min)
+        };
+        let start = |line: &LineLayout| line.geometry.left + pen(line, |r| r.x);
+        let top = |line: &LineLayout| pen(line, |r| r.y);
+
+        let scroll = engine.measure(960., false, &song, &theme).unwrap();
+        let lyric = engine.take_line(0, &song.lines[0], &theme).unwrap();
+        let credits = scroll.credits.unwrap();
+        assert!((start(&credits) - start(&lyric)).abs() < 2., "credits start with the lyrics");
+        assert!(top(&credits) >= theme.typography.padding - 1., "credits take the row padding");
+
+        let stage = engine.measure(960., true, &song, &theme).unwrap().credits.unwrap();
+        assert_eq!(stage.geometry.origin_x, stage.geometry.width / 2., "stage credits centre");
+        assert!(top(&stage) < theme.typography.padding / 2., "stage credits pad by 0.1em");
     }
 
     #[test]
