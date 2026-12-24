@@ -27,7 +27,7 @@ or display server is required. The host supplies font bytes and any palette over
   `--reduced-motion` disables expressive motion. `--root` sets pixels per rem and defaults to 10.
 - `--stage-scale` sets the PiP subtitle multiplier. Without an explicit value the CLI estimates
   it for a 1920 × 1080 screen with 16∶9 video. Web hosts supply the actual scale.
-- `--hdr` requires an `.rgba16f` output file and a GPU supporting a blendable, filterable float
+- `--hdr` selects HDR theme rules and requires an `.rgba16f` output file and a GPU supporting a blendable, filterable float
   target. Each row contains width × 8 bytes with no padding. Each pixel contains four little-endian
   half floats in RGBA order, premultiplied, in extended sRGB. Values above 1 are preserved.
   SDR output is a straight-alpha PNG.

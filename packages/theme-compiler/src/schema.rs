@@ -46,6 +46,7 @@ pub fn accepts_color(name: &str) -> bool {
             | "plate-tail-color"
             | "paired-color"
             | "active-color"
+            | "edge-color"
             | "arc-color"
             | "track-color"
             | "pulse-glow-color"
@@ -136,7 +137,6 @@ macro_rules! focus_fields {
             ("translate-y", Special),
             ("scale-y", Special),
             ("glow", Special),
-            ("hdr-gain", Special),
             ("glow-radius", Special),
             $($timing,)*
             ("opacity", Special),
@@ -264,7 +264,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ],
         "empty" => &[("animation", Special)],
         "line" => properties!("line-",
-            "hdr-gain" => Special,
             "word-spacing" => Variable("word-spacing"),
             "text-wrap" => Variable("text-wrap"),
             "optical-sizing" => Variable("font-optical-sizing"),
@@ -364,7 +363,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             ("backdrop-opacity", Variable("line-active-backdrop-opacity")),
             ("background", Variable("line-active-bg-color")),
             ("border-color", Variable("line-active-border-color")),
-            ("hdr-gain", Variable("active-hdr-gain")),
             ("color", Variable("lyric-active-color")),
             ("scale", Variable("active-scale")),
             ("opacity", Special),
@@ -404,7 +402,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ),
         "backing" => properties!(
             "backing-",
-            "hdr-gain",
             "opacity",
             "line-height",
             "letter-spacing",
@@ -416,7 +413,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             "font-size",
         ),
         "word" => properties!("word-",
-            "hdr-gain" => Special,
             "timing-offset" => Variable("richsync-timing-offset"),
             "upcoming-color",
             "unsung-color",
@@ -440,6 +436,7 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             "wobble-transform-to",
             "wobble-transform-peak",
             "wobble-transform-settle",
+            "active-color",
             "fill" => Variable("lyric-active-color"),
             "wobble" => Variable("animate-word-wobble"),
             "long-wrap-threshold" => Setting("long-word-wrap-threshold"),
@@ -466,6 +463,7 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ),
         "word highlight" => properties!("highlight-swipe-",
             "timeline",
+            "edge-color" => Variable("edge-color"),
             "enabled" => Variable("animate-highlight-swipe"),
             "easing",
             "start-from",
@@ -480,7 +478,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ),
         "word glow" => properties!("highlight-glow-",
             "timeline",
-            "hdr-gain" => Variable("glow-hdr-gain"),
             "enabled" => Variable("animate-highlight-glow"),
             "color" => Variable("glow-color"),
             "long-color" => Variable("long-glow-color"),
@@ -524,10 +521,8 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             ("font-weight", Special),
             ("opacity", Special),
             ("glow", Special),
-            ("hdr-gain", Special),
         ],
         "translation" => properties!("translated-",
-            "hdr-gain" => Variable("translation-hdr-gain"),
             "paired-color" => Variable("paired-color"),
             "line-height",
             "font-family",
@@ -544,7 +539,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             "active-color",
         ),
         "romanization" => properties!("romanized-",
-            "hdr-gain" => Variable("romanization-hdr-gain"),
             "line-height",
             "font-family",
             "opacity",
@@ -561,7 +555,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             "border-radius",
         ),
         "instrumental" => properties!("instrumental-",
-            "hdr-gain",
             "background",
             "border-width",
             "border-color",
@@ -609,7 +602,6 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ),
         "instrumental ring" => properties!(
             "ring-",
-            "hdr-gain",
             "arc-color",
             "track-color",
             "gap",
@@ -759,7 +751,7 @@ pub const PROPERTIES: &[Guide] = guides! {
     "saturate brightness", "Multiplier · 1 unchanged", "Adjust color intensity or luminance.", "1.2";
     "sepia", "Fraction · 0–1", "Blend the original color towards sepia.", "0.3";
     "hue-rotate", "Angle · deg", "Rotate colors around the hue wheel.", "30deg";
-    "hdr-gain", "Multiplier · 1–4", "Multiply text and glow brightness in linear light. The result caps at 4 on HDR and has no effect on SDR.", "1.5";
+    "edge-color", "Sweep color", "Tint the moving edge inside the sung text. Alpha controls the tint strength. The glow is independent.", "color(srgb-linear 1.5 1.5 1.5)";
     "expression-strength", "Multiplier · 0–2", "Scale automatic responses to lyric-author cues.", "1";
     "font-family", "CSS family list", "Choose typefaces in order of preference.", "Satoshi, sans-serif";
     "font-size paired-font-size message-size icon-size credits-size translation-size", "Length · px or em", "Set the type size for this text or icon.", "24px";
@@ -873,7 +865,7 @@ pub const INPUTS: &[Guide] = guides! {
 
 pub const CONDITIONS: &[Guide] = guides! {
     "playing paused", "Playback state", "Match whether the player is running or paused.", "when playing { line { opacity: 1; } }";
-    "hdr sdr", "Display range", "Match extended WebGPU output or its SDR fallback.", "when hdr { line { hdr-gain: 1.5; } }";
+    "hdr sdr", "Display range", "Match extended WebGPU output or its SDR fallback.", "when hdr { word { active-color: color(srgb-linear 1.5 1.5 1.5); } }";
     "fullscreen windowed", "View state", "Match the current display mode.", "when fullscreen { line { font-size: 48px; } }";
     "richsync synced none", "Sync mode", "Match timed parts, timed lines or unsynced lyrics respectively.", "when richsync { word { fill: white; } }";
     "min-width max-width min-height max-height", "Viewport bound · px", "Match the viewport at or beyond this inclusive boundary.", "when min-width(900px) { line { font-size: 40px; } }";
@@ -919,6 +911,7 @@ pub fn property(path: &str, name: &str) -> Option<Guide> {
         }
         _ if name.ends_with("-duration") || name.ends_with("-delay") => "effectTime",
         _ if name.ends_with("-easing") => "effectEasing",
+        (_, "edge-color") => return lookup(PROPERTIES, name).copied(),
         _ if name.ends_with("-color") => "layerColor",
         _ if name.ends_with("-opacity") => "layerOpacity",
         _ => return lookup(PROPERTIES, name).copied(),

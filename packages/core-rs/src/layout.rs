@@ -185,8 +185,6 @@ pub struct LineLayout {
     pub(crate) exact_weights: Vec<f32>,
     pub(crate) motion_end_s: f32,
     pub(crate) history: crate::animation::History,
-    pub(crate) line_gains: crate::theme::LineGains,
-    pub(crate) gains: Vec<f32>,
     pub(crate) timings: Vec<crate::animation::Timing>,
     pub(crate) effects: Vec<Theme>,
     pub(crate) flow: Vec<crate::paint::flow::Cell>,

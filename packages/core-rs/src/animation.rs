@@ -9,7 +9,6 @@ use lyrics_values::formula::Property as FormulaProperty;
 pub struct Pose {
     pub motion: Motion,
     pub alpha: f32,
-    pub gain: f32,
     pub glow: f32,
     pub glow_radius: Option<f32>,
     pub weight: Option<f32>,
@@ -30,7 +29,6 @@ impl Pose {
     pub const REST: Self = Self {
         motion: Motion::IDENTITY,
         alpha: 1.,
-        gain: 1.,
         glow: 1.,
         glow_radius: None,
         weight: None,
@@ -50,7 +48,6 @@ impl Pose {
         Pose {
             motion: Motion::lerp(a.motion, b.motion, t),
             alpha: mix(a.alpha, b.alpha, t),
-            gain: mix(a.gain, b.gain, t),
             glow: mix(a.glow, b.glow, t),
             glow_radius: a
                 .glow_radius
@@ -74,7 +71,6 @@ impl Pose {
         Self {
             motion: self.motion.then(inner.motion),
             alpha: self.alpha * inner.alpha,
-            gain: self.gain * inner.gain,
             glow: self.glow * inner.glow,
             glow_radius: inner.glow_radius.or(self.glow_radius),
             weight: inner.weight.or(self.weight),
@@ -212,7 +208,6 @@ enum Channel {
     Spacing(bool),
     Radius(bool),
     Blur,
-    Gain,
     Brightness,
     Saturation,
     Hue,
@@ -228,7 +223,6 @@ impl Channel {
             "glow-radius" => Self::Radius(relative),
             "blur" => Self::Blur,
             "brightness" => Self::Brightness,
-            "hdr-gain" => Self::Gain,
             "saturate" => Self::Saturation,
             "hue-rotate" => Self::Hue,
             _ => return None,
@@ -236,7 +230,7 @@ impl Channel {
         Some((kind, lyrics_values::motion_value(name, value)? as f32))
     }
     fn rest(self) -> f32 {
-        if matches!(self, Self::Gain | Self::Brightness | Self::Saturation) {
+        if matches!(self, Self::Brightness | Self::Saturation) {
             1.
         } else {
             0.
@@ -250,7 +244,6 @@ impl Channel {
             Self::Radius(false) => pose.glow_radius = Some(value),
             Self::Radius(true) => pose.radius_delta = value,
             Self::Blur => pose.blur = value,
-            Self::Gain => pose.gain = value.clamp(1., 4.),
             Self::Brightness => pose.brightness = value,
             Self::Saturation => pose.saturation = value,
             Self::Hue => pose.hue = value,
@@ -484,12 +477,11 @@ pub struct Clock<'a> {
     pub index: usize,
     pub expression: Option<&'a Expression>,
     pub inputs: Inputs,
-    pub gains: &'a [f32],
 }
 
 impl Clock<'_> {
     fn value(&self, p: &Program) -> Option<f32> {
-        p.gain_slot.and_then(|i| self.gains.get(i).copied()).or_else(|| p.eval(&self.inputs))
+        p.eval(&self.inputs)
     }
 }
 
@@ -603,21 +595,6 @@ impl AdvanceTrack<'_> {
 }
 
 impl Clips {
-    fn cache_gains(&mut self, programs: &mut Vec<Program>) {
-        let mut register = |p: &mut Program| {
-            if p.code.property == FormulaProperty::Gain && p.fixed() {
-                p.gain_slot = Some(programs.len());
-                programs.push(p.clone());
-            }
-        };
-        for binding in &mut self.0 {
-            match binding {
-                Binding::Formula(p) => register(p),
-                Binding::Keyframes(c) => c.formulas.iter_mut().flat_map(|f| &mut f.values).for_each(&mut register),
-            }
-        }
-    }
-
     pub(crate) fn advance_track(&self) -> Option<AdvanceTrack<'_>> {
         if self.1.is_some() {
             return None;
@@ -787,7 +764,6 @@ pub struct Animations {
     pub word: Clips,
     pub syllable: Clips,
     pub letter: Clips,
-    pub gains: [Vec<Program>; 3],
 }
 
 impl Animations {
@@ -802,15 +778,9 @@ impl Animations {
     }
     pub fn hdr(&self) -> bool {
         self.targets().into_iter().chain(self.rows.iter().map(|(_, c)| c)).chain([&self.empty]).any(|clips| {
-            clips.0.iter().any(|b| match b {
-                Binding::Formula(p) => p.code.property == FormulaProperty::Gain && p.can_raise(),
-                Binding::Keyframes(c) => {
-                    c.channels.iter().any(|(k, t)| *k == Channel::Gain && t.0.iter().any(|s| s.value > 1.))
-                        || c.formulas
-                            .iter()
-                            .any(|f| f.values.iter().any(|p| p.code.property == FormulaProperty::Gain && p.can_raise()))
-                }
-            })
+            clips.0.iter().any(
+                |binding| matches!(binding, Binding::Keyframes(clip) if clip.paint.iter().any(|track|track.extended)),
+            )
         })
     }
 
@@ -886,15 +856,7 @@ impl Animations {
             .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.to_string(), v))
             .collect();
-        let mut tracks =
-            Self { paint, axes, rows, focus, before, after, empty, line, word, syllable, letter, ..Default::default() };
-        for target in [&mut tracks.line, &mut tracks.focus, &mut tracks.before, &mut tracks.after] {
-            target.cache_gains(&mut tracks.gains[0]);
-        }
-        tracks.word.cache_gains(&mut tracks.gains[1]);
-        tracks.syllable.cache_gains(&mut tracks.gains[1]);
-        tracks.letter.cache_gains(&mut tracks.gains[2]);
-        tracks
+        Self { paint, axes, rows, focus, before, after, empty, line, word, syllable, letter }
     }
 }
 
@@ -1010,45 +972,11 @@ mod tests {
             "".split_whitespace(),
         )
         .unwrap();
-        let mut clock = Clock {
-            gains: &[],
-            weight: 400.,
-            elapsed: 0.5,
-            duration: 1.,
-            index: 0,
-            expression: None,
-            inputs: Default::default(),
-        };
+        let mut clock =
+            Clock { weight: 400., elapsed: 0.5, duration: 1., index: 0, expression: None, inputs: Default::default() };
         clock.inputs.frame.rate = 2.;
         let motion = clip.sample(&clock).motion;
         assert_eq!((motion.ty_em, motion.ty_px), (-1., 0.));
-    }
-
-    #[test]
-    fn gain_programs_prepare_only_fixed_inputs() {
-        let tracks = Animations::read(16., &Keyframes::default(), |key| match key {
-            "--blyrics-letter-animation" => "formula(hdr-gain number 1 letter.duration 400 div add)".into(),
-            "--blyrics-word-animation" => "formula(hdr-gain number 1 expression.intensity add)".into(),
-            _ => String::new(),
-        });
-        assert!(tracks.hdr());
-        assert!(tracks.gains[1].is_empty());
-        let mut input = Inputs::default();
-        input.structure.letter_ms = 200.;
-        let gain = tracks.gains[2][0].eval(&input).unwrap();
-        assert_eq!(gain, 1.5);
-        let clock = Clock {
-            gains: &[gain],
-            weight: 400.,
-            elapsed: 0.5,
-            duration: 1.,
-            index: 0,
-            expression: None,
-            inputs: Inputs::default(),
-        };
-        assert_eq!(tracks.letter.sample(clock).gain, gain);
-        let neutral = Animations::read(16., &Keyframes::default(), |_| "formula(hdr-gain number 1)".into());
-        assert!(!neutral.hdr());
     }
 
     #[test]
@@ -1064,7 +992,6 @@ mod tests {
                 ("saturate", "0.5"),
                 ("hue-rotate", "+30deg"),
                 ("glow-radius", "+3px"),
-                ("hdr-gain", "1.25"),
                 ("--blyrics-glow-multiplier", "1.5"),
                 ("opacity", "0.5"),
                 ("transform", "scaleX(1.25)"),
@@ -1083,15 +1010,8 @@ mod tests {
             "--blyrics-letter-animation" => "a, b formula(duration number 500 playback.rate mul)".into(),
             _ => String::new(),
         });
-        let mut clock = Clock {
-            gains: &[],
-            weight: 300.,
-            elapsed: 1.,
-            duration: 1.,
-            index: 0,
-            expression: None,
-            inputs: Default::default(),
-        };
+        let mut clock =
+            Clock { weight: 300., elapsed: 1., duration: 1., index: 0, expression: None, inputs: Default::default() };
         clock.inputs.frame.rate = 2.;
         let pose = animations
             .focus
@@ -1103,8 +1023,6 @@ mod tests {
         assert!((pose.width - 0.35).abs() < 0.0001);
         assert_eq!(pose.spacing, [2., 0.]);
         assert_eq!((pose.radius_delta, pose.blur, pose.hue), (6., 4., 60.));
-        assert!(animations.hdr());
-        assert_eq!(pose.gain, 1.5625);
         assert_eq!((pose.saturation, pose.brightness, pose.alpha, pose.glow), (0.25, 2.25, 0.25, 2.25));
         assert_eq!(pose.motion.sx, 1.5625);
         assert!(animations.reflows() && animations.animates_weight());
@@ -1118,7 +1036,6 @@ mod tests {
         let at = |elapsed| {
             clips
                 .sample(Clock {
-                    gains: &[],
                     weight: 400.,
                     index: 0,
                     duration: 1.,
@@ -1164,7 +1081,6 @@ mod tests {
             let inputs = Inputs { part_ms: length, part_elapsed: ms, ..Default::default() };
             clips
                 .sample(Clock {
-                    gains: &[],
                     inputs,
                     weight: 400.,
                     index: 0,
@@ -1250,7 +1166,6 @@ mod tests {
                         ((ms - 25.) / inputs.letter.duration).clamp(0., 1.)
                     };
                     let expected = clips.sample(Clock {
-                        gains: &[],
                         inputs,
                         weight: 420.,
                         index: 0,
@@ -1316,7 +1231,6 @@ mod tests {
         }
         let curve = Expression([("intensity".into(), vec![[0., 0.], [0.5, 1.], [1., 0.]])].into());
         let clock = |elapsed| Clock {
-            gains: &[],
             inputs: Inputs::default(),
             weight: 700.,
             index: 1,

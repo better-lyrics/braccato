@@ -171,7 +171,7 @@ impl Context {
         let targets = &mut self.bindings.commands;
         let hdr = self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
         let index = usize::from(hdr);
-        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur());
+        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur() || (!hdr && q.wave[1] != 0.));
         let (programs_for_target, groups, kind) = match other.next() {
             None => (&mut commands.text[index], &mut targets.text[index], "text"),
             Some(q) if q.wave[2] == Quad::BOX && other.all(|q| q.wave[2] == Quad::BOX) => {

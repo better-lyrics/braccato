@@ -149,13 +149,8 @@ pub struct Theme {
     pub fade_out_easing: Easing,
 
     pub hdr_requested: bool,
-    pub active_gain: f32,
-    pub glow_gain: f32,
-    pub backing_gain: f32,
-    pub translation_gain: f32,
-    pub romanization_gain: f32,
-    pub instrumental_gain: f32,
-    pub ring_gain: f32,
+    pub word_active: Option<Rgba>,
+    pub edge_color: Option<Rgba>,
 
     pub swipe_start_from: f32,
     pub swipe_start_to: f32,
@@ -312,7 +307,10 @@ pub struct Theme {
 }
 
 mod numeric;
-pub(crate) use numeric::LineGains;
+/// Ignore the rounding error of an sRGB → OKLab → sRGB round trip.
+pub(crate) fn extended(c: Rgba) -> bool {
+    c[3] > 0. && c[..3].iter().any(|&v| v > 1.00001)
+}
 use numeric::Numeric;
 
 pub(crate) fn plate_origin(v: &str) -> Option<f32> {
@@ -343,6 +341,55 @@ impl Theme {
             }
         }
         look
+    }
+
+    /// Inspect resolved colours once per theme, including both ends of animations.
+    /// Keep the same canvas format when a bright stop is between frames.
+    pub fn uses_hdr(&self) -> bool {
+        let t = &self.typography;
+        [t.active, t.inactive, t.glow, t.credit_color, t.pill, t.translation.color, t.romanization.color]
+            .into_iter()
+            .any(extended)
+            || [
+                self.word_active,
+                self.edge_color,
+                self.credits_hover_color,
+                self.word_unsung,
+                self.word_upcoming,
+                self.word_past,
+                self.hover_tail,
+                self.hover_accent,
+                self.browsing_active_border,
+                self.line_hover.color,
+                self.line_hover.bg,
+                self.line_hover.border,
+                self.backing_active,
+                self.backing_inactive,
+                self.backing_color,
+                self.ring_arc_color,
+                self.ring_track_color,
+                self.instrumental_pulse_glow,
+                t.paired_color,
+                t.long_glow,
+                t.instrumental_color,
+                t.translation.active,
+                t.romanization.active,
+                t.message_color,
+                t.icon_color,
+            ]
+            .into_iter()
+            .flatten()
+            .any(extended)
+            || t.singers.values().any(|s| [s.active, s.inactive, s.glow].into_iter().flatten().any(extended))
+            || t.shadows.iter().chain(&t.active_shadows).chain(&t.hot_shadows).any(|s| extended(s.0))
+            || t.backdrop.iter().chain(&t.active_backdrop).any(|g| g.stops.iter().any(|s| extended(s.1)))
+            || [&t.line_box, &t.credit_box, &t.icon_box].into_iter().chain(t.stage_box.iter()).any(|b| {
+                extended(b.fill)
+                    || extended(b.border)
+                    || b.active_fill.is_some_and(extended)
+                    || b.active_border.is_some_and(extended)
+            })
+            || self.animations.hdr()
     }
 
     pub fn dynamic_weight(&self) -> bool {
@@ -963,13 +1010,8 @@ impl Theme {
             fade_out_easing: ease("--blyrics-lyric-highlight-fade-out-easing", Easing::EASE),
 
             hdr_requested: false,
-            active_gain: num("--blyrics-active-hdr-gain", 1.).clamp(1., 4.),
-            backing_gain: num("--blyrics-backing-hdr-gain", 1.).clamp(1., 4.),
-            translation_gain: num("--blyrics-translation-hdr-gain", 1.).clamp(1., 4.),
-            romanization_gain: num("--blyrics-romanization-hdr-gain", 1.).clamp(1., 4.),
-            instrumental_gain: num("--blyrics-instrumental-hdr-gain", 1.).clamp(1., 4.),
-            ring_gain: num("--blyrics-ring-hdr-gain", 1.).clamp(1., 4.),
-            glow_gain: num("--blyrics-glow-hdr-gain", 1.).clamp(1., 4.),
+            word_active: read_color(&raw("--blyrics-word-active-color")),
+            edge_color: read_color(&raw("--blyrics-edge-color")),
             swipe_start_from: num("--blyrics-highlight-swipe-start-from", -0.2),
             swipe_start_to: num("--blyrics-highlight-swipe-start-to", 1.4),
             swipe_end_from: num("--blyrics-highlight-swipe-end-from", -0.1),

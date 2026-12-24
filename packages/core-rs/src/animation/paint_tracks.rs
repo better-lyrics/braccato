@@ -97,7 +97,12 @@ fn lab(rgb: Rgba) -> Rgba {
     AlphaColor::<Srgb>::new(rgb).convert::<Oklab>().components
 }
 fn rgb(lab: Rgba) -> Rgba {
-    AlphaColor::<Oklab>::new(lab).convert::<Srgb>().components.map(|v| v.clamp(0., 1.))
+    let mut c = AlphaColor::<Oklab>::new(lab).convert::<Srgb>().components;
+    for channel in &mut c[..3] {
+        *channel = channel.clamp(0., lyrics_values::MAX_RGB);
+    }
+    c[3] = c[3].clamp(0., 1.);
+    c
 }
 fn blend(a: Rgba, b: Rgba, t: f32) -> Rgba {
     [0, 1, 2, 3].map(|i| mix(a[i], b[i], t))
@@ -140,6 +145,7 @@ impl Value {
 #[derive(Clone, Debug)]
 pub(super) struct PaintTrack {
     key: Property,
+    pub(super) extended: bool,
     relative: bool,
     stops: Track<Option<usize>>,
     values: Vec<Value>,
@@ -150,11 +156,35 @@ impl PaintTrack {
         let relative = raw.starts_with('+');
         let value = Value::parse(raw.strip_prefix('+').unwrap_or(raw))?;
         let i = tracks.iter().position(|t| t.key == key).unwrap_or_else(|| {
-            tracks.push(Self { key, relative, stops: Track::default(), values: Vec::new() });
+            tracks.push(Self { key, relative, extended: false, stops: Track::default(), values: Vec::new() });
             tracks.len() - 1
         });
         let track = &mut tracks[i];
         track.stops.push(at, Some(Some(track.values.len())), easing);
+        if matches!(
+            key,
+            Color
+                | Unsung
+                | Active
+                | Past
+                | Upcoming
+                | Backing
+                | GlowColor
+                | LongColor
+                | Background
+                | Border
+                | Backdrop
+                | Accent
+                | Tail
+                | ShadowColor
+        ) {
+            let high = |v| crate::theme::extended(rgb(v));
+            track.extended |= match &value {
+                Value::Constant(v) => high(*v),
+                Value::Gradient(a, b, _) => high(*a) || high(*b),
+                Value::Formula(_) => false,
+            };
+        }
         track.values.push(value);
         Some(())
     }
@@ -285,15 +315,7 @@ mod tests {
         }
     }
     fn clock() -> Clock<'static> {
-        Clock {
-            weight: 400.,
-            elapsed: 0.5,
-            duration: 1.,
-            index: 0,
-            expression: None,
-            inputs: Default::default(),
-            gains: &[],
-        }
+        Clock { weight: 400., elapsed: 0.5, duration: 1., index: 0, expression: None, inputs: Default::default() }
     }
     #[test]
     fn ordinary_motion_keeps_the_text_pipeline() {

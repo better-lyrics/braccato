@@ -432,17 +432,16 @@ mod tests {
     }
 
     #[test]
-    fn hdr_scopes_and_animated_gains() {
+    fn extended_colors_and_relative_channels() {
         let result = compile(
             "@lyrics {
           when hdr and fullscreen {
-            @keyframes flare { 40% { hdr-gain: 2.5; } }
-            line { hdr-gain: 1.1; focus { hdr-gain: combine(1 + line.progress); } }
-            word { hdr-gain: 1 + expression.intensity; }
-            syllable { hdr-gain: 1.2; }
+            @keyframes flare { 40% { active-color: color(srgb-linear 2 2 2); } }
             letter { animation: flare when(letter.duration > 300ms); }
-            translation { hdr-gain: 2; } romanization { hdr-gain: 1.5; }
-            backing { hdr-gain: 2; } instrumental { hdr-gain: 1.2; ring { hdr-gain: 2; } }
+            word {
+              active-color: color(from album.primary srgb-linear calc(r * 1.2) g b);
+              highlight { edge-color: color(srgb-linear 1.5 1.5 1.5); }
+            }
           }
           when sdr { line { color: white; } }
         }",
@@ -455,19 +454,18 @@ mod tests {
         let css = &result.blocks[0].css;
         for key in [
             "data-lyrics-hdr",
-            "hdr-gain: 2.5",
-            "formula(hdr-gain number",
-            "--blyrics-ring-hdr-gain",
-            "--blyrics-translation-hdr-gain",
+            "color(srgb-linear 2 2 2)",
+            "--blyrics-word-active-color: color(from var(--blyrics-album-primary,",
+            "--blyrics-edge-color: color(srgb-linear 1.5 1.5 1.5);",
         ] {
             assert!(css.contains(key), "{css}");
         }
         for invalid in [
             "when hdr and sdr { line { color: white; } }",
             "when hdr { when hdr { line { color: white; } } }",
-            "letter { hdr-gain: 5; }",
-            "@keyframes bad { from { hdr-gain: 0; } }",
-            "word { hdr-gain: 2px; }",
+            "letter { hdr-gain: 2; }",
+            "word { highlight { edge-color: mix-color(red, blue, word.progress); } }",
+            "word { highlight { edge-color: color(from red srgb-linear r g nope); } }",
         ] {
             assert!(
                 !compile(&format!("@lyrics {{ {invalid} }}"))
@@ -475,21 +473,6 @@ mod tests {
                     .is_empty(),
                 "{invalid}"
             );
-        }
-    }
-
-    #[test]
-    fn hdr_highlights_and_glows_are_independent() {
-        let theme = compile("@lyrics { when fullscreen { line:active { hdr-gain: 1.5; } word { glow { hdr-gain: 2; } } } }");
-        assert!(theme.errors.is_empty());
-        let css = &theme.blocks[0].css;
-        assert!(css.contains("--blyrics-active-hdr-gain: 1.5;"));
-        assert!(css.contains("--blyrics-glow-hdr-gain: 2;"));
-        for value in ["0", "4.1", "NaN", "2px"] {
-            let invalid = compile(&format!(
-                "@lyrics {{ line:active {{ hdr-gain: {value}; }} }}"
-            ));
-            assert!(!invalid.errors.is_empty(), "{value}");
         }
     }
 

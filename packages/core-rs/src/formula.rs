@@ -145,17 +145,11 @@ impl Window<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub code: Code,
-    pub gain_slot: Option<usize>,
 }
 
 impl Program {
     pub fn parse(text: &str) -> Option<Self> {
-        Some(Self { code: Code::parse(text)?, gain_slot: None })
-    }
-
-    pub fn can_raise(&self) -> bool {
-        self.code.ops.iter().any(|op| op.arity() == 0 && !matches!(op, Op::Literal(_)))
-            || self.eval(&Inputs::default()).is_some_and(|v| v > 1.)
+        Some(Self { code: Code::parse(text)? })
     }
 
     pub fn fixed(&self) -> bool {
@@ -255,7 +249,6 @@ impl Program {
             Weight | Blur | GlowRadius if self.code.relative => value,
             Weight => value.clamp(1., 1000.),
             Opacity => value.clamp(0., 1.),
-            Gain => value.clamp(1., 4.),
             Glow => value.clamp(0., 4.),
             Blur | GlowRadius => value.clamp(0., 128.),
             Sepia => value.clamp(0., 1.),
@@ -274,7 +267,7 @@ impl Program {
     pub(crate) fn neutral(&self, weight: f32) -> f32 {
         use Property::*;
         match self.code.property {
-            Scale | ScaleX | ScaleY | Opacity | Gain | Glow | Brightness | Saturate => 1.,
+            Scale | ScaleX | ScaleY | Opacity | Glow | Brightness | Saturate => 1.,
             Weight if !self.code.relative => weight,
             _ => 0.,
         }
@@ -293,7 +286,6 @@ impl Program {
             Hue => p.hue = v,
             GlowRadius if self.code.relative => p.radius_delta = v,
             Opacity => p.alpha = v,
-            Gain => p.gain = v,
             Glow => p.glow = v,
             GlowRadius => p.glow_radius = Some(v),
             Scale => {

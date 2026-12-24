@@ -27,12 +27,13 @@ runReport(`
     };
     const view = new Renderer(mount);
     view.setFonts([window.fixtureFont]);
-    const theme = (gain, panel = false, extra = []) => view.setProgram(".blyrics-container { --blyrics-active-hdr-gain: 1 !important; }", {
+    const white = n => "color(srgb-linear " + [n,n,n].join(" ") + ")";
+    const theme = (level, panel = false, extra = []) => view.setProgram("", {
       sync:"richsync",playing:false,host:{root:10,mode:"scroll",fullscreen:true},
       rules:[{conditions:["paused","fullscreen","richsync"],values:{
         "--blyrics-line-bg-color":panel ? "#282749" : "transparent",
-        "--blyrics-font-size":"48px","--blyrics-lyric-active-color":"white",
-        "--blyrics-animate-highlight-glow":"0","--blyrics-active-hdr-gain":String(gain)
+        "--blyrics-font-size":"48px","--blyrics-lyric-active-color":white(level),
+        "--blyrics-animate-highlight-glow":"0"
       }}, ...extra]
     });
     const display = async enabled => {
@@ -57,7 +58,9 @@ runReport(`
       results["HDR playback uses the text batch"] = text > 0;
       results["HDR display uses extended tone mapping"] = view.stats().hdr &&
         canvas.getConfiguration().toneMapping?.mode === "extended";
-      const capture = async expected => {
+      // On some GPUs, white and full opacity round down one rgba16float step.
+      const nearOne = value => Math.abs(value - 1) <= 2 ** -11;
+      const capture = async (expected, sample) => {
         const texture = canvas.getCurrentTexture();
         if (texture.format === "rgba16float") {
           const {width,height} = texture;
@@ -71,45 +74,88 @@ runReport(`
           let peak = 0, alpha = 0;
           for (let y=0;y<height;y++) for (let x=0;x<width;x++) {
             const index = y*bytesPerRow/2+x*4;
+            if (sample && nearOne(values[index+3])) sample(x, values[index], values[index+1]);
             peak = Math.max(peak,values[index]);
             alpha = Math.max(alpha,values[index+3]);
           }
           buffer.unmap();
           buffer.destroy();
           if (expected === undefined) return peak;
-          return Math.abs(peak-expected) < .01 && alpha === 1;
+          return Math.abs(peak-expected) < .01 && nearOne(alpha);
         }
         return false;
       };
       results["2x white reaches 1.353 in extended sRGB with unchanged alpha"] = await capture(1.353);
+      theme(1, false, [{conditions:[],values:{
+        "--blyrics-word-active-color":white(1.2), "--blyrics-word-animation":"gray"
+      },keyframes:{gray:[{offset:"from, to",values:{"--paint-color":"#888"}}]}}]);
+      view.snapshot();
+      results["word active color wins over general paint"] = await capture(1.083);
+      // The crossbar of a single H spans the sweep at both times. The bright
+      // band should travel within it while the left stem stays at reference white.
+      const letter = {...part, words:"H"};
+      view.setLyrics([{...letter, parts:[letter]}], {});
+      const edge = {conditions:["hdr"], values:{
+        "--blyrics-font-size":"180px", "--blyrics-edge-color":"color(srgb-linear 1.5 0.5 0.25)"
+      }};
+      theme(1, false, [edge]);
+      const position = async time => {
+        view.setTime(time, false);
+        view.snapshot();
+        let bright = -1, settled = -1;
+        const peak = await capture(1.194, (x, value, green) => {
+          if (value > 1.18 && green < 0.8) bright = Math.max(bright, x);
+          if (nearOne(value)) settled = Math.max(settled, x);
+        });
+        return peak && settled >= 0 && settled < bright ? bright : -1;
+      };
+      const first = await position(1.5);
+      const second = await position(2.1);
+      results["edge alone enables HDR and travels inside a glyph"] = first >= 0 && second > first;
+      await display(false);
+      theme(1, false, [{...edge,conditions:[]}]);
+      view.setTime(1.5, false);
+      const bytes = pixels(view);
+      results["SDR clips the edge at white but keeps its tint"] = sdr() &&
+        bytes.some((v, i) => i % 4 === 0 && v === 255 && bytes[i+1] < 200 && bytes[i+3] === 255);
+      await display(true);
+      theme(1, false, [edge, {conditions:[],values:{
+        "--blyrics-highlight-swipe-start-to":"1", "--blyrics-highlight-swipe-end-to":"1.25",
+        "--blyrics-highlight-swipe-timeline":"formula(value number 1)"
+      }}]);
+      view.snapshot();
+      results["a sweep ending on the glyph leaves no bright strip"] = await capture(1);
+      view.setLyrics([{...part, parts:[part]}], {});
       const flare = {conditions:["hdr","paused","fullscreen"],values:{
-        "--blyrics-letter-animation":"flare formula(when number letter.duration 300 gt)",
-        "--blyrics-word-animation":"formula(hdr-gain number 1 word.duration 3000 div add)",
-      },keyframes:{flare:[{offset:"40%",values:{"hdr-gain":"2.5"}},{offset:"80%",values:{"hdr-gain":"1"}}]}};
+        "--blyrics-album-primary":"white",
+        "--blyrics-richsync-timing-offset":"0ms",
+        "--blyrics-word-animation":"flare"
+      },keyframes:{flare:[
+        {offset:"40%",values:{"--paint-active-color":"color(from var(--blyrics-album-primary) srgb-linear calc(r * 2) g b)"}},
+        {offset:"80%",values:{"--paint-active-color":"white"}}
+      ]}};
       const fallback = {conditions:["sdr"],values:{"--blyrics-font-weight":"333"}};
       theme(1,false,[flare,fallback]);
       view.setTime(1.2,false);
       view.snapshot();
-      results["word formula and letter flare clamp to 4x"] = view.stats().hdr && await capture(1.825);
+      results["relative keyframe color enables HDR"] = view.stats().hdr && await capture(1.353);
       view.setTime(2.4,false);
       view.snapshot();
-      results["seeking to the neutral stop leaves only word gain"] = await capture(1.353);
-      const halo = async gain => {
+      results["seeking to white keeps the extended target"] = await capture(1);
+      const halo = async level => {
         theme(1, false, [{conditions:["hdr"],values:{
           "--blyrics-animate-highlight-glow":"1",
           "--blyrics-lyric-active-color":"black",
           "--blyrics-lyric-inactive-color":"black",
-          "--blyrics-glow-color":"white",
+          "--blyrics-glow-color":white(level),
           "--blyrics-highlight-glow-radius-to":"8px",
-          "--blyrics-glow-hdr-gain":"1.5",
-          "--blyrics-letter-animation":"formula(hdr-gain number " + gain + ")"
         }}]);
         view.snapshot();
         return capture();
       };
-      const normal = await halo(1);
-      const bright = await halo(2);
-      results["letter gain brightens the halo behind black text"] = normal > 0 && bright > normal * 1.25;
+      const normal = await halo(1.1);
+      const bright = await halo(3);
+      results["extended glow brightens the halo behind black text"] = normal > 0 && bright > normal * 1.25;
       theme(1,false,[flare,fallback]);
       await display(false);
       results["SDR selects fallback rules"] = sdr() && view.fontWeight === "333";

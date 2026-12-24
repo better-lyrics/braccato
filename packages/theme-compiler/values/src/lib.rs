@@ -357,15 +357,65 @@ pub fn read_color(text: &str) -> Option<Rgba> {
             return Some(rgba);
         }
         if let Some(rest) = text.strip_prefix("color(from ").and_then(|v| v.strip_suffix(')')) {
-            let (c, alpha) = rest.rsplit_once('/')?;
-            let mut value = parse(parts(c, ' ').next()?, next)?;
-            value[3] = fraction(alpha.trim())?;
-            return Some(value);
+            let pieces = parts(rest, '/').collect::<Vec<_>>();
+            if pieces.len() > 2 {
+                return None;
+            }
+            let [base, space, x, y, z]: [&str; 5] = parts(pieces.first()?, ' ').collect::<Vec<_>>().try_into().ok()?;
+            let base = color::AlphaColor::<color::Srgb>::new(parse(base, next)?);
+            let [r, g, b, alpha] = match space {
+                "srgb-linear" => base.convert::<color::LinearSrgb>().components,
+                "srgb" => base.components,
+                _ => return None,
+            };
+            let channel = |expr: &str| {
+                let n = eval(expr, &|key| match key {
+                    "r" => Some(r as f64),
+                    "g" => Some(g as f64),
+                    "b" => Some(b as f64),
+                    "alpha" => Some(alpha as f64),
+                    n => ratio(n).map(f64::from),
+                })? as f32;
+                n.is_finite().then_some(n)
+            };
+            let rgba = [channel(x)?, channel(y)?, channel(z)?, channel(pieces.get(1).copied().unwrap_or("alpha"))?];
+            return Some(if space == "srgb-linear" {
+                color::AlphaColor::<color::LinearSrgb>::new(rgba).convert::<color::Srgb>().components
+            } else {
+                rgba
+            });
         }
-        Some(color::parse_color(text).ok()?.to_alpha_color::<color::Srgb>().components.map(|v| v.clamp(0., 1.)))
+        Some(color::parse_color(text).ok()?.to_alpha_color::<color::Srgb>().components)
     }
-    let value = parse(text.trim(), 12)?;
-    value.iter().all(|n| n.is_finite()).then(|| value.map(|n| n.clamp(0., 1.)))
+    let mut rgba = parse(text.trim(), 12)?;
+    if !rgba.iter().all(|n| n.is_finite()) {
+        return None;
+    }
+    rgba[3] = rgba[3].clamp(0., 1.);
+    // Preserve intermediate channels in nested colors. A wide-gamut SDR
+    // conversion can overshoot sRGB without asking for brighter output.
+    let ceiling = if text.contains("color(srgb ") || text.contains("color(srgb-linear ") || text.contains("color(from ")
+    {
+        MAX_RGB
+    } else {
+        1.
+    };
+    for c in &mut rgba[..3] {
+        *c = c.clamp(0., ceiling);
+    }
+    Some(rgba)
+}
+
+/// Four times reference white encoded in extended sRGB.
+pub const MAX_RGB: f32 = 1.8247963;
+
+#[test]
+fn relative_rgb_preserves_extended_light_and_alpha() {
+    let c = read_color("color(from rgb(255 0 0 / 0.4) srgb-linear calc(r * 1.5) g b / calc(alpha * 2))").unwrap();
+    assert!((c[0] - 1.1941764).abs() < 0.00001);
+    assert_eq!(&c[1..], &[0., 0., 0.8]);
+    assert_eq!(read_color("color(from red srgb r g b / 50%)"), Some([1., 0., 0., 0.5]));
+    assert!(read_color("color(from red srgb-linear calc(r / 0) g b)").is_none());
 }
 
 pub fn focus_value(v: &str, blur: bool) -> bool {

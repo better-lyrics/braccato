@@ -6,6 +6,7 @@ runCheck(async check => {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
     const core = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const view = new core.Renderer(document.getElementById("mount"));
+    view.setFonts([window.fixtureFont]);
     const frame = () => new Promise(requestAnimationFrame);
     const read = performance.now;
     try {

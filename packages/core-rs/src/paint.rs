@@ -430,6 +430,7 @@ struct WordLook {
     lit: f32,
     /// Where the sweep's start stop is, in word widths. Large when the word is wholly lit.
     edge: f32,
+    edge_strength: f32,
     /// Glow radius as a fraction of its full radius, and its strength; zero for none.
     glow: f32,
     glow_alpha: f32,
@@ -464,7 +465,7 @@ fn wobble_span(duration: f32, theme: &Theme) -> f32 {
 }
 
 fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_color: Rgba) -> WordLook {
-    let none = WordLook { lit: 0.0, edge: ALL_LIT, glow: 0.0, glow_alpha: 0.0 };
+    let none = WordLook { lit: 0.0, edge: ALL_LIT, edge_strength: 0., glow: 0.0, glow_alpha: 0.0 };
     if moment.sync == SyncType::None {
         return none;
     }
@@ -479,7 +480,7 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             } else {
                 1.0
             };
-            WordLook { lit: 1.0 - fade, edge: ALL_LIT, glow: 0.0, glow_alpha: 0.0 }
+            WordLook { lit: 1.0 - fade, edge: ALL_LIT, edge_strength: 0., glow: 0.0, glow_alpha: 0.0 }
         }
         Phase::Live => {
             let t = moment.lyric - part.start_s;
@@ -515,7 +516,15 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             } else {
                 (0.0, 0.0)
             };
-            WordLook { lit, edge, glow, glow_alpha }
+            // A custom sweep can stop on the last glyph. Fade the extra light
+            // over the last feather width so it never stays parked there.
+            let edge_strength = if theme.edge_color.is_some() && edge < ALL_LIT {
+                let remaining = (theme.swipe_start_to - edge).abs() / theme.swipe_fade();
+                remaining.min(1.)
+            } else {
+                0.
+            };
+            WordLook { lit, edge, edge_strength, glow, glow_alpha }
         }
     }
 }
@@ -668,9 +677,10 @@ fn filtered(color: Rgba, placement: &Placement) -> Rgba {
     if s == 1.0 && b == 1.0 && placement.tint.is_none() {
         return color;
     }
+    let ceiling = if placement.hdr { lyrics_values::MAX_RGB } else { 1. };
     let [mut r, mut g, mut blue, a] = color;
     if let Some(t) = placement.tint {
-        let tone = |old: f32, v: f32| (old + (v - old) * t.sepia).clamp(0., 1.);
+        let tone = |old: f32, v: f32| (old + (v - old) * t.sepia).clamp(0., ceiling);
         [r, g, blue] = [
             tone(r, 0.393 * r + 0.769 * g + 0.189 * blue),
             tone(g, 0.349 * r + 0.686 * g + 0.168 * blue),
@@ -680,29 +690,15 @@ fn filtered(color: Rgba, placement: &Placement) -> Rgba {
     let luma = |r: f32, g: f32, b: f32| 0.213 * r + 0.715 * g + 0.072 * b;
     if s != 1. {
         let y = luma(r, g, blue);
-        [r, g, blue] = [r, g, blue].map(|v| (y + (v - y) * s).clamp(0., 1.));
+        [r, g, blue] = [r, g, blue].map(|v| (y + (v - y) * s).clamp(0., ceiling));
     }
     if let Some(t) = placement.tint {
         let y = luma(r, g, blue);
         let rotate = |v: f32, offset: f32| y + (v - y) * t.cos + offset * t.sin;
         [r, g, blue] = [rotate(r, blue - y), rotate(g, 0.143 * r + 0.140 * g - 0.283 * blue), rotate(blue, y - r)];
     }
-    let [r, g, blue] = [r, g, blue].map(|v| (v * b).clamp(0., 1.));
+    let [r, g, blue] = [r, g, blue].map(|v| (v * b).clamp(0., ceiling));
     [r, g, blue, a]
-}
-
-/// Apply a linear-light multiplier to the straight colour before premultiplication.
-/// WebGPU's extended sRGB canvas expects the encoded result, including above 1.
-fn highlight(color: Rgba, placement: &Placement, gain: f32) -> Rgba {
-    let mut color = filtered(color, placement);
-    if placement.hdr && gain > 1. {
-        for c in &mut color[..3] {
-            let linear = if *c <= 0.04045 { *c / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) };
-            let value = linear * gain.min(4.);
-            *c = if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1. / 2.4) - 0.055 };
-        }
-    }
-    color
 }
 
 fn reveal_rect(mut rect: Rect, bottom: f32) -> Option<Rect> {
@@ -749,7 +745,7 @@ impl Blur {
     /// Some themes use nearly transparent glows on short words. Even if
     /// every letter overlaps, a sum below a quarter of one 8-bit step
     /// cannot light a pixel. A normalized blur only averages that source.
-    /// Check the final premultiplied colours, including per-letter gains.
+    /// Check the final premultiplied colours, including per-letter colours.
     fn visible(&self, hdr: bool) -> bool {
         if hdr {
             return true;
@@ -903,7 +899,6 @@ impl<'a> Frame<'a> {
             Ok(tracks.empty.empty_pose(elapsed, weight))
         } else if phase == Phase::Live && live && !tracks.line.is_empty() {
             Err(Clock {
-                gains: &layout.gains,
                 weight,
                 elapsed: moment.lyric - line.start_s,
                 duration: line.duration_s,
@@ -925,7 +920,6 @@ impl<'a> Frame<'a> {
             Pose::REST
         } else {
             let clock = Clock {
-                gains: &layout.gains,
                 weight,
                 elapsed: 0.,
                 duration: line.duration_s,
@@ -1001,12 +995,6 @@ impl<'a> Frame<'a> {
         let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
         clock.inputs.letter =
             letter_inputs(self.part_themes.get(index).unwrap_or(self.theme), &clock.inputs, glyph, style, group);
-        let [line, part, letter] = &self.theme.animations.gains;
-        if !letter.is_empty() {
-            let offset =
-                line.len() + part.len() * self.line.parts.len() + letter.len() * (style.timing_base + i as usize);
-            clock.gains = &layout.gains[offset..];
-        }
         clock.index = i as usize;
         clips.resolve(clock, &layout.history, (3, index, i as usize), self.moment.now_ms, Pose::REST)
     }
@@ -1114,7 +1102,6 @@ fn draw_line<const EFFECTS: bool>(
     // Lines at rest are drawn on whole device pixels, so their texels land one to one.
     let mut placement = placement;
     placement.opacity *= line_pose.alpha;
-    let gains = if placement.hdr { layout.line_gains.at(theme, line, moment) } else { layout.line_gains };
     if placement.snap && (scale - 1.0).abs() < 1e-4 {
         placement.x = (placement.x * dpr).round() / dpr;
         placement.y = (placement.y * dpr).round() / dpr;
@@ -1140,7 +1127,7 @@ fn draw_line<const EFFECTS: bool>(
     } else {
         theme.word_upcoming
     };
-    let hover = if EFFECTS { effects::hover(&frame, layout, &placement) } else { None };
+    let hover = if EFFECTS { effects::hover(&frame, &placement) } else { None };
     let line_paint = if EFFECTS { frame.effects.as_ref().map(|e| &e.line) } else { None };
     if let Some(c) = hover.as_ref().or(line_paint).and_then(|p| p.color(Fx::Backdrop)) {
         let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
@@ -1296,10 +1283,10 @@ fn draw_line<const EFFECTS: bool>(
                                 theme.backing_inactive.unwrap_or(resting),
                                 theme.backing_active.or(backing).unwrap_or(style.active),
                             )
+                        } else if group.kind == RowKind::Main {
+                            (word_color.unwrap_or(resting), theme.word_active.unwrap_or(style.active))
                         } else {
-                            let base =
-                                if group.kind == RowKind::Main { word_color.unwrap_or(resting) } else { resting };
-                            (base, style.active)
+                            (resting, style.active)
                         };
                         let inactive = match placement.hover_color {
                             Some((color, share))
@@ -1310,12 +1297,11 @@ fn draw_line<const EFFECTS: bool>(
                             }
                             _ => resting,
                         };
-                        let (inactive, active) =
-                            (filtered(inactive, &placement), highlight(sung, &placement, gains.active_gain));
+                        let (inactive, active) = (filtered(inactive, &placement), filtered(sung, &placement));
                         let unlit = premultiply(inactive, opacity);
                         let lit = premultiply(mix(inactive, active, look.lit), opacity);
                         let glow_color = premultiply(
-                            highlight(style.glow, &placement, theme.glow_gain),
+                            filtered(style.glow, &placement),
                             look.glow_alpha / style.glow[3].max(1e-6) * opacity,
                         );
                         let result = (word_affine, opacity, look, unlit, lit, glow_color, pulse);
@@ -1348,14 +1334,15 @@ fn draw_line<const EFFECTS: bool>(
                     if let Some(c) = backing.or(p.color(state)).or(base) {
                         unlit = premultiply(filtered(c, &placement), opacity)
                     }
-                    if let Some(c) = backing.or(p.color(Fx::Active)).or(base) {
-                        lit = mix(unlit, premultiply(highlight(c, &placement, gains.active_gain), opacity), look.lit);
+                    // A general paint color may change the unsung ink, but an
+                    // explicit active color still wins on the sung side.
+                    let active = theme.word_active.filter(|_| group.kind == RowKind::Main && !part.background);
+                    if let Some(c) = backing.or(p.color(Fx::Active)).or(active).or(base) {
+                        lit = mix(unlit, premultiply(filtered(c, &placement), opacity), look.lit);
                     }
                     if let Some(c) = group.long.then(|| p.color(Fx::LongColor)).flatten().or(p.color(Fx::GlowColor)) {
-                        glow_color = premultiply(
-                            highlight(c, &placement, theme.glow_gain),
-                            opacity * look.glow_alpha / style.glow[3].max(1e-6),
-                        );
+                        glow_color =
+                            premultiply(filtered(c, &placement), opacity * look.glow_alpha / style.glow[3].max(1e-6));
                     }
                     glow_color = glow_color.map(|c| c * p.number(Fx::GlowOpacity, 1.).clamp(0., 1.));
                     if let Some(r) = p.get(Fx::Radius) {
@@ -1421,16 +1408,6 @@ fn draw_line<const EFFECTS: bool>(
                         &Placement { saturate: saturation, brightness, tint: Tint::new(sepia, hue), ..placement },
                     )
                 };
-                let gain = if placement.hdr {
-                    let row = match group.kind {
-                        RowKind::Main => 1.,
-                        RowKind::Background(_) => gains.backing_gain,
-                        RowKind::Romanization => gains.romanization_gain,
-                    };
-                    (row * line_pose.gain * word.gain * pose.gain * custom.gain).clamp(1., 4.)
-                } else {
-                    1.
-                };
                 let mut quad = Quad {
                     rect: to_canvas(affine.rect(rect), &placement),
                     uv,
@@ -1477,20 +1454,19 @@ fn draw_line<const EFFECTS: bool>(
                         blurs[shadow_start + i].quads.push(Quad { rect, unlit: shadow, lit: shadow, ..quad });
                     }
                 }
-                if gain > 1. {
-                    quad.wave[1] = gain.min(4. / gains.active_gain);
-                }
                 if glowing {
                     let lit = fade_letter(glow_color.map(|c| c * custom.glow));
-                    let mut halo = Quad { unlit: [0.0; 4], lit, ..quad };
-                    if gain > 1. {
-                        halo.wave[1] = gain.min(4. / theme.glow_gain);
-                    }
+                    let halo = Quad { unlit: [0.0; 4], lit, ..quad };
                     blurs.last_mut().unwrap().quads.push(halo);
                 }
                 if let Some(p) = ink.filter(|p| p.get(Fx::ShadowColor).is_some()) {
                     p.shadow(quad, opacity * custom.alpha, blurs);
                     glow_part = None;
+                }
+                // Keep the edge off the halo and shadow copies. On a glyph
+                // wave.y is free because only the instrumental uses a sine wave.
+                if group.kind == RowKind::Main {
+                    quad.wave[1] = look.edge_strength;
                 }
                 let blur = (line_pose.blur + word.blur + pose.blur + custom.blur).clamp(0., 128.);
                 if blur > 0. {
@@ -1579,11 +1555,11 @@ fn draw_line<const EFFECTS: bool>(
                     }
                     out.push(q);
                 } else if slot.ink == Ink::Ring {
-                    push_ring(out, affine.rect(slot.rect), layout, line, phase, moment, &placement, theme, gains);
+                    push_ring(out, affine.rect(slot.rect), layout, line, phase, moment, &placement, theme);
                 } else if matches!(slot.ink, Ink::Dots { .. }) {
-                    push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme, gains);
+                    push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme);
                 } else {
-                    push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme, gains);
+                    push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme);
                 }
                 if let Some(c) = ink.and_then(|p| p.color(Fx::Color)) {
                     for q in &mut out[mark..] {
@@ -1648,20 +1624,7 @@ fn draw_line<const EFFECTS: bool>(
                     unlit: flat,
                     lit: flat,
                     ramp: [0.0, 0.0, 1.0, 0.0],
-                    wave: [
-                        0.0,
-                        if placement.hdr {
-                            match slot.owner {
-                                Owner::Translation => gains.translation_gain,
-                                Owner::Romanization => gains.romanization_gain,
-                                _ => 0.,
-                            }
-                        } else {
-                            0.
-                        },
-                        Quad::TEXT,
-                        0.0,
-                    ],
+                    wave: [0.0, 0., Quad::TEXT, 0.0],
                 };
                 if let Some(p) = ink {
                     p.transform(&mut quad, line_affine.then(slide), &placement);
@@ -1672,9 +1635,6 @@ fn draw_line<const EFFECTS: bool>(
                     )
                     .map(|v| v * row.alpha);
                     quad.lit = quad.unlit;
-                    if placement.hdr && row.gain > 1. {
-                        quad.wave[1] = (quad.wave[1].max(1.) * row.gain).min(4.);
-                    }
                     p.shadow(quad, quad.lit[3], blurs);
                 }
                 if row.blur > 0. {
@@ -1700,7 +1660,6 @@ fn push_ring(
     moment: Moment,
     placement: &Placement,
     theme: &Theme,
-    gains: crate::theme::LineGains,
 ) {
     let duration =
         (line.duration_s * theme.ring_scale - theme.ring_trim).max(if theme.ring_trim > 0. { 0.2 } else { 0.001 });
@@ -1724,14 +1683,7 @@ fn push_ring(
                 filtered(theme.ring_track_color.unwrap_or(layout.inactive), placement),
                 placement.opacity,
             ),
-            lit: premultiply(
-                highlight(
-                    theme.ring_arc_color.unwrap_or(layout.active),
-                    placement,
-                    gains.active_gain * gains.instrumental_gain * gains.ring_gain,
-                ),
-                placement.opacity,
-            ),
+            lit: premultiply(filtered(theme.ring_arc_color.unwrap_or(layout.active), placement), placement.opacity),
             ramp: [progress, if theme.ring_reverse { -angle } else { angle }, amplitude, theme.ring_lobes],
             wave: [24. / (rect[2] * placement.dpr), theme.ring_gap, Quad::RING, theme.ring_stroke * 0.5],
         });
@@ -1752,7 +1704,6 @@ fn push_note(
     affine: Affine,
     placement: &Placement,
     theme: &Theme,
-    gains: crate::theme::LineGains,
 ) {
     let dpr = placement.dpr;
     let rect = slot.glyph.rect;
@@ -1819,19 +1770,13 @@ fn push_note(
     // The fill's surface is antialiased over one device pixel.
     let (ramp, wave) = surface_ramp(slot, texels_per_unit, 0.0);
 
-    let lit = premultiply(
-        highlight(layout.active, placement, gains.active_gain * gains.instrumental_gain),
-        opacity * placement.opacity,
-    );
+    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
     let fill = Quad { rect: canvas_rect, uv, unlit: [0.0; 4], lit, ramp, wave: [wave[0], wave[1], Quad::TEXT, 0.0] };
     // Its glow is the filled part blurred by 5 units, as the DOM renderer's SVG blur was. Until the
     // surface has reached the note there is nothing filled, and nothing glows.
     let lowest_surface = level - amplitude.abs();
     if lowest_surface < NOTE_BOTTOM_UNITS {
-        let glow = premultiply(
-            highlight(layout.active, placement, theme.glow_gain * gains.instrumental_gain),
-            0.6 * opacity * placement.opacity,
-        );
+        let glow = premultiply(filtered(layout.active, placement), 0.6 * opacity * placement.opacity);
         blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit });
     }
     out.push(fill);
@@ -1877,7 +1822,6 @@ fn push_dots(
     affine: Affine,
     placement: &Placement,
     theme: &Theme,
-    gains: crate::theme::LineGains,
 ) {
     let dpr = placement.dpr;
     let rect = slot.rect;
@@ -1936,10 +1880,7 @@ fn push_dots(
             wave[1] = (if theme.dot_up { 4. * unit - uv[0] } else { 10. * unit - uv[1] }) * wave[0];
         }
     }
-    let lit = premultiply(
-        highlight(layout.active, placement, gains.active_gain * gains.instrumental_gain),
-        opacity * placement.opacity,
-    );
+    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
     out.push(Quad { unlit: [0.0; 4], lit, ramp, wave, ..quad });
 }
 
@@ -2031,28 +1972,13 @@ fn row_end(line: &Line, theme: &Theme) -> f32 {
 /// Shaping fixes cluster indices, positions and sweep windows. Keep their timing
 /// with the layout, independent of texture eviction and the order of seeks.
 pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Theme) -> Option<Vec<Timing>> {
-    let [base, parts, letters] = &theme.animations.gains;
-    let mut inputs = Inputs::for_line(line, line.start_s, 0., false, Default::default());
-    layout.gains.clear();
-    layout.gains.extend(base.iter().map(|p| p.eval(&inputs).unwrap_or(1.)));
-    if !parts.is_empty() {
-        for i in 0..line.parts.len() {
-            part_durations(line, i, &mut inputs);
-            layout.gains.extend(parts.iter().map(|p| p.eval(&inputs).unwrap_or(1.)));
-        }
-    }
-    let schedule = theme.animations.letter.schedule().filter(|_| theme.numeric.part.iter().all(|f| f.fixed()));
-    if schedule.is_none() && letters.is_empty() {
-        return None;
-    }
+    let schedule = theme.animations.letter.schedule().filter(|_| theme.numeric.part.iter().all(|f| f.fixed()))?;
     let mut len = 0;
     for style in &mut layout.parts {
         style.timing_base = len;
         len += style.letters as usize;
     }
-    let offset = layout.gains.len();
-    layout.gains.resize(offset + len * letters.len(), 1.);
-    let mut timings = schedule.as_ref().map(|_| vec![Timing::default(); len]);
+    let mut timings = vec![Timing::default(); len];
     for slot in &layout.slots {
         let Owner::Part(index) = slot.owner else {
             continue;
@@ -2070,20 +1996,9 @@ pub(crate) fn prepare_timings(line: &Line, layout: &mut LineLayout, theme: &Them
         }
         inputs.letter = letter_inputs(layout.effects.get(index).unwrap_or(theme), &inputs, glyph, style, group);
         let index = style.timing_base + i as usize;
-        for (j, p) in letters.iter().enumerate() {
-            layout.gains[offset + index * letters.len() + j] = p.eval(&inputs).unwrap_or(1.);
-        }
-        if let Some(schedule) = &schedule {
-            if let Some(t) = schedule.prepare(&inputs) {
-                if let Some(times) = &mut timings {
-                    times[index] = t;
-                }
-            } else {
-                timings = None;
-            }
-        }
+        timings[index] = schedule.prepare(&inputs)?;
     }
-    timings
+    Some(timings)
 }
 
 pub(crate) fn part_durations(line: &Line, index: usize, inputs: &mut Inputs) -> (f32, f32) {
@@ -2112,7 +2027,6 @@ fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, moment: Moment, w
     inputs.part = ((lyric - part.start_s) / duration.max(0.001)).clamp(0., 1.);
     inputs.word = ((lyric - start) / word_duration.max(0.001)).clamp(0., 1.);
     Clock {
-        gains: &[],
         weight,
         inputs,
         elapsed: lyric - part.start_s,
@@ -2136,11 +2050,7 @@ fn part_poses(
     let mut poses = Vec::with_capacity(line.parts.len());
     for (index, part) in line.parts.iter().enumerate() {
         let group = &line.groups[part.group];
-        let mut clock = part_clock(line, index, theme, moment, weight);
-        let [base, parts, _] = &theme.animations.gains;
-        if !parts.is_empty() {
-            clock.gains = &layout.gains[base.len() + index * parts.len()..];
-        }
+        let clock = part_clock(line, index, theme, moment, weight);
         let mut pose;
         let mut word = Pose::REST;
         let tracks = &theme.animations;
@@ -2367,19 +2277,6 @@ mod tests {
         assert!(reveal_rect(rect, 11.).is_none());
         assert_eq!(reveal_rect(rect, 16.).unwrap().h, 4.);
         assert_eq!(reveal_rect(rect, 21.).unwrap().h, 8.);
-    }
-
-    #[test]
-    fn gain_is_linear_light_and_only_affects_hdr_rgb() {
-        let mut at = placement(1., 1.);
-        let color = [1., 0.5, 0.01, 0.25];
-        assert_eq!(highlight(color, &at, 2.), color);
-        at.hdr = true;
-        assert_eq!(highlight(color, &at, 1.), color);
-        let boosted = highlight(color, &at, 2.);
-        for (actual, expected) in boosted.into_iter().zip([1.353256, 0.685836, 0.02, 0.25]) {
-            assert!((actual - expected).abs() < 0.00001);
-        }
     }
 
     #[test]
