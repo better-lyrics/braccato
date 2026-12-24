@@ -660,6 +660,10 @@ pub struct DecorationStyle {
     pub margin: [f32; 4],
     pub padding: [f32; 4],
 }
+pub(crate) fn stage_row_padding(size: f32) -> f32 {
+    0.1 * size
+}
+
 fn align(value: &str) -> Option<Align> {
     match value {
         "start" | "left" => Some(Align::Left),
@@ -747,7 +751,7 @@ impl Typography {
                     .or_else(|| color("translated-active-color"))
                     .or_else(|| if roman { color("word-active-color") } else { None })
                     .map(fade),
-                margin: edges("margin", [0., 0.5 * root, 0., 0.]),
+                margin: edges("margin", [0., 8., 0., 0.]),
                 padding: edges(
                     "padding",
                     if roman { [0.75 * root, 0.25 * root, 0.75 * root, 0.25 * root] } else { [0.; 4] },
@@ -801,8 +805,8 @@ impl Typography {
                 len("credits-padding-inline", credit_size, 0.0),
             ],
             credit_stage_padding: [
-                len("credits-padding-top", credit_size, 0.1 * size),
-                len("credits-padding-bottom", credit_size, 0.1 * size),
+                len("credits-padding-top", credit_size, stage_row_padding(size)),
+                len("credits-padding-bottom", credit_size, stage_row_padding(size)),
             ],
 
             long_glow: color("long-glow-color"),

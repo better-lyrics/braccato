@@ -600,7 +600,7 @@ impl Typesetter {
         let weight = if self.no_lyrics { style.message_weight } else { style.weight };
         let families = &style.family;
         let mut y = if stage.is_some() {
-            0.1 * size
+            crate::program::stage_row_padding(size)
         } else if line.instrumental {
             style.instrumental_padding
                 + style.icon_padding
