@@ -92,7 +92,7 @@ runReport(`
       view.snapshot();
       results["word active color wins over general paint"] = await capture(1.083);
       // The crossbar of a single H spans the sweep at both times. The bright
-      // band should travel within it while the left stem stays at reference white.
+      // band should travel within it while the left stem fades back to white.
       const letter = {...part, words:"H"};
       view.setLyrics([{...letter, parts:[letter]}], {});
       const edge = {conditions:["hdr"], values:{
@@ -102,16 +102,19 @@ runReport(`
       const position = async time => {
         view.setTime(time, false);
         view.snapshot();
-        let bright = -1, settled = -1;
+        let bright = -1, left = Infinity, stem = 0;
         const peak = await capture(1.194, (x, value, green) => {
           if (value > 1.18 && green < 0.8) bright = Math.max(bright, x);
-          if (nearOne(value)) settled = Math.max(settled, x);
+          if (x < left) { left = x; stem = value; }
         });
-        return peak && settled >= 0 && settled < bright ? bright : -1;
+        return { bright: peak && left < bright ? bright : -1, stem };
       };
       const first = await position(1.5);
       const second = await position(2.1);
-      results["edge alone enables HDR and travels inside a glyph"] = first >= 0 && second > first;
+      results["edge alone enables HDR and travels inside a glyph"] = first.bright >= 0 && second.bright > first.bright;
+      // 600ms is three half-lives. Allow one float16 step near white.
+      results["HDR edge fades toward white on the sung stem"] = first.stem > 1.002 &&
+        Math.abs(second.stem - 1 - (first.stem - 1) / 8) <= 2 ** -10;
       await display(false);
       theme(1, false, [{...edge,conditions:[]}]);
       view.setTime(1.5, false);

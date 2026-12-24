@@ -800,6 +800,12 @@ impl Style {
                         ),
                     );
                 }
+                ("word highlight", "edge-trail-half-life") => {
+                    if !time(v).is_some_and(|ms| ms > 0.) {
+                        return Err(f.invalid("Use a positive half-life such as 200ms."));
+                    }
+                    self.put(name, v);
+                }
                 ("word highlight", "direction") => {
                     if v != "auto" {
                         return Err(f.invalid("Use auto to follow the text direction."));

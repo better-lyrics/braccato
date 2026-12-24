@@ -151,6 +151,7 @@ pub struct Theme {
     pub hdr_requested: bool,
     pub word_active: Option<Rgba>,
     pub edge_color: Option<Rgba>,
+    pub edge_half_life_s: f32,
 
     pub swipe_start_from: f32,
     pub swipe_start_to: f32,
@@ -1012,6 +1013,7 @@ impl Theme {
             hdr_requested: false,
             word_active: read_color(&raw("--blyrics-word-active-color")),
             edge_color: read_color(&raw("--blyrics-edge-color")),
+            edge_half_life_s: secs("--blyrics-edge-trail-half-life", 0.2),
             swipe_start_from: num("--blyrics-highlight-swipe-start-from", -0.2),
             swipe_start_to: num("--blyrics-highlight-swipe-start-to", 1.4),
             swipe_end_from: num("--blyrics-highlight-swipe-end-from", -0.1),

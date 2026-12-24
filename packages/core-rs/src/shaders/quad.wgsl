@@ -140,15 +140,28 @@ fn blurred(in: Varyings) -> vec4<f32> {
     return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
 }
 
-// A moving tint on the fully sung side, fading over a feather width
-// on either side of the crest. It inherits the ink's opacity.
+// Positive distance is behind the crest, in units of the fill feather.
+// Keep the soft front. Behind it, fade by time since the sweep passed.
+fn edge_band(distance: f32, param: f32) -> f32 {
+    if distance < 0.0 {
+        return 1.0 - smoothstep(0.0, 1.0, -distance);
+    }
+    let packed = param - 1.0;
+    let high = floor(packed / 4096.0);
+    let slope = (packed - high * 4096.0) / 256.0;
+    let bias = (high - 1024.0) / 256.0;
+    let age = max(0.0, distance * slope * slope + bias * abs(bias));
+    return exp2(-age);
+}
+
+// Edge tint inherits the ink's opacity.
 fn tint(in: Varyings, coverage: f32) -> vec4<f32> {
     let ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
     var sung = in.lit;
     if in.wave.y > 0.0 {
         let edge = output_color(vec4<f32>(globals.edge.rgb, 1.0));
-        let band = 1.0 - smoothstep(0.0, 1.0, abs(ramp - 1.0));
-        sung = vec4<f32>(mix(in.lit.rgb, edge.rgb * in.lit.a, globals.edge.a * in.wave.y * band), in.lit.a);
+        let band = edge_band(ramp - 1.0, in.wave.y);
+        sung = vec4<f32>(mix(in.lit.rgb, edge.rgb * in.lit.a, globals.edge.a * band), in.lit.a);
     }
     return mix(in.unlit, sung, clamp(ramp, 0.0, 1.0)) * coverage;
 }

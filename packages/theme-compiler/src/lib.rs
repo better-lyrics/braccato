@@ -432,6 +432,24 @@ mod tests {
     }
 
     #[test]
+    fn edge_decay_leaves_the_sweep_alone() {
+        let highlight =
+            |body: &str| compile(&format!("@lyrics {{ word {{ highlight {{ {body} }} }} }}"));
+        let result = highlight("edge-trail-half-life: 0.2s;");
+        assert!(result.errors.is_empty());
+        let values = &result.rules[0].values;
+        assert_eq!(values["--blyrics-edge-trail-half-life"], "0.2s");
+        assert_eq!(values.len(), 1);
+        for bad in [
+            "edge-trail-half-life: 0ms;",
+            "edge-trail-half-life: -2s;",
+            "edge-trail-half-life: 1px;",
+        ] {
+            assert!(!highlight(bad).errors.is_empty());
+        }
+    }
+
+    #[test]
     fn extended_colors_and_relative_channels() {
         let result = compile(
             "@lyrics {
