@@ -120,14 +120,19 @@ impl Rows {
     pub fn changed(
         before: &[Quad],
         after: &[Quad],
-        height: u32,
-        css_height: f32,
+        (height, css_height): (u32, f32),
+        palette_dirty: bool,
         patches: &[Patch],
         regions: &[BlurInput],
         dirty: &[usize],
     ) -> (Option<Self>, Ends) {
         let unchanged = |(a, b): &(&Quad, &Quad)| {
             if a.rect[1].to_bits() != b.rect[1].to_bits() || bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b) {
+                return false;
+            }
+            // Negative red encodes live ink. A sweep can additionally
+            // read a palette edge even with two fixed ink colors.
+            if palette_dirty && (a.lit[0] < 0. || a.unlit[0] < 0. || a.wave[1] > 0.) {
                 return false;
             }
             if a.wave[2] == Quad::BLURRED {
@@ -146,14 +151,14 @@ impl Rows {
         let old = &old[..old.len() - end];
         let new = &new[..new.len() - end];
         // A glide can move hundreds of glyphs. If the two ends alone
-        // exceed the largest strip, there is no reason to visit the middle.
+        // exceed the split threshold, there is no reason to visit the middle.
         let wide = |quads: &[Quad]| {
             if quads.len() < 8 {
                 return false;
             }
             let a = quads[0].rect[1];
             let b = quads[quads.len() - 1].rect[1];
-            a.max(b).min(css_height) - a.min(b).max(0.) > css_height * 0.5
+            a.max(b).min(css_height) - a.min(b).max(0.) >= css_height * 0.75
         };
         if wide(old) || wide(new) {
             return (Some(Self { top: 0, bottom: height }), Ends::default());
@@ -176,48 +181,49 @@ impl Rows {
     }
 }
 
-/// Wait for several small updates in the same part of the view. A glide,
-/// seek or a large animation goes straight back to one full-size draw.
+/// Bound compositor layers, even on very tall displays. A band owns
+/// every pixel between its two edges, including transparent space.
+pub(super) const MAX_BANDS: usize = 8;
+
+impl Rows {
+    pub fn partition(height: u32) -> impl Iterator<Item = Self> {
+        let count = (height / 144).clamp(2, MAX_BANDS as u32);
+        (0..count).map(move |i| Self { top: height * i / count, bottom: height * (i + 1) / count })
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.top < other.bottom && other.top < self.bottom
+    }
+}
+
+/// Wait for localized updates before paying to split a stationary view.
+/// Once split, the changing lines can cross boundaries in either direction.
 #[derive(Default)]
 pub(super) struct Candidate {
-    pending: Option<Rows>,
     frames: u32,
 }
 
 impl Candidate {
-    pub fn next(&mut self, active: Option<Rows>, changed: Option<Rows>, height: u32) -> Option<Rows> {
-        // Allow small movements without detaching and rebuilding the surface.
-        let margin = (height / 32).clamp(12, 24);
-        let padded = |rows: Rows| rows.bottom - rows.top + 2 * margin;
-        if let (None, Some(mut rows)) = (active, changed) {
-            // On the last frames of a glide, several lines can change before
-            // only one word moves. Let that smaller region start a fresh run.
-            if padded(rows) <= height / 4 && self.pending.is_some_and(|last| padded(last) > height / 4) {
-                *self = Self::default();
-            }
-            if let Some(last) = self.pending {
-                rows.top = rows.top.min(last.top);
-                rows.bottom = rows.bottom.max(last.bottom);
-            }
-            let span = padded(rows);
-            if span <= height / 2 {
-                self.pending = Some(rows);
-                self.frames += 1;
-                let wait = if span <= height / 4 { 2 } else { 4 };
-                if self.frames < wait {
-                    return None;
-                }
-                *self = Self::default();
-                return Some(Rows { top: rows.top.saturating_sub(margin), bottom: (rows.bottom + margin).min(height) });
-            }
+    pub fn split(&mut self, active: bool, changed: Option<Rows>, height: u32) -> bool {
+        let Some(rows) = changed else {
+            self.frames = 0;
+            return false;
+        };
+        let span = rows.bottom - rows.top;
+        if height < 144 || span * 4 >= height * 3 || (!active && span > height / 2) {
+            self.frames = 0;
+            return false;
         }
-        *self = Self::default();
-        active.filter(|area| changed.is_some_and(|rows| area.top <= rows.top && area.bottom >= rows.bottom))
+        if active {
+            return true;
+        }
+        self.frames += 1;
+        self.frames >= if span <= height / 4 { 2 } else { 4 }
     }
 }
 
-/// The overlay only needs the columns touched by the visible slice.
-/// The main canvas still owns every row outside it.
+/// Each strip only needs the columns touched by the visible slice.
+/// Pad both edges so small animations do not resize the backing texture.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Columns {
     pub start: u32,
@@ -305,12 +311,24 @@ mod tests {
     }
 
     #[test]
+    fn palette_refresh_keeps_static_rows_and_repaints_live_ink() {
+        let mut scene = [line(1.), line(60.), line(120.)];
+        scene[1].lit[0] = -4.;
+        let (damage, matched) = Rows::changed(&scene, &scene, (400, 200.), true, &[], &[], &[]);
+        assert!(damage.is_some());
+        assert_eq!(matched.middle(&scene).len(), 1);
+        scene[1].lit[0] = 0.;
+        scene[1].wave[1] = 1.;
+        assert!(Rows::changed(&scene, &scene, (400, 200.), true, &[], &[], &[]).0.is_some());
+    }
+
+    #[test]
     fn unchanged_ends_stay_hidden_across_insertions_and_removals() {
         let band = Rows { top: 40, bottom: 80 };
         let before = [line(1.), line(48.), line(120.), line(150.)];
         let after = [before[0], line(51.), line(60.), before[2], before[3]];
         let mut hidden = band.hidden(&before, 200, 200.);
-        let matches = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 200, 200., &[], &[], &[]).1;
+        let matches = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, (200, 200.), false, &[], &[], &[]).1;
         hidden.retain(matches(&before, &after));
         assert_eq!(hidden.middle(&after).len(), 2);
         hidden.retain(matches(&after, &before));
@@ -329,7 +347,7 @@ mod tests {
         plate.uv = [1.4, 3., -0.6, 2.];
         let glyph = line(50.);
         let full = Rows { top: 0, bottom: 200 };
-        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 200, 100., &[], &[], &[]).0;
+        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, (200, 100.), false, &[], &[], &[]).0;
         assert_eq!(damage(&[glyph], &[plate, glyph]), Some(full));
         assert_eq!(damage(&[plate, glyph], &[glyph]), Some(full));
         let strip = Rows { top: 68, bottom: 82 };
@@ -344,7 +362,7 @@ mod tests {
         let mut glyphs = [Quad::default(); 9];
         glyphs[0].rect = [1., 95., 20., -6.];
         glyphs[8].rect = [4., 20., 18., 10.];
-        let change = |quads: &[Quad]| Rows::changed(&[], quads, 200, 100., &[], &[], &[]).0;
+        let change = |quads: &[Quad]| Rows::changed(&[], quads, (200, 100.), false, &[], &[], &[]).0;
         assert_eq!(change(&glyphs), Some(Rows { top: 0, bottom: 200 }));
         for (i, glyph) in glyphs.iter_mut().enumerate() {
             glyph.rect = [i as f32, 53., 6., -7.];
@@ -383,7 +401,7 @@ mod tests {
 
     #[test]
     fn damage_includes_old_and_new_pixels_and_preserves_the_matching_suffix() {
-        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, 800, 400., &[], &[], &[]).0;
+        let damage = |a: &[Quad], b: &[Quad]| Rows::changed(a, b, (800, 400.), false, &[], &[], &[]).0;
         let still = [line(10.), line(320.)];
         let longer = [still[0], line(100.2), still[1]];
         let moved = [still[0], line(140.), still[1]];
@@ -405,8 +423,9 @@ mod tests {
             region: BlurRegion { rect: [100., 0., 80., 30.], ..Default::default() },
             quads: 0..1,
         }];
-        let damage =
-            |patches: &[Patch], dirty: &[usize]| Rows::changed(&quads, &quads, 400, 400., patches, &regions, dirty).0;
+        let damage = |patches: &[Patch], dirty: &[usize]| {
+            Rows::changed(&quads, &quads, (400, 400.), false, patches, &regions, dirty).0
+        };
         let patch = |layer, x| Patch { layer, rect: [x, 30, 20, 10] };
         assert_eq!(damage(&[patch(0, 25), patch(1, 60)], &[]), None);
         assert_eq!(damage(&[patch(1, 25)], &[]), Some(Rows { top: 49, bottom: 61 }));
@@ -419,7 +438,7 @@ mod tests {
         let glyph = |y, u| Quad { wave: [0., 0., 5., 0.], uv: [u, 30., u + 16., 46.], ..line(y) };
         let quads = [glyph(10., 0.), glyph(45., 47.5), glyph(80., 96.), glyph(115., 128.), glyph(170., 129.)];
         let shelf = Patch { layer: 1, rect: [64, 16, 64, 48] };
-        let (damage, matched) = Rows::changed(&quads, &quads, 400, 400., &[shelf], &[], &[]);
+        let (damage, matched) = Rows::changed(&quads, &quads, (400, 400.), false, &[shelf], &[], &[]);
         assert_eq!(damage, Some(Rows { top: 44, bottom: 126 }));
         assert_eq!(matched, Ends { prefix: 1, suffix: 1 });
     }
@@ -431,41 +450,41 @@ mod tests {
         let band = Rows { top: 61, bottom: 66 };
         assert_eq!(span(&inverted), (60., 80.));
         assert_eq!(band.hidden(&quads, 200, 200.).middle(&quads).len(), 1);
-        assert_eq!(Rows::changed(&[], &[inverted], 200, 200., &[], &[], &[]).0, Some(Rows { top: 59, bottom: 81 }));
+        assert_eq!(
+            Rows::changed(&[], &[inverted], (200, 200.), false, &[], &[], &[]).0,
+            Some(Rows { top: 59, bottom: 81 })
+        );
     }
 
     #[test]
-    fn a_settling_glide_gives_way_to_the_smaller_word_region() {
-        let mut c = Candidate::default();
-        let glide = Some(Rows { top: 100, bottom: 410 });
-        let word = Some(Rows { top: 135, bottom: 205 });
-        for _ in 0..3 {
-            assert_eq!(c.next(None, glide, 800), None);
+    fn bands_partition_odd_heights_and_share_boundary_damage() {
+        let bands: Vec<_> = Rows::partition(1441).collect();
+        assert_eq!(bands.len(), MAX_BANDS);
+        assert_eq!(bands.first().unwrap().top, 0);
+        assert_eq!(bands.last().unwrap().bottom, 1441);
+        for pair in bands.windows(2) {
+            let edge = pair[0].bottom;
+            assert_eq!(edge, pair[1].top);
+            assert!(!pair[0].intersects(pair[1]));
+            let glow = Rows { top: edge - 2, bottom: edge + 1 };
+            assert!(pair.iter().all(|b| b.intersects(glow)));
         }
-        assert_eq!(c.next(None, word, 800), None);
-        let area = c.next(None, word, 800);
-        assert_eq!(area, Some(Rows { top: 111, bottom: 229 }));
-        assert_eq!(c.next(area, glide, 800), None);
-        for _ in 0..3 {
-            assert_eq!(c.next(None, glide, 800), None);
-        }
-        assert_eq!(c.next(None, glide, 800), Some(Rows { top: 76, bottom: 434 }));
     }
 
     #[test]
-    fn wait_for_local_changes_and_abandon_the_strip_before_drawing_outside_it() {
+    fn overlap_and_rewind_keep_the_partition_until_a_glide_or_reset() {
         let mut c = Candidate::default();
         let one = Some(Rows { top: 120, bottom: 150 });
-        let two = Some(Rows { top: 140, bottom: 180 });
+        let several = Some(Rows { top: 110, bottom: 630 });
         let far = Some(Rows { top: 560, bottom: 580 });
-        for rows in [one, far, two] {
-            assert_eq!(c.next(None, rows, 800), None);
+        assert!(!c.split(false, one, 800));
+        assert!(c.split(false, one, 800));
+        for change in [several, far, one] {
+            assert!(c.split(true, change, 800));
         }
-        let area = c.next(None, one, 800);
-        assert_eq!(area, Some(Rows { top: 96, bottom: 204 }));
-        assert_eq!(c.next(area, two, 800), area);
-        assert_eq!(c.next(area, far, 800), None);
-        assert_eq!(c.next(None, far, 800), None);
-        assert_eq!(c.next(None, None, 800), None);
+        assert!(!c.split(true, Some(Rows { top: 0, bottom: 800 }), 800));
+        assert!(!c.split(false, one, 800));
+        assert!(!c.split(false, None, 800));
+        assert!(!c.split(false, one, 800));
     }
 }

@@ -3,6 +3,29 @@
 Braccato shapes and animates lyrics in Rust. The web package prefers WebGPU and falls back to WebGL2.
 Native applications can render a frame to a GPU texture without opening a window.
 
+## Live media paint
+
+With the matching `@braccato/theme-compiler`, reference video colors directly in a lyric theme. Each missing video channel falls back to its matching album color, then white. Brightness defaults to 1.
+
+```css
+@lyrics {
+  line:active { color: video.primary; }
+  word { glow { color: video.secondary; opacity: video.brightness; } }
+}
+```
+
+A browser view can use `var(--blyrics-video-primary, white)` in the program's active or inactive lyric color, glow color and long glow color. The other channels are `secondary` and `dominant`. Glow opacity accepts `var(--blyrics-video-brightness, 1)`. Supply these as whole property values. Use the fallback to reference an album color supplied by the host.
+
+For WebGPU, pass `{ palette: true }` to `createBackground(load.acquireBackground, canvas, options)`. Add `render: false` for a palette without a visible background. Use one producer per shared device. Pass a video or cover to `setSource` and call `destroy()` on disposal. The producer shares three colors and 90th-percentile brightness with all lyric surfaces on the device. Sampling, temporal blending and auto-dimming stay on the GPU. Queue notifications only signal redraws.
+
+Artwork and video default to full opacity and 50% linear brightness before auto-dimming. Use `overrides` to apply numeric and boolean theme settings after a preset. Set `videoFrameRate` and `mediaFrameRate` independently (zero follows decoded frames). `videoColorResponse`, `mediaColorResponse` and `videoBrightnessTransition` are in milliseconds. Zero disables the corresponding blend. Lyric colors default to a 100 ms time constant in OKLab. Set `mediaColorStability` (0–100, default 15) to favor the previous accent when scores are close. Set both lyric controls to zero for immediate selection. `mediaSceneCut` defaults to true and resets the blend and stability on large changes. When captures coincide, the palette samples a 64×36 grid from the spatially filtered video before background smoothing. Otherwise it samples the video directly. An explicit `videoBrightnessSampleSize` selects a square grid. The theme compiler emits these keys with a `blyrics-shader-` prefix and string values. Hosts decide whether to enable the background and HDR.
+
+Views without a shared WebGPU device use the theme fallback. Hosts can supply album colors for those views. Video pixels, swatches and brightness are never sent through the JavaScript or Wasm theme APIs.
+
+A host may serve `dist/background.js` as a separate browser module. After loading core, call `await createBackground(load.acquireBackground, canvas, options)` from that module, then `setSource(imageOrVideo)`. Call `destroy()` when the background unmounts. Each WebGPU surface owns its attachments and shares the compatible device in that Wasm instance. Separate browser worlds and WebGL contexts can share album colors through the host.
+
+The two surfaces normally schedule independently. For profiling, pass `batch: true` to `createBackground` to let the common WebGPU lyric pass submit a ready background command buffer alongside its own. Either surface can continue presenting on its own. A hidden document cancels frame and idle callbacks until it is visible again. Visibility follows each renderer’s own document, so a Picture-in-Picture window can keep playing. The background limits queued work to four unconfirmed presentations and waits for a completion before drawing again when full.
+
 ## Render a PNG without a browser
 
 From this directory, with a Rust toolchain and a wgpu adapter, run

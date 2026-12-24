@@ -7,7 +7,8 @@
 // back to it; and decorations are hung on a line by this module's `injectTranslation` and
 // `injectRomanization` rather than written into its element.
 
-import init, { initSync, Renderer } from "../pkg/braccato_core_rs.js";
+import init, { initSync, Renderer, acquireBackground } from "../pkg/braccato_core_rs.js";
+import { joinPresentation } from "./commands.js";
 import { configureFallback, recoverGpu } from "./fallback.js";
 import { configureFonts, newView } from "./fonts.js";
 
@@ -46,6 +47,9 @@ export function loadSync(module, fonts, webglModule) {
 export function isLoaded() {
 	return loaded;
 }
+
+// The optional background module uses the same initialized Wasm instance.
+load.acquireBackground = Object.assign((canvas) => acquireBackground(canvas), { joinPresentation });
 
 // -- Module-wide state --------------------------------------------
 

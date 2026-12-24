@@ -137,7 +137,31 @@ fn premultiply(color: Rgba, alpha: f32) -> [f32; 4] {
     [color[0] * a, color[1] * a, color[2] * a, a]
 }
 
+// A negative red component selects a GPU swatch. Keep a sweep between
+// swatches (or a swatch and a fixed tint) in the existing color attribute.
+// All three components scale with alpha, just like ordinary premultiplied ink.
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    if a[0] < 0. || b[0] < 0. {
+        if t <= 0. || a == b {
+            return a;
+        }
+        if t >= 1. {
+            return b;
+        }
+        let (video, other, share) = if a[0] < 0. { (a, b, t) } else { (b, a, 1. - t) };
+        let slot = video[0];
+        let alpha = a[3] + (b[3] - a[3]) * t;
+        let second = if other[0] < 0. {
+            other[0]
+        } else {
+            // Seven bits per component leave room for rounding when opacity varies.
+            let hdr = other[..3].iter().any(|v| *v > 1.);
+            let ceiling = if hdr { lyrics_values::MAX_RGB } else { 1. };
+            let rgb = |v: f32| ((v / ceiling).clamp(0., 1.) * 127.).round();
+            (if hdr { 2097152. } else { 0. }) + rgb(other[0]) * 16384. + rgb(other[1]) * 128. + rgb(other[2])
+        };
+        return [slot, second, share, alpha];
+    }
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
 }
 
@@ -663,6 +687,9 @@ impl Tint {
 }
 
 fn filtered(color: Rgba, placement: &Placement) -> Rgba {
+    if color[0] < 0. {
+        return color;
+    }
     let (s, b) = (placement.saturate, placement.brightness);
     if s == 1.0 && b == 1.0 && placement.tint.is_none() {
         return color;
@@ -1328,7 +1355,16 @@ fn draw_line<const EFFECTS: bool>(
                     // A general paint color may change the unsung ink, but an
                     // explicit active color still wins on the sung side.
                     if let Some(c) = backing.or(p.color(Fx::Active)).or(active_color).or(base) {
-                        lit = mix(unlit, premultiply(filtered(c, &placement), opacity), look.lit);
+                        let to = filtered(c, &placement);
+                        lit = if unlit[0] < 0. || to[0] < 0. {
+                            let scale = unlit[3].max(1e-8);
+                            let from = [unlit[0] / scale, unlit[1] / scale, unlit[2] / scale, unlit[3]];
+                            let mut to = to;
+                            to[3] *= opacity;
+                            premultiply(mix(from, to, look.lit), 1.)
+                        } else {
+                            mix(unlit, premultiply(to, opacity), look.lit)
+                        };
                     }
                     if let Some(c) = group.long.then(|| p.color(Fx::LongColor)).flatten().or(p.color(Fx::GlowColor)) {
                         glow_color =
@@ -1443,7 +1479,11 @@ fn draw_line<const EFFECTS: bool>(
                     }
                 }
                 if glowing {
-                    let lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                    let mut lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                    if theme.video_glow {
+                        // Reserve a distinct range for brightness-modulated static and video glows.
+                        lit[0] = if lit[0] < 0. { lit[0] - 32. * lit[3] } else { -16. * lit[3] - lit[0] };
+                    }
                     let halo = Quad { unlit: [0.0; 4], lit, ..quad };
                     blurs.last_mut().unwrap().quads.push(halo);
                 }

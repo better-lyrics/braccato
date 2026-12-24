@@ -112,6 +112,7 @@ dependencies = [
  "color",
  "crc32fast",
  "foldhash",
+ "futures-util",
  "icu_collections",
  "icu_properties",
  "icu_provider",

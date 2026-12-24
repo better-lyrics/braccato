@@ -108,6 +108,7 @@ pub struct Theme {
     pub(crate) numeric: Numeric,
     pub(crate) glow_to: f32,
     pub(crate) glow_opacity: f32,
+    pub(crate) video_glow: bool,
     pub(crate) glow_progress: Option<f32>,
     pub(crate) swipe_progress: Option<f32>,
     pub(crate) wobble_progress: Option<f32>,
@@ -964,7 +965,8 @@ impl Theme {
         Theme {
             numeric,
             glow_to: length_px("--blyrics-highlight-glow-radius-to", 0.).clamp(0., 128.),
-            glow_opacity: 1.,
+            video_glow: false,
+            glow_opacity: num("--blyrics-highlight-glow-opacity", 1.).clamp(0., 1.),
             glow_progress: None,
             swipe_progress: None,
             wobble_progress: None,

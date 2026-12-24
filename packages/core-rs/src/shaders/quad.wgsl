@@ -31,6 +31,8 @@ struct Globals {
 @group(0) @binding(3) var blur_atlas: texture_2d<f32>;
 @group(0) @binding(4) var blur_sampler: sampler;
 
+@group(0) @binding(5) var<uniform> palette: array<vec4f, 3>;
+
 struct Instance {
     // x, y, width, height, in the units of `globals.viewport`.
     @location(1) rect: vec4<f32>,
@@ -57,6 +59,7 @@ struct Varyings {
     @location(4) @interpolate(flat) wave: vec4<f32>,
     // How far the fragment is from the top and the bottom edge, in fades: 1 or more is fully shown.
     @location(5) fade: vec2<f32>,
+    @location(6) @interpolate(flat) edge: vec4f,
 }
 
 // Clip straight RGB to reference white on SDR, before coverage or blending.
@@ -75,8 +78,12 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
     }
     let pos = instance.rect.xy + local * instance.rect.zw;
     out.texel = mix(instance.uv.xy, instance.uv.zw, corner);
-    out.unlit = output_color(instance.unlit);
-    out.lit = output_color(instance.lit);
+    out.unlit = output_color(ink_color(instance.unlit));
+    out.lit = output_color(ink_color(instance.lit));
+    out.edge = globals.edge;
+    if globals.edge.r < 0. && instance.wave.y > 0. {
+        out.edge = swatch_ink(u32(-globals.edge.r));
+    }
     out.ramp = instance.ramp;
     out.wave = instance.wave;
     out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));
@@ -159,9 +166,9 @@ fn tint(in: Varyings, coverage: f32) -> vec4<f32> {
     let ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
     var sung = in.lit;
     if in.wave.y > 0.0 {
-        let edge = output_color(vec4<f32>(globals.edge.rgb, 1.0));
+        let edge = output_color(vec4<f32>(in.edge.rgb, 1.0));
         let band = edge_band(ramp - 1.0, in.wave.y);
-        sung = vec4<f32>(mix(in.lit.rgb, edge.rgb * in.lit.a, globals.edge.a * band), in.lit.a);
+        sung = vec4<f32>(mix(in.lit.rgb, edge.rgb * in.lit.a, in.edge.a * band), in.lit.a);
     }
     return mix(in.unlit, sung, clamp(ramp, 0.0, 1.0)) * coverage;
 }

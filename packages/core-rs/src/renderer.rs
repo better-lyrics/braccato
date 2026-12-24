@@ -153,6 +153,7 @@ struct LineState {
     held_pulse: Option<f32>,
     /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
     sung: bool,
+    media_epoch: Option<u32>,
     /// What the line drew last while idle, which an idle line draws again as long as nothing it is
     /// drawn from has changed.
     painted: Option<PaintCache>,
@@ -401,6 +402,7 @@ pub struct View {
     /// Replaced each frame. Refresh visible textures before preparing nearby lines.
     ink_queue: Vec<(usize, bool)>,
     credits_texture: Option<LineTexture>,
+    media_paint: crate::media::Media,
     /// Counts changes to what lines are painted from (the theme, the song, its layout, the pixel
     /// ratio), so a line's `PaintCache` from before one is not used.
     paint_epoch: u32,
@@ -507,6 +509,7 @@ pub struct View {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub frames: u64,
+    pub layouts: u64,
     /// Exponential average of the milliseconds a frame spends in the renderer.
     pub cpu_ms: f64,
     /// The slowest frame since the stats were last read.
@@ -564,6 +567,7 @@ impl View {
             windows: Windows::default(),
             ink_queue: Vec::new(),
             credits_texture: None,
+            media_paint: Default::default(),
             paint_epoch: 0,
             credits_focus: Tween::default(),
             credits_color_from: [0.0; 4],
@@ -1036,6 +1040,7 @@ impl View {
         self.program = program;
         self.needs_build = true;
     }
+
     pub fn font_property(&self, key: &str) -> String {
         crate::program::resolve(&self.program.values, key)
     }
@@ -1180,8 +1185,14 @@ impl View {
             self.win.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches());
         self.theme =
             env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
+        self.media_paint.bind(&self.program, &mut self.theme);
+        #[cfg(not(feature = "webgl"))]
+        self.gpu.set_video_transforms(&self.media_paint.transforms);
         self.settings = self.theme.settings.clone();
-        self.theme.hdr_requested = self.high_range() && self.theme.uses_hdr();
+        // A later swatch can exceed reference white even if the current
+        // cover fallback is dark. Keep the output format stable across cuts.
+        self.theme.hdr_requested =
+            self.high_range() && (!self.media_paint.transforms.is_empty() || self.theme.uses_hdr());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask, self.theme.edge_color);
     }
 
@@ -1587,6 +1598,7 @@ impl View {
     }
 
     fn layout_pass(&mut self, resize_only: bool, allow_reflow: bool) {
+        self.stats.layouts += 1;
         self.ink_queue.clear();
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.scroll_changed();
@@ -1970,6 +1982,26 @@ impl View {
         if !self.gpu.is_ready() {
             return false;
         }
+        #[cfg(not(feature = "webgl"))]
+        if !ready {
+            self.gpu.set_video_transforms(&self.media_paint.transforms);
+        }
+        if let Some(enabled) = self.gpu.palette_change().or_else(|| (!ready).then_some(false)) {
+            if let Some(changed) = self.media_paint.gpu_frame(enabled, &mut self.theme) {
+                if changed {
+                    self.gpu.set_fade(
+                        self.theme.fade_top,
+                        self.theme.fade_bottom,
+                        self.theme.mask,
+                        self.theme.edge_color,
+                    );
+                    self.paint_epoch = self.paint_epoch.wrapping_add(1);
+                    self.gpu.redraw();
+                } else {
+                    self.gpu.redraw_palette();
+                }
+            }
+        }
         // The scroll events this frame's rendering brought have been dispatched by now.
         self.settling_frames = self.settling_frames.saturating_sub(1);
         // A loader can hold the new song just outside the viewport until the next frame.
@@ -2067,6 +2099,7 @@ impl View {
                 self.gpu.release(texture);
             }
             state.painted = None;
+            state.media_epoch = None;
             state.ink = Some(ink);
             state.needs_ink = false;
         }
@@ -2756,6 +2789,10 @@ impl View {
             let theme = resolved.as_deref().unwrap_or(&self.theme);
             let line = state.previous.as_deref().unwrap_or(line);
             let Some(layout) = &mut state.ink else { continue };
+            if state.media_epoch != Some(self.paint_epoch) {
+                self.media_paint.paint(layout, line, theme, song.no_lyrics);
+                state.media_epoch = Some(self.paint_epoch);
+            }
             let translation_dy = scroll::offset(&mut state.translation_curves, now_ms);
             moving |= !state.translation_curves.is_empty();
             let translation_entry =

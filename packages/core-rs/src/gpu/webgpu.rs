@@ -1,8 +1,8 @@
 //! WebGPU rendering through wgpu. Line pages hold rasterized lines and
 //! an atlas holds the most recent blur results.
 //!
-//! After updating the line pages a frame has at most four render passes: the blur jobs into the
-//! atlas, the two blur passes, and the canvas. Each instance is an axis-aligned quad cut out of a
+//! After updating the line pages a frame may draw blur jobs into the
+//! atlas, run the two blur passes and draw the changed canvas regions. Each instance is an axis-aligned quad cut out of a
 //! texture: a line in the line pages, whose red channel holds the text's coverage, or a region of
 //! the blur atlas. What a quad shows is decided per fragment from four numbers: the colour where it
 //! is unlit, the colour where it is lit, a linear ramp across the texture that says how lit each
@@ -57,7 +57,7 @@ const QUAD_BYTES: u64 = std::mem::size_of::<Quad>() as u64;
 const REGION_BYTES: u64 = std::mem::size_of::<BlurRegion>() as u64;
 
 #[cfg(not(feature = "webgl"))]
-const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
+const QUAD_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/quad.wgsl"));
 #[cfg(not(feature = "webgl"))]
 const GLYPH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/glyphs.wgsl"));
 #[cfg(not(feature = "webgl"))]
@@ -251,7 +251,7 @@ struct Bindings {
     commands: commands::Targets<commands::Groups>,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
-    band: Option<wgpu::BindGroup>,
+    bands: Vec<wgpu::BindGroup>,
     jobs: Option<wgpu::BindGroup>,
     /// Reading the atlas's first texture, and its second.
     blur: Option<[wgpu::BindGroup; 2]>,
@@ -510,6 +510,15 @@ impl BlurCache {
     }
 }
 
+fn palette_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Video palette"),
+        size: 48,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 /// Everything made from the device: what a frame draws with, and what it draws from.
 struct Context {
     // Held for the surface's sake.
@@ -531,7 +540,7 @@ struct Context {
     /// Whether the surface holds `config`.
     configured: bool,
     #[cfg(target_arch = "wasm32")]
-    fault: Rc<Cell<Option<DeviceFault>>>,
+    owner: Rc<shared::Owner>,
 
     quad_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
@@ -562,10 +571,17 @@ struct Context {
     #[cfg(target_arch = "wasm32")]
     candidate: Candidate,
     #[cfg(target_arch = "wasm32")]
-    band: Option<Band>,
+    bands: Vec<Band>,
+    #[cfg(target_arch = "wasm32")]
+    window: Option<(Rows, rows::Ends)>,
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
     commands: commands::Targets<commands::Commands>,
     shown_atlas: Option<(u32, u32)>,
+    ink: Ink,
+    palette: wgpu::Buffer,
+    #[cfg(target_arch = "wasm32")]
+    palette_generation: u64,
+    palette_dirty: bool,
     canvas_globals: Globals,
     atlas_globals: Globals,
     line_sampler: wgpu::Sampler,
@@ -586,6 +602,8 @@ struct Context {
 
 /// The adapter and device one backend gave, with the canvas's surface.
 struct Connected {
+    #[cfg(target_arch = "wasm32")]
+    owner: Rc<shared::Owner>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -636,6 +654,7 @@ fn watch_device(device: &wgpu::Device, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<Dev
     }));
     device.set_device_lost_callback(move |reason, message| {
         if reason == wgpu::DeviceLostReason::Destroyed {
+            report(DeviceFault::Lost);
             return;
         }
         web_sys::console::warn_1(&format!("[braccato] GPU device lost: {message}").into());
@@ -667,46 +686,9 @@ async fn connect(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn request_device(
-    canvas: &HtmlCanvasElement,
-    preference: wgpu::PowerPreference,
-    backends: wgpu::Backends,
-) -> Result<Connected, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let surface_of = |instance: &wgpu::Instance| {
-        instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())
-    };
-    let webgl = backends == wgpu::Backends::GL;
-    let surface = webgl.then(|| surface_of(&instance)).transpose()?;
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: preference,
-            force_fallback_adapter: false,
-            compatible_surface: surface.as_ref(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let required_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-    let limits = if webgl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("braccato"),
-            required_features,
-            required_limits: limits.using_resolution(adapter.limits()),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let surface = match surface {
-        Some(surface) => surface,
-        None => surface_of(&instance)?,
-    };
-    Ok(Connected { instance, adapter, device, queue, surface })
-}
+mod shared;
+#[cfg(target_arch = "wasm32")]
+use shared::request_device;
 
 struct Spec<'a> {
     label: &'static str,
@@ -753,7 +735,57 @@ fn render_pipeline(device: &wgpu::Device, spec: Spec) -> wgpu::RenderPipeline {
         cache: None,
     })
 }
+// Specialize once per set of relative colors. Ordinary themes use the
+// original static shaders. Neither path adds a pass or a per-frame upload.
+#[derive(Default)]
+struct Ink {
+    #[cfg(not(feature = "webgl"))]
+    custom: Option<Box<CustomInk>>,
+}
+
+#[cfg(not(feature = "webgl"))]
+struct CustomInk {
+    #[cfg(target_arch = "wasm32")]
+    transforms: String,
+    quad: String,
+    #[cfg(target_arch = "wasm32")]
+    glow: String,
+}
+
+#[cfg(not(feature = "webgl"))]
+impl Ink {
+    fn quad(&self) -> &str {
+        self.custom.as_ref().map_or(QUAD_SHADER, |ink| &ink.quad)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn glow(&self) -> &str {
+        self.custom.as_ref().map_or(glow::SHADER, |ink| &ink.glow)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn update(&mut self, transforms: &str) -> bool {
+        if self.custom.as_ref().map_or("", |ink| ink.transforms.as_str()) == transforms {
+            return false;
+        }
+        self.custom = (!transforms.is_empty()).then(|| {
+            let specialize = |shader: &str| {
+                let mut source = shader.replace("// relative video", transforms);
+                source.push_str(include_str!("../shaders/color.wgsl"));
+                source
+            };
+            Box::new(CustomInk {
+                transforms: transforms.to_owned(),
+                quad: specialize(QUAD_SHADER),
+                glow: specialize(glow::SHADER),
+            })
+        });
+        true
+    }
+}
+
 fn quad_pipelines(
+    _ink: &Ink,
     device: &wgpu::Device,
     group: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
@@ -764,7 +796,7 @@ fn quad_pipelines(
     let quad_module = &device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("quad"),
         #[cfg(not(feature = "webgl"))]
-        source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(_ink.quad().into()),
         #[cfg(feature = "webgl")]
         source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(postcard::from_bytes(QUAD_SHADER).unwrap())),
     });
@@ -814,12 +846,14 @@ impl Context {
             queue,
             #[cfg(target_arch = "wasm32")]
             surface,
+            #[cfg(target_arch = "wasm32")]
+            owner,
         } = connected;
         #[cfg(not(target_arch = "wasm32"))]
         let format = wgpu::TextureFormat::Rgba8Unorm;
         #[cfg(target_arch = "wasm32")]
-        let (fault, caps, format, config) = {
-            let fault = watch_device(&device, wake);
+        let (caps, format, config) = {
+            owner.listen(&wake);
             let caps = surface.get_capabilities(&adapter);
             // The shaders blend in the colours' own values, as the page does, not in linear light. The
             // browser's preferred format comes first: on Chrome with Vulkan, where that is RGBA, a BGRA
@@ -841,7 +875,7 @@ impl Context {
             config.alpha_mode = alpha_mode;
             config.present_mode = wgpu::PresentMode::Fifo;
             config.view_formats = Vec::new();
-            (fault, caps, format, config)
+            (caps, format, config)
         };
 
         let texture_records = cfg!(feature = "webgl");
@@ -856,7 +890,7 @@ impl Context {
         let glow = None;
         #[cfg(not(feature = "webgl"))]
         let glow = (half_float && half.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING))
-            .then(|| glow::pipeline(&device));
+            .then(|| glow::pipeline(&device, glow::SHADER));
 
         let texture_entry = |binding: u32, dimension: wgpu::TextureViewDimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -897,6 +931,16 @@ impl Context {
                 sampler_entry(2),
                 quad_texture(3, wgpu::TextureViewDimension::D2),
                 sampler_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(48),
+                    },
+                    count: None,
+                },
             ],
         });
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -934,7 +978,7 @@ impl Context {
         let region_buffers = [Some(instances(REGION_BYTES, &REGION))];
 
         let [quad_to_canvas, text_to_canvas, quad_to_atlas] =
-            quad_pipelines(&device, &quad_layout, format, atlas_format, false);
+            quad_pipelines(&Ink::default(), &device, &quad_layout, format, atlas_format, false);
         let blur_pipeline = |label, fragment| {
             pipeline(Spec {
                 label,
@@ -1046,10 +1090,20 @@ impl Context {
             #[cfg(target_arch = "wasm32")]
             candidate: Candidate::default(),
             #[cfg(target_arch = "wasm32")]
-            band: None,
+            bands: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            window: None,
             #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
             commands: commands::Targets::default(),
             shown_atlas: None,
+            ink: Ink::default(),
+            #[cfg(target_arch = "wasm32")]
+            palette: owner.palette.clone(),
+            #[cfg(target_arch = "wasm32")]
+            palette_generation: 0,
+            palette_dirty: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            palette: palette_buffer(&device),
             canvas_globals: Globals::new(&device, "canvas globals"),
             atlas_globals: Globals::new(&device, "atlas globals"),
             max_texture_size: device.limits().max_texture_dimension_2d,
@@ -1074,7 +1128,7 @@ impl Context {
                     .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB),
             configured: false,
             #[cfg(target_arch = "wasm32")]
-            fault,
+            owner,
             quad_layout,
             blur_layout,
             quad_to_canvas,
@@ -1445,6 +1499,7 @@ impl Context {
                     wgpu::BindingResource::Sampler(&self.line_sampler),
                     wgpu::BindingResource::TextureView(atlas),
                     wgpu::BindingResource::Sampler(&self.blur_sampler),
+                    self.palette.as_entire_binding(),
                 ],
             )
         };
@@ -1454,8 +1509,8 @@ impl Context {
             self.bindings.canvas = Some(quad(&self.canvas_globals.buffer, result));
         }
         #[cfg(target_arch = "wasm32")]
-        if let (Some(band), None) = (&self.band, &self.bindings.band) {
-            self.bindings.band = Some(quad(&band.globals.buffer, result));
+        for band in &self.bands[self.bindings.bands.len()..] {
+            self.bindings.bands.push(quad(&band.globals.buffer, result));
         }
         if self.bindings.jobs.is_none() {
             // Not the atlas, which the jobs are drawn into.
@@ -1540,7 +1595,9 @@ fn extended_canvas(canvas: &HtmlCanvasElement) -> bool {
     let Ok(Some(context)) = canvas.get_context("webgpu") else { return false };
     let Ok(read) = get(&context, "getConfiguration").dyn_into::<js_sys::Function>() else { return false };
     let Ok(config) = read.call0(&context) else { return false };
-    get(&config, "format") == "rgba16float" && get(&get(&config, "toneMapping"), "mode") == "extended"
+    get(&config, "colorSpace") == "srgb"
+        && get(&config, "format") == "rgba16float"
+        && get(&get(&config, "toneMapping"), "mode") == "extended"
 }
 
 impl Gpu {
@@ -1605,7 +1662,7 @@ impl Gpu {
     /// is no device to be had.
     #[cfg(target_arch = "wasm32")]
     pub fn poll(&mut self) -> Option<String> {
-        if let Some(fault) = self.context.as_ref().and_then(|c| c.fault.get()) {
+        if let Some(fault) = self.context.as_ref().and_then(|c| c.owner.fault.get()) {
             self.context = None;
             self.reset_wanted = true;
             // Recreating the same device cannot fix incompatible external
@@ -1650,7 +1707,10 @@ impl Gpu {
     pub fn can_hold(&self) -> bool {
         !self.changed
             && !self.needs_page_reset()
-            && self.context.as_ref().is_some_and(|c| c.configured && c.lines.is_empty() && c.patches.is_empty())
+            && self
+                .context
+                .as_ref()
+                .is_some_and(|c| c.configured && !c.palette_dirty && c.lines.is_empty() && c.patches.is_empty())
     }
 
     /// Whether there is a device to draw with.
@@ -1688,11 +1748,8 @@ impl Gpu {
         }
         self.changed = true;
         if hdr {
-            c.config.format = wgpu::TextureFormat::Rgba16Float;
-            c.config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgb;
             (c.config.width, c.config.height) = (self.canvas_px.0, self.canvas_px.1 - self.skip);
-            c.surface.configure(&c.device, &c.config);
-            if extended_canvas(&self.canvas) {
+            if shared::configure_hdr(&c.surface, &c.device, &mut c.config, &self.canvas) {
                 c.configured = true;
                 self.set_color_range(true);
                 return;
@@ -1715,6 +1772,26 @@ impl Gpu {
         self.context.as_ref().map_or(4096, |c| c.pages.as_ref().map_or(c.max_texture_size, |p| p.shelves.width))
             - PAGE_ALIGN
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn palette_change(&mut self) -> Option<bool> {
+        let context = self.context.as_mut()?;
+        let generation = context.owner.generation.get();
+        if context.palette_generation == generation {
+            return None;
+        }
+        context.palette_generation = generation;
+        Some(context.owner.video.get())
+    }
+
+    // The swatch buffer changed, even though the instance bytes did not.
+    // Keep the static rows eligible for reuse on this presentation.
+    #[cfg(target_arch = "wasm32")]
+    pub fn redraw_palette(&mut self) {
+        if let Some(context) = self.context.as_mut() {
+            context.palette_dirty = true;
+        }
+    }
+
     pub fn redraw(&mut self) {
         self.changed = true;
     }
@@ -1910,11 +1987,28 @@ impl Gpu {
         self.pages_wanted.is_some() || self.reset_wanted
     }
 
-    /// Return true if the caller must release resident lines. Rebuild them
-    /// in the new format before drawing, including on a theme-only change.
+    #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
+    pub fn set_video_transforms(&mut self, transforms: &str) {
+        let Some(c) = self.context.as_mut() else { return };
+        if !c.ink.update(transforms) {
+            return;
+        }
+        c.commands = commands::Targets::default();
+        c.bindings = Bindings::default();
+        c.blur_cache = BlurCache::default();
+        if c.glow.is_some() {
+            c.glow = Some(glow::pipeline(&c.device, c.ink.glow()));
+        }
+        [c.quad_to_canvas, c.text_to_canvas, c.quad_to_atlas] =
+            quad_pipelines(&c.ink, &c.device, &c.quad_layout, c.sdr_format, c.atlas_format, c.affine);
+        self.changed = true;
+    }
+
     pub fn set_affine(&mut self, affine: bool) {
         self.affine = affine;
     }
+    /// Return true if the caller must release resident lines. Rebuild them
+    /// in the new format before drawing, including on a theme-only change.
     pub fn set_sampled_masks(&mut self, sampled: bool) -> bool {
         if self.sampled_masks == sampled {
             return false;
@@ -1999,6 +2093,7 @@ impl Gpu {
         let Some(context) = self.context.as_mut() else { return };
         if self.affine != context.affine {
             [context.quad_to_canvas, context.text_to_canvas, context.quad_to_atlas] = quad_pipelines(
+                &context.ink,
                 &context.device,
                 &context.quad_layout,
                 context.sdr_format,
@@ -2012,6 +2107,8 @@ impl Gpu {
         let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
         // The glow texture has a fixed size independent of any large blur
         // rendered earlier. Seeking back always selects the same mip level.
+        let video_edge = self.fade.edge_color[0] < 0.;
+        let dynamic = |q: &Quad| q.lit[0] < 0. || q.unlit[0] < 0. || (video_edge && q.wave[1] > 0.);
         let tiled = has_jobs && compact && glow::fits(regions, atlas_used);
         let atlas_size = has_jobs.then(|| {
             if tiled {
@@ -2021,10 +2118,17 @@ impl Gpu {
             }
         });
         let resized = atlas_size != context.shown_atlas || tiled != context.tiled;
+        if changed || context.palette_dirty {
+            for entry in &mut context.blur_cache.entries {
+                if entry.quads.iter().any(dynamic) {
+                    entry.quads.clear();
+                }
+            }
+        }
         context.blur_cache.compare(regions, jobs, resized);
         let blurring = atlas_size.is_some() && !context.blur_cache.dirty.is_empty();
         let configured = context.configured && (context.config.width, context.config.height) == size;
-        let comparable = configured && !changed && !resized;
+        let comparable = configured && !changed;
         #[cfg(target_arch = "wasm32")]
         let comparable_pixels = context.patches.is_empty();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2033,7 +2137,14 @@ impl Gpu {
         let compare = || as_bytes::<_, u8>(kept.middle(canvas)) == as_bytes::<_, u8>(kept.middle(&context.shown));
         #[cfg(not(target_arch = "wasm32"))]
         let compare = || as_bytes::<_, u8>(canvas) == as_bytes::<_, u8>(&context.shown);
-        if comparable && comparable_pixels && !blurring && context.lines.is_empty() && compare() {
+        if comparable
+            && !resized
+            && !context.palette_dirty
+            && comparable_pixels
+            && !blurring
+            && context.lines.is_empty()
+            && compare()
+        {
             return;
         }
         if !configured {
@@ -2064,7 +2175,7 @@ impl Gpu {
             context.configured = true;
         }
         #[cfg(target_arch = "wasm32")]
-        let Some((texture, overlay, area)) = context.acquire_surfaces(
+        let Some(frame) = context.acquire_surfaces(
             presentation::Viewport {
                 source: &self.canvas,
                 css: self.canvas_css,
@@ -2074,7 +2185,10 @@ impl Gpu {
             canvas,
             regions,
             comparable && !self.single_canvas && !self.stage,
-            kept,
+            // Switching between compute and render-pass glows dirties the blur
+            // regions, not the whole canvas. Include even retained rows in
+            // the comparison so every quad sampling the new atlas is checked.
+            if resized { rows::Ends::default() } else { kept },
         ) else {
             self.changed = true;
             return;
@@ -2084,7 +2198,7 @@ impl Gpu {
             context.bindings.canvas = None;
             #[cfg(target_arch = "wasm32")]
             {
-                context.bindings.band = None;
+                context.bindings.bands.clear();
             }
         }
         if tiled {
@@ -2106,10 +2220,7 @@ impl Gpu {
         // image stays put, the GPU only needs instances crossing the band.
         let scene = canvas;
         #[cfg(target_arch = "wasm32")]
-        let canvas = match (area, texture.is_none()) {
-            (Some((_, hidden)), true) => hidden.middle(canvas),
-            _ => canvas,
-        };
+        let canvas = frame.hidden.middle(canvas);
         // Only dirty regions need source quads and two blur instances.
         // Keep the comparison data until the swapchain image is acquired.
         let dirty = &context.blur_cache.dirty;
@@ -2117,7 +2228,7 @@ impl Gpu {
         let dirty_count = dirty.len() as u32;
         let mut upload = std::mem::take(&mut context.upload);
         upload.clear();
-        let tiles = (tiled && blurring).then(|| glow::pack(&mut upload, jobs, regions, dirty));
+        let tiles = (tiled && blurring).then(|| glow::pack(&mut upload, jobs, regions, dirty, self.fade.hdr));
         let canvas_at = upload.len() as u64;
         let jobs_at = canvas_at + std::mem::size_of_val(canvas) as u64;
         if blurring {
@@ -2156,8 +2267,7 @@ impl Gpu {
             let data = if blurring { &upload[..] } else { as_bytes(canvas) };
             #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
             if context.submit_batch(
-                texture.as_ref(),
-                overlay.as_ref(),
+                &frame,
                 commands::Draw {
                     canvas,
                     upload: data,
@@ -2167,7 +2277,7 @@ impl Gpu {
                     partial,
                 },
             ) {
-                context.present_surfaces(texture, overlay);
+                context.present_surfaces(frame);
                 self.remember_frame(upload, scene, atlas_size, kept);
                 return;
             }
@@ -2191,7 +2301,7 @@ impl Gpu {
         #[cfg(target_arch = "wasm32")]
         let hdr = context.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
         #[cfg(target_arch = "wasm32")]
-        let view = texture.as_ref().map(|tex| tex.texture.create_view(&Default::default()));
+        let view = frame.base.as_ref().map(|tex| tex.texture.create_view(&Default::default()));
         #[cfg(not(target_arch = "wasm32"))]
         let (view, hdr) = (Some(context.output.as_ref().unwrap().create_view(&Default::default())), context.config.hdr);
         {
@@ -2210,7 +2320,9 @@ impl Gpu {
             } = &*context;
             // Keep the canvas in one ordered draw. Most frames only need the
             // red mask and the finished blur atlas, even as exact weights change.
-            let canvas_pipeline = if !hdr && canvas.iter().all(|q| q.text_or_blur() && q.wave[1] == 0.) {
+            let canvas_pipeline = if hdr {
+                quad_to_atlas
+            } else if canvas.iter().all(|q| q.text_or_blur() && q.wave[1] == 0.) {
                 text_to_canvas
             } else {
                 quad_to_canvas
@@ -2261,38 +2373,25 @@ impl Gpu {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            let last = overlay.is_none();
+            let last = frame.bands.is_empty();
             #[cfg(not(target_arch = "wasm32"))]
             let last = true;
             if let Some(view) = &view {
                 let mut pass = render_pass(&mut encoder, view, transparent, writes(last));
-                if let (false, true, Some(bind)) = (canvas.is_empty(), pages.is_some(), bindings.canvas.as_ref()) {
-                    pass.set_pipeline(if hdr { quad_to_atlas } else { canvas_pipeline });
+                if let (true, Some(bind)) = (last && !canvas.is_empty() && pages.is_some(), bindings.canvas.as_ref()) {
+                    pass.set_pipeline(canvas_pipeline);
                     pass.set_bind_group(0, bind, &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
-                    #[cfg(target_arch = "wasm32")]
-                    if let Some((rows, _)) = area {
-                        // On entry paint the static rows once. Keep the rest
-                        // transparent so the smaller canvas never double-blends.
-                        for (y, h) in [(0, rows.top), (rows.bottom, size.1 - rows.bottom)] {
-                            if h != 0 {
-                                pass.set_scissor_rect(0, y, size.0, h);
-                                pass.draw(0..4, 0..canvas.len() as u32);
-                            }
-                        }
-                    }
-                    if last {
-                        pass.draw(0..4, 0..canvas.len() as u32);
-                    }
+                    pass.draw(0..4, 0..canvas.len() as u32);
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            if let Some(texture) = &overlay {
+            for (i, (index, texture)) in frame.bands.iter().enumerate() {
                 let view = texture.texture.create_view(&Default::default());
-                let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
+                let mut pass = render_pass(&mut encoder, &view, transparent, writes(i + 1 == frame.bands.len()));
                 if !canvas.is_empty() {
                     pass.set_pipeline(canvas_pipeline);
-                    pass.set_bind_group(0, bindings.band.as_ref().unwrap(), &[]);
+                    pass.set_bind_group(0, &bindings.bands[*index], &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     pass.draw(0..4, 0..canvas.len() as u32);
                 }
@@ -2301,7 +2400,7 @@ impl Gpu {
         let timed = context.timer.as_mut().and_then(|t| t.end(&mut encoder));
         context.queue.submit([encoder.finish()]);
         #[cfg(target_arch = "wasm32")]
-        context.present_surfaces(texture, overlay);
+        context.present_surfaces(frame);
         if let (Some(timer), Some(timed)) = (context.timer.as_ref(), timed) {
             timer.read(timed);
         }
@@ -2324,6 +2423,7 @@ impl Gpu {
         self.changed = false;
         self.drawn += 1;
         let context = self.context.as_mut().unwrap();
+        context.palette_dirty = false;
         context.upload = upload;
         context.shown_atlas = atlas_size;
         #[cfg(target_arch = "wasm32")]

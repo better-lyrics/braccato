@@ -117,16 +117,52 @@ fn describe(path: &str, pending: &str, name: &str) -> Option<Documentation> {
         {
             return lookup(schema::EASINGS, name).map(|g| entry(name, "keyword", key, g));
         }
-        if name == "album.primary" && schema::accepts_color(key) {
+        if crate::compile::video_inputs(path, key).contains(&name) {
+            let id = &name[6..];
+            let meaning=match id {
+                "primary" => "Use the main video accent, falling back to the cover accent and then white.",
+                "secondary" => "Use the contrasting video accent, falling back to the cover accent and then white.",
+                "dominant" => "Use the most common video color, falling back to the cover color and then white.",
+                "brightness" => "Scale glow opacity by the video highlight brightness from 0 to 1. Defaults to 1.",
+                _ => return None,
+            };
             return Some(Documentation {
                 label: name.into(),
-                key: "options_editor_docs_album".into(),
+                key: format!("options_editor_docs_video_{id}"),
                 target: key.into(),
                 definition: None,
-                example: format!("{key}: album.primary;"),
+                example: format!("{key}: {name};"),
+                kind: "variable",
+                detail: if id == "brightness" {
+                    "Fraction · 0–1"
+                } else {
+                    "Color · video palette"
+                }
+                .into(),
+                markdown: format!("{meaning}\n\n`{key}: {name};`"),
+            });
+        }
+        if schema::accepts_color(key) && crate::compile::ALBUM_COLORS.iter().any(|c| name == c.0) {
+            let (id, meaning) = match name {
+                "album.secondary" => (
+                    "album_secondary",
+                    "Use a second color that differs from the primary accent.",
+                ),
+                "album.dominant" => (
+                    "album_dominant",
+                    "Use the most common color in the cover art.",
+                ),
+                _ => ("album", "Use the main accent color from the cover art."),
+            };
+            return Some(Documentation {
+                label: name.into(),
+                key: format!("options_editor_docs_{id}"),
+                target: key.into(),
+                definition: None,
+                example: format!("{key}: {name};"),
                 kind: "variable",
                 detail: "Color · album palette".into(),
-                markdown: format!("Use the album’s primary color.\n\n`{key}: album.primary;`"),
+                markdown: format!("{meaning}\n\n`{key}: {name};`"),
             });
         }
         if let Some(g) = lookup(schema::INPUTS, name) {
@@ -522,7 +558,7 @@ pub mod guide {
             String::from("| Section | Properties and nested sections |\n| --- | --- |\n");
         for &root in schema::ROOT {
             describe("", "", root).unwrap_or_else(|| panic!("missing {root}"));
-            if !matches!(root, "@keyframes" | "word:active") {
+            if !matches!(root, "@keyframes" | "word:active" | "background" | "media") {
                 section(
                     &mut table,
                     root,
@@ -532,6 +568,14 @@ pub mod guide {
         }
         section(&mut table, "singer", schema::SINGER.to_vec());
         section(&mut table, "stop", motion::FRAME.to_vec());
+        // Keep global player controls together after the lyric sections.
+        for root in ["background", "media"] {
+            section(
+                &mut table,
+                root,
+                schema::fields(root).iter().map(|f| f.0).collect(),
+            );
+        }
         let mut inputs = String::from("| Input | Available on | Meaning |\n| --- | --- | --- |\n");
         for g in schema::INPUTS {
             let targets = ["line", "word", "syllable", "letter"]

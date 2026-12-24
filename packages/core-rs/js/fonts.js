@@ -90,7 +90,9 @@ function automatic(renderer, faces, options, inspect, subset) {
 	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
 
 	function apply(next) {
-		if (options.readSubset) renderer.canvas.removeAttribute("data-fonts-pending");
+		// Reading renderer.canvas opts into a single output surface. The
+		// transcript is a stable sibling of every presentation canvas.
+		if (options.readSubset) renderer.container.removeAttribute("data-fonts-pending");
 		if (next.length && same(installed, next)) return;
 		try {
 			renderer.setFonts(
@@ -187,7 +189,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			language = lang;
 			additions.clear();
 			source = noLyrics ? " " : songText(lyrics, decorations);
-			if (options.readSubset) renderer.canvas.toggleAttribute("data-fonts-pending", !!(installed.length && source));
+			if (options.readSubset) renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
 			dictionariesFor(source);
 			void update();
 		},

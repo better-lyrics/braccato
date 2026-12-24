@@ -63,6 +63,8 @@ pub fn accepts_color(name: &str) -> bool {
 }
 
 pub const ROOT: &[&str] = &[
+    "background",
+    "media",
     "stage",
     "pip",
     "panel",
@@ -157,6 +159,57 @@ macro_rules! focus_fields {
 
 fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
     match path {
+        "background" => &[
+            ("video", Nested),
+            ("artwork", Nested),
+            ("brightness", Setting("backgroundBrightness")),
+            ("framerate", Setting("backgroundFrameRate")),
+            ("highlight-gain", Setting("highlightGain")),
+            ("auto-dim", Setting("autoDimBrightArtwork")),
+        ],
+        "media" => &[("video", Nested)],
+        "media video" => &[
+            ("framerate", Setting("mediaFrameRate")),
+            ("color-smoothing", Setting("mediaColorResponse")),
+            ("color-stability", Setting("mediaColorStability")),
+            ("scene-cut", Setting("mediaSceneCut")),
+        ],
+        "background video" => &[
+            ("enabled", Setting("videoEnabled")),
+            (
+                "brightness-sample-size",
+                Setting("videoBrightnessSampleSize"),
+            ),
+            ("framerate", Setting("videoFrameRate")),
+            ("color-smoothing", Setting("videoColorResponse")),
+            (
+                "brightness-transition",
+                Setting("videoBrightnessTransition"),
+            ),
+            ("brightness-interval", Setting("videoBrightnessInterval")),
+            ("blur-passes", Setting("videoBlurPasses")),
+            ("sample-width", Setting("videoSampleWidth")),
+            ("sample-height", Setting("videoSampleHeight")),
+            ("saturation", Setting("videoSaturation")),
+            ("warp-intensity", Setting("videoWarpIntensity")),
+            ("animation-speed", Setting("videoAnimationSpeed")),
+            ("dithering", Setting("videoDithering")),
+            ("hdr-dithering", Setting("videoHdrDitheringScale")),
+            ("brightness", Setting("videoBrightness")),
+            ("opacity", Setting("videoOpacity")),
+            ("dim-strength", Setting("videoDimStrength")),
+        ],
+        "background artwork" => &[
+            ("transition", Setting("kawarpTransitionDuration")),
+            ("blur-passes", Setting("kawarpBlurPasses")),
+            ("saturation", Setting("kawarpSaturation")),
+            ("warp-intensity", Setting("kawarpWarpIntensity")),
+            ("animation-speed", Setting("kawarpAnimationSpeed")),
+            ("dithering", Setting("kawarpDithering")),
+            ("brightness", Setting("kawarpBrightness")),
+            ("opacity", Setting("kawarpOpacity")),
+            ("dim-strength", Setting("autoDimStrength")),
+        ],
         "stage" => properties!("stage-",
             "font-size",
             "translation-size" => Variable("stage-translated-font-size"),
@@ -660,6 +713,10 @@ macro_rules! guides {
 }
 
 pub const SECTIONS: &[Guide] = guides! {
+    "background", "Player", "Adjust the optional GPU background.", "background { video { color-smoothing: 0ms; } }";
+    "media", "Palette", "Set the lyric palette independently of background animation.", "media { video { framerate: native; } }";
+    "video", "Video", "Control how new video frames affect this surface.", "video { framerate: native; }";
+    "artwork", "Cover", "Style the background in Song mode.", "artwork { transition: 500ms; }";
     "@lyrics", "Theme block", "Set renderer styles separately from page CSS.", "@lyrics { line { color: white; } }";
     "when", "Condition", "Apply nested sections only in a matching playback or viewport state.", "when playing { line { opacity: 1; } }";
     "stage", "View", "Override typography and spacing in stage view.", "stage { gap: 1em; }";
@@ -716,6 +773,23 @@ pub const EASINGS: &[Guide] = guides! {
 };
 
 pub const PROPERTIES: &[Guide] = guides! {
+    "framerate", "native or FPS", "Limit background draws or video samples per second. Zero means native.", "native";
+    "color-smoothing", "Time · 0–2000 ms", "Blend successive colors over time. Zero disables blending.", "100ms";
+    "color-stability", "Percentage · 0–100%", "Keep a similar lyric accent until a challenger beats its score by this margin.", "15%";
+    "scene-cut", "Boolean", "Skip lyric color smoothing and stability on abrupt scene changes.", "true";
+    "brightness-transition", "Time · 0–2000 ms", "Ease changes in background brightness.", "150ms";
+    "brightness-interval", "Time · 0–1000 ms", "Minimum time between dimming samples. Zero measures each capture.", "100ms";
+    "brightness-sample-size", "Integer · 8–64", "Override the video color and brightness grid with a square of this size.", "32";
+    "auto-dim", "Boolean", "Dim bright frames and covers.", "true";
+    "highlight-gain", "Number · 1–2", "Boost highlights on an HDR background.", "1.2";
+    "blur-passes", "Integer · 0–40", "Number of blur passes per capture.", "8";
+    "sample-width sample-height", "Integer · 32–512", "Set the video sampling grid dimension in pixels.", "208";
+    "warp-intensity", "Number · 0–1", "Set how much to distort the image.", "1";
+    "animation-speed", "Number · 0–4", "Set the speed of the background motion.", "1";
+    "dim-strength", "Number · 0–1", "Set how strongly to dim highlights.", "0.3";
+    "dithering", "Number · 0–0.1", "Add subtle grain to reduce banding.", "0.008";
+    "hdr-dithering", "Number · 0–2", "Scale the grain in HDR mode.", "1";
+    "saturation", "Number · 0–3", "Adjust the intensity of the background colors.", "1.5";
     "rotate skew-x skew-y", "Angle · degrees", "Rotate clockwise or shear around transform-origin. Skews clamp to ±80 degrees.", "12deg";
     "transform-origin", "Two percentages or fractions", "Place the pivot relative to the glyph box.", "50% 100%";
     "axis-wdth axis-ROND axis-opsz axis-slnt", "Font axis · design units", "Use axis-TAG with a supported four-character tag. Up to 17 stages per axis.", "90";
@@ -894,6 +968,7 @@ pub fn property(path: &str, name: &str) -> Option<Guide> {
         return lookup(PROPERTIES, "axis-wdth").copied();
     }
     let id = match (path, name) {
+        ("background artwork", "transition") => "artTransition",
         ("line", "lead-blur-duration") => "leadBlurDuration",
         ("line", "lead-blur-easing") => "leadBlurEasing",
         ("credits", "margin-top") => "creditsGap",
@@ -922,6 +997,7 @@ pub fn property(path: &str, name: &str) -> Option<Guide> {
 }
 
 pub const SPECIAL_PROPERTIES: &[Guide] = guides! {
+    "artTransition", "Time · 0–5000 ms", "Crossfade between covers.", "1000ms";
     "leadBlurDuration", "Time · ms or s, ≥ 0", "Ease to the lead blur by focus activation. A formula can use the upcoming line’s duration.", "line.duration / 4";
     "leadBlurEasing", "Easing curve", "Shape the transition to lead-blur during lead-blur-duration.", "ease-out";
     "creditsGap", "Length · px or em, ≥ 0", "Leave room above the songwriter credits in scrolling layouts.", "1em";

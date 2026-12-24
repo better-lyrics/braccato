@@ -21,8 +21,47 @@ pub(crate) const LINE_EFFECTS: &[&str] = &[
 ];
 // The palette belongs to the host. Resolve the token at the point of use so
 // changing albums or moving to a secondary panel can pick up a new palette.
-const ALBUM_PRIMARY: &str =
-    "var(--blyrics-album-primary, var(--m3c-primary, var(--ts-primary-text-color, white)))";
+pub const ALBUM_COLORS: &[(&str, &str)] = &[
+    (
+        "album.primary",
+        "var(--blyrics-album-primary, var(--m3c-primary, var(--ts-primary-text-color, white)))",
+    ),
+    ("album.secondary", "var(--blyrics-album-secondary, white)"),
+    ("album.dominant", "var(--blyrics-album-dominant, white)"),
+];
+
+pub const VIDEO_COLORS: &[&str] = &["video.primary", "video.secondary", "video.dominant"];
+
+pub fn video_color_target(path: &str, key: &str) -> bool {
+    matches!(
+        (path, key),
+        ("line" | "line:active", "color")
+            | ("word", "fill" | "active-color")
+            | ("word highlight", "edge-color")
+            | ("word glow", "color" | "long-color")
+    )
+}
+
+pub fn video_inputs(path: &str, key: &str) -> &'static [&'static str] {
+    if video_color_target(path, key) {
+        VIDEO_COLORS
+    } else if (path, key) == ("word glow", "opacity") {
+        &["video.brightness"]
+    } else {
+        &[]
+    }
+}
+
+fn video_paint(value: &str) -> bool {
+    VIDEO_COLORS.contains(&value) || value.contains("from video.")
+}
+
+fn album_token(value: &str) -> Option<&'static str> {
+    ALBUM_COLORS
+        .iter()
+        .find_map(|&(name, css)| (name == value).then_some(css))
+}
+
 const CONTAINER: &str = ".blyrics-container";
 
 #[derive(Default, serde::Serialize)]
@@ -80,15 +119,19 @@ fn bounds(key: &str) -> Option<(f64, f64)> {
 }
 
 pub(crate) fn album_color(value: &str) -> std::borrow::Cow<'_, str> {
-    if value == "album.primary" {
-        ALBUM_PRIMARY.into()
-    } else if value.contains("from album.primary ") {
-        value
-            .replace("from album.primary ", &format!("from {ALBUM_PRIMARY} "))
-            .into()
-    } else {
-        value.into()
+    if let Some(css) = album_token(value) {
+        return css.into();
     }
+    let mut expanded = std::borrow::Cow::Borrowed(value);
+    if value.contains("from album.") {
+        for (name, css) in ALBUM_COLORS {
+            let token = format!("from {name} ");
+            if value.contains(&token) {
+                expanded = expanded.replace(&token, &format!("from {css} ")).into();
+            }
+        }
+    }
+    expanded
 }
 
 impl Style {
@@ -96,8 +139,13 @@ impl Style {
         let value = album_color(value);
         let value = value.as_ref();
         let palette;
-        let value = if key.ends_with("color") && value.contains("album-primary(") {
-            palette = value.replace("album-primary(", "var(--blyrics-album-primary, ");
+        let value = if value.contains("album-")
+            && (key.ends_with("color") || key.ends_with("background"))
+        {
+            palette = value
+                .replace("album-primary(", "var(--blyrics-album-primary, ")
+                .replace("album-secondary(", "var(--blyrics-album-secondary, ")
+                .replace("album-dominant(", "var(--blyrics-album-dominant, ");
             &palette
         } else {
             value
@@ -461,6 +509,118 @@ impl Style {
     ) -> Result<()> {
         let name = f.name.as_str();
         let v = f.value.as_str();
+        if matches!(
+            path,
+            "background" | "background video" | "background artwork" | "media video"
+        ) {
+            if let Some((_, Output::Setting(key))) = fields(path).iter().find(|(n, _)| *n == name) {
+                if scope.scoped() {
+                    return Err(
+                        f.invalid("Put player settings directly in @lyrics, outside when blocks.")
+                    );
+                }
+                let setting = match name {
+                    "auto-dim" | "enabled" | "scene-cut" if matches!(v, "true" | "false") => {
+                        v.to_owned()
+                    }
+                    "auto-dim" | "enabled" | "scene-cut" => {
+                        return Err(f.invalid("Use true or false."))
+                    }
+                    "brightness" => lyrics_values::ratio(v)
+                        .filter(|n| (0.0..=1.).contains(n))
+                        .ok_or_else(|| f.invalid("Use 0 to 1 or 0% to 100%."))?
+                        .to_string(),
+                    "color-stability" => v
+                        .strip_suffix('%')
+                        .and_then(number)
+                        .filter(|n| (0.0..=100.).contains(n))
+                        .ok_or_else(|| f.invalid("Use a percentage between 0% and 100%."))?
+                        .to_string(),
+                    "framerate" if v == "native" => "0".to_owned(),
+                    "framerate" => number(v)
+                        .filter(|n| n.is_finite() && *n >= 0.)
+                        .ok_or_else(|| f.invalid("Use native or a non-negative frame rate."))?
+                        .to_string(),
+                    "brightness-transition"
+                    | "brightness-interval"
+                    | "color-smoothing"
+                    | "transition" => {
+                        let (min, max) = match name {
+                            "brightness-interval" => (0., 1000.),
+                            "transition" => (0., 5000.),
+                            _ => (0., 2000.),
+                        };
+                        time(v)
+                            .filter(|n| (min..=max).contains(n))
+                            .ok_or_else(|| {
+                                f.invalid(format!("Use a time between {min}ms and {max}ms."))
+                            })?
+                            .to_string()
+                    }
+                    "blur-passes" | "sample-width" | "sample-height" | "brightness-sample-size" => {
+                        let n = if name == "blur-passes" {
+                            f.number(0., 40.)?
+                        } else if name == "brightness-sample-size" {
+                            f.number(8., 64.)?
+                        } else {
+                            f.number(32., 512.)?
+                        };
+                        if n.fract() != 0. {
+                            return Err(f.invalid("Use a whole number."));
+                        }
+                        n.to_string()
+                    }
+                    "saturation" => f.number(0., 3.)?.to_string(),
+                    "animation-speed" => f.number(0., 4.)?.to_string(),
+                    "highlight-gain" => f.number(1., 2.)?.to_string(),
+                    "dithering" => f.number(0., 0.1)?.to_string(),
+                    "hdr-dithering" => f.number(0., 2.)?.to_string(),
+                    _ => f.number(0., 1.)?.to_string(),
+                };
+                self.rule
+                    .settings
+                    .insert(format!("blyrics-shader-{key}"), setting);
+                return Ok(());
+            }
+        }
+        if v.starts_with("video.")
+            || (v.contains("from video.") && (v.starts_with("color(") || v.starts_with("okl")))
+        {
+            let token = if v.starts_with("video.") {
+                v
+            } else {
+                lyrics_values::relative::video_color(v)
+                    .filter(|c| VIDEO_COLORS.contains(&c.base))
+                    .ok_or_else(|| f.invalid("Use a relative sRGB, linear sRGB, OKLab or OKLCH color with valid video and channel names."))?.base
+            };
+            if !video_inputs(path, name).contains(&token) {
+                return Err(f.invalid("Use video.primary, video.secondary or video.dominant for line colors, word fill, sung text, sweep edges or glow colors. Use video.brightness for word glow opacity."));
+            }
+            if v == "video.brightness" {
+                if let Some(color) = block.value("color").filter(|c| !video_paint(c)) {
+                    self.put("glow-color", color);
+                }
+                self.put(
+                    "highlight-glow-opacity",
+                    "var(--blyrics-video-brightness, 1)",
+                );
+            } else {
+                let key = match (path, name) {
+                    ("line", _) => "lyric-inactive-color",
+                    ("word", "active-color") => "word-active-color",
+                    ("word highlight", "edge-color") => "edge-color",
+                    ("word glow", "long-color") => "long-glow-color",
+                    ("word glow", _) => "glow-color",
+                    _ => "lyric-active-color",
+                };
+                let channel = &token["video.".len()..];
+                let binding = format!(
+                    "var(--blyrics-video-{channel}, var(--blyrics-album-{channel}, white))"
+                );
+                self.put(key, &v.replacen(token, &binding, 1));
+            }
+            return Ok(());
+        }
         if name == "easing" || name.ends_with("-easing") {
             f.check_easing(v)?;
         }
@@ -513,8 +673,10 @@ impl Style {
         let field = spec.iter().find(|(n, _)| *n == name);
         if !matches!(field, Some((_, Output::Css(_))))
             && crate::schema::accepts_color(name)
-            && !v.contains("album-primary(")
-            && !v.contains("album.primary")
+            && !ALBUM_COLORS.iter().any(|(token, _)| v.contains(token))
+            && !["album-primary(", "album-secondary(", "album-dominant("]
+                .iter()
+                .any(|token| v.contains(token))
             && (v.starts_with('#')
                 || v.bytes().all(|c| c.is_ascii_alphabetic())
                 || [
@@ -559,7 +721,7 @@ impl Style {
         let target = path.replace("line focus", "focus").replace([' ', ':'], "-");
         let row = crate::paint::ROWS.contains(&path);
         let moving = crate::paint::motion_target(path);
-        let animated = v != "album.primary"
+        let animated = album_token(v).is_none()
             && (v.starts_with("mix-color(") || v.starts_with("combine(") || formula);
         if moving && crate::paint::axis(name) {
             return self.motion.paint(&target, f);
@@ -630,8 +792,8 @@ impl Style {
             self.put(&format!("{target}-handoff"), v);
             return Ok(());
         }
-        if v == "album.primary" && !crate::schema::accepts_color(name) {
-            return Err(f.invalid("Use album.primary as a color."));
+        if album_token(v).is_some() && !crate::schema::accepts_color(name) {
+            return Err(f.invalid(format!("Use {v} as a color.")));
         }
         let numeric_motion = FRAME.contains(&name) && !crate::paint::accepts(name);
         let combine = v.starts_with("combine(") || v.starts_with('+') && numeric_motion;
@@ -746,7 +908,7 @@ impl Style {
                         .insert(format!("blyrics-{key}"), program.clone());
                 }
                 if path == "word glow" && name == "opacity" {
-                    if let Some(color) = block.value("color") {
+                    if let Some(color) = block.value("color").filter(|c| !video_paint(c)) {
                         self.put("glow-color", color);
                     }
                 }
@@ -787,11 +949,12 @@ impl Style {
                     let color = block
                         .value("color")
                         .ok_or_else(|| f.invalid("Set a glow color alongside opacity."))?;
-                    let color = if color == "album.primary" {
-                        ALBUM_PRIMARY
-                    } else {
-                        color
-                    };
+                    if video_paint(color) {
+                        f.number(0., 1.)?;
+                        self.put("highlight-glow-opacity", v);
+                        return Ok(());
+                    }
+                    let color = album_color(color);
                     self.put(
                         "glow-color",
                         &format!(

@@ -295,6 +295,7 @@ pub fn length(text: &str, em: Option<f32>, root: f32, viewport: Option<(f32, f32
     v.is_finite().then_some(v)
 }
 pub mod math;
+pub mod relative;
 use math::eval;
 pub fn read_color(text: &str) -> Option<Rgba> {
     fn parse(text: &str, depth: u8) -> Option<Rgba> {
@@ -394,7 +395,11 @@ pub fn read_color(text: &str) -> Option<Rgba> {
     rgba[3] = rgba[3].clamp(0., 1.);
     // Preserve intermediate channels in nested colors. A wide-gamut SDR
     // conversion can overshoot sRGB without asking for brighter output.
-    let ceiling = if text.contains("color(srgb ") || text.contains("color(srgb-linear ") || text.contains("color(from ")
+    let ceiling = if text.contains("color(srgb ")
+        || text.contains("color(srgb-linear ")
+        || text.contains("color(from ")
+        || text.contains("oklch(from ")
+        || text.contains("oklab(from ")
     {
         MAX_RGB
     } else {

@@ -82,7 +82,8 @@ pub const CSS: &str = r#"
     padding:0 !important;
     pointer-events:none;
 }
-.brs-host > canvas.brs-canvas[data-fonts-pending] {
+.brs-host > canvas.brs-canvas:has(+ .brs-replaces-base),
+.brs-host > canvas.brs-canvas:has(~ [data-fonts-pending]) {
     visibility:hidden !important;
 }
 .brs-host > canvas.brs-canvas:has(~ [data-waiting-for-fonts]) {

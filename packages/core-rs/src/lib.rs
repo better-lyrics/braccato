@@ -9,6 +9,8 @@ pub use lyrics_values::easing;
 mod formula;
 pub mod gpu;
 pub mod layout;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod media;
 pub mod model;
 pub mod paint;
 #[cfg(target_arch = "wasm32")]

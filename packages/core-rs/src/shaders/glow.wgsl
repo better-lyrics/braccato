@@ -5,6 +5,7 @@
 @group(0) @binding(1) var pages: texture_2d_array<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var result: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var<uniform> palette: array<vec4f, 3>;
 var<workgroup> source: array<f32, 1008>; // 28 x 36
 var<workgroup> across: array<f32, 576>; // 16 x 36
 var<workgroup> columns: array<u32, 28>;
@@ -38,13 +39,14 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     // pack() emits one header per occupied tile, followed by shared glyph lists.
     let region = data[group.x * 2u];
     let params = data[group.x * 2u + 1u];
-    let tile = u32(params.w);
+    let tile = u32(params.w) & 255u;
     let start = vec2(tile & 15u, tile >> 4u) * vec2(16u, 24u);
     let size = vec2<u32>(region.zw);
     let block = min(size - start, vec2(16u, 24u));
     let sigma = max(params.x, 0.01);
     let offset = u32(params.y);
-    let color = data[offset + 3u];
+    let ink_rgb = ink_color(data[offset + 3u]);
+    let color = select(min(ink_rgb,vec4f(ink_rgb.a)),ink_rgb,params.w >= 256.);
     let inv = 1. / vec2<f32>(textureDimensions(pages));
     let delta = vec2<i32>(start) - vec2<i32>(6);
 
