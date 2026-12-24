@@ -60,8 +60,7 @@ channels! {"font-weight"=>FONT_WEIGHT=0,
 "blur"=>BLUR=10,
 "brightness"=>BRIGHTNESS=11,
 "saturate"=>SATURATE=12,
-"hue-rotate"=>HUE_ROTATE=13,
-"hdr-gain"=>HDR_GAIN=14}
+"hue-rotate"=>HUE_ROTATE=13}
 const TRANSFORM: u32 = TRANSLATE_X | TRANSLATE_Y | SCALE_X | SCALE_Y;
 
 impl Pose {
@@ -115,9 +114,6 @@ impl Pose {
         }
         if bits & HUE_ROTATE != 0 {
             self.hue = 0.;
-        }
-        if bits & HDR_GAIN != 0 {
-            self.gain = 1.;
         }
     }
 }
@@ -227,7 +223,6 @@ mod tests {
                 index: 0,
                 expression: None,
                 inputs: Default::default(),
-                gains: &[],
             };
             clock.inputs.frame.rate = if (2..17).contains(&tick) || (22..28).contains(&tick) { 2. } else { 1. };
             let pose = tracks.letter.resolve(clock, &history, (3, 0, 0), tick as f64 * 10., Pose::REST);
@@ -248,15 +243,7 @@ mod tests {
         });
         let base = Pose { weight: Some(600.), width: 0.3, weight_delta: 40., ..Pose::REST };
         let pose = tracks.line.resolve(
-            Clock {
-                weight: 400.,
-                elapsed: 0.5,
-                duration: 1.,
-                index: 0,
-                expression: None,
-                inputs: Default::default(),
-                gains: &[],
-            },
+            Clock { weight: 400., elapsed: 0.5, duration: 1., index: 0, expression: None, inputs: Default::default() },
             &History::default(),
             (0, 0, 0),
             0.,

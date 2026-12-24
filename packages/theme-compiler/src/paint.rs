@@ -102,6 +102,8 @@ pub fn literal_color(s: &str) -> bool {
 }
 
 fn color(f: &Field, v: &str, target: &str) -> Result<String> {
+    let expanded = crate::compile::album_color(v);
+    let v = expanded.as_ref();
     if let Some(inner) = v
         .strip_prefix("mix-color(")
         .and_then(|s| s.strip_suffix(')'))

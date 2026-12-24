@@ -46,7 +46,8 @@ fn monochrome(glyphs: &[Quad]) -> bool {
         && glyphs.len() <= MAX_GLYPHS
         && glyphs.iter().all(|q| {
             q.plain_mask()
-                && q.wave[1] <= 1.
+                && q.wave[1] == 0.
+                && q.lit[..3].iter().all(|&v| v <= q.lit[3])
                 && q.unlit == [0.; 4]
                 && q.lit == glyphs[0].lit
                 && q.rect[2] > 0.

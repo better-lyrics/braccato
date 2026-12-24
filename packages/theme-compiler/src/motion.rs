@@ -22,7 +22,6 @@ pub static FRAME: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
         "font-weight",
         "opacity",
         "glow",
-        "hdr-gain",
         "transform",
         "easing",
     ];
@@ -102,13 +101,6 @@ fn frame<'a>(
             "scale-x" => "scaleX",
             "scale-y" => "scaleY",
             "scale" => "scale",
-            "hdr-gain" => {
-                if !number(v).is_some_and(|n| (1.0..=4.).contains(&n)) {
-                    return Err(field.invalid("Use an HDR gain from 1 to 4."));
-                }
-                put(name, v.into());
-                continue;
-            }
             "opacity" | "font-weight" | "glow" => {
                 if !number(v).is_some_and(|n| match name {
                     "font-weight" if combined.is_some() => n.abs() <= 1000.,
@@ -490,12 +482,6 @@ impl Motion {
             target
         };
         let combined = combined(f, &f.value)?;
-        if f.name == "hdr-gain" {
-            let value = combined.unwrap_or(&f.value);
-            if number(value).is_some_and(|n| !(1.0..=4.).contains(&n)) {
-                return Err(f.invalid("Use an HDR gain from 1 to 4."));
-            }
-        }
         let progress = format!("{scope}.progress");
         let axis = if f.value.contains(&progress) {
             Some(progress.as_str())
@@ -513,7 +499,6 @@ impl Motion {
                 || matches!(
                     f.name.as_str(),
                     "glow-radius"
-                        | "hdr-gain"
                         | "width"
                         | "letter-spacing"
                         | "blur"

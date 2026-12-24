@@ -74,8 +74,8 @@ const BLUR_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.ir"));
 #[cfg(feature = "webgl")]
 const PAGES_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pages.ir"));
 
-/// `Globals` in the shaders: viewport, fades, visible rows, two padding floats, then five vec4s.
-const GLOBALS_BYTES: u64 = 112;
+/// `Globals` in the shaders: viewport, fades, visible rows, HDR flag, five mask vectors and the edge color.
+const GLOBALS_BYTES: u64 = 128;
 
 /// Exact and static weights need only the red channel. Interpolated
 /// weights pack their three samples into the same texel.
@@ -166,8 +166,16 @@ struct Atlas {
 
 #[derive(Default)]
 struct Fade {
+    edge_color: [f32; 4],
+    hdr: bool,
     edges: [(f32, f32); 2],
     mask: Option<[f32; 20]>,
+}
+
+impl Fade {
+    fn for_atlas(&self) -> Self {
+        Self { edge_color: self.edge_color, hdr: self.hdr, ..Self::default() }
+    }
 }
 
 /// One target's viewport and fade uniforms.
@@ -193,16 +201,14 @@ impl Globals {
 
     fn write_inset(&self, queue: &wgpu::Queue, size: (f32, f32), fade: &Fade, top_skip: f32, height: f32, left: f32) {
         let [top, bottom] = fade.edges.map(|(px, fraction)| (px + fraction * size.1).max(0.));
-        let viewport = [size.0, size.1, top, bottom, top_skip, height, left];
+        let mut data = [0.; 32];
+        data[..8].copy_from_slice(&[size.0, size.1, top, bottom, top_skip, height, left, u8::from(fade.hdr) as f32]);
         if let Some(stops) = &fade.mask {
-            let mut data = [0.; 28];
-            data[..7].copy_from_slice(&viewport);
             data[2] = -1.;
-            data[8..].copy_from_slice(stops);
-            queue.write_buffer(&self.buffer, 0, as_bytes(&data));
-        } else {
-            queue.write_buffer(&self.buffer, 0, as_bytes(&viewport));
+            data[8..28].copy_from_slice(stops);
         }
+        data[28..].copy_from_slice(&fade.edge_color);
+        queue.write_buffer(&self.buffer, 0, as_bytes(&data));
     }
 }
 
@@ -472,12 +478,12 @@ impl BlurCache {
         let current = &quads[input.quads.clone()];
         prior.iter().zip(current).all(|(a, b)| {
             // Allow only flat, tinted glyph masks. A shape, emoji,
-            // highlight sweep or high-gain colour keeps exact matching.
+            // highlight sweep or extended colour keeps exact matching.
             // Brighter edges get a proportionally smaller movement budget.
             let shift = (a.rect[0] - b.rect[0]).abs().max((a.rect[1] - b.rect[1]).abs());
             (a.wave[2] as u32) % 4 == 1
                 && a.ramp[3] == 0.
-                && a.wave[1] <= 1.
+                && a.wave[1] == 0.
                 && a.unlit == a.lit
                 && b.unlit == b.lit
                 && a.uv == b.uv
@@ -1688,6 +1694,7 @@ impl Gpu {
             c.surface.configure(&c.device, &c.config);
             if extended_canvas(&self.canvas) {
                 c.configured = true;
+                self.set_color_range(true);
                 return;
             }
             c.can_hdr = false;
@@ -1695,6 +1702,13 @@ impl Gpu {
         c.config.format = c.sdr_format;
         c.config.color_space = wgpu::SurfaceColorSpace::Srgb;
         c.configured = false;
+        self.set_color_range(false);
+    }
+
+    fn set_color_range(&mut self, hdr: bool) {
+        self.fade.hdr = hdr;
+        self.update_atlas_colors();
+        self.update_canvas_globals();
     }
 
     pub fn packing_width(&self) -> u32 {
@@ -1715,8 +1729,14 @@ impl Gpu {
         }
     }
 
-    pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32), mask: Option<[f32; 20]>) {
-        self.fade = Fade { edges: [top, bottom], mask };
+    pub fn set_fade(&mut self, top: (f32, f32), bottom: (f32, f32), mask: Option<[f32; 20]>, edge: Option<[f32; 4]>) {
+        self.fade.edges = [top, bottom];
+        self.fade.mask = mask;
+        let edge = edge.unwrap_or_default();
+        if self.fade.edge_color != edge {
+            self.fade.edge_color = edge;
+            self.update_atlas_colors();
+        }
         self.update_canvas_globals();
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1732,6 +1752,21 @@ impl Gpu {
 
     fn skipped_css(&self) -> f32 {
         self.skip as f32 * self.canvas_css.1 / self.canvas_px.1 as f32
+    }
+
+    fn update_atlas_colors(&mut self) {
+        if let Some(c) = self.context.as_mut() {
+            c.shown_atlas = None;
+            if let Some(a) = &c.atlas {
+                c.atlas_globals.write(
+                    &c.queue,
+                    (a.width as f32, a.height as f32),
+                    &self.fade.for_atlas(),
+                    0.,
+                    a.height as f32,
+                );
+            }
+        }
     }
 
     fn update_canvas_globals(&mut self) {
@@ -2060,7 +2095,7 @@ impl Gpu {
                 context.atlas_globals.write(
                     &context.queue,
                     (width as f32, height as f32),
-                    &Fade::default(),
+                    &self.fade.for_atlas(),
                     0.,
                     height as f32,
                 );
@@ -2175,8 +2210,11 @@ impl Gpu {
             } = &*context;
             // Keep the canvas in one ordered draw. Most frames only need the
             // red mask and the finished blur atlas, even as exact weights change.
-            let canvas_pipeline =
-                if !hdr && canvas.iter().all(Quad::text_or_blur) { text_to_canvas } else { quad_to_canvas };
+            let canvas_pipeline = if !hdr && canvas.iter().all(|q| q.text_or_blur() && q.wave[1] == 0.) {
+                text_to_canvas
+            } else {
+                quad_to_canvas
+            };
             let writes = |pass| timer.as_ref().and_then(|t| t.writes(pass));
             let transparent = Some(wgpu::Color::TRANSPARENT);
             if let Some(count) = tiles {
@@ -2520,7 +2558,7 @@ impl Gpu {
             c.config.hdr = requested;
             c.output = None;
             c.configured = false;
-            self.changed = true;
+            self.set_color_range(requested);
         }
         Ok(())
     }

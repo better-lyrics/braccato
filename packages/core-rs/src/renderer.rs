@@ -1181,21 +1181,8 @@ impl View {
         self.theme =
             env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
         self.settings = self.theme.settings.clone();
-        self.theme.hdr_requested = ([
-            self.theme.active_gain,
-            self.theme.glow_gain,
-            self.theme.backing_gain,
-            self.theme.translation_gain,
-            self.theme.romanization_gain,
-            self.theme.instrumental_gain,
-            self.theme.ring_gain,
-        ]
-        .into_iter()
-        .any(|v| v > 1.)
-            || self.theme.numeric.hdr
-            || self.theme.animations.hdr())
-            && self.high_range();
-        self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask);
+        self.theme.hdr_requested = self.high_range() && self.theme.uses_hdr();
+        self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask, self.theme.edge_color);
     }
 
     /// Measures again on the next frame, and with `settle` slides the lines that moved from where

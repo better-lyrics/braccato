@@ -60,7 +60,6 @@ fn bounds(key: &str) -> Option<(f64, f64)> {
         | "instrumental-pulse-from-opacity" => (0., 1.),
         "word-pulse-weight" => (-800., 800.),
         "word-pulse-width" => (-0.25, 0.25),
-        k if k.ends_with("-hdr-gain") => (1., 4.),
         "expression-strength" => (0., 2.),
         "line-hover-plate-scale" | "line-hover-plate-scale-y" => (0., 4.),
         "instrumental-icon-origin" => (-4., 4.),
@@ -80,13 +79,22 @@ fn bounds(key: &str) -> Option<(f64, f64)> {
     Some(bounds)
 }
 
+pub(crate) fn album_color(value: &str) -> std::borrow::Cow<'_, str> {
+    if value == "album.primary" {
+        ALBUM_PRIMARY.into()
+    } else if value.contains("from album.primary ") {
+        value
+            .replace("from album.primary ", &format!("from {ALBUM_PRIMARY} "))
+            .into()
+    } else {
+        value.into()
+    }
+}
+
 impl Style {
     fn css(&mut self, selector: &'static str, key: &str, value: &str) {
-        let value = if value == "album.primary" {
-            ALBUM_PRIMARY
-        } else {
-            value
-        };
+        let value = album_color(value);
+        let value = value.as_ref();
         let palette;
         let value = if key.ends_with("color") && value.contains("album-primary(") {
             palette = value.replace("album-primary(", "var(--blyrics-album-primary, ");
@@ -479,7 +487,8 @@ impl Style {
                 lyrics_values::gradient::checked(layer).map_err(|e| f.failure("LY003", e))?;
             }
         }
-        let formula = v.starts_with("calc(") || expression::needs_program(v, "");
+        let formula = v.starts_with("calc(")
+            || (!v.starts_with("color(") && expression::needs_program(v, ""));
         let step = name == "step" || name.ends_with("-step");
         if step
             && !deferred(v)
@@ -515,6 +524,7 @@ impl Style {
                     "hsla(",
                     "oklab(",
                     "oklch(",
+                    "color(",
                     "color-mix(",
                 ]
                 .iter()
@@ -595,7 +605,11 @@ impl Style {
         {
             let key = match (path, name) {
                 ("word glow", "color") => Some("glow-color"),
-
+                ("word highlight", "edge-color") => {
+                    return Err(f.invalid(
+                        "Use a fixed or relative edge color. The sweep controls its position.",
+                    ));
+                }
                 ("word glow", "long-color") | ("word highlight", "direction") => Some(name),
                 _ => None,
             };
@@ -625,7 +639,6 @@ impl Style {
             crate::motion::combined(f, v)?;
         }
         if path == "line:active"
-            && name != "hdr-gain"
             && (combine
                 || numeric_motion
                     && (formula
@@ -647,10 +660,7 @@ impl Style {
         }
         if crate::paint::TEXT.contains(&path)
             && numeric_motion
-            && (path != "line"
-                || combine
-                || matches!(name, "width" | "glow-radius" | "hdr-gain")
-                || formula)
+            && (path != "line" || combine || matches!(name, "width" | "glow-radius") || formula)
         {
             return self.motion.formula(path, f);
         }

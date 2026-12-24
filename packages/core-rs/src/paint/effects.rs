@@ -27,7 +27,6 @@ impl Frame<'_> {
         let m = self.moment;
         let clock = Clock {
             weight: self.weight,
-            gains: &[],
             elapsed: m.lyric - self.line.start_s,
             duration: self.line.duration_s,
             index: 0,
@@ -96,7 +95,7 @@ impl Frame<'_> {
     }
 }
 
-pub(super) fn hover(frame: &Frame<'_>, layout: &LineLayout, placement: &Placement) -> Option<Paint> {
+pub(super) fn hover(frame: &Frame<'_>, placement: &Placement) -> Option<Paint> {
     if placement.hovered <= 0. {
         return None;
     }
@@ -107,7 +106,6 @@ pub(super) fn hover(frame: &Frame<'_>, layout: &LineLayout, placement: &Placemen
     inputs.line = placement.plate_progress;
     let clock = Clock {
         weight: frame.weight,
-        gains: &layout.gains,
         elapsed: placement.plate_progress,
         duration: 1.,
         index: 0,

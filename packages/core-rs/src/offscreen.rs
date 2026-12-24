@@ -175,7 +175,7 @@ impl Renderer {
             return Err("Invalid dimensions".into());
         }
         gpu.resize(w as f32, h as f32, 1.);
-        gpu.set_fade(theme.fade_top, theme.fade_bottom, theme.mask);
+        gpu.set_fade(theme.fade_top, theme.fade_bottom, theme.mask, theme.edge_color);
         let stage = host.mode.stage();
         let mut measured = typesetter.measure(w as f32, stage, song, theme).ok_or("Cannot shape lyrics")?;
         gpu.set_sampled_masks(crate::layout::native::sampled_masks(song, theme));
@@ -738,7 +738,7 @@ mod tests {
         let mask =
             crate::backdrop::mask("linear-gradient(to bottom, transparent 0%, transparent 50%, transparent 100%)")
                 .unwrap();
-        renderer.gpu.set_fade((0., 0.), (0., 0.), Some(mask));
+        renderer.gpu.set_fade((0., 0.), (0., 0.), Some(mask), None);
         renderer.render(0.25).unwrap();
         assert_eq!(ink(&renderer.readback().unwrap()), 0);
         let edge =
@@ -750,7 +750,7 @@ mod tests {
         renderer.gpu.set_mask_region(edge, 219., 438.);
         renderer.render(0.25).unwrap();
         assert_eq!(ink(&renderer.readback().unwrap()), ink(&shrunk));
-        renderer.gpu.set_fade((0., 0.), (0., 0.), None);
+        renderer.gpu.set_fade((0., 0.), (0., 0.), None, None);
         renderer.resize((517, 335)).unwrap();
         renderer.render(0.5).unwrap();
         assert_eq!(renderer.readback().unwrap().len(), 517 * 335 * 4);
@@ -788,7 +788,7 @@ mod tests {
     fn seeks_in_each_layout_and_switches_output_format() {
         use crate::program::{Host, LayoutMode::*, ThemeSource};
         let lyrics:Vec<Lyric>=serde_json::from_str(r#"[{"words":"First light","startTimeMs":0,"durationMs":2300},{"words":"Second line","startTimeMs":1700,"durationMs":2000},{"words":"Finish","startTimeMs":4000,"durationMs":1000}]"#).unwrap();
-        let source:ThemeSource=serde_json::from_str(r#"{"rules":[{"conditions":["playing","synced"],"values":{"--blyrics-active-hdr-gain":"4","--blyrics-text-color":"white"}}]}"#).unwrap();
+        let source:ThemeSource=serde_json::from_str(r#"{"rules":[{"conditions":["playing","synced"],"values":{"--blyrics-lyric-active-color":"color(srgb-linear 4 4 4)"}}]}"#).unwrap();
         for mode in [Scroll, Stage, Pip, PipStage] {
             let program = source.select(SyncType::Synced, true, false);
             let song = build_song(

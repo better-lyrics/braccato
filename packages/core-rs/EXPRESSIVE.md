@@ -164,7 +164,7 @@ In keyframes, motion formulas and focus, `combine(…)` stacks with the underlyi
 | Rule | Properties |
 | --- | --- |
 | Add | `font-weight` (weight units), `width` (fraction of original advance), `letter-spacing` and `translate-x` / `translate-y` (px or em), `blur` and `glow-radius` (px), `hue-rotate` (degrees) |
-| Multiply | `scale`, `scale-x`, `scale-y`, `opacity`, `glow`, `hdr-gain`, `brightness`, `saturate` |
+| Multiply | `scale`, `scale-x`, `scale-y`, `opacity`, `glow`, `brightness`, `saturate` |
 | Add | `rotate`, `skew-x`, `skew-y`, `direction` (degrees), `sepia` (0–1), `feather`, `radius-to`, `shadow-x`, `shadow-y`, `shadow-blur`, `border-width`, `border-radius` (px) |
 | Multiply | `glow-opacity`, `plate-scale`, `plate-scale-y` |
 | Replace | Text, glow, box, backdrop and shadow colors, `text-shadow`, origins, font axes, plate bands, clip and keyframe |
@@ -242,35 +242,35 @@ pnpm bench --expressive --weight-stages exact --scenarios kettle --start 9 --run
 
 ### HDR highlights
 
-Use `when hdr` when the display reports high dynamic range and the browser accepts extended WebGPU output. `when sdr` covers every other case, including WebGL2. Moving the window or changing display mode selects the matching rules live. Combine either condition with other groups, using one range per nesting path.
-
-Compile this Rics example and pass its rules to `setTheme`.
+Use `color(srgb-linear …)` for linear-light RGB. Reference white is `1 1 1`. In Default, the sung text reaches 1.2× reference white and the moving edge reaches 1.5×. These settings apply to the main lyric row. Backing vocals and romanization keep their own colors. A line with no word timings has no moving edge.
 
 ```css
 @lyrics {
   when hdr and richsync {
-    @keyframes flare {
-      40% { hdr-gain: 2.5; }
-    }
-    line:active { hdr-gain: 1.25; }
     word {
-      hdr-gain: 1 + expression.intensity;
-      glow { enabled: true; hdr-gain: 1.5; }
+      active-color: color(srgb-linear 1.2 1.2 1.2);
+      highlight { edge-color: color(srgb-linear 1.5 1.5 1.5); }
     }
-    letter { animation: flare when(letter.duration > 300ms); }
   }
-  when sdr { line:active { color: #fff4dd; } }
 }
 ```
 
-`hdr-gain` multiplies linear light. Values start at 1 and the product caps at 4. A letter at 2.5× on a 2× word reaches 4×. Opacity, backgrounds and images stay unchanged. SDR ignores gain.
+`edge-color` tints the fully lit side of the sweep and fades over one feather width on either side. Its alpha controls tint strength. The text keeps its opacity and the glow keeps its own color. Try `#ffe3ab` for a warm edge on SDR.
 
-- Use motion formulas on `line`, `word`, `syllable` and `letter`, focus formulas or keyframes to brighten both text and its glow. A missing endpoint returns to 1. Timing-only gains resolve at layout. Live inputs such as intensity follow playback.
-- `line:active` controls the sung color and instrumental fill. `word { glow { … } }` controls light entering the blur. Each multiplies with motion on its own layer.
-- Set `hdr-gain` directly on `backing`, `translation`, `romanization`, `instrumental` or its `ring`. The ring multiplies the instrumental fill gain.
+To brighten an album color, multiply its linear channels. Relative colors accept `srgb` or `srgb-linear` with `r`, `g`, `b` and `alpha`. Omitting `/ alpha` preserves the source opacity.
 
-A matching theme that can exceed 1 requests a 16-bit extended sRGB canvas, even between peaks. Neutral themes keep the preferred 8-bit format. Actual brightness depends on the display and OS.
+```css
+@lyrics {
+  when hdr {
+    word {
+      active-color: color(from album.primary srgb-linear calc(r * 1.2) calc(g * 1.2) calc(b * 1.2));
+    }
+  }
+}
+```
 
-For direct CSS, the two independent base gains are `--blyrics-active-hdr-gain` and `--blyrics-glow-hdr-gain`. The vertex shader applies per-glyph motion gain to text and halo masks before filtering. With display-scoped rules, `braccato:dynamic-range` reports the selected scope in `event.detail.hdr`. Check `renderer.stats().hdr` for the actual canvas format. A 2D `snapshot()` stays SDR.
+The renderer requests extended WebGPU output for colors above reference white, including animation stops. Each channel tops out at 4× in linear light. SDR clips channels to reference white. Use `when hdr` and `when sdr` for different palettes. The renderer follows display changes and uses SDR on WebGL2 or when the browser declines extended output.
+
+Direct CSS uses `--blyrics-word-active-color`, `--blyrics-edge-color` and `--blyrics-glow-color`. With display-scoped rules, `braccato:dynamic-range` reports the selected scope in `event.detail.hdr`. Check `renderer.stats().hdr` for the actual canvas format. A 2D `snapshot()` stays SDR.
 
 Run `pnpm exec tsx tooling/browser/hdr.ts` after a build to check scope switching, fallback and the float values written to the canvas.

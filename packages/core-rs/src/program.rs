@@ -89,8 +89,13 @@ impl Host {
         let size = |key: &str, default: f32| {
             length(&resolve(&program.values, key), Some(root), root, Some(page)).unwrap_or(default)
         };
-        let mut theme =
-            Theme::resolve(program.settings.clone(), root, page, self.reduced_motion, &program.keyframes, |key| {
+        let mut theme = Theme::resolve(
+            program.settings.clone(),
+            root,
+            page,
+            self.reduced_motion,
+            &program.resolved_keyframes(),
+            |key| {
                 if self.mode != LayoutMode::Scroll
                     && matches!(
                         key,
@@ -164,7 +169,8 @@ impl Host {
                     _ => return resolve(&program.values, key),
                 };
                 format!("{value}px")
-            });
+            },
+        );
         let scalar = |value: String| {
             let Some(p) = crate::formula::Program::parse(&value) else { return value };
             let inputs = crate::formula::Inputs {
@@ -255,7 +261,19 @@ impl ThemeSource {
         fullscreen: bool,
         size: (f32, f32),
     ) -> ThemeProgram {
-        self.select_matching(sync, playing, fullscreen, false, |term| viewport_matches(term, size))
+        self.select_for_display(sync, playing, fullscreen, size, false)
+    }
+
+    /// Select rules for the target viewport and dynamic range.
+    pub fn select_for_display(
+        &self,
+        sync: crate::model::SyncType,
+        playing: bool,
+        fullscreen: bool,
+        size: (f32, f32),
+        hdr: bool,
+    ) -> ThemeProgram {
+        self.select_matching(sync, playing, fullscreen, hdr, |term| viewport_matches(term, size))
     }
     pub(crate) fn select_matching(
         &self,
@@ -355,12 +373,24 @@ fn blocks(mut css: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 impl ThemeProgram {
+    fn resolved_keyframes(&self) -> std::borrow::Cow<'_, Keyframes> {
+        let mut frames = std::borrow::Cow::Borrowed(&self.keyframes);
+        if self.keyframes.values().flatten().any(|f| f.values.values().any(|v| v.contains("var("))) {
+            for value in frames.to_mut().values_mut().flatten().flat_map(|f| f.values.values_mut()) {
+                if value.contains("var(") {
+                    *value = expand(value, &self.values, &mut 32).unwrap_or_default();
+                }
+            }
+        }
+        frames
+    }
+
     pub fn from_stylesheet(css: &str) -> Self {
-        Self::import(css, None, None)
+        Self::import(css, None, None, false)
     }
 
     pub fn from_stylesheet_for(css: &str, sync: crate::model::SyncType, playing: bool, fullscreen: bool) -> Self {
-        Self::import(css, Some((sync.as_str(), playing, fullscreen)), None)
+        Self::import(css, Some((sync.as_str(), playing, fullscreen)), None, false)
     }
 
     pub fn from_stylesheet_at(
@@ -370,9 +400,21 @@ impl ThemeProgram {
         fullscreen: bool,
         size: (f32, f32),
     ) -> Self {
-        Self::import(css, Some((sync.as_str(), playing, fullscreen)), Some(size))
+        Self::from_stylesheet_for_display(css, sync, playing, fullscreen, size, false)
     }
-    fn import(css: &str, state: Option<(&str, bool, bool)>, size: Option<(f32, f32)>) -> Self {
+
+    /// Import scoped CSS for the target viewport and dynamic range.
+    pub fn from_stylesheet_for_display(
+        css: &str,
+        sync: crate::model::SyncType,
+        playing: bool,
+        fullscreen: bool,
+        size: (f32, f32),
+        hdr: bool,
+    ) -> Self {
+        Self::import(css, Some((sync.as_str(), playing, fullscreen)), Some(size), hdr)
+    }
+    fn import(css: &str, state: Option<(&str, bool, bool)>, size: Option<(f32, f32)>, hdr: bool) -> Self {
         let matches = |filter: &str| {
             state.is_some_and(|(sync, playing, full)| {
                 filter.split_whitespace().all(|term| match term {
@@ -380,7 +422,8 @@ impl ThemeProgram {
                     "paused" => !playing,
                     "fullscreen" => full,
                     "windowed" => !full,
-                    "sdr" => true,
+                    "sdr" => !hdr,
+                    "hdr" => hdr,
                     other => other == sync || size.is_some_and(|s| viewport_matches(other, s)),
                 })
             })
@@ -472,34 +515,36 @@ impl ThemeProgram {
         self.for_viewport(root, (1280., 720.))
     }
     pub fn for_viewport(&self, root: f32, viewport: (f32, f32)) -> Theme {
-        Theme::resolve(self.settings.clone(), root, viewport, false, &self.keyframes, |key| resolve(&self.values, key))
+        Theme::resolve(self.settings.clone(), root, viewport, false, &self.resolved_keyframes(), |key| {
+            resolve(&self.values, key)
+        })
     }
 }
 
 pub(crate) fn resolve(values: &Properties, key: &str) -> String {
-    fn expand(mut value: &str, props: &Properties, budget: &mut usize) -> Option<String> {
-        let mut out = String::new();
-        while let Some((prefix, after)) = value.split_once("var(") {
-            *budget = budget.checked_sub(1)?;
-            out.push_str(prefix);
-            let mut depth = 0;
-            let i = after.find(|c| {
-                match c {
-                    '(' => depth += 1,
-                    ')' if depth == 0 => return true,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                false
-            })?;
-            let (key, fallback) = after[..i].split_once(',').unwrap_or((&after[..i], ""));
-            out.push_str(&expand(props.get(key.trim()).map_or(fallback.trim(), String::as_str), props, budget)?);
-            value = &after[i + 1..];
-        }
-        out.push_str(value);
-        Some(out)
-    }
     values.get(key).and_then(|v| expand(v, values, &mut 32)).unwrap_or_default()
+}
+fn expand(mut value: &str, props: &Properties, budget: &mut usize) -> Option<String> {
+    let mut out = String::new();
+    while let Some((prefix, after)) = value.split_once("var(") {
+        *budget = budget.checked_sub(1)?;
+        out.push_str(prefix);
+        let mut depth = 0;
+        let i = after.find(|c| {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return true,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            false
+        })?;
+        let (key, fallback) = after[..i].split_once(',').unwrap_or((&after[..i], ""));
+        out.push_str(&expand(props.get(key.trim()).map_or(fallback.trim(), String::as_str), props, budget)?);
+        value = &after[i + 1..];
+    }
+    out.push_str(value);
+    Some(out)
 }
 
 use lyrics_values::length;
@@ -870,6 +915,27 @@ mod tests {
         );
         assert!(ThemeProgram::from_stylesheet_at(css, SyncType::Richsync, true, false, (900., 551.)).values.is_empty());
     }
+    #[test]
+    fn native_hdr_rules_match_for_css_and_programs() {
+        let source = ThemeSource {
+            rules: vec![Rule {
+                conditions: vec!["hdr".into()],
+                values: [("--blyrics-edge-color".into(), "color(srgb 1.25 1 1)".into())].into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let css =
+            ":where(.brs-host[data-lyrics-hdr]) > .blyrics-container {--blyrics-edge-color:color(srgb 1.25 1 1);}";
+        for hdr in [false, true] {
+            let size = (800., 600.);
+            let program = source.select_for_display(SyncType::Richsync, true, false, size, hdr);
+            let imported = ThemeProgram::from_stylesheet_for_display(css, SyncType::Richsync, true, false, size, hdr);
+            assert_eq!(program.values, imported.values);
+            assert_eq!(Host::default().resolve(&program, size).uses_hdr(), hdr);
+        }
+    }
+
     #[test]
     fn relative_palette_uses_unclipped_channels_and_host_seed() {
         let mut values = Properties::default();

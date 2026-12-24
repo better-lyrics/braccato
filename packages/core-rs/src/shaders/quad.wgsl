@@ -19,8 +19,10 @@ struct Globals {
     top: f32,
     height: f32,
     left: f32,
+    hdr: f32,
     // With a negative top fade, two (position, opacity) pairs per vector.
     stops: array<vec4<f32>,5>,
+    edge: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -57,11 +59,9 @@ struct Varyings {
     @location(5) fade: vec2<f32>,
 }
 
-fn amplify(color: vec4<f32>, gain: f32) -> vec4<f32> {
-    let rgb = color.rgb / max(color.a, 1e-8);
-    let linear = select(pow((rgb + 0.055) / 1.055, vec3<f32>(2.4)), rgb / 12.92, rgb <= vec3<f32>(0.04045)) * gain;
-    let encoded = select(1.055 * pow(linear, vec3<f32>(1.0 / 2.4)) - 0.055, linear * 12.92, linear <= vec3<f32>(0.0031308));
-    return vec4<f32>(encoded * color.a, color.a);
+// Clip straight RGB to reference white on SDR, before coverage or blending.
+fn output_color(c: vec4<f32>) -> vec4<f32> {
+    return select(vec4<f32>(min(c.rgb, vec3<f32>(c.a)), c.a), c, globals.hdr > 0.0);
 }
 
 fn project(instance: Instance, vertex: u32) -> Varyings {
@@ -75,12 +75,8 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
     }
     let pos = instance.rect.xy + local * instance.rect.zw;
     out.texel = mix(instance.uv.xy, instance.uv.zw, corner);
-    out.unlit = instance.unlit;
-    out.lit = instance.lit;
-    if instance.wave.y > 1.0 && instance.ramp.w == 0.0 && (i32(instance.wave.z) & 3) == 1 && instance.wave.z > 0.0 {
-        out.unlit = amplify(instance.unlit, instance.wave.y);
-        out.lit = amplify(instance.lit, instance.wave.y);
-    }
+    out.unlit = output_color(instance.unlit);
+    out.lit = output_color(instance.lit);
     out.ramp = instance.ramp;
     out.wave = instance.wave;
     out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));
@@ -144,9 +140,17 @@ fn blurred(in: Varyings) -> vec4<f32> {
     return textureSampleLevel(blur_atlas, blur_sampler, in.texel / size, 0.0);
 }
 
+// A moving tint on the fully sung side, fading over a feather width
+// on either side of the crest. It inherits the ink's opacity.
 fn tint(in: Varyings, coverage: f32) -> vec4<f32> {
-    let lit = clamp(dot(in.texel, in.ramp.xy) + in.ramp.z, 0.0, 1.0);
-    return mix(in.unlit, in.lit, lit) * coverage;
+    let ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
+    var sung = in.lit;
+    if in.wave.y > 0.0 {
+        let edge = output_color(vec4<f32>(globals.edge.rgb, 1.0));
+        let band = 1.0 - smoothstep(0.0, 1.0, abs(ramp - 1.0));
+        sung = vec4<f32>(mix(in.lit.rgb, edge.rgb * in.lit.a, globals.edge.a * in.wave.y * band), in.lit.a);
+    }
+    return mix(in.unlit, sung, clamp(ramp, 0.0, 1.0)) * coverage;
 }
 
 // Quad::text_or_blur guarantees a single mask sample at level zero or a finished blur.
