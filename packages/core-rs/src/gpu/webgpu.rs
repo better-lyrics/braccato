@@ -2336,6 +2336,93 @@ impl Gpu {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OutputSize {
+    hdr: bool,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Gpu {
+    pub async fn offscreen() -> Result<Self, String> {
+        // Keep device and queue ownership local, but enter the native driver loader only once.
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        let instance = INSTANCE
+            .get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
+            .clone();
+        let adapter =
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.map_err(|e| e.to_string())?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("braccato"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut gpu = Self::new()?;
+        gpu.context = Some(Context::new(Connected { instance, adapter, device, queue })?);
+        Ok(gpu)
+    }
+    pub fn set_hdr(&mut self, requested: bool) -> Result<(), String> {
+        let c = self.context.as_mut().ok_or("No GPU device")?;
+        if requested && c.atlas_format != wgpu::TextureFormat::Rgba16Float {
+            return Err("Adapter lacks filterable, blendable RGBA16Float".into());
+        }
+        if c.config.hdr != requested {
+            c.config.hdr = requested;
+            c.output = None;
+            c.configured = false;
+            self.set_color_range(requested);
+        }
+        Ok(())
+    }
+    pub fn device_queue(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
+        let context = self.context.as_ref()?;
+        Some((&context.device, &context.queue))
+    }
+    pub fn output(&self) -> Option<&wgpu::Texture> {
+        self.context.as_ref()?.output.as_ref()
+    }
+    pub fn readback(&self) -> Result<Vec<u8>, String> {
+        let c = self.context.as_ref().ok_or("no device")?;
+        let texture = self.output().ok_or("no frame")?;
+        let size = texture.size();
+        let row = size.width * if c.config.hdr { 8 } else { 4 };
+        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = c.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame export"),
+            size: u64::from(stride) * u64::from(size.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = c.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
+            },
+            size,
+        );
+        c.queue.submit([encoder.finish()]);
+        let (send, recv) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result);
+        });
+        c.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        recv.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let data = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+        let mut result = Vec::with_capacity((row * size.height) as usize);
+        for bytes in data.chunks_exact(stride as usize) {
+            result.extend_from_slice(&bytes[..row as usize]);
+        }
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2516,92 +2603,5 @@ mod tests {
         assert_eq!(cache.dirty, [0, 1, 2]);
         cache.compare(&inputs, &quads, true);
         assert_eq!(cache.dirty, [0, 1, 2, 3]);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct OutputSize {
-    hdr: bool,
-    width: u32,
-    height: u32,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Gpu {
-    pub async fn offscreen() -> Result<Self, String> {
-        // Keep device and queue ownership local, but enter the native driver loader only once.
-        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-        let instance = INSTANCE
-            .get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
-            .clone();
-        let adapter =
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.map_err(|e| e.to_string())?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("braccato"),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut gpu = Self::new()?;
-        gpu.context = Some(Context::new(Connected { instance, adapter, device, queue })?);
-        Ok(gpu)
-    }
-    pub fn set_hdr(&mut self, requested: bool) -> Result<(), String> {
-        let c = self.context.as_mut().ok_or("No GPU device")?;
-        if requested && c.atlas_format != wgpu::TextureFormat::Rgba16Float {
-            return Err("Adapter lacks filterable, blendable RGBA16Float".into());
-        }
-        if c.config.hdr != requested {
-            c.config.hdr = requested;
-            c.output = None;
-            c.configured = false;
-            self.set_color_range(requested);
-        }
-        Ok(())
-    }
-    pub fn device_queue(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
-        let context = self.context.as_ref()?;
-        Some((&context.device, &context.queue))
-    }
-    pub fn output(&self) -> Option<&wgpu::Texture> {
-        self.context.as_ref()?.output.as_ref()
-    }
-    pub fn readback(&self) -> Result<Vec<u8>, String> {
-        let c = self.context.as_ref().ok_or("no device")?;
-        let texture = self.output().ok_or("no frame")?;
-        let size = texture.size();
-        let row = size.width * if c.config.hdr { 8 } else { 4 };
-        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = c.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame export"),
-            size: u64::from(stride) * u64::from(size.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = c.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
-            },
-            size,
-        );
-        c.queue.submit([encoder.finish()]);
-        let (send, recv) = std::sync::mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = send.send(result);
-        });
-        c.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-        recv.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        let data = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
-        let mut result = Vec::with_capacity((row * size.height) as usize);
-        for bytes in data.chunks_exact(stride as usize) {
-            result.extend_from_slice(&bytes[..row as usize]);
-        }
-        Ok(result)
     }
 }
