@@ -36,7 +36,7 @@ function pipeline(device, label, module, format, stride, blend, shader = {}) {
 // Pass byte offsets and lengths directly to writeBuffer to avoid making a
 // typed array for each upload. Read memory.buffer at the call site because
 // growing Wasm memory replaces the buffer. Each write copies synchronously.
-export function textPipelines(device, format, source, stride, memory, kind = "text") {
+export function textPipelines(device, format, source, stride, memory, kind, palette) {
 	const module = device.createShaderModule({ code: source });
 	let text;
 	if (kind === "panels") {
@@ -51,7 +51,7 @@ export function textPipelines(device, format, source, stride, memory, kind = "te
 	const filter = { magFilter: "linear", minFilter: "linear" };
 	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
 	const blur = device.createSampler(filter);
-	return { device, module, stride, text, line, blur, memory };
+	return { device, module, stride, text, line, blur, memory, palette };
 }
 
 function bind(device, program, ...resources) {
@@ -81,7 +81,7 @@ function present(groups, encoder, texture, globals, offset, count) {
 	const { device, text, line, blur } = programs;
 	let target = targets.get(globals);
 	if (!target) {
-		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur);
+		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur, { buffer: programs.palette });
 		targets.set(globals, target);
 	}
 	// A texture attachment saves a JS view object on each presentation.
@@ -99,7 +99,7 @@ function present(groups, encoder, texture, globals, offset, count) {
 	pass.end();
 	const lyrics = encoder.finish();
 	const background = backgrounds?.get(device)?.();
-	device.queue.submit(background ? [lyrics, background] : [lyrics]);
+	device.queue.submit(background ? [background, lyrics] : [lyrics]);
 }
 
 export function textBindings(programs, pages, atlas, buffer) {
@@ -113,7 +113,7 @@ export function glowBindings(programs, pages, atlas, buffer, code, size) {
 		layout: "auto",
 		compute: { module: device.createShaderModule({ code }), entryPoint: "cs_main" },
 	});
-	const source = bind(device, programs.glow, { buffer, size }, pages, line, atlas);
+	const source = bind(device, programs.glow, { buffer, size }, pages, line, atlas, { buffer: programs.palette });
 	return { ...textBindings(programs, pages, atlas, buffer), source };
 }
 
@@ -177,7 +177,7 @@ export function maskBindings(
 	const { masks, compose, clear, filter } = programs.effects;
 	const viewport = { buffer: globals };
 	const coverage = bind(device, masks, { buffer: edges });
-	const jobs = bind(device, compose, viewport, pages, line, empty, blur);
+	const jobs = bind(device, compose, viewport, pages, line, empty, blur, { buffer: programs.palette });
 	const wipe = bind(device, clear, viewport);
 	const across = bind(device, filter, viewport, atlas, blur);
 	const down = bind(device, filter, viewport, scratch, blur);

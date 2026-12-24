@@ -57,7 +57,7 @@ const QUAD_BYTES: u64 = std::mem::size_of::<Quad>() as u64;
 const REGION_BYTES: u64 = std::mem::size_of::<BlurRegion>() as u64;
 
 #[cfg(not(feature = "webgl"))]
-const QUAD_SHADER: &str = include_str!("../shaders/quad.wgsl");
+const QUAD_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/quad.wgsl"));
 #[cfg(not(feature = "webgl"))]
 const GLYPH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/glyphs.wgsl"));
 #[cfg(not(feature = "webgl"))]
@@ -510,6 +510,15 @@ impl BlurCache {
     }
 }
 
+fn palette_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Video palette"),
+        size: 48,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 /// Everything made from the device: what a frame draws with, and what it draws from.
 struct Context {
     // Held for the surface's sake.
@@ -566,6 +575,9 @@ struct Context {
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
     commands: commands::Targets<commands::Commands>,
     shown_atlas: Option<(u32, u32)>,
+    palette: wgpu::Buffer,
+    #[cfg(target_arch = "wasm32")]
+    palette_generation: u64,
     canvas_globals: Globals,
     atlas_globals: Globals,
     line_sampler: wgpu::Sampler,
@@ -865,6 +877,16 @@ impl Context {
                 sampler_entry(2),
                 quad_texture(3, wgpu::TextureViewDimension::D2),
                 sampler_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(48),
+                    },
+                    count: None,
+                },
             ],
         });
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1018,6 +1040,12 @@ impl Context {
             #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
             commands: commands::Targets::default(),
             shown_atlas: None,
+            #[cfg(target_arch = "wasm32")]
+            palette: owner.palette.clone(),
+            #[cfg(target_arch = "wasm32")]
+            palette_generation: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            palette: palette_buffer(&device),
             canvas_globals: Globals::new(&device, "canvas globals"),
             atlas_globals: Globals::new(&device, "atlas globals"),
             max_texture_size: device.limits().max_texture_dimension_2d,
@@ -1413,6 +1441,7 @@ impl Context {
                     wgpu::BindingResource::Sampler(&self.line_sampler),
                     wgpu::BindingResource::TextureView(atlas),
                     wgpu::BindingResource::Sampler(&self.blur_sampler),
+                    self.palette.as_entire_binding(),
                 ],
             )
         };
@@ -1682,6 +1711,17 @@ impl Gpu {
         self.context.as_ref().map_or(4096, |c| c.pages.as_ref().map_or(c.max_texture_size, |p| p.shelves.width))
             - PAGE_ALIGN
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn palette_change(&mut self) -> Option<bool> {
+        let context = self.context.as_mut()?;
+        let generation = context.owner.generation.get();
+        if context.palette_generation == generation {
+            return None;
+        }
+        context.palette_generation = generation;
+        Some(context.owner.video.get())
+    }
+
     pub fn redraw(&mut self) {
         self.changed = true;
     }
@@ -1979,6 +2019,7 @@ impl Gpu {
         let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
         // The glow texture has a fixed size independent of any large blur
         // rendered earlier. Seeking back always selects the same mip level.
+        let dynamic = |q: &Quad| q.lit[0] < 0. || q.unlit[0] < 0.;
         let tiled = has_jobs && compact && glow::fits(regions, atlas_used);
         let atlas_size = has_jobs.then(|| {
             if tiled {
@@ -1988,6 +2029,13 @@ impl Gpu {
             }
         });
         let resized = atlas_size != context.shown_atlas || tiled != context.tiled;
+        if changed {
+            for entry in &mut context.blur_cache.entries {
+                if entry.quads.iter().any(dynamic) {
+                    entry.quads.clear();
+                }
+            }
+        }
         context.blur_cache.compare(regions, jobs, resized);
         let blurring = atlas_size.is_some() && !context.blur_cache.dirty.is_empty();
         let configured = context.configured && (context.config.width, context.config.height) == size;

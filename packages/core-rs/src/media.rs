@@ -1,4 +1,4 @@
-//! Compiled paint subscriptions. A sample never changes the program, clock or layout.
+//! GPU paint subscriptions. Only a palette revision and availability cross into Rust.
 use crate::{
     layout::{LineLayout, Rgba},
     program::ThemeProgram,
@@ -6,31 +6,11 @@ use crate::{
     theme::Theme,
 };
 
-#[derive(Default, Clone, Copy, serde::Deserialize)]
-pub struct Sample {
-    pub sequence: u32,
-    pub timestamp: f64,
-    pub palette: [u32; 3],
-    pub brightness: f32,
-    pub available: u8,
-}
-
-impl Sample {
-    fn color(self, slot: usize, fallback: Rgba) -> Rgba {
-        if self.available & (1 << slot) == 0 {
-            return fallback;
-        }
-        let rgb = self.palette[slot];
-        let component = |shift: u32| ((rgb >> shift) & 255) as f32 / 255.;
-        [component(16), component(8), component(0), 1.]
-    }
-}
-
 #[derive(Default)]
 pub struct Media {
-    sample: Option<Sample>,
     colors: [Option<(usize, Rgba)>; 4],
     opacity: bool,
+    gpu: bool,
 }
 
 impl Media {
@@ -54,42 +34,36 @@ impl Media {
         self.apply(theme);
     }
 
-    pub fn update(&mut self, sample: Sample, theme: &mut Theme) -> bool {
-        if !sample.timestamp.is_finite()
-            || sample.timestamp < 0.
-            || sample.available > 15
-            || sample.palette.iter().any(|&rgb| rgb > 0xffffff)
-            || !(0. ..=1.).contains(&sample.brightness)
-            || self.sample.is_some_and(|last| sample.sequence <= last.sequence || sample.timestamp < last.timestamp)
-        {
-            return false;
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn gpu_frame(&mut self, enabled: bool, theme: &mut Theme) -> Option<bool> {
+        let changed = self.gpu != enabled;
+        self.gpu = enabled;
+        if !self.opacity && self.colors.iter().all(Option::is_none) {
+            return None;
         }
-        self.sample = Some(sample);
-        self.apply(theme)
+        if changed {
+            self.apply(theme);
+        }
+        Some(changed)
     }
 
-    fn apply(&self, theme: &mut Theme) -> bool {
-        let Some(sample) = self.sample else { return false };
-        let mut changed = false;
+    fn apply(&self, theme: &mut Theme) {
+        theme.video_glow = self.gpu && self.opacity;
         let text = &mut theme.typography;
         let mut long = text.long_glow.unwrap_or(text.glow);
         for (binding, dst) in self.colors.iter().zip([&mut text.active, &mut text.inactive, &mut text.glow, &mut long])
         {
             if let Some(&(slot, fallback)) = binding.as_ref() {
-                let next = sample.color(slot, fallback);
-                changed |= next != *dst;
-                *dst = next;
+                // Negative red tags a swatch for ink.wgsl. The actual color stays on the device.
+                *dst = if self.gpu { [-((slot + 1) as f32), 0., 0., 1.] } else { fallback };
             }
         }
         if self.colors[3].is_some() {
             text.long_glow = Some(long);
         }
         if self.opacity {
-            let next = if sample.available & 8 != 0 { sample.brightness } else { 1. };
-            changed |= next != theme.glow_opacity;
-            theme.glow_opacity = next;
+            theme.glow_opacity = 1.;
         }
-        changed
     }
 
     // Reuse the existing coverage masks, including for lines materialized while
@@ -130,25 +104,20 @@ impl Media {
 mod tests {
     use super::*;
     #[test]
-    fn only_subscribed_changes_wake_paint() {
+    fn only_switching_palette_availability_changes_the_paint_bindings() {
         let mut p = ThemeProgram::default();
         p.values.insert("--blyrics-lyric-active-color".into(), "var(--blyrics-video-secondary, red)".into());
         p.values.insert("--blyrics-highlight-glow-opacity".into(), "var(--blyrics-video-brightness, 1)".into());
         let mut theme = p.theme(16.);
         let mut media = Media::default();
-        let mut s = Sample { sequence: 1, timestamp: 1., available: 15, palette: [0, 255, 0], brightness: 0.4 };
-        assert!(!media.update(s, &mut theme));
+        assert_eq!(media.gpu_frame(true, &mut theme), None);
         media.bind(&p, &mut theme);
-        assert_eq!(theme.typography.active, [0., 0., 1., 1.]);
-        assert_eq!(theme.glow_opacity, 0.4);
-        s.palette[0] = 123;
-        s.sequence = 2;
-        assert!(!media.update(s, &mut theme));
-        s.available = 0;
-        assert!(!media.update(s, &mut theme));
-        s.sequence = 3;
-        assert!(media.update(s, &mut theme));
+        assert_eq!(theme.typography.active, [-2., 0., 0., 1.]);
+        assert!(theme.video_glow);
+        assert_eq!(media.gpu_frame(true, &mut theme), Some(false));
+        assert_eq!(media.gpu_frame(false, &mut theme), Some(true));
         assert_eq!(theme.typography.active, [1., 0., 0., 1.]);
         assert_eq!(theme.glow_opacity, 1.);
+        assert!(!theme.video_glow);
     }
 }

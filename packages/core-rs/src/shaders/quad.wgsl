@@ -31,6 +31,8 @@ struct Globals {
 @group(0) @binding(3) var blur_atlas: texture_2d<f32>;
 @group(0) @binding(4) var blur_sampler: sampler;
 
+@group(0) @binding(5) var<uniform> palette: array<vec4f, 3>;
+
 struct Instance {
     // x, y, width, height, in the units of `globals.viewport`.
     @location(1) rect: vec4<f32>,
@@ -75,8 +77,8 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
     }
     let pos = instance.rect.xy + local * instance.rect.zw;
     out.texel = mix(instance.uv.xy, instance.uv.zw, corner);
-    out.unlit = output_color(instance.unlit);
-    out.lit = output_color(instance.lit);
+    out.unlit = output_color(ink_color(instance.unlit));
+    out.lit = output_color(ink_color(instance.lit));
     out.ramp = instance.ramp;
     out.wave = instance.wave;
     out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));

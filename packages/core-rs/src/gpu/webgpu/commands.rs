@@ -15,6 +15,7 @@ extern "C" {
         stride: u32,
         memory: &JsValue,
         kind: &str,
+        palette: &JsValue,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = textBindings)]
     fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
@@ -219,6 +220,7 @@ impl Context {
                         QUAD_BYTES as u32,
                         &wasm_bindgen::memory(),
                         kind,
+                        self.palette.as_webgpu()?.as_ref(),
                     )
                     .ok()?,
                 );

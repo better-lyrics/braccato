@@ -146,17 +146,7 @@ export interface LineData {
 	animations: Animation[];
 }
 
-export interface MediaSample {
-	sequence: number;
-	timestamp: number;
-	palette: [number, number, number];
-	brightness: number;
-	/** Bits 0–2 indicate available RGB swatches, bit 3 indicates brightness. */
-	available: number;
-}
-
 export interface LyricsRenderer {
-	setMediaPaint(sample: MediaSample): boolean;
 	setLyrics(lyrics: Lyric[], options?: SetLyricsOptions): void;
 	setLanguage(language?: string | null): void;
 	/** Always false: the Rust renderer keeps the lyrics and rebuilds them itself. */

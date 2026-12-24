@@ -504,6 +504,76 @@ impl Style {
     ) -> Result<()> {
         let name = f.name.as_str();
         let v = f.value.as_str();
+        if matches!(
+            path,
+            "background" | "background video" | "background artwork" | "media video"
+        ) {
+            if let Some((_, Output::Setting(key))) = fields(path).iter().find(|(n, _)| *n == name) {
+                if scope.scoped() {
+                    return Err(
+                        f.invalid("Put player settings directly in @lyrics, outside when blocks.")
+                    );
+                }
+                let setting = match name {
+                    "auto-dim" | "enabled" | "scene-cut" if matches!(v, "true" | "false") => {
+                        v.to_owned()
+                    }
+                    "auto-dim" | "enabled" | "scene-cut" => {
+                        return Err(f.invalid("Use true or false."))
+                    }
+                    "color-stability" => v
+                        .strip_suffix('%')
+                        .and_then(number)
+                        .filter(|n| (0.0..=100.).contains(n))
+                        .ok_or_else(|| f.invalid("Use a percentage between 0% and 100%."))?
+                        .to_string(),
+                    "framerate" if v == "native" => "0".to_owned(),
+                    "framerate" => number(v)
+                        .filter(|n| n.is_finite() && *n >= 0.)
+                        .ok_or_else(|| f.invalid("Use native or a non-negative frame rate."))?
+                        .to_string(),
+                    "brightness-transition"
+                    | "brightness-interval"
+                    | "color-smoothing"
+                    | "transition" => {
+                        let (min, max) = match name {
+                            "brightness-interval" => (0., 1000.),
+                            "transition" => (0., 5000.),
+                            _ => (0., 2000.),
+                        };
+                        time(v)
+                            .filter(|n| (min..=max).contains(n))
+                            .ok_or_else(|| {
+                                f.invalid(format!("Use a time between {min}ms and {max}ms."))
+                            })?
+                            .to_string()
+                    }
+                    "blur-passes" | "sample-width" | "sample-height" | "brightness-sample-size" => {
+                        let n = if name == "blur-passes" {
+                            f.number(0., 40.)?
+                        } else if name == "brightness-sample-size" {
+                            f.number(8., 64.)?
+                        } else {
+                            f.number(32., 512.)?
+                        };
+                        if n.fract() != 0. {
+                            return Err(f.invalid("Use a whole number."));
+                        }
+                        n.to_string()
+                    }
+                    "saturation" => f.number(0., 3.)?.to_string(),
+                    "animation-speed" => f.number(0., 4.)?.to_string(),
+                    "highlight-gain" => f.number(1., 2.)?.to_string(),
+                    "dithering" => f.number(0., 0.1)?.to_string(),
+                    "hdr-dithering" => f.number(0., 2.)?.to_string(),
+                    _ => f.number(0., 1.)?.to_string(),
+                };
+                self.rule
+                    .settings
+                    .insert(format!("blyrics-shader-{key}"), setting);
+                return Ok(());
+            }
+        }
         if let Some(channel) = v.strip_prefix("video.") {
             if !video_inputs(path, name).contains(&v) {
                 return Err(f.invalid("Use video.primary, video.secondary or video.dominant for line colors, word fill or glow colors. Use video.brightness for word glow opacity."));

@@ -1040,14 +1040,6 @@ impl View {
         self.program = program;
         self.needs_build = true;
     }
-    pub fn set_media_paint(&mut self, sample: crate::media::Sample) -> bool {
-        if !self.media_paint.update(sample, &mut self.theme) {
-            return false;
-        }
-        self.paint_epoch = self.paint_epoch.wrapping_add(1);
-        self.gpu.redraw();
-        true
-    }
 
     pub fn font_property(&self, key: &str) -> String {
         crate::program::resolve(&self.program.values, key)
@@ -1984,6 +1976,14 @@ impl View {
         }
         if !self.gpu.is_ready() {
             return false;
+        }
+        if let Some(enabled) = self.gpu.palette_change().or_else(|| (!ready).then_some(false)) {
+            if let Some(changed) = self.media_paint.gpu_frame(enabled, &mut self.theme) {
+                if changed {
+                    self.paint_epoch = self.paint_epoch.wrapping_add(1);
+                }
+                self.gpu.redraw();
+            }
         }
         // The scroll events this frame's rendering brought have been dispatched by now.
         self.settling_frames = self.settling_frames.saturating_sub(1);

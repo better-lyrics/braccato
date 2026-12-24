@@ -11,7 +11,15 @@ fn main() {
         let path = format!("src/shaders/{shader}.wgsl");
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).expect("read WGSL");
-        let source = if shader == "glyphs" {
+        let source = if matches!(shader, "quad" | "glow") {
+            let ink_path = "src/shaders/ink.wgsl";
+            println!("cargo:rerun-if-changed={ink_path}");
+            let ink = std::fs::read_to_string(ink_path).expect("read palette shader");
+            let combined = format!("{source}\n{ink}");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join(format!("{name}.wgsl")), &combined).unwrap();
+            combined
+        } else if shader == "glyphs" {
             let input = if name == "glyphs" {
                 "@group(0) @binding(0) var<storage, read> records: array<vec4<u32>>;
                  fn load_record(i: u32) -> vec4<u32> { return records[i]; }"

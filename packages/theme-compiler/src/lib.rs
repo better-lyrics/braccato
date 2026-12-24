@@ -110,6 +110,18 @@ fn candidates(doc: &parser::Document, token: &str) -> Vec<&'static str> {
         if let Some((key, _)) = doc.pending.split_once(':') {
             let key = key.trim();
             let section = path.join(" ");
+            if (section == "background" && key == "auto-dim")
+                || (section == "background video" && key == "enabled")
+            {
+                return vec!["true", "false"];
+            }
+            if section.starts_with("background ") || section == "media video" {
+                return if key == "framerate" && section.ends_with(" video") {
+                    vec!["native"]
+                } else {
+                    vec![]
+                };
+            }
             if key.ends_with("easing") {
                 return schema::EASINGS
                     .iter()
@@ -705,6 +717,51 @@ mod tests {
         assert!(!compile("@lyrics { word { scale: album.primary; } }")
             .errors
             .is_empty());
+    }
+
+    #[test]
+    fn independent_video_settings() {
+        let result = compile("@lyrics { background { auto-dim: false; video { enabled: true; brightness-sample-size: 16; brightness-interval: 0ms; framerate: 144; color-smoothing: 0ms; brightness-transition: 0ms; blur-passes: 8; saturation: 1.5; warp-intensity: 1; } artwork { transition: 0.5s; } } media { video { framerate: native; color-smoothing: 75ms; color-stability: 15%; scene-cut: false; } } }");
+        assert!(result.errors.is_empty());
+        let settings = &result.rules[0].settings;
+        assert_eq!(settings["blyrics-shader-videoFrameRate"], "144");
+        assert_eq!(settings["blyrics-shader-videoBrightnessInterval"], "0");
+        assert_eq!(settings["blyrics-shader-videoBrightnessSampleSize"], "16");
+        assert_eq!(settings["blyrics-shader-videoEnabled"], "true");
+        assert_eq!(settings["blyrics-shader-mediaFrameRate"], "0");
+        assert_eq!(settings["blyrics-shader-mediaColorResponse"], "75");
+        assert_eq!(settings["blyrics-shader-mediaColorStability"], "15");
+        assert_eq!(settings["blyrics-shader-mediaSceneCut"], "false");
+        for invalid in [
+            "color-stability: 101%",
+            "color-stability: -5%",
+            "color-stability: 1",
+            "scene-cut: 1",
+        ] {
+            assert!(
+                !compile(&format!("@lyrics {{ media {{ video {{ {invalid}; }} }} }}"))
+                    .errors
+                    .is_empty()
+            );
+        }
+        assert_eq!(settings["blyrics-shader-kawarpTransitionDuration"], "500");
+        assert_eq!(settings["blyrics-shader-autoDimBrightArtwork"], "false");
+        for invalid in [
+            "framerate: -1",
+            "brightness-sample-size: 65",
+            "brightness-interval: -1ms",
+            "enabled: yes",
+            "blur-passes: 1.25",
+            "color-smoothing: -1s",
+            "sample-width: 0",
+            "framerate: yes",
+        ] {
+            assert!(!compile(&format!(
+                "@lyrics {{ background {{ video {{ {invalid}; }} }} }}"
+            ))
+            .errors
+            .is_empty());
+        }
     }
 
     #[test]

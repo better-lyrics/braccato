@@ -293,7 +293,6 @@ export function createLyricsRenderer(rendererOptions) {
 	let pendingPosition = null;
 	let lastCss = null;
 	let program;
-	let media;
 	function applyTheme() {
 		if (!rust || lastCss === null) return;
 		if (program) rust.setProgram(lastCss, program);
@@ -379,7 +378,6 @@ export function createLyricsRenderer(rendererOptions) {
 			// Core leaves telling a reader's scroll apart to the host, through noteUserScroll.
 			rust.setScrollDetection(false);
 			applyTheme();
-			if (media) rust.setMediaPaint(media);
 			automatic?.theme(lastCss ?? "");
 			scrollElement = undefined;
 		} else if (nextMount !== mount || !attached) {
@@ -551,30 +549,6 @@ export function createLyricsRenderer(rendererOptions) {
 		setLanguage(language) {
 			if (song) song.options = { ...song.options, language };
 			if (!destroyed) rust?.setLanguage(normalizeLanguage(language));
-		},
-		setMediaPaint(sample) {
-			if (
-				destroyed ||
-				!sample ||
-				!Number.isInteger(sample.sequence) ||
-				sample.sequence < 0 ||
-				sample.sequence > 0xffffffff ||
-				!Number.isFinite(sample.timestamp) ||
-				sample.timestamp < 0 ||
-				!Number.isInteger(sample.available) ||
-				sample.available < 0 ||
-				sample.available > 15 ||
-				!Number.isFinite(sample.brightness) ||
-				sample.brightness < 0 ||
-				sample.brightness > 1 ||
-				!Array.isArray(sample.palette) ||
-				sample.palette.length !== 3 ||
-				!sample.palette.every((rgb) => Number.isInteger(rgb) && rgb >= 0 && rgb <= 0xffffff) ||
-				(media && (sample.sequence <= media.sequence || sample.timestamp < media.timestamp))
-			)
-				return false;
-			media = { ...sample, palette: [...sample.palette] };
-			return rust?.setMediaPaint(media) ?? false;
 		},
 		setTheme(css, input) {
 			if (destroyed) return false;

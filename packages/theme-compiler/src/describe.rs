@@ -558,7 +558,7 @@ pub mod guide {
             String::from("| Section | Properties and nested sections |\n| --- | --- |\n");
         for &root in schema::ROOT {
             describe("", "", root).unwrap_or_else(|| panic!("missing {root}"));
-            if !matches!(root, "@keyframes" | "word:active") {
+            if !matches!(root, "@keyframes" | "word:active" | "background" | "media") {
                 section(
                     &mut table,
                     root,
@@ -568,6 +568,14 @@ pub mod guide {
         }
         section(&mut table, "singer", schema::SINGER.to_vec());
         section(&mut table, "stop", motion::FRAME.to_vec());
+        // Keep global player controls together after the lyric sections.
+        for root in ["background", "media"] {
+            section(
+                &mut table,
+                root,
+                schema::fields(root).iter().map(|f| f.0).collect(),
+            );
+        }
         let mut inputs = String::from("| Input | Available on | Meaning |\n| --- | --- | --- |\n");
         for g in schema::INPUTS {
             let targets = ["line", "word", "syllable", "letter"]

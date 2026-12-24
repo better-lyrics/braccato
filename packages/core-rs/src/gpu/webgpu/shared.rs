@@ -20,6 +20,9 @@ pub(super) struct Owner {
     queue: wgpu::Queue,
     pub(super) fault: Rc<Cell<Option<DeviceFault>>>,
     listeners: Listeners,
+    pub(super) palette: wgpu::Buffer,
+    pub(super) generation: Cell<u64>,
+    pub(super) video: Cell<bool>,
 }
 
 impl Owner {
@@ -73,7 +76,21 @@ impl Owner {
                 }
             }),
         );
-        Ok((Rc::new(Self { instance, adapter, device, queue, fault, listeners }), surface))
+        let palette = palette_buffer(&device);
+        Ok((
+            Rc::new(Self {
+                instance,
+                adapter,
+                device,
+                queue,
+                fault,
+                listeners,
+                palette,
+                generation: Cell::new(0),
+                video: Cell::new(false),
+            }),
+            surface,
+        ))
     }
 }
 
@@ -151,6 +168,23 @@ impl BackgroundSurface {
     #[wasm_bindgen(getter)]
     pub fn lost(&self) -> bool {
         self.connection.owner.fault.get().is_some()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn palette(&self) -> JsValue {
+        self.connection.owner.palette.as_webgpu().expect("browser WebGPU").clone().into()
+    }
+
+    /// Signal a submitted palette or a return to the theme's fallback colors.
+    /// Only the revision crosses into Wasm, never the pixels or swatches.
+    #[wasm_bindgen(js_name=publishPalette)]
+    pub fn publish_palette(&self, video: bool) {
+        let owner = &self.connection.owner;
+        owner.video.set(video);
+        owner.generation.set(owner.generation.get().wrapping_add(1));
+        for wake in owner.listeners.borrow().iter().filter_map(Weak::upgrade) {
+            wake();
+        }
     }
 
     pub fn configure(&self, hdr: bool) -> Result<bool, JsValue> {

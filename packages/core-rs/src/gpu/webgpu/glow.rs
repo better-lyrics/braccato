@@ -64,7 +64,7 @@ impl Gpu {
 }
 
 #[cfg(not(feature = "webgl"))]
-pub(super) const SHADER: &str = include_str!("../../shaders/glow.wgsl");
+pub(super) const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/glow.wgsl"));
 
 #[cfg(not(feature = "webgl"))]
 pub(super) fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
@@ -103,6 +103,7 @@ impl Context {
                 wgpu::BindingResource::TextureView(&self.pages.as_ref().unwrap().view),
                 wgpu::BindingResource::Sampler(&self.line_sampler),
                 wgpu::BindingResource::TextureView(self.glow_view.as_ref().unwrap()),
+                self.palette.as_entire_binding(),
             ],
         );
         self.bindings.glow = Some((stream.capacity, group));

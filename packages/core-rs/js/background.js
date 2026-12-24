@@ -1,19 +1,20 @@
 // Optional browser side of a BackgroundSurface. The build embeds the validated
-// WGSL here, outside the lyrics bundle. Only small analysis tiles leave the GPU.
+// WGSL here, outside the lyrics bundle. Palette and brightness stay on the device.
 const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
 
 // Accept the flat Shaders export and a versioned envelope. Never copy arbitrary
 // fields onto a GPU descriptor or apply an imported preset to user storage.
-export function backgroundSettings(input, video) {
+export function backgroundSettings(input, video, overrides = {}) {
 	const raw = input && typeof input === "object" && !Array.isArray(input) ? input : {};
-	const config =
+	const preset =
 		(raw.version === "2.0"
 			? raw.settings
 			: raw.version === undefined || raw.version === 1
 				? (raw.gradientSettings ?? raw)
 				: null) ?? {};
+	const config = { ...preset, ...overrides };
 	const number = (key, fallback, min, max) => (Number.isFinite(config[key]) ? clamp(config[key], min, max) : fallback);
 	const mode = (key, fallback, min, max) => number((video ? "video" : "kawarp") + key, fallback, min, max);
 	return {
@@ -29,11 +30,17 @@ export function backgroundSettings(input, video) {
 		strength:
 			config.autoDimBrightArtwork === false ? 0 : number(video ? "videoDimStrength" : "autoDimStrength", 0.3, 0, 1),
 		dimMs: number("videoBrightnessTransition", 150, 0, 2000),
-		interval: number("videoBrightnessInterval", 100, 100, 1000),
+		interval: number("videoBrightnessInterval", 100, 0, 1000),
+		grid: video ? Math.round(number("videoBrightnessSampleSize", 32, 8, 64)) : 32,
 		width: Math.round(number("videoSampleWidth", 208, 32, 512)),
 		height: Math.round(number("videoSampleHeight", 117, 32, 512)),
-		rate: number("videoFrameRate", 0, 0, 60),
+		rate: number("videoFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
 		response: number("videoColorResponse", 250, 0, 2000),
+		mediaRate: number("mediaFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
+		mediaResponse: number("mediaColorResponse", 100, 0, 2000),
+		stability: number("mediaColorStability", 15, 0, 100) / 100,
+		sceneCut: config.mediaSceneCut !== false,
+		squareGrid: Number.isFinite(config.videoBrightnessSampleSize),
 		transition: number("kawarpTransitionDuration", 1000, 0, 5000),
 	};
 }
@@ -48,7 +55,17 @@ function watchLoss(device, callback) {
 export async function createBackground(
 	acquire,
 	canvas,
-	{ settings, hdr = false, onSample, needsSample = () => !!onSample, onError, profile = false, batch = false } = {},
+	{
+		settings,
+		hdr = false,
+		overrides,
+		palette = false,
+		render = true,
+		onError,
+		profile = false,
+		batch = false,
+		fullMap = false,
+	} = {},
 ) {
 	const surface = await acquire(canvas);
 	const device = surface.device;
@@ -60,7 +77,7 @@ export async function createBackground(
 			background = start(
 				surface,
 				canvas,
-				{ settings, hdr, onSample, needsSample, onError, profile },
+				{ settings, hdr, overrides, palette, render, onError, profile, fullMap },
 				batch ? acquire.joinPresentation : undefined,
 			);
 		} finally {
@@ -76,7 +93,12 @@ export async function createBackground(
 	}
 }
 
-function start(surface, canvas, { settings, hdr, onSample, needsSample, onError, profile }, joinPresentation) {
+function start(
+	surface,
+	canvas,
+	{ settings, hdr, overrides, palette, render, onError, profile, fullMap },
+	joinPresentation,
+) {
 	const device = surface.device;
 	const ctx = canvas.getContext("webgpu");
 	const win = canvas.ownerDocument.defaultView;
@@ -84,14 +106,16 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 	const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
 	const module = device.createShaderModule({ label: "Braccato background", code: shader });
 	const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-	const uniforms = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-	const data = new Float32Array(16);
+	const uniforms = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+	const data = new Float32Array(24);
 	const metrics = {
 		imports: 0,
 		importMs: 0,
 		frames: 0,
 		throttled: 0,
-		reads: 0,
+		analyses: 0,
+		palettes: 0,
+		mapAnalyses: 0,
 		gpuMs: 0,
 		ingestMs: 0,
 		outputMs: 0,
@@ -103,15 +127,25 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 			label: `background ${entryPoint}`,
 			layout: "auto",
 			vertex: { module, entryPoint: "vertex" },
-			fragment: { module, entryPoint, targets: [{ format }] },
+			fragment: { module, entryPoint, targets: entryPoint === "videoShared" ? [{ format }, { format }] : [{ format }] },
 		});
 		return { p, layout: p.getBindGroupLayout(0) };
 	};
-	const videoPipe = pipeline("video");
-	const artPipe = pipeline("artwork");
-	const tintPipe = pipeline("tint");
-	const blurPipe = pipeline("blur");
-	const analyzePipe = pipeline("analyze", "rgba8unorm");
+	// Keep an unblended map only when both consumers are present. The two
+	// attachments share one set of video samples and one draw.
+	const shareVideo = render && palette;
+	const videoPipe = render && pipeline(shareVideo ? "videoShared" : "video");
+	let artPipe;
+	const tintPipe = render && pipeline("tint");
+	const blurPipe = render && pipeline("blur");
+	const compute = (entryPoint) =>
+		device.createComputePipeline({
+			label: `Braccato ${entryPoint}`,
+			layout: "auto",
+			compute: { module, entryPoint },
+		});
+	const videoAnalysis = compute("analyzeVideo");
+	const mapAnalysis = compute("analyzeMap");
 	const views = new Set();
 	function texture(width, height, format = "rgba16float", extra = 0) {
 		const tex = device.createTexture({
@@ -133,11 +167,21 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		views.add(result);
 		return result;
 	}
-	const options = backgroundSettings(settings, true);
-	const maps = [texture(options.width, options.height), texture(options.width, options.height)];
-	const blurred = [texture(128, 128), texture(128, 128)];
-	const tile = texture(32, 32, "rgba8unorm", GPUTextureUsage.COPY_SRC);
-	const readback = device.createBuffer({ size: 8192, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+	const options = backgroundSettings(settings, true, overrides);
+	const raw = shareVideo ? texture(options.width, options.height) : null;
+	const maps = [];
+	function allocateMaps() {
+		if (!maps.length) maps.push(texture(options.width, options.height), texture(options.width, options.height));
+	}
+	if (render) allocateMaps();
+	const blurred = render ? [texture(128, 128), texture(128, 128)] : [];
+	const analysis = device.createBuffer({
+		label: "Palette and dimming",
+		// Three swatches, dimming state, two held accents and scene statistics.
+		size: 224,
+		usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+	});
+	const shared = surface.palette;
 	const timer =
 		profile && device.features.has("timestamp-query")
 			? {
@@ -149,15 +193,16 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 	function bind(pipe, src, old, external) {
 		const entries = [{ binding: 0, resource: sampler }];
 		if (src) entries.push({ binding: 1, resource: src.view });
-		if (pipe !== blurPipe && pipe !== analyzePipe) entries.push({ binding: 2, resource: { buffer: uniforms } });
+		if (pipe !== blurPipe && pipe !== tintPipe) entries.push({ binding: 2, resource: { buffer: uniforms } });
 		if (old) entries.push({ binding: 3, resource: old.view });
 		if (external) entries.push({ binding: 4, resource: external });
+		if (pipe === output) entries.push({ binding: 6, resource: { buffer: analysis } });
 		return device.createBindGroup({ layout: pipe.layout, entries });
 	}
-	const tintGroups = maps.map((m) => bind(tintPipe, m));
-	const analyzeGroups = maps.map((m) => bind(analyzePipe, m));
-	const blurGroups = blurred.map((m) => bind(blurPipe, m));
 	let output;
+	const tintGroups = render ? maps.map((m) => bind(tintPipe, m)) : [];
+
+	const blurGroups = blurred.map((m) => bind(blurPipe, m));
 	let outputGroups;
 	let extended = false;
 	let size = "";
@@ -177,15 +222,23 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 	let generation = 0;
 	let last = -1;
 	let imported = Number.NEGATIVE_INFINITY;
-	let lastRead = Number.NEGATIVE_INFINITY;
+	let lastDim = Number.NEGATIVE_INFINITY;
+	let lastPalette = Number.NEGATIVE_INFINITY;
+	let published = false;
+	let drawing = false;
+	let resetLight = true;
+	let dimUntil = 0;
 	let position = -1;
 	let clock = 0;
 	let fadeStart = 0;
 	let faded = 1;
-	let gain = 1;
-	let from = 1;
-	let target = 1;
-	let dimAt = 0;
+	function resetAnalysis() {
+		if (published) surface.publishPalette(false);
+		published = false;
+		resetLight = true;
+		dimUntil = 0;
+		lastDim = lastPalette = Number.NEGATIVE_INFINITY;
+	}
 	function configure() {
 		extended = surface.configure(!!hdr && high.matches);
 		const format = ctx.getConfiguration()?.format;
@@ -195,7 +248,7 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		size = `${canvas.width}x${canvas.height}`;
 		canvas.dataset.range = extended ? "hdr" : "sdr";
 	}
-	configure();
+	if (render) configure();
 	function stopFrame() {
 		if (frameId !== undefined) win.cancelAnimationFrame(frameId);
 		if (videoId !== undefined) source?.cancelVideoFrameCallback(videoId);
@@ -224,7 +277,8 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 	}
 	function invalidate() {
 		generation++;
-		imported = lastRead = Number.NEGATIVE_INFINITY;
+		imported = Number.NEGATIVE_INFINITY;
+		resetAnalysis();
 		position = -1;
 		dirty = true;
 		haveMap = false;
@@ -237,6 +291,7 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		schedule();
 	}
 	function display() {
+		if (!render) return;
 		try {
 			configure();
 			schedule();
@@ -262,16 +317,18 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		generation++;
 		source = next;
 		video = source?.tagName === "VIDEO";
-		config = backgroundSettings(settings, video);
-		canvas.style.opacity = source && config.enabled ? String(config.opacity) : "0";
-		if (!source || !config.enabled) {
+		config = backgroundSettings(settings, video, overrides);
+		drawing = render && config.enabled;
+		resetAnalysis();
+		canvas.style.opacity = source && drawing ? String(config.opacity) : "0";
+		if (!source || (!drawing && !palette)) {
 			source = null;
 			video = false;
 			haveMap = false;
 			return;
 		}
 		last = -1;
-		lastRead = imported = Number.NEGATIVE_INFINITY;
+		imported = Number.NEGATIVE_INFINITY;
 		position = -1;
 		dirty = true;
 		if (video) {
@@ -286,6 +343,8 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 				width,
 				height,
 			]);
+			allocateMaps();
+			artPipe ??= pipeline("artwork");
 			artGroups = maps.map((m) => bind(artPipe, art, m));
 			fadeStart = win.performance.now();
 			faded = 0;
@@ -293,8 +352,10 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		schedule();
 	}
 	function pass(encoder, pipe, group, view, offset, timestampWrites) {
+		const attachments = [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }];
+		if (raw && pipe === videoPipe) attachments.push({ ...attachments[0], view: raw.view });
 		const p = encoder.beginRenderPass({
-			colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }],
+			colorAttachments: attachments,
 			timestampWrites,
 		});
 		p.setPipeline(pipe.p);
@@ -302,29 +363,28 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		p.draw(3, 1, 0, offset);
 		p.end();
 	}
-	function currentGain(now) {
-		return config.dimMs && !reduced.matches ? from + (target - from) * cosine((now - dimAt) / config.dimMs) : target;
-	}
-	async function analyze(token) {
-		await readback.mapAsync(GPUMapMode.READ);
-		const bytes = new Uint8ClampedArray(readback.getMappedRange());
-		const pixels = new Uint8ClampedArray(4096);
-		for (let i = 0; i < 32; i++) pixels.set(bytes.subarray(i * 256, i * 256 + 128), i * 128);
-		readback.unmap();
-		if (disposed || token !== generation || canvas.ownerDocument.hidden) return;
-		metrics.reads++;
-		const levels = new Float32Array(1024);
-		for (let i = 0; i < 1024; i++)
-			levels[i] = (0.2126 * pixels[i * 4] + 0.7152 * pixels[i * 4 + 1] + 0.0722 * pixels[i * 4 + 2]) / 255;
-		const highlight = levels.sort()[921];
-		const next = Math.min(1, (1 - 0.8 * config.strength) / Math.max(0.001, highlight));
-		if (next !== target) {
-			dimAt = win.performance.now();
-			from = gain;
-			target = next;
-			schedule();
+	function analyze(encoder, external, publish) {
+		const pipe = external ? videoAnalysis : mapAnalysis;
+		const group = device.createBindGroup({
+			layout: pipe.getBindGroupLayout(0),
+			entries: [
+				{ binding: 0, resource: sampler },
+				external ? { binding: 4, resource: external } : { binding: 1, resource: video ? raw.view : maps[index].view },
+				{ binding: 2, resource: { buffer: uniforms } },
+				{ binding: 5, resource: { buffer: analysis } },
+			],
+		});
+		const pass = encoder.beginComputePass();
+		pass.setPipeline(pipe);
+		pass.setBindGroup(0, group);
+		pass.dispatchWorkgroups(1);
+		pass.end();
+		metrics.analyses++;
+		if (!external) metrics.mapAnalyses++;
+		if (publish) {
+			encoder.copyBufferToBuffer(analysis, 0, shared, 0, 48);
+			metrics.palettes++;
 		}
-		if (video) onSample?.(source, pixels, highlight);
 	}
 
 	async function record() {
@@ -360,37 +420,48 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		}
 		try {
 			if (surface.lost) throw Error("Background device lost");
-			if (size !== `${canvas.width}x${canvas.height}`) configure();
+			if (render && size !== `${canvas.width}x${canvas.height}`) configure();
 			if (video && (source.readyState < 2 || source.seeking || !source.videoWidth)) return;
 			const dt = last < 0 ? 0 : clamp(now - last, 0, 100);
 			last = now;
-			const animate = !reduced.matches && (!video || !source.paused);
+			const animate = drawing && !reduced.matches && (!video || !source.paused);
 			if (animate) clock += (dt * config.speed) / 1000;
 			if (video && !source.requestVideoFrameCallback && position !== source.currentTime) dirty = true;
 			const elapsed = now - imported;
-			const capture = dirty && (!video || !config.rate || elapsed >= 1000 / config.rate - 1);
-			if (!capture && !haveMap) {
-				schedule();
+			const capture =
+				(drawing || (!video && palette)) && dirty && (!video || !config.rate || elapsed >= 1000 / config.rate - 1);
+			const age = now - lastPalette;
+			const publish = palette && dirty && (!video || !config.mediaRate || age >= 1000 / config.mediaRate - 1);
+			// Drop skipped frames. The next decoded frame wakes us even for a static background.
+			if (video && source.requestVideoFrameCallback) dirty = false;
+			if (!capture && !publish && (!drawing || !haveMap || (!(animate && config.speed) && !dimUntil))) {
+				watchVideo();
+				if (video && !source.requestVideoFrameCallback && !source.paused) schedule();
 				return;
 			}
-			const timed = capture && timer && timer.result.mapState === "unmapped";
+			const timed = drawing && capture && timer && timer.result.mapState === "unmapped";
 			const stamp = (i) =>
 				timed ? { querySet: timer.querySet, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1 } : undefined;
 			const encoder = device.createCommandEncoder();
 			let response = 1;
+			let external;
+			if (video && (capture || publish)) {
+				const start = performance.now();
+				external = device.importExternalTexture({ source, colorSpace: "srgb" });
+				metrics.importMs += performance.now() - start;
+				metrics.imports++;
+				position = source.currentTime;
+				dirty = false;
+			}
 			if (capture) {
 				if (video) {
-					const start = performance.now();
-					const external = device.importExternalTexture({ source, colorSpace: "srgb" });
-					metrics.importMs += performance.now() - start;
-					metrics.imports++;
 					response = haveMap && config.response ? 1 - Math.exp(-elapsed / config.response) : 1;
 					pass(encoder, videoPipe, bind(videoPipe, null, maps[index], external), maps[1 - index].view, 0, stamp(0));
-					position = source.currentTime;
-					dirty = false;
 				} else {
 					const next =
-						haveMap && config.transition && !reduced.matches ? cosine((now - fadeStart) / config.transition) : 1;
+						drawing && haveMap && config.transition && !reduced.matches
+							? cosine((now - fadeStart) / config.transition)
+							: 1;
 					response = (next - faded) / Math.max(1 - faded, 1e-8);
 					faded = next;
 					dirty = faded < 1;
@@ -399,42 +470,62 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 				index = 1 - index;
 				haveMap = true;
 				imported = now;
-				pass(encoder, tintPipe, tintGroups[index], blurred[0].view);
-				for (let i = 0; i < config.passes; i++)
-					pass(encoder, blurPipe, blurGroups[i % 2], blurred[1 - (i % 2)].view, i);
+				if (drawing) {
+					pass(encoder, tintPipe, tintGroups[index], blurred[0].view);
+					for (let i = 0; i < config.passes; i++)
+						pass(encoder, blurPipe, blurGroups[i % 2], blurred[1 - (i % 2)].view, i);
+				}
 			}
-			const read =
-				capture &&
-				(config.strength || (video && needsSample())) &&
-				readback.mapState === "unmapped" &&
-				(now - lastRead >= config.interval - 1 || (!video && !dirty));
-			if (read) {
-				pass(encoder, analyzePipe, analyzeGroups[index], tile.view);
-				encoder.copyTextureToBuffer({ texture: tile.tex }, { buffer: readback, bytesPerRow: 256 }, [32, 32]);
-				lastRead = now;
+			const dim =
+				drawing && capture && config.strength > 0 && (now - lastDim >= config.interval - 1 || (!video && !dirty));
+			const duration = reduced.matches ? 0 : config.dimMs;
+			if (resetLight) {
+				encoder.clearBuffer(analysis);
+				resetLight = false;
 			}
-			gain = currentGain(now);
-
+			// A palette update may arrive between capped background captures.
+			// Sample this frame directly then, never a stale or smoothed map.
+			if (dim || publish) analyze(encoder, raw && capture ? null : external, publish);
+			if (dim) {
+				lastDim = now;
+				dimUntil = duration ? now + duration : 0;
+			}
+			const blend = !video || !published || !config.mediaResponse ? 1 : 1 - Math.exp(-age / config.mediaResponse);
+			if (publish) lastPalette = now;
+			const wide = video && palette && !config.squareGrid;
+			const gridWidth = wide ? (fullMap ? options.width : 64) : config.grid;
+			const gridHeight = wide ? (fullMap ? options.height : 36) : config.grid;
+			const samples = gridWidth * gridHeight;
 			data.set([
 				clock,
 				config.warp,
 				config.saturation,
 				config.dither * (extended ? config.hdrDither : 1),
 				response,
-				gain,
+				Number(video),
 				extended ? config.gain : 1,
 				Number(extended),
-				0.157,
-				0.157,
-				0.235,
-				0.15,
+				gridWidth,
+				samples,
+				Math.floor(samples * 0.9),
+				1 / gridWidth,
 				1 / options.width,
 				1 / options.height,
 				1 / canvas.width,
 				1 / canvas.height,
+				now,
+				duration,
+				dim ? config.strength : -1,
+				publish ? blend : -1,
+				1 / gridHeight,
+				video && published ? config.stability : 0,
+				Number(video && published && config.sceneCut),
+				Number(video && palette),
 			]);
 			device.queue.writeBuffer(uniforms, 0, data);
-			pass(encoder, output, outputGroups[config.passes % 2], ctx.getCurrentTexture().createView(), 0, stamp(2));
+			if (now >= dimUntil) dimUntil = 0;
+			if (drawing && haveMap)
+				pass(encoder, output, outputGroups[config.passes % 2], ctx.getCurrentTexture().createView(), 0, stamp(2));
 			if (timed) {
 				encoder.resolveQuerySet(timer.querySet, 0, 4, timer.resolve, 0);
 				encoder.copyBufferToBuffer(timer.resolve, 0, timer.result, 0, 32);
@@ -456,19 +547,22 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 							schedule();
 						}
 					}, fail);
-				if (read) analyze(token).catch(fail);
+				if (publish && generation === token) {
+					published = true;
+					surface.publishPalette(true);
+				}
 				if (timed) record().catch(fail);
 				if (generation !== token || !source) return;
 				watchVideo();
 				if (
 					dirty ||
 					(animate && config.speed) ||
-					gain !== target ||
+					now < dimUntil ||
 					(video && !source.paused && !source.requestVideoFrameCallback)
 				)
 					schedule();
 			}
-			// Mapping a readback before queue.submit would invalidate it.
+			// Publish only once the combined submission has reached the queue.
 			if (joined) queueMicrotask(submitted);
 			else submitted();
 			return buffer;
@@ -486,11 +580,12 @@ function start(surface, canvas, { settings, hdr, onSample, needsSample, onError,
 		canvas.ownerDocument.removeEventListener("visibilitychange", visibility);
 		for (const view of views) view.release();
 		uniforms.destroy();
-		readback.destroy();
+		resetAnalysis();
+		analysis.destroy();
 		timer?.querySet.destroy();
 		timer?.resolve.destroy();
 		timer?.result.destroy();
-		ctx.unconfigure();
+		if (render) ctx.unconfigure();
 		surface.free();
 	}
 	const leave = joinPresentation?.(device, prepare);

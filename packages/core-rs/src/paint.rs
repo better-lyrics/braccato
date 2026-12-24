@@ -137,7 +137,29 @@ fn premultiply(color: Rgba, alpha: f32) -> [f32; 4] {
     [color[0] * a, color[1] * a, color[2] * a, a]
 }
 
+// A negative red component selects a GPU swatch. Keep a sweep between
+// swatches (or a swatch and a fixed tint) in the existing color attribute.
+// All three components scale with alpha, just like ordinary premultiplied ink.
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    if a[0] < 0. || b[0] < 0. {
+        if t <= 0. || a == b {
+            return a;
+        }
+        if t >= 1. {
+            return b;
+        }
+        let (video, other, share) = if a[0] < 0. { (a, b, t) } else { (b, a, 1. - t) };
+        let slot = (video[0] / video[3].max(1e-8)).round();
+        let alpha = a[3] + (b[3] - a[3]) * t;
+        let second = if other[0] < 0. {
+            (other[0] / other[3].max(1e-8)).round()
+        } else {
+            // Seven bits per component leave room for rounding when opacity varies.
+            let rgb = |v: f32| (v.clamp(0., 1.) * 127.).round();
+            rgb(other[0]) * 16384. + rgb(other[1]) * 128. + rgb(other[2])
+        };
+        return [slot * alpha, second * alpha, share * alpha, alpha];
+    }
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
 }
 
@@ -663,6 +685,9 @@ impl Tint {
 }
 
 fn filtered(color: Rgba, placement: &Placement) -> Rgba {
+    if color[0] < 0. {
+        return color;
+    }
     let (s, b) = (placement.saturate, placement.brightness);
     if s == 1.0 && b == 1.0 && placement.tint.is_none() {
         return color;
@@ -1443,7 +1468,11 @@ fn draw_line<const EFFECTS: bool>(
                     }
                 }
                 if glowing {
-                    let lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                    let mut lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                    if theme.video_glow {
+                        // Reserve a distinct range for brightness-modulated static and video glows.
+                        lit[0] = if lit[0] < 0. { lit[0] - 32. * lit[3] } else { -8. * lit[3] - lit[0] };
+                    }
                     let halo = Quad { unlit: [0.0; 4], lit, ..quad };
                     blurs.last_mut().unwrap().quads.push(halo);
                 }

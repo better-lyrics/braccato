@@ -489,15 +489,6 @@ impl Renderer {
         self.shared.request_frame();
     }
 
-    #[wasm_bindgen(js_name=setMediaPaint)]
-    pub fn set_media_paint(&self, sample: JsValue) -> Result<bool, JsValue> {
-        let changed = self.shared.view.borrow_mut().set_media_paint(serde_wasm_bindgen::from_value(sample)?);
-        if changed {
-            self.shared.request_frame();
-        }
-        Ok(changed)
-    }
-
     #[wasm_bindgen(js_name=setProgram)]
     pub fn set_program(&self, css: &str, input: JsValue) -> Result<(), JsValue> {
         #[derive(serde::Deserialize)]
