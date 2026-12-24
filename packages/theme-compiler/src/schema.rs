@@ -162,6 +162,8 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         "background" => &[
             ("video", Nested),
             ("artwork", Nested),
+            ("brightness", Setting("backgroundBrightness")),
+            ("framerate", Setting("backgroundFrameRate")),
             ("highlight-gain", Setting("highlightGain")),
             ("auto-dim", Setting("autoDimBrightArtwork")),
         ],
@@ -193,6 +195,7 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             ("animation-speed", Setting("videoAnimationSpeed")),
             ("dithering", Setting("videoDithering")),
             ("hdr-dithering", Setting("videoHdrDitheringScale")),
+            ("brightness", Setting("videoBrightness")),
             ("opacity", Setting("videoOpacity")),
             ("dim-strength", Setting("videoDimStrength")),
         ],
@@ -203,6 +206,7 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             ("warp-intensity", Setting("kawarpWarpIntensity")),
             ("animation-speed", Setting("kawarpAnimationSpeed")),
             ("dithering", Setting("kawarpDithering")),
+            ("brightness", Setting("kawarpBrightness")),
             ("opacity", Setting("kawarpOpacity")),
             ("dim-strength", Setting("autoDimStrength")),
         ],
@@ -769,7 +773,7 @@ pub const EASINGS: &[Guide] = guides! {
 };
 
 pub const PROPERTIES: &[Guide] = guides! {
-    "framerate", "native or FPS", "Follow decoded frames or cap captures per second. Zero means native.", "native";
+    "framerate", "native or FPS", "Limit background draws or video samples per second. Zero means native.", "native";
     "color-smoothing", "Time · 0–2000 ms", "Blend successive colors over time. Zero disables blending.", "100ms";
     "color-stability", "Percentage · 0–100%", "Keep a similar lyric accent until a challenger beats its score by this margin.", "15%";
     "scene-cut", "Boolean", "Skip lyric color smoothing and stability on abrupt scene changes.", "true";

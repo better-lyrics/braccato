@@ -721,9 +721,10 @@ mod tests {
 
     #[test]
     fn independent_video_settings() {
-        let result = compile("@lyrics { background { auto-dim: false; video { enabled: true; brightness-sample-size: 16; brightness-interval: 0ms; framerate: 144; color-smoothing: 0ms; brightness-transition: 0ms; blur-passes: 8; saturation: 1.5; warp-intensity: 1; } artwork { transition: 0.5s; } } media { video { framerate: native; color-smoothing: 75ms; color-stability: 15%; scene-cut: false; } } }");
+        let result = compile("@lyrics { background { framerate: 60; auto-dim: false; video { enabled: true; brightness-sample-size: 16; brightness-interval: 0ms; framerate: 144; color-smoothing: 0ms; brightness-transition: 0ms; blur-passes: 8; saturation: 1.5; warp-intensity: 1; } artwork { transition: 0.5s; } } media { video { framerate: native; color-smoothing: 75ms; color-stability: 15%; scene-cut: false; } } }");
         assert!(result.errors.is_empty());
         let settings = &result.rules[0].settings;
+        assert_eq!(settings["blyrics-shader-backgroundFrameRate"], "60");
         assert_eq!(settings["blyrics-shader-videoFrameRate"], "144");
         assert_eq!(settings["blyrics-shader-videoBrightnessInterval"], "0");
         assert_eq!(settings["blyrics-shader-videoBrightnessSampleSize"], "16");
@@ -761,6 +762,46 @@ mod tests {
             ))
             .errors
             .is_empty());
+        }
+    }
+
+    #[test]
+    fn relative_video_colors_and_fixed_dimming() {
+        let result = compile(
+            r#"@lyrics {
+            background { brightness: 65%; video { brightness: 0; } artwork { brightness: 1; } }
+            line { color: oklab(from video.dominant l a b); }
+            line:active { color: oklch(from video.primary .9 clamp(.07, c, .16) h); }
+            word {
+                active-color: color(from video.primary srgb-linear calc(r * 1.5) g b);
+                highlight { edge-color: color(from video.secondary srgb r g b / 50%); }
+                glow { opacity: video.brightness; color: oklch(from video.secondary l c h); }
+            }
+        }"#,
+        );
+        assert!(result.errors.is_empty());
+        let rule = &result.rules[0];
+        assert_eq!(rule.settings["blyrics-shader-backgroundBrightness"], "0.65");
+        assert_eq!(rule.settings["blyrics-shader-videoBrightness"], "0");
+        assert_eq!(rule.settings["blyrics-shader-kawarpBrightness"], "1");
+        assert!(rule.values["--blyrics-word-active-color"].contains(
+            "from var(--blyrics-video-primary, var(--blyrics-album-primary, white)) srgb-linear"
+        ));
+        assert!(rule.values["--blyrics-edge-color"].ends_with("srgb r g b / 50%)"));
+        assert!(rule.values["--blyrics-glow-color"].contains("from var(--blyrics-video-secondary,"));
+        for invalid in [
+            "panel { background: oklab(from video.primary l a b); }",
+            "line { color: color(from video.primary srgb l g b); }",
+            "line { color: color(from video.primary srgb calc(r / 0) g b); }",
+            "line { color: oklch(from video.brightness l c h); }",
+            "background { brightness: 101%; }",
+        ] {
+            assert!(
+                !compile(&format!("@lyrics {{ {invalid} }}"))
+                    .errors
+                    .is_empty(),
+                "{invalid}"
+            );
         }
     }
 

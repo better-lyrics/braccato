@@ -36,7 +36,8 @@ pub fn video_color_target(path: &str, key: &str) -> bool {
     matches!(
         (path, key),
         ("line" | "line:active", "color")
-            | ("word", "fill")
+            | ("word", "fill" | "active-color")
+            | ("word highlight", "edge-color")
             | ("word glow", "color" | "long-color")
     )
 }
@@ -49,6 +50,10 @@ pub fn video_inputs(path: &str, key: &str) -> &'static [&'static str] {
     } else {
         &[]
     }
+}
+
+fn video_paint(value: &str) -> bool {
+    VIDEO_COLORS.contains(&value) || value.contains("from video.")
 }
 
 fn album_token(value: &str) -> Option<&'static str> {
@@ -521,6 +526,10 @@ impl Style {
                     "auto-dim" | "enabled" | "scene-cut" => {
                         return Err(f.invalid("Use true or false."))
                     }
+                    "brightness" => lyrics_values::ratio(v)
+                        .filter(|n| (0.0..=1.).contains(n))
+                        .ok_or_else(|| f.invalid("Use 0 to 1 or 0% to 100%."))?
+                        .to_string(),
                     "color-stability" => v
                         .strip_suffix('%')
                         .and_then(number)
@@ -574,12 +583,21 @@ impl Style {
                 return Ok(());
             }
         }
-        if let Some(channel) = v.strip_prefix("video.") {
-            if !video_inputs(path, name).contains(&v) {
-                return Err(f.invalid("Use video.primary, video.secondary or video.dominant for line colors, word fill or glow colors. Use video.brightness for word glow opacity."));
+        if v.starts_with("video.")
+            || (v.contains("from video.") && (v.starts_with("color(") || v.starts_with("okl")))
+        {
+            let token = if v.starts_with("video.") {
+                v
+            } else {
+                lyrics_values::relative::video_color(v)
+                    .filter(|c| VIDEO_COLORS.contains(&c.base))
+                    .ok_or_else(|| f.invalid("Use a relative sRGB, linear sRGB, OKLab or OKLCH color with valid video and channel names."))?.base
+            };
+            if !video_inputs(path, name).contains(&token) {
+                return Err(f.invalid("Use video.primary, video.secondary or video.dominant for line colors, word fill, sung text, sweep edges or glow colors. Use video.brightness for word glow opacity."));
             }
             if v == "video.brightness" {
-                if let Some(color) = block.value("color").filter(|c| !c.starts_with("video.")) {
+                if let Some(color) = block.value("color").filter(|c| !video_paint(c)) {
                     self.put("glow-color", color);
                 }
                 self.put(
@@ -589,16 +607,17 @@ impl Style {
             } else {
                 let key = match (path, name) {
                     ("line", _) => "lyric-inactive-color",
+                    ("word", "active-color") => "word-active-color",
+                    ("word highlight", "edge-color") => "edge-color",
                     ("word glow", "long-color") => "long-glow-color",
                     ("word glow", _) => "glow-color",
                     _ => "lyric-active-color",
                 };
-                self.put(
-                    key,
-                    &format!(
-                        "var(--blyrics-video-{channel}, var(--blyrics-album-{channel}, white))"
-                    ),
+                let channel = &token["video.".len()..];
+                let binding = format!(
+                    "var(--blyrics-video-{channel}, var(--blyrics-album-{channel}, white))"
                 );
+                self.put(key, &v.replacen(token, &binding, 1));
             }
             return Ok(());
         }
@@ -889,7 +908,7 @@ impl Style {
                         .insert(format!("blyrics-{key}"), program.clone());
                 }
                 if path == "word glow" && name == "opacity" {
-                    if let Some(color) = block.value("color").filter(|c| !c.starts_with("video.")) {
+                    if let Some(color) = block.value("color").filter(|c| !video_paint(c)) {
                         self.put("glow-color", color);
                     }
                 }
@@ -930,7 +949,7 @@ impl Style {
                     let color = block
                         .value("color")
                         .ok_or_else(|| f.invalid("Set a glow color alongside opacity."))?;
-                    if VIDEO_COLORS.contains(&color) {
+                    if video_paint(color) {
                         f.number(0., 1.)?;
                         self.put("highlight-glow-opacity", v);
                         return Ok(());
