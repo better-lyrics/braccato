@@ -58,6 +58,8 @@ runReport(`
       results["HDR playback uses the text batch"] = text > 0;
       results["HDR display uses extended tone mapping"] = view.stats().hdr &&
         canvas.getConfiguration().toneMapping?.mode === "extended";
+      // On some GPUs, white and full opacity round down one rgba16float step.
+      const nearOne = value => Math.abs(value - 1) <= 2 ** -11;
       const capture = async (expected, sample) => {
         const texture = canvas.getCurrentTexture();
         if (texture.format === "rgba16float") {
@@ -72,14 +74,14 @@ runReport(`
           let peak = 0, alpha = 0;
           for (let y=0;y<height;y++) for (let x=0;x<width;x++) {
             const index = y*bytesPerRow/2+x*4;
-            if (sample && values[index+3] === 1) sample(x, values[index], values[index+1]);
+            if (sample && nearOne(values[index+3])) sample(x, values[index], values[index+1]);
             peak = Math.max(peak,values[index]);
             alpha = Math.max(alpha,values[index+3]);
           }
           buffer.unmap();
           buffer.destroy();
           if (expected === undefined) return peak;
-          return Math.abs(peak-expected) < .01 && alpha === 1;
+          return Math.abs(peak-expected) < .01 && nearOne(alpha);
         }
         return false;
       };
@@ -103,7 +105,7 @@ runReport(`
         let bright = -1, settled = -1;
         const peak = await capture(1.194, (x, value, green) => {
           if (value > 1.18 && green < 0.8) bright = Math.max(bright, x);
-          if (value === 1) settled = Math.max(settled, x);
+          if (nearOne(value)) settled = Math.max(settled, x);
         });
         return peak && settled >= 0 && settled < bright ? bright : -1;
       };
