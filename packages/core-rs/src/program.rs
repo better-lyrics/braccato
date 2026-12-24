@@ -581,6 +581,7 @@ pub struct Typography {
     pub credit_leading: f32,
     pub credit_margin_top: f32,
     pub credit_padding: [f32; 3],
+    pub credit_stage_padding: [f32; 2],
     pub backing_size: f32,
     pub paired_size: Option<f32>,
     pub long_glow: Option<Rgba>,
@@ -798,6 +799,10 @@ impl Typography {
                 len("credits-padding-top", credit_size, padding),
                 len("credits-padding-bottom", credit_size, padding),
                 len("credits-padding-inline", credit_size, 0.0),
+            ],
+            credit_stage_padding: [
+                len("credits-padding-top", credit_size, 0.1 * size),
+                len("credits-padding-bottom", credit_size, 0.1 * size),
             ],
 
             long_glow: color("long-glow-color"),
