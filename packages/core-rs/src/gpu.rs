@@ -18,7 +18,7 @@ pub struct Quad {
     /// for texel (u, v). Text only uses the first and third terms; the instrumental note's rising
     /// wave uses the rest.
     pub ramp: [f32; 4],
-    /// `wave[0..2]` as above. On text, wave[1] is the sweep edge strength. `wave[2]` says what the texel is: `TEXT` while painted,
+    /// `wave[0..2]` as above. On text, wave[1] is the encoded edge decay (paint::trail). `wave[2]` says what the texel is: `TEXT` while painted,
     /// then a code for the page layer and kind (see `LineTexture::place`), or `BLURRED`. `wave[3]` is
     /// the mip level read, 0 on the canvas. A negative value requests a box
     /// average from level zero with that width in texels, for small blurs.

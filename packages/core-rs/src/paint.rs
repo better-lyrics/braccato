@@ -10,6 +10,7 @@
 //! drew it before the halos were split out.
 
 mod effects;
+mod trail;
 pub(crate) use effects::PaintState;
 pub(crate) mod flow;
 use crate::animation::Property as Fx;
@@ -430,7 +431,6 @@ struct WordLook {
     lit: f32,
     /// Where the sweep's start stop is, in word widths. Large when the word is wholly lit.
     edge: f32,
-    edge_strength: f32,
     /// Glow radius as a fraction of its full radius, and its strength; zero for none.
     glow: f32,
     glow_alpha: f32,
@@ -446,6 +446,11 @@ fn swipe_time(t: f32, d: f32, theme: &Theme) -> f32 {
     let lead = theme.settings.swipe_lead_ratio * d;
     let span = (theme.settings.swipe_duration_ratio * d).max(1e-4);
     (t + lead) / span
+}
+
+fn sweep_position(theme: &Theme, t: f32, duration: f32) -> f32 {
+    let progress = theme.swipe_progress.unwrap_or_else(|| theme.swipe_easing.at(swipe_time(t, duration, theme)));
+    theme.swipe_start_from + (theme.swipe_start_to - theme.swipe_start_from) * progress
 }
 
 fn glow_span(part: &Part, theme: &Theme) -> f32 {
@@ -465,7 +470,7 @@ fn wobble_span(duration: f32, theme: &Theme) -> f32 {
 }
 
 fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_color: Rgba) -> WordLook {
-    let none = WordLook { lit: 0.0, edge: ALL_LIT, edge_strength: 0., glow: 0.0, glow_alpha: 0.0 };
+    let none = WordLook { lit: 0.0, edge: ALL_LIT, glow: 0.0, glow_alpha: 0.0 };
     if moment.sync == SyncType::None {
         return none;
     }
@@ -480,7 +485,7 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             } else {
                 1.0
             };
-            WordLook { lit: 1.0 - fade, edge: ALL_LIT, edge_strength: 0., glow: 0.0, glow_alpha: 0.0 }
+            WordLook { lit: 1.0 - fade, edge: ALL_LIT, glow: 0.0, glow_alpha: 0.0 }
         }
         Phase::Live => {
             let t = moment.lyric - part.start_s;
@@ -495,14 +500,7 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             } else {
                 1.0
             };
-            let edge = if swept && theme.animate_swipe {
-                let progress = theme
-                    .swipe_progress
-                    .unwrap_or_else(|| theme.swipe_easing.at(swipe_time(t, part.duration_s, theme)));
-                theme.swipe_start_from + (theme.swipe_start_to - theme.swipe_start_from) * progress
-            } else {
-                ALL_LIT
-            };
+            let edge = if swept && theme.animate_swipe { sweep_position(theme, t, part.duration_s) } else { ALL_LIT };
             // The glow: one drop shadow on the lit word, shrinking from its full radius.
             let span = glow_span(part, theme);
             let (glow, glow_alpha) = if theme.animate_glow
@@ -516,15 +514,7 @@ fn word_look(part: &Part, phase: Phase, moment: Moment, theme: &Theme, glow_colo
             } else {
                 (0.0, 0.0)
             };
-            // A custom sweep can stop on the last glyph. Fade the extra light
-            // over the last feather width so it never stays parked there.
-            let edge_strength = if theme.edge_color.is_some() && edge < ALL_LIT {
-                let remaining = (theme.swipe_start_to - edge).abs() / theme.swipe_fade();
-                remaining.min(1.)
-            } else {
-                0.
-            };
-            WordLook { lit, edge, edge_strength, glow, glow_alpha }
+            WordLook { lit, edge, glow, glow_alpha }
         }
     }
 }
@@ -823,7 +813,8 @@ pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, 
                 return false;
             }
             if swept(part) {
-                if (theme.animate_swipe && swipe_time(t, d, theme) < 1.)
+                if (theme.animate_swipe
+                    && (swipe_time(t, d, theme) < 1. || trail::moving(theme, t.min(last_lyric - part.start_s), d)))
                     || (style.rest != Motion::IDENTITY && t < rise_span(part, theme))
                     || (style.past_opacity != theme.typography.active_opacity
                         && (t <= d || (theme.animate_fade && t - d < theme.fade_out_s)))
@@ -1229,6 +1220,13 @@ fn draw_line<const EFFECTS: bool>(
                 let bounds = style.bounds.as_ref().unwrap_or(&slot.rect);
                 let (pose, word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
                 let theme = frame.part_themes.get(index).or_else(|| layout.effects.get(index)).unwrap_or(theme);
+                let active_color = if part.background {
+                    theme.backing_active.or(theme.backing_color).or(theme.word_active)
+                } else if group.kind == RowKind::Romanization {
+                    layout.romanization_active.or(theme.word_active)
+                } else {
+                    theme.word_active
+                };
                 let (word_affine, opacity, look, unlit, lit, glow_color, pulse) = match previous {
                     Some((i, result)) if i == index && style.bounds.is_some() && part.group < layout.groups.len() => {
                         result
@@ -1278,21 +1276,14 @@ fn draw_line<const EFFECTS: bool>(
                             color[3] *= style.inactive[3];
                             color
                         });
-                        let (resting, sung) = if part.background {
-                            (
-                                theme.backing_inactive.unwrap_or(resting),
-                                theme.backing_active.or(backing).unwrap_or(style.active),
-                            )
-                        } else if group.kind == RowKind::Main {
-                            (word_color.unwrap_or(resting), theme.word_active.unwrap_or(style.active))
+                        let resting = if part.background {
+                            theme.backing_inactive.unwrap_or(resting)
                         } else {
-                            (resting, style.active)
+                            word_color.unwrap_or(resting)
                         };
+                        let sung = active_color.unwrap_or(style.active);
                         let inactive = match placement.hover_color {
-                            Some((color, share))
-                                if share > 0.0
-                                    && !(keep_sweep && group.kind == RowKind::Main && word_timed(part, moment)) =>
-                            {
+                            Some((color, share)) if share > 0.0 && !(keep_sweep && word_timed(part, moment)) => {
                                 mix(resting, color, share)
                             }
                             _ => resting,
@@ -1336,8 +1327,7 @@ fn draw_line<const EFFECTS: bool>(
                     }
                     // A general paint color may change the unsung ink, but an
                     // explicit active color still wins on the sung side.
-                    let active = theme.word_active.filter(|_| group.kind == RowKind::Main && !part.background);
-                    if let Some(c) = backing.or(p.color(Fx::Active)).or(active).or(base) {
+                    if let Some(c) = backing.or(p.color(Fx::Active)).or(active_color).or(base) {
                         lit = mix(unlit, premultiply(filtered(c, &placement), opacity), look.lit);
                     }
                     if let Some(c) = group.long.then(|| p.color(Fx::LongColor)).flatten().or(p.color(Fx::GlowColor)) {
@@ -1408,18 +1398,16 @@ fn draw_line<const EFFECTS: bool>(
                         &Placement { saturate: saturation, brightness, tint: Tint::new(sepia, hue), ..placement },
                     )
                 };
+                let feather = ink.and_then(|p| p.get(Fx::Feather)).map_or_else(|| theme.swipe_fade(), |f| f.max(0.001));
                 let mut quad = Quad {
                     rect: to_canvas(affine.rect(rect), &placement),
                     uv,
                     unlit: fade_letter(color(unlit)),
                     lit: fade_letter(color(lit)),
-                    ramp: sweep_ramp(slot, glyph, look.edge, theme.swipe_fade(), dpr),
+                    ramp: sweep_ramp(slot, glyph, look.edge, feather, dpr),
                     wave: [weight, 0.0, Quad::TEXT, 0.0],
                 };
                 if let Some(p) = ink {
-                    if let Some(f) = p.get(Fx::Feather) {
-                        quad.ramp = sweep_ramp(slot, glyph, look.edge, f.max(0.001), dpr)
-                    }
                     if let Some(angle) = p.get(Fx::Direction) {
                         let (sin, cos) = angle.to_radians().sin_cos();
                         let k = quad.ramp[0];
@@ -1465,8 +1453,8 @@ fn draw_line<const EFFECTS: bool>(
                 }
                 // Keep the edge off the halo and shadow copies. On a glyph
                 // wave.y is free because only the instrumental uses a sine wave.
-                if group.kind == RowKind::Main {
-                    quad.wave[1] = look.edge_strength;
+                if theme.edge_color.is_some() && look.edge < ALL_LIT {
+                    quad.wave[1] = trail::parameter(theme, part, look.edge, moment.lyric, feather, glyph);
                 }
                 let blur = (line_pose.blur + word.blur + pose.blur + custom.blur).clamp(0., 128.);
                 if blur > 0. {
@@ -1770,13 +1758,17 @@ fn push_note(
     // The fill's surface is antialiased over one device pixel.
     let (ramp, wave) = surface_ramp(slot, texels_per_unit, 0.0);
 
-    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
+    // The note fills with the same ink as sung words. Text icons can also
+    // use this fill animation and keep their own palette.
+    let active = if slot.ink == Ink::Note { theme.word_active.unwrap_or(layout.active) } else { layout.active };
+    let active = filtered(active, placement);
+    let lit = premultiply(active, opacity * placement.opacity);
     let fill = Quad { rect: canvas_rect, uv, unlit: [0.0; 4], lit, ramp, wave: [wave[0], wave[1], Quad::TEXT, 0.0] };
     // Its glow is the filled part blurred by 5 units, as the DOM renderer's SVG blur was. Until the
     // surface has reached the note there is nothing filled, and nothing glows.
     let lowest_surface = level - amplitude.abs();
     if lowest_surface < NOTE_BOTTOM_UNITS {
-        let glow = premultiply(filtered(layout.active, placement), 0.6 * opacity * placement.opacity);
+        let glow = premultiply(active, 0.6 * opacity * placement.opacity);
         blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit });
     }
     out.push(fill);

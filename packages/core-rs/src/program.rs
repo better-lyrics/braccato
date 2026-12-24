@@ -741,7 +741,10 @@ impl Typography {
                 align: align(&prop(&field("text-align"))),
                 visible: prop(&field("display")) != "none",
                 color: fade(if roman { color("romanized-color").unwrap_or(translated) } else { translated }),
-                active: color(&field("active-color")).or_else(|| color("translated-active-color")).map(fade),
+                active: color(&field("active-color"))
+                    .or_else(|| color("translated-active-color"))
+                    .or_else(|| if roman { color("word-active-color") } else { None })
+                    .map(fade),
                 margin: edges("margin", [0., 0.2 * em, 0., 0.]),
                 padding: edges(
                     "padding",

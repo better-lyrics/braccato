@@ -464,6 +464,7 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         "word highlight" => properties!("highlight-swipe-",
             "timeline",
             "edge-color" => Variable("edge-color"),
+            "edge-trail-half-life" => Special,
             "enabled" => Variable("animate-highlight-swipe"),
             "easing",
             "start-from",
@@ -751,6 +752,7 @@ pub const PROPERTIES: &[Guide] = guides! {
     "saturate brightness", "Multiplier · 1 unchanged", "Adjust color intensity or luminance.", "1.2";
     "sepia", "Fraction · 0–1", "Blend the original color towards sepia.", "0.3";
     "hue-rotate", "Angle · deg", "Rotate colors around the hue wheel.", "30deg";
+    "edge-trail-half-life", "Positive time · ms or s", "Halve the remaining edge tint at this interval after the sweep passes each point. Defaults to 200ms.", "200ms";
     "edge-color", "Sweep color", "Tint the moving edge inside the sung text. Alpha controls the tint strength. The glow is independent.", "color(srgb-linear 1.5 1.5 1.5)";
     "expression-strength", "Multiplier · 0–2", "Scale automatic responses to lyric-author cues.", "1";
     "font-family", "CSS family list", "Choose typefaces in order of preference.", "Satoshi, sans-serif";
