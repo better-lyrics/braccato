@@ -1186,8 +1186,13 @@ impl View {
         self.theme =
             env.resolve(&self.program, (self.container.client_width().max(1) as f32, self.viewport.height.max(1.)));
         self.media_paint.bind(&self.program, &mut self.theme);
+        #[cfg(not(feature = "webgl"))]
+        self.gpu.set_video_transforms(&self.media_paint.transforms);
         self.settings = self.theme.settings.clone();
-        self.theme.hdr_requested = self.high_range() && self.theme.uses_hdr();
+        // A later swatch can exceed reference white even if the current
+        // cover fallback is dark. Keep the output format stable across cuts.
+        self.theme.hdr_requested =
+            self.high_range() && (!self.media_paint.transforms.is_empty() || self.theme.uses_hdr());
         self.gpu.set_fade(self.theme.fade_top, self.theme.fade_bottom, self.theme.mask, self.theme.edge_color);
     }
 
@@ -1977,12 +1982,24 @@ impl View {
         if !self.gpu.is_ready() {
             return false;
         }
+        #[cfg(not(feature = "webgl"))]
+        if !ready {
+            self.gpu.set_video_transforms(&self.media_paint.transforms);
+        }
         if let Some(enabled) = self.gpu.palette_change().or_else(|| (!ready).then_some(false)) {
             if let Some(changed) = self.media_paint.gpu_frame(enabled, &mut self.theme) {
                 if changed {
+                    self.gpu.set_fade(
+                        self.theme.fade_top,
+                        self.theme.fade_bottom,
+                        self.theme.mask,
+                        self.theme.edge_color,
+                    );
                     self.paint_epoch = self.paint_epoch.wrapping_add(1);
+                    self.gpu.redraw();
+                } else {
+                    self.gpu.redraw_palette();
                 }
-                self.gpu.redraw();
             }
         }
         // The scroll events this frame's rendering brought have been dispatched by now.

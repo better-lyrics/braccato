@@ -2,7 +2,7 @@
 // the shaders and instance buffers, and acquires and presents the surface.
 const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
 
-// A background can offer a second command buffer to a lyric submission.
+// Backgrounds record before glow and text so both see the current palette.
 // Both are recorded and submitted in the same task (external video textures
 // expire at its end). Each surface retains its own RAF when the other sleeps.
 let backgrounds;
@@ -76,11 +76,11 @@ function draw(pass, program, group, buffer, offset, count) {
 
 // The base canvas and the moving rows have separate uniforms. Their groups
 // live with the corresponding page bindings, including across band changes.
-function present(groups, encoder, texture, globals, offset, count) {
+function paintTarget(groups, encoder, texture, globals, offset, count) {
 	const { programs, pages, atlas, buffer, targets } = groups;
 	const { device, text, line, blur } = programs;
 	let target = targets.get(globals);
-	if (!target) {
+	if (globals && !target) {
 		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur, { buffer: programs.palette });
 		targets.set(globals, target);
 	}
@@ -95,11 +95,23 @@ function present(groups, encoder, texture, globals, offset, count) {
 		programs.needsView = true;
 		pass = begin(encoder, texture.createView());
 	}
-	draw(pass, text, target, buffer, offset, count);
+	// Clear the original canvas once when switching to strips. Its CSS
+	// background remains behind the full set of persistent textures.
+	if (target) draw(pass, text, target, buffer, offset, count);
 	pass.end();
+}
+
+function present(groups, encoder, texture, globals, extra, offset, count, background) {
+	paintTarget(groups, encoder, texture, globals, offset, count);
+	if (extra) {
+		for (let i = 0; i < extra.length; i += 2) {
+			paintTarget(groups, encoder, extra[i], extra[i + 1], offset, count);
+		}
+	}
+	const { device } = groups.programs;
 	const lyrics = encoder.finish();
-	const background = backgrounds?.get(device)?.();
-	device.queue.submit(background ? [background, lyrics] : [lyrics]);
+	device.queue.submit(background?.buffer ? [background.buffer, lyrics] : [lyrics]);
+	if (background) background.submitted = true;
 }
 
 export function textBindings(programs, pages, atlas, buffer) {
@@ -129,15 +141,16 @@ function dispatchGlow(groups, encoder, tiles) {
 	compute.end();
 }
 
-export function submitBatch(groups, texture, globals, pointer, length, tiles, count) {
+export function submitBatch(groups, texture, globals, extra, pointer, length, tiles, count) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
+	const background = backgrounds?.get(device)?.(encoder);
 	if (tiles) dispatchGlow(groups, encoder, tiles);
-	present(groups, encoder, texture, globals, groups.source ? length - count * stride : 0, count);
+	present(groups, encoder, texture, globals, extra, groups.source ? length - count * stride : 0, count, background);
 }
 
 // The single-channel coverage pass uses source alpha to clear stale ink.
@@ -241,6 +254,7 @@ export function submitMasks(
 	groups,
 	texture,
 	globals,
+	extra,
 	pointer,
 	length,
 	edgesPtr,
@@ -261,6 +275,7 @@ export function submitMasks(
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	if (lineCount) device.queue.writeBuffer(edges, offset, programs.memory.buffer, edgesPtr, edgesLength);
 	const encoder = device.createCommandEncoder();
+	const background = backgrounds?.get(device)?.(encoder);
 	// Preserve draw order when updates cross page boundaries.
 	for (let i = 0; i < lineCount * 3; ) {
 		const layer = ranges[i];
@@ -277,11 +292,11 @@ export function submitMasks(
 	if (ranges.length > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
 	if (glow) {
 		if (tiles) dispatchGlow(glow, encoder, tiles);
-		present(glow, encoder, texture, globals, length - count * stride, count);
+		present(glow, encoder, texture, globals, extra, length - count * stride, count, background);
 		return;
 	}
 	if (!dirty) {
-		present(groups, encoder, texture, globals, 0, count);
+		present(groups, encoder, texture, globals, extra, 0, count, background);
 		return;
 	}
 	// The upload packs text, blur sources, horizontal and vertical regions
@@ -298,5 +313,5 @@ export function submitMasks(
 	const second = begin(encoder, atlas, partial);
 	draw(second, filter, down, buffer, vertical, dirty);
 	second.end();
-	present(groups, encoder, texture, globals, 0, count);
+	present(groups, encoder, texture, globals, extra, 0, count, background);
 }

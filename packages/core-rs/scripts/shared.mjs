@@ -24,7 +24,9 @@ for (const leaf of LEAVES) {
 cpSync(`${from}styles`, `${to}styles`, { recursive: true });
 
 const background = readFileSync(new URL("../js/background.js", import.meta.url), "utf8");
-const wgsl = readFileSync(new URL("../src/shaders/background.wgsl", import.meta.url), "utf8");
+const wgsl = ["background", "color"]
+	.map((name) => readFileSync(new URL(`../src/shaders/${name}.wgsl`, import.meta.url), "utf8"))
+	.join("\n");
 writeFileSync(
 	`${to}background.js`,
 	background.replace('"__BACKGROUND_WGSL__"', () => JSON.stringify(wgsl)),

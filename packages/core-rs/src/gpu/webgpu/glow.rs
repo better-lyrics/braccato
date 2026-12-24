@@ -67,10 +67,10 @@ impl Gpu {
 pub(super) const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/glow.wgsl"));
 
 #[cfg(not(feature = "webgl"))]
-pub(super) fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
+pub(super) fn pipeline(device: &wgpu::Device, shader: &str) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("glow"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(shader.into()),
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("glow"),
@@ -113,7 +113,7 @@ impl Context {
 /// Give each workgroup a tile to filter. A long job and a tall job no
 /// longer make each other dispatch empty rows and columns. The glyph list
 /// is shared by every tile of a job. Offsets count vec4s in glow.wgsl.
-pub(super) fn pack(upload: &mut Vec<u8>, jobs: &[Quad], regions: &[BlurInput], dirty: &[usize]) -> u32 {
+pub(super) fn pack(upload: &mut Vec<u8>, jobs: &[Quad], regions: &[BlurInput], dirty: &[usize], hdr: bool) -> u32 {
     let grid = |i: usize| {
         let [_, _, w, h] = regions[i].region.rect;
         ((w as u32).div_ceil(TILE_WIDTH), (h as u32).div_ceil(TILE_HEIGHT))
@@ -136,7 +136,8 @@ pub(super) fn pack(upload: &mut Vec<u8>, jobs: &[Quad], regions: &[BlurInput], d
         header.params[2] = count as f32;
         for y in 0..rows {
             for x in 0..cols {
-                header.params[3] = (x | (y << 4)) as f32;
+                // Low byte holds the tile. Bit 8 selects extended ink before blur.
+                header.params[3] = (x | (y << 4) | (u32::from(hdr) << 8)) as f32;
                 upload.extend_from_slice(as_bytes(&[header]));
             }
         }
@@ -175,7 +176,7 @@ mod tests {
         let mut jobs = [glyph(); 4];
         jobs[3].rect[0] = 300.;
         let mut data = Vec::new();
-        assert_eq!(pack(&mut data, &jobs, &regions, &[0, 2]), 8);
+        assert_eq!(pack(&mut data, &jobs, &regions, &[0, 2], false), 8);
         let mut want = Vec::<u8>::new();
         for tile in [0., 1., 2., 3., 4.] {
             want.extend_from_slice(as_bytes(&[BlurRegion { params: [1., 16., 2., tile], ..regions[0].region }]));

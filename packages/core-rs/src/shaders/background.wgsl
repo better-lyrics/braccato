@@ -7,6 +7,7 @@ struct Params {
     map: vec4f,    // inverse map size, inverse canvas size
     timing: vec4f, // now, dim transition, strength, palette blend (-1 skips palette)
     palette: vec4f, // inverse grid height, stability, cut detection, filtered direct input
+    brightness: f32, // fixed linear gain, independent of automatic dimming
 }
 @group(0) @binding(0) var linearSampler: sampler;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -24,12 +25,6 @@ struct Vertex {
     return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1), 0, 1), uv, f32(step) + 0.5);
 }
 
-fn decode(c:vec3f) -> vec3f {
-    return select(pow((max(c,vec3f(0.))+0.055)/1.055,vec3f(2.4)), c/12.92, c<=vec3f(0.04045));
-}
-fn encode(c:vec3f) -> vec3f {
-    return select(1.055*pow(max(c,vec3f(0.)),vec3f(1./2.4))-0.055, c*12.92, c<=vec3f(0.0031308));
-}
 fn sampleAt(uv:vec2f) -> vec3f {
     return textureSampleLevel(source,linearSampler,uv,0.).rgb;
 }
@@ -44,6 +39,9 @@ fn spatial(uv: vec2f) -> vec3f {
     let d = params.map.xy * 0.25;
     let e = vec2f(d.x,-d.y);
     return 0.25*(videoAt(uv+d)+videoAt(uv-d)+videoAt(uv+e)+videoAt(uv-e));
+}
+@fragment fn direct(v: Vertex) -> @location(0) vec4f {
+    return vec4f(spatial(v.uv),1.);
 }
 @fragment fn video(v: Vertex) -> @location(0) vec4f {
     return blend(v.uv,spatial(v.uv));
@@ -101,24 +99,6 @@ fn addPixel(pixel: vec3f) {
 fn swatch(i:u32) -> vec3f {
     return vec3f(vec3u(atomicLoad(&bins[i].r),atomicLoad(&bins[i].g),atomicLoad(&bins[i].b)))
         / (255. * f32(max(1u,atomicLoad(&bins[i].count))));
-}
-// Linear sRGB to OKLab. Only occupied bins pay for the perceptual transform.
-fn lab(rgb: vec3f) -> vec3f {
-    let lms = pow(vec3f(
-        dot(rgb,vec3f(.41222147,.53633254,.05144599)),
-        dot(rgb,vec3f(.21190350,.68069955,.10739696)),
-        dot(rgb,vec3f(.08830246,.28171884,.62997870))),vec3f(1./3.));
-    return vec3f(dot(lms,vec3f(.21045426,.79361779,-.00407205)),
-        dot(lms,vec3f(1.97799850,-2.42859221,.45059371)),
-        dot(lms,vec3f(.02590404,.78277177,-.80867577)));
-}
-fn fromLab(c: vec3f) -> vec3f {
-    let v = c.x + vec3f(dot(c.yz,vec2f(.39633778,.21580376)),
-        dot(c.yz,vec2f(-.10556135,-.06385417)),dot(c.yz,vec2f(-.08948418,-1.29148555)));
-    let lms = v*v*v;
-    return encode(saturate(vec3f(dot(lms,vec3f(4.07674166,-3.30771159,.23096993)),
-        dot(lms,vec3f(-1.26843800,2.60975740,-.34131940)),
-        dot(lms,vec3f(-.00419609,-.70341861,1.70761470)))));
 }
 fn sector(c: vec3f) -> u32 {
     if length(c.yz) < .035 { return 24u + min(3u,u32(c.x*4.)); }
@@ -227,7 +207,7 @@ fn reduce(lane:u32) {
             let fresh = lab(decode(rgb));
             if i < 2u { result.held[i] = vec4f(fresh,1.); }
             if weight < 1. {
-                rgb = fromLab(mix(lab(decode(result.colors[i].rgb)),fresh,weight));
+                rgb = saturate(fromLab(mix(lab(decode(result.colors[i].rgb)),fresh,weight)));
             }
             let brightness = select(1., light, params.light.y > 0.);
             result.colors[i] = vec4f(rgb,mix(result.colors[i].a,brightness,weight));
@@ -295,25 +275,39 @@ fn noise(v:vec2f)->f32 {
     let weights = (m*m)*(m*m)*(1.79284291400159-0.85373472095314*(u*u+h*h));
     return 130.*dot(weights,u*vec3f(a.x,b.x,d.x)+h*vec3f(a.y,b.y,d.y));
 }
-@fragment fn output(v:Vertex) -> @location(0) vec4f {
-    let uv = vec2f(v.uv.x,1.-v.uv.y);
+// The two noise octaves span less than one cell across the canvas.
+// Interpolate just their displacement on a grid. Sampling, grain, and
+// the complete HDR output transform still run at every output pixel.
+struct Warp {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) warped: vec2f,
+}
+override grid: u32 = 40u;
+@vertex fn warp(@builtin(vertex_index) id: u32, @builtin(instance_index) row: u32) -> Warp {
+    let uv = vec2f(f32(id >> 1u), f32(row + (id & 1u))) / f32(grid);
     let t = params.motion.x*0.05;
     let center = uv-0.5;
     let weight = 1.-smoothstep(0.,0.7,length(center));
     let large = vec2f(noise(uv*0.35+vec2f(t,t*0.7)),noise(uv*0.35+vec2f(-t*0.8,t*0.5)+50.));
     let small = vec2f(noise(uv*0.9+vec2f(t*1.2,-t)+vec2f(100,0)),noise(uv*0.9+vec2f(-t,t*1.1)+vec2f(0,100)));
     let warped = uv+mix(large,small,0.35)*weight*params.motion.y;
-    let c = sampleAt(vec2f(warped.x,1.-warped.y))*(1.-dot(center,center)*0.3);
+    return Warp(vec4f(uv*2.-1.,0.,1.),uv,vec2f(warped.x,1.-warped.y));
+}
+@fragment fn output(v:Warp) -> @location(0) vec4f {
+    let uv = v.uv;
+    let center = uv-0.5;
+    let c = sampleAt(v.warped)*(1.-dot(center,center)*0.3);
     let gray = dot(c,vec3f(0.299,0.587,0.114));
     let p = fract(vec3f(floor(uv/params.map.zw),floor(params.motion.x*60.))*0.1031);
     let q = p+dot(p,p.zyx+31.32);
     let grain = (fract((q.x+q.y)*q.z)-0.5)*params.motion.w;
     let rgb = mix(vec3f(gray),c,params.motion.z)+grain;
     let dim = gainAt(lighting.dim);
-    if params.light.w > 0.5 {
-        let linear = decode(max(rgb,vec3f(0.))*dim);
-        let gain = mix(1.,params.light.z,smoothstep(0.65,1.,gray));
-        return vec4f(encode(min(vec3f(4.),linear*gain)),1.);
-    }
-    return vec4f(saturate(rgb)*dim,1.);
+    let hdr = params.light.w > 0.5;
+    let base = select(saturate(rgb), max(rgb,vec3f(0.)), hdr) * dim;
+    if !hdr && params.brightness == 1. { return vec4f(base,1.); }
+    let gain = mix(1.,params.light.z,smoothstep(0.65,1.,gray));
+    let linear = min(vec3f(4.),decode(base)*gain) * params.brightness;
+    return vec4f(encode(linear),1.);
 }

@@ -86,8 +86,8 @@ runCheck(async check => {
       const canvases = () => host.querySelectorAll("canvas").length;
       const webgl = ${process.env.BRACCATO_FORCE_WEBGL === "1"};
       const backend = view.backend === (webgl ? "webgl2" : "webgpu");
-      const settledCanvases = webgl ? 1 : 2;
-      const ready = canvases() === settledCanvases;
+      const settled = () => webgl ? canvases() === 1 : canvases() > 1;
+      const ready = settled();
       const readRect = host.getBoundingClientRect;
       let measured = 0;
       host.getBoundingClientRect = function() {
@@ -109,7 +109,7 @@ runCheck(async check => {
       frozenAt += 1200;
       for (let i = 0; i < 12; i++) await tick(.2 + i * .017);
       const quietQuads = view.stats().quads;
-      const plateReady = canvases() === settledCanvases;
+      const plateReady = settled();
       const keptNeighbours = view.stats().residentLines === 4;
       const transcript = host.querySelector(".blyrics-container");
       const box = transcript.querySelector("[data-line-number]").getBoundingClientRect();
@@ -123,7 +123,7 @@ runCheck(async check => {
       const exitInView = canvases() === 1;
       frozenAt += 500;
       for (let i = 0; i < 10; i++) await tick(.75 + i * .017);
-      const canvasesRestored = canvases() === settledCanvases;
+      const canvasesRestored = settled();
       return {
         ...report, secondWord, trailingGlow, activeOpacityFading, heldInGap, resumed, backIntoGap,
         backend, ready, measuredWithoutOverlay, keptNeighbours, plateReady, plateInView, exitInView, canvasesRestored,

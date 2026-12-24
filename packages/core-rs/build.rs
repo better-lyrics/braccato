@@ -19,6 +19,10 @@ fn main() {
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             std::fs::write(out.join(format!("{name}.wgsl")), &combined).unwrap();
             combined
+        } else if shader == "background" {
+            let colors = "src/shaders/color.wgsl";
+            println!("cargo:rerun-if-changed={colors}");
+            format!("{source}\n{}", std::fs::read_to_string(colors).unwrap())
         } else if shader == "glyphs" {
             let input = if name == "glyphs" {
                 "@group(0) @binding(0) var<storage, read> records: array<vec4<u32>>;

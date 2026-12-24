@@ -25,6 +25,7 @@ runCheck(async check => {
     const core = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const { memory } = await core.default();
     const view = new core.Renderer(document.getElementById("mount"));
+    view.setFonts([window.fixtureFont]);
     const proto = GPURenderPassEncoder.prototype;
     const original = proto.setPipeline;
     const compute = GPUComputePassEncoder.prototype;
