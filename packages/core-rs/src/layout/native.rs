@@ -535,7 +535,7 @@ impl Typesetter {
             small.typography.spacing = style.credit_spacing;
             small.typography.padding = style.credit_padding[0].max(0.);
             small.typography.leading = style.credit_leading;
-            small.typography.align = style.credit_align.or(Some(Align::Center));
+            small.typography.align = style.credit_align.or(small.typography.align);
             if !style.credit_family.is_empty() {
                 small.typography.family.clone_from(&style.credit_family);
             }
@@ -608,7 +608,7 @@ impl Typesetter {
             style.padding
         };
         let bottom = y;
-        let inset = if self.no_lyrics || line.instrumental || (line.icon.is_some() && line.rows.is_empty()) {
+        let inset = if self.no_lyrics || line.instrumental {
             size * 0.25 + if line.instrumental { style.icon_padding + style.icon_box.border_px } else { 0. }
         } else {
             style.inset.min(width * 0.45)
