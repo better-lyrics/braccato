@@ -1,5 +1,11 @@
 # @braccato/theme-compiler
 
+## 0.1.0-beta.1
+
+### Patch Changes
+
+- f587a70: Use the canonical Git repository URL in the theme compiler’s npm metadata.
+
 ## 0.1.0-beta.0
 
 ### Minor Changes
