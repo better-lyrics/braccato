@@ -2107,7 +2107,8 @@ impl Gpu {
         let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
         // The glow texture has a fixed size independent of any large blur
         // rendered earlier. Seeking back always selects the same mip level.
-        let dynamic = |q: &Quad| q.lit[0] < 0. || q.unlit[0] < 0.;
+        let video_edge = self.fade.edge_color[0] < 0.;
+        let dynamic = |q: &Quad| q.lit[0] < 0. || q.unlit[0] < 0. || (video_edge && q.wave[1] > 0.);
         let tiled = has_jobs && compact && glow::fits(regions, atlas_used);
         let atlas_size = has_jobs.then(|| {
             if tiled {
