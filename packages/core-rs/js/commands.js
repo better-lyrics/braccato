@@ -2,6 +2,17 @@
 // the shaders and instance buffers, and acquires and presents the surface.
 const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
 
+// A background can offer a second command buffer to a lyric submission.
+// Both are recorded and submitted in the same task (external video textures
+// expire at its end). Each surface retains its own RAF when the other sleeps.
+let backgrounds;
+export function joinPresentation(device, prepare) {
+	backgrounds ??= new WeakMap();
+	if (backgrounds.has(device)) return;
+	backgrounds.set(device, prepare);
+	return () => backgrounds.delete(device);
+}
+
 function pipeline(device, label, module, format, stride, blend, shader = {}) {
 	const attributes = Array.from({ length: stride / 16 }, (_, index) => ({
 		format: "float32x4",
@@ -86,7 +97,9 @@ function present(groups, encoder, texture, globals, offset, count) {
 	}
 	draw(pass, text, target, buffer, offset, count);
 	pass.end();
-	device.queue.submit([encoder.finish()]);
+	const lyrics = encoder.finish();
+	const background = backgrounds?.get(device)?.();
+	device.queue.submit(background ? [lyrics, background] : [lyrics]);
 }
 
 export function textBindings(programs, pages, atlas, buffer) {

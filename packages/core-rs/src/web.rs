@@ -25,6 +25,7 @@ struct Shared {
     view: RefCell<View>,
     frame: RefCell<Option<FrameCallback>>,
     scheduled: Cell<Option<i32>>,
+    suspended: Cell<bool>,
     font_wait: Cell<u32>,
     /// A host or input change must paint even if a clock tick is already queued.
     dirty: Cell<bool>,
@@ -108,8 +109,17 @@ impl Shared {
         self.schedule();
     }
 
+    fn cancel_work(&self) {
+        if let Some(id) = self.scheduled.take() {
+            let _ = self.win.cancel_animation_frame(id);
+        }
+        if let Some(id) = self.idle_id.take() {
+            self.win.cancel_idle_callback(id);
+        }
+    }
+
     fn schedule(self: &Rc<Self>) {
-        if self.scheduled.get().is_some() {
+        if self.suspended.get() || self.scheduled.get().is_some() {
             return;
         }
         let frame = self.frame.borrow();
@@ -218,12 +228,14 @@ impl Renderer {
     pub fn new(host: HtmlElement) -> Result<Renderer, JsValue> {
         let view = View::new(host.clone()).map_err(|e| JsValue::from_str(&e))?;
         let win = view.win.clone();
+        let document = host.owner_document().ok_or("Missing renderer document")?;
         let shared = Rc::new(Shared {
             win: win.clone(),
             now: dom::Now::of(&win),
             view: RefCell::new(view),
             frame: RefCell::new(None),
             scheduled: Cell::new(None),
+            suspended: Cell::new(document.hidden()),
             font_wait: Cell::new(0),
             dirty: Cell::new(true),
             idle: RefCell::new(None),
@@ -279,6 +291,18 @@ impl Renderer {
                 shared.request_frame();
             }
         })];
+        // Host visibility and document visibility are independent. A visible
+        // PiP document can keep rendering after the opener has gone to sleep.
+        let target = document.clone().into();
+        listeners.push(listen(&shared, &target, "visibilitychange", false, move |shared, _| {
+            let hidden = document.hidden();
+            shared.suspended.set(hidden);
+            if hidden {
+                shared.cancel_work();
+            } else {
+                shared.request_frame();
+            }
+        }));
         listeners.push(listen(&shared, &container, "keydown", false, |shared, event| {
             let Some(key) = dom::get(&event, "key").as_string() else {
                 return;
@@ -463,6 +487,15 @@ impl Renderer {
     pub fn set_theme(&self, css: &str) {
         self.shared.view.borrow_mut().set_theme(css);
         self.shared.request_frame();
+    }
+
+    #[wasm_bindgen(js_name=setMediaPaint)]
+    pub fn set_media_paint(&self, sample: JsValue) -> Result<bool, JsValue> {
+        let changed = self.shared.view.borrow_mut().set_media_paint(serde_wasm_bindgen::from_value(sample)?);
+        if changed {
+            self.shared.request_frame();
+        }
+        Ok(changed)
     }
 
     #[wasm_bindgen(js_name=setProgram)]
@@ -658,6 +691,7 @@ impl Renderer {
         let out = js_sys::Object::new();
         dom::set(&out, "fields", &fields);
         dom::set(&out, "frames", &js_sys::Float32Array::from(&frames[..]));
+        dom::set(&out, "layouts", &JsValue::from(view.stats.layouts as f64));
         dom::set(&out, "gpu", &js_sys::Float32Array::from(&gpu[..]));
         out.into()
     }
@@ -674,6 +708,7 @@ impl Renderer {
         let max_cpu_ms = std::mem::take(&mut view.stats.max_cpu_ms);
         let out = js_sys::Object::new();
         dom::set(&out, "frames", &JsValue::from(view.stats.frames as f64));
+        dom::set(&out, "layouts", &JsValue::from(view.stats.layouts as f64));
         dom::set(&out, "cpuMs", &JsValue::from(view.stats.cpu_ms));
         dom::set(&out, "backend", &view.gpu.backend().map(JsValue::from_str).unwrap_or(JsValue::NULL));
         dom::set(&out, "lineUploads", &JsValue::from(view.gpu.uploads as f64));
@@ -909,12 +944,7 @@ impl Renderer {
 
     /// Detaches everything. The renderer is unusable afterwards.
     pub fn destroy(&self) {
-        if let Some(id) = self.shared.scheduled.take() {
-            let _ = self.shared.win.cancel_animation_frame(id);
-        }
-        if let Some(id) = self.shared.idle_id.take() {
-            self.shared.win.cancel_idle_callback(id);
-        }
+        self.shared.cancel_work();
         self.shared.idle.borrow_mut().take();
         self.shared.listeners.borrow_mut().clear();
         self.shared.media_listeners.borrow_mut().clear();

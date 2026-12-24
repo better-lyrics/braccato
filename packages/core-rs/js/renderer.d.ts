@@ -21,6 +21,9 @@ export interface FontOptions {
 
 /** Loads the wasm. Resolves once renderers can be created; later calls return the same promise. */
 export function load(source?: WasmSource, fonts?: FontOptions, webglModule?: string): Promise<void>;
+export namespace load {
+	export const acquireBackground: typeof import("../pkg/braccato_core_rs.js").acquireBackground;
+}
 /** Loads the wasm from bytes or a compiled module, without waiting. */
 export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions, webglModule?: string): void;
 /** Whether `createLyricsRenderer` can be called. */
@@ -143,7 +146,17 @@ export interface LineData {
 	animations: Animation[];
 }
 
+export interface MediaSample {
+	sequence: number;
+	timestamp: number;
+	palette: [number, number, number];
+	brightness: number;
+	/** Bits 0–2 indicate available RGB swatches, bit 3 indicates brightness. */
+	available: number;
+}
+
 export interface LyricsRenderer {
+	setMediaPaint(sample: MediaSample): boolean;
 	setLyrics(lyrics: Lyric[], options?: SetLyricsOptions): void;
 	setLanguage(language?: string | null): void;
 	/** Always false: the Rust renderer keeps the lyrics and rebuilds them itself. */

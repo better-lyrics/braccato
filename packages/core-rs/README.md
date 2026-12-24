@@ -3,6 +3,25 @@
 Braccato shapes and animates lyrics in Rust. The web package prefers WebGPU and falls back to WebGL2.
 Native applications can render a frame to a GPU texture without opening a window.
 
+## Live media paint
+
+With the matching `@braccato/theme-compiler`, reference video colors directly in a lyric theme. Each missing video channel falls back to its matching album color, then white. Brightness defaults to 1.
+
+```css
+@lyrics {
+  line:active { color: video.primary; }
+  word { glow { color: video.secondary; opacity: video.brightness; } }
+}
+```
+
+A browser view can use `var(--blyrics-video-primary, white)` in the program's active or inactive lyric color, glow color and long glow color. The other channels are `secondary` and `dominant`. Glow opacity accepts `var(--blyrics-video-brightness, 1)`. Supply these as whole property values. Use the fallback to reference an album color supplied by the host.
+
+Call `view.setMediaPaint({sequence, timestamp, palette, brightness, available})` when a sample arrives. Increase the unsigned 32-bit sequence for the lifetime of the view. Use monotonic milliseconds, three packed 0xRRGGBB integers in channel order, and brightness in [0, 1]. Set bits 0 through 3 of `available` for each valid channel and brightness. Send 0 to revert to fallbacks. The method returns true when the current program needs a repaint. Both browser backends retain line coverage and layout across updates.
+
+A host may serve `dist/background.js` as a separate browser module. After loading core, call `await createBackground(load.acquireBackground, canvas, options)` from that module, then `setSource(imageOrVideo)`. Call `destroy()` when the background unmounts. Each WebGPU surface owns its attachments and shares the compatible device in that Wasm instance. Separate browser worlds and WebGL contexts exchange only the small media sample.
+
+The two surfaces normally schedule independently. For profiling, pass `batch: true` to `createBackground` to let the common WebGPU lyric pass submit a ready background command buffer alongside its own. Either surface can continue presenting on its own. A hidden document cancels frame and idle callbacks until it is visible again. Visibility follows each renderer’s own document, so a Picture-in-Picture window can keep playing. The background limits queued work to four unconfirmed presentations and waits for a completion before drawing again when full.
+
 ## Render a PNG without a browser
 
 From this directory, with a Rust toolchain and a wgpu adapter, run

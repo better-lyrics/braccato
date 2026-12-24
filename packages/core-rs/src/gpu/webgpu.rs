@@ -531,7 +531,7 @@ struct Context {
     /// Whether the surface holds `config`.
     configured: bool,
     #[cfg(target_arch = "wasm32")]
-    fault: Rc<Cell<Option<DeviceFault>>>,
+    owner: Rc<shared::Owner>,
 
     quad_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
@@ -586,6 +586,8 @@ struct Context {
 
 /// The adapter and device one backend gave, with the canvas's surface.
 struct Connected {
+    #[cfg(target_arch = "wasm32")]
+    owner: Rc<shared::Owner>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -636,6 +638,7 @@ fn watch_device(device: &wgpu::Device, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<Dev
     }));
     device.set_device_lost_callback(move |reason, message| {
         if reason == wgpu::DeviceLostReason::Destroyed {
+            report(DeviceFault::Lost);
             return;
         }
         web_sys::console::warn_1(&format!("[braccato] GPU device lost: {message}").into());
@@ -667,46 +670,9 @@ async fn connect(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn request_device(
-    canvas: &HtmlCanvasElement,
-    preference: wgpu::PowerPreference,
-    backends: wgpu::Backends,
-) -> Result<Connected, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let surface_of = |instance: &wgpu::Instance| {
-        instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())
-    };
-    let webgl = backends == wgpu::Backends::GL;
-    let surface = webgl.then(|| surface_of(&instance)).transpose()?;
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: preference,
-            force_fallback_adapter: false,
-            compatible_surface: surface.as_ref(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let required_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-    let limits = if webgl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("braccato"),
-            required_features,
-            required_limits: limits.using_resolution(adapter.limits()),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let surface = match surface {
-        Some(surface) => surface,
-        None => surface_of(&instance)?,
-    };
-    Ok(Connected { instance, adapter, device, queue, surface })
-}
+mod shared;
+#[cfg(target_arch = "wasm32")]
+use shared::request_device;
 
 struct Spec<'a> {
     label: &'static str,
@@ -814,12 +780,14 @@ impl Context {
             queue,
             #[cfg(target_arch = "wasm32")]
             surface,
+            #[cfg(target_arch = "wasm32")]
+            owner,
         } = connected;
         #[cfg(not(target_arch = "wasm32"))]
         let format = wgpu::TextureFormat::Rgba8Unorm;
         #[cfg(target_arch = "wasm32")]
-        let (fault, caps, format, config) = {
-            let fault = watch_device(&device, wake);
+        let (caps, format, config) = {
+            owner.listen(&wake);
             let caps = surface.get_capabilities(&adapter);
             // The shaders blend in the colours' own values, as the page does, not in linear light. The
             // browser's preferred format comes first: on Chrome with Vulkan, where that is RGBA, a BGRA
@@ -841,7 +809,7 @@ impl Context {
             config.alpha_mode = alpha_mode;
             config.present_mode = wgpu::PresentMode::Fifo;
             config.view_formats = Vec::new();
-            (fault, caps, format, config)
+            (caps, format, config)
         };
 
         let texture_records = cfg!(feature = "webgl");
@@ -1074,7 +1042,7 @@ impl Context {
                     .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB),
             configured: false,
             #[cfg(target_arch = "wasm32")]
-            fault,
+            owner,
             quad_layout,
             blur_layout,
             quad_to_canvas,
@@ -1540,7 +1508,9 @@ fn extended_canvas(canvas: &HtmlCanvasElement) -> bool {
     let Ok(Some(context)) = canvas.get_context("webgpu") else { return false };
     let Ok(read) = get(&context, "getConfiguration").dyn_into::<js_sys::Function>() else { return false };
     let Ok(config) = read.call0(&context) else { return false };
-    get(&config, "format") == "rgba16float" && get(&get(&config, "toneMapping"), "mode") == "extended"
+    get(&config, "colorSpace") == "srgb"
+        && get(&config, "format") == "rgba16float"
+        && get(&get(&config, "toneMapping"), "mode") == "extended"
 }
 
 impl Gpu {
@@ -1605,7 +1575,7 @@ impl Gpu {
     /// is no device to be had.
     #[cfg(target_arch = "wasm32")]
     pub fn poll(&mut self) -> Option<String> {
-        if let Some(fault) = self.context.as_ref().and_then(|c| c.fault.get()) {
+        if let Some(fault) = self.context.as_ref().and_then(|c| c.owner.fault.get()) {
             self.context = None;
             self.reset_wanted = true;
             // Recreating the same device cannot fix incompatible external
@@ -1688,11 +1658,8 @@ impl Gpu {
         }
         self.changed = true;
         if hdr {
-            c.config.format = wgpu::TextureFormat::Rgba16Float;
-            c.config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgb;
             (c.config.width, c.config.height) = (self.canvas_px.0, self.canvas_px.1 - self.skip);
-            c.surface.configure(&c.device, &c.config);
-            if extended_canvas(&self.canvas) {
+            if shared::configure_hdr(&c.surface, &c.device, &mut c.config, &self.canvas) {
                 c.configured = true;
                 self.set_color_range(true);
                 return;

@@ -964,7 +964,7 @@ impl Theme {
         Theme {
             numeric,
             glow_to: length_px("--blyrics-highlight-glow-radius-to", 0.).clamp(0., 128.),
-            glow_opacity: 1.,
+            glow_opacity: num("--blyrics-highlight-glow-opacity", 1.).clamp(0., 1.),
             glow_progress: None,
             swipe_progress: None,
             wobble_progress: None,

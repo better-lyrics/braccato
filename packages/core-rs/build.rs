@@ -6,7 +6,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         dictionaries();
     }
-    for name in ["quad", "blur", "glow", "pages", "glyphs", "glyphs_texture"] {
+    for name in ["quad", "blur", "glow", "pages", "background", "glyphs", "glyphs_texture"] {
         let shader = if name == "glyphs_texture" { "glyphs" } else { name };
         let path = format!("src/shaders/{shader}.wgsl");
         println!("cargo:rerun-if-changed={path}");
@@ -29,9 +29,12 @@ fn main() {
         };
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &path)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &path)));
+        Validator::new(
+            ValidationFlags::all(),
+            if shader == "background" { Capabilities::TEXTURE_EXTERNAL } else { Capabilities::empty() },
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &path)));
         #[cfg(feature = "webgl")]
         {
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
