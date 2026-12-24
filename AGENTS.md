@@ -5,8 +5,9 @@ obvious; read the package READMEs for the API itself.
 
 ## The gate
 
-`.github/workflows/ci.yml` runs these on every pull request, with the Rust toolchain, and the release
-workflow runs them again before it publishes. Run them locally before calling work done:
+`.github/workflows/ci.yml` runs these checks on every pull request with the Rust toolchain.
+The separate PR line-count workflow only summarizes the diff. The release workflow runs the
+checks again before publishing. Run them locally before calling work done:
 
 ```bash
 pnpm lint        # biome check (read-only; pnpm lint:fix writes), then cargo fmt --check and clippy
