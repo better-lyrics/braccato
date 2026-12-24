@@ -1,6 +1,6 @@
 {
 	"name": "@braccato/theme-compiler",
-	"version": "0.1.0-beta.3",
+	"version": "0.1.0-beta.4",
 	"description": "Better Lyrics @lyrics compiler and editor tooling for browsers and Node",
 	"license": "GPL-3.0-only",
 	"type": "module",
