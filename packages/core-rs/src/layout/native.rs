@@ -535,7 +535,8 @@ impl Typesetter {
             small.typography.spacing = style.credit_spacing;
             small.typography.padding = style.credit_padding[0].max(0.);
             small.typography.leading = style.credit_leading;
-            small.typography.align = style.credit_align.or(small.typography.align);
+            small.typography.align =
+                style.credit_align.or(if stage { Some(Align::Center) } else { small.typography.align });
             if !style.credit_family.is_empty() {
                 small.typography.family.clone_from(&style.credit_family);
             }
