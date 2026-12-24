@@ -138,7 +138,10 @@ fn candidates(doc: &parser::Document, token: &str) -> Vec<&'static str> {
                 } else if stop {
                     vec!["mix-color"]
                 } else {
-                    vec!["mix-color", "album.primary"]
+                    std::iter::once("mix-color")
+                        .chain(compile::ALBUM_COLORS.iter().map(|c| c.0))
+                        .chain(compile::video_inputs(&section, key).iter().copied())
+                        .collect()
                 };
             }
             if stop && (composable || paint::accepts(key)) {
@@ -151,7 +154,11 @@ fn candidates(doc: &parser::Document, token: &str) -> Vec<&'static str> {
                 return vec![];
             }
             if schema::accepts_color(key) {
-                return vec!["album.primary"];
+                return compile::ALBUM_COLORS
+                    .iter()
+                    .map(|c| c.0)
+                    .chain(compile::video_inputs(&section, key).iter().copied())
+                    .collect();
             }
             if let Some(target) = path.first() {
                 let can_animate = (path.len() == 1
@@ -168,7 +175,9 @@ fn candidates(doc: &parser::Document, token: &str) -> Vec<&'static str> {
                     };
                     let combine =
                         composable && (path.len() == 1 || section.starts_with("line focus"));
-                    return formulas(target, combine);
+                    let mut items = formulas(target, combine);
+                    items.extend_from_slice(compile::video_inputs(&section, key));
+                    return items;
                 }
             }
         }
@@ -696,6 +705,33 @@ mod tests {
         assert!(!compile("@lyrics { word { scale: album.primary; } }")
             .errors
             .is_empty());
+    }
+
+    #[test]
+    fn video_values_are_limited_to_paint_slots() {
+        let r = compile("@lyrics { line:active { color: video.primary; } word { glow { color: video.secondary; opacity: video.brightness; } } }");
+        assert!(r.errors.is_empty());
+        let css = &r.blocks[0].css;
+        assert!(css.contains("var(--blyrics-video-primary, var(--blyrics-album-primary, white))"));
+        assert!(
+            css.contains("--blyrics-highlight-glow-opacity: var(--blyrics-video-brightness, 1)")
+        );
+        let formula = compile("@lyrics { word { glow { color: video.primary; opacity: calc(syllable.duration / 2000); } } }");
+        assert!(formula.errors.is_empty());
+        let css = &formula.blocks[0].css;
+        assert!(css.contains("--blyrics-glow-color: var(--blyrics-video-primary,"));
+        assert!(css.contains("--blyrics-highlight-glow-opacity: formula("));
+        assert!(completions("@lyrics { word { glow { opacity: ", "").contains(&"video.brightness"));
+        assert!(completions("@lyrics { line:active { color: ", "").contains(&"video.primary"));
+        for source in [
+            "line { font-size: video.brightness; }",
+            "line { color: video.unknown; }",
+            "panel { background: video.secondary; }",
+        ] {
+            assert!(!compile(&format!("@lyrics {{ {source} }}"))
+                .errors
+                .is_empty());
+        }
     }
 
     #[test]
