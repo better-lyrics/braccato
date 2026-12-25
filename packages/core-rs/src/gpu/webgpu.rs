@@ -2106,6 +2106,11 @@ impl Gpu {
                 self.affine,
             );
             context.affine = self.affine;
+            #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
+            {
+                context.commands = commands::Targets::default();
+                context.bindings.commands = commands::Targets::default();
+            }
         }
         #[cfg(target_arch = "wasm32")]
         let kept = std::mem::take(&mut context.kept);

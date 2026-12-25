@@ -36,13 +36,15 @@ function pipeline(device, label, module, format, stride, blend, shader = {}) {
 // Pass byte offsets and lengths directly to writeBuffer to avoid making a
 // typed array for each upload. Read memory.buffer at the call site because
 // growing Wasm memory replaces the buffer. Each write copies synchronously.
-export function textPipelines(device, format, source, stride, memory, kind, palette) {
+export function textPipelines(device, format, source, stride, memory, kind, palette, affine) {
 	const module = device.createShaderModule({ code: source });
+	// Only a theme that turns or skews letters needs the stage that unpacks the angles.
+	const vertex = affine ? "vs_affine" : "vs_main";
 	let text;
 	if (kind === "panels") {
 		text = pipeline(device, "batched panels", module, format, stride, over, { fragment: "fs_panels" });
 	} else if (kind === "quads") {
-		text = pipeline(device, "batched quads", module, format, stride, over);
+		text = pipeline(device, "batched quads", module, format, stride, over, { vertex });
 	} else if (kind === "trails" || format === "rgba16float") {
 		text = pipeline(device, `batched ${kind}`, module, format, stride, over, { fragment: "fs_hdr_text" });
 	} else {
@@ -51,7 +53,7 @@ export function textPipelines(device, format, source, stride, memory, kind, pale
 	const filter = { magFilter: "linear", minFilter: "linear" };
 	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
 	const blur = device.createSampler(filter);
-	return { device, module, stride, text, line, blur, memory, palette, glows: new Map() };
+	return { device, module, vertex, stride, text, line, blur, memory, palette, glows: new Map() };
 }
 
 function bind(device, program, ...resources) {
@@ -164,12 +166,12 @@ export function submitBatch(groups, texture, globals, rest, pointer, length, til
 // The single-channel coverage pass uses source alpha to clear stale ink.
 // The other three pipelines use the same half-float atlas as the wgpu path.
 function maskPipelines(programs, glyphCode, blurCode, region) {
-	const { device, module, stride } = programs;
+	const { device, module, vertex, stride } = programs;
 	const glyphs = device.createShaderModule({ code: glyphCode });
 	const effects = device.createShaderModule({ code: blurCode });
 	const add = { srcFactor: "one", dstFactor: "src-alpha" };
 	const masks = pipeline(device, "glyph masks", glyphs, "r8unorm", 0, add);
-	const compose = pipeline(device, "quads into the atlas", module, "rgba16float", stride, over);
+	const compose = pipeline(device, "quads into the atlas", module, "rgba16float", stride, over, { vertex });
 	const clear = pipeline(device, "clear blur regions", effects, "rgba16float", region, undefined, {
 		fragment: "fs_clear",
 	});
