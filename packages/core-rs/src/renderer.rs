@@ -1908,11 +1908,14 @@ impl View {
         let width = content_width + self.bleed_left + bleed_right;
         let height = view_height.min(content.max(1.0));
         self.canvas_size = (width, height);
-        set_style(&self.canvas, "width", &format!("{width}px"));
-        set_style(&self.canvas, "height", &format!("{height}px"));
-        set_style(&self.canvas, "margin-left", &format!("{}px", -self.bleed_left));
-        set_style(&self.canvas, "margin-bottom", &format!("{}px", -height));
         self.set_pixel_ratio(window.device_pixel_ratio() as f32);
+        // Chrome puts both edges on device pixels, so the box has to be as tall as the bitmap's
+        // rows, or a fractional scale can stretch them over one more or one less.
+        let tall = crate::scroll::device_px((height * self.dpr).round().max(1.0), self.dpr);
+        set_style(&self.canvas, "width", &format!("{width}px"));
+        set_style(&self.canvas, "height", &format!("{tall}px"));
+        set_style(&self.canvas, "margin-left", &format!("{}px", -self.bleed_left));
+        set_style(&self.canvas, "margin-bottom", &format!("{}px", -tall));
         self.gpu.resize(self.stage, width, height, self.dpr);
     }
 

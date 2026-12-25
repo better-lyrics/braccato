@@ -383,6 +383,13 @@ pub fn pixel_shift(at: f32, dpr: f32) -> f32 {
     (at * dpr).round() / dpr - at
 }
 
+/// The CSS length of a whole number of device pixels. Chrome cuts lengths down to 64ths of a device
+/// pixel, which must not take the last one off. A canvas inset by this much from another one shows
+/// its rows exactly on the other's, wherever between pixels both of them start.
+pub fn device_px(count: f32, dpr: f32) -> f32 {
+    (count + 0.004) / dpr
+}
+
 /// Adds a glide to every line the scroll moves through view. `tops` are scroll content positions.
 /// `shifts` (one per line, or none) is how far each line's whole-pixel rest position moved against
 /// its exact one, which the glide also starts from, so a line starts exactly where it was drawn.
@@ -450,6 +457,17 @@ mod tests {
 
     fn line(start: f32, top: f32) -> ScrollLine {
         ScrollLine { start_s: start, duration_s: 2.0, top, height: 100.0, instrumental: false }
+    }
+
+    #[test]
+    fn device_pixel_lengths_survive_being_cut_to_64ths() {
+        for dpr in [0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.3333, 1.5, 1.75, 2.0, 2.625, 3.0] {
+            for count in 1..5000 {
+                let css: f64 = format!("{}", device_px(count as f32, dpr)).parse().unwrap();
+                let laid_out = ((css * dpr as f64) as f32 * 64.).trunc() / 64.;
+                assert_eq!(laid_out, count as f32, "{count} at {dpr}");
+            }
+        }
     }
 
     #[test]
