@@ -51,9 +51,3 @@ fn encode(scale: f32, offset: f32) -> f32 {
     let bias = (offset.abs().sqrt().copysign(offset) * 256.).round().clamp(-1024., 1023.) + 1024.;
     1. + bias * 4096. + slope
 }
-
-#[cfg(target_arch = "wasm32")]
-pub(super) fn moving(theme: &Theme, elapsed: f32, duration: f32) -> bool {
-    let end = (theme.settings.swipe_duration_ratio - theme.settings.swipe_lead_ratio) * duration;
-    theme.edge_color.is_some() && elapsed < end + 12. * theme.edge_half_life_s
-}

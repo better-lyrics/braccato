@@ -13,7 +13,11 @@ mod effects;
 mod trail;
 pub(crate) use effects::PaintState;
 pub(crate) mod flow;
+mod schedule;
 use crate::animation::Property as Fx;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use schedule::resting_gap;
+pub(crate) use schedule::{handover_s, schedule, Schedule};
 
 use crate::animation::{Clock, Pose, Timing};
 use crate::easing::Easing;
@@ -783,97 +787,6 @@ impl Blur {
         }
         false
     }
-}
-
-/// A lyric can hold its first or last pose for several seconds between phrases.
-/// Check the same part and letter clocks as paint_line. An early letter
-/// timeline can start moving while the line itself is still in lookahead.
-#[cfg(target_arch = "wasm32")]
-#[inline(never)]
-pub(crate) fn held(line: &Line, layout: &LineLayout, theme: &Theme, lyric: f32, last_lyric: f32) -> bool {
-    let tracks = &theme.animations;
-    if line.instrumental
-        || !tracks.rows.is_empty()
-        || !theme.numeric.part.is_empty()
-        || !theme.numeric.line.is_empty()
-        || !layout.flow.is_empty()
-        || !tracks.focus.is_empty()
-        || !tracks.before.is_empty()
-        || !tracks.after.is_empty()
-        || !tracks.line.is_empty()
-        || !tracks.word.is_empty()
-        || !tracks.syllable.is_empty()
-        || (!tracks.letter.is_empty() && layout.timings.is_empty())
-        || theme.pulse.width != 0.
-        || theme.pulse.weight != 0.
-        || line.parts.len() != layout.parts.len()
-    {
-        return false;
-    }
-    let sung = lyric >= line.start_s;
-    let text = &theme.typography;
-    let fading_shadow = !theme.reduced_motion
-        && (!text.active_shadows.is_empty() || !text.hot_shadows.is_empty())
-        && lyric - line.start_s < theme.shadow_duration;
-    if sung && (lyric - line.start_s < theme.scale_duration_s.max(0.001) || fading_shadow) {
-        return false;
-    }
-    for (part, style) in line.parts.iter().zip(&layout.parts) {
-        let t = lyric - part.start_s;
-        let started = t >= 0.;
-        if part.expression.is_some()
-            || !part.duration_s.is_finite()
-            || part.duration_s < 0.
-            || !t.is_finite()
-            || (started && !sung)
-            // A seek or clock correction can cross an entire word between two gaps.
-            || started != (last_lyric >= part.start_s)
-        {
-            return false;
-        }
-        if started {
-            let d = part.duration_s;
-            if t < d
-                || (theme.animate_wobble && t < wobble_span(d, theme))
-                || (theme.animate_glow && t < glow_span(part, theme))
-            {
-                return false;
-            }
-            if swept(part) {
-                if (theme.animate_swipe
-                    && (swipe_time(t, d, theme) < 1. || trail::moving(theme, t.min(last_lyric - part.start_s), d)))
-                    || (style.rest != Motion::IDENTITY && t < rise_span(part, theme))
-                    || (style.past_opacity != theme.typography.active_opacity
-                        && (t <= d || (theme.animate_fade && t - d < theme.fade_out_s)))
-                {
-                    return false;
-                }
-            } else if theme.animate_fade && t < theme.fade_in_s {
-                return false;
-            }
-        }
-        if !tracks.letter.is_empty() {
-            let Some(times) = layout.timings.get(style.timing_base..style.timing_base + style.letters as usize) else {
-                return false;
-            };
-            if !times.iter().all(|clock| clock.held(t * 1000., started)) {
-                return false;
-            }
-        }
-    }
-    // A joined word can wobble for longer than any of its parts.
-    if sung && theme.animate_wobble && theme.wobble_duration_ratio != 0. {
-        for group in &line.groups {
-            if let (Some(&first), Some(&last)) = (group.parts.first(), group.parts.last()) {
-                let start = line.parts[first].start_s;
-                let duration = line.parts[last].end_s() - start;
-                if lyric >= start && lyric - start < wobble_span(duration, theme) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 /// Evaluate the motions once. Direct rendering resolves weights before
@@ -2255,7 +2168,7 @@ mod tests {
         assert!(glow.visible(false));
     }
 
-    fn placement(saturate: f32, brightness: f32) -> Placement {
+    pub(super) fn placement(saturate: f32, brightness: f32) -> Placement {
         Placement {
             x: 0.0,
             y: 0.0,

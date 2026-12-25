@@ -714,6 +714,14 @@ impl LineEffects {
         })
     }
 
+    /// Whether a line's look changes as the song plays, by more than which lines are sung and their cues.
+    pub fn timed(&self) -> bool {
+        self.channels()
+            .into_iter()
+            .flat_map(|effect| [&effect.before, &effect.after])
+            .any(|list| !matches!(list.step, Step::Lines) || list.program.as_ref().is_some_and(Program::timed))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.channels().into_iter().all(Effect::is_empty)
     }

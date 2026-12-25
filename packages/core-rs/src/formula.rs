@@ -156,6 +156,15 @@ impl Program {
         self.code.ops.iter().all(|op| op.fixed())
     }
 
+    /// Whether the value changes as the song plays, by more than the cues of the words being sung.
+    pub fn timed(&self) -> bool {
+        use Op::*;
+        self.code
+            .ops
+            .iter()
+            .any(|op| !op.fixed() && !matches!(op, Width | Height | Velocity | Rate | Distance | Cue(_)))
+    }
+
     pub(crate) fn window(&self) -> Option<Window<'_>> {
         use Op::*;
         if self.code.ops == [Highlight] {

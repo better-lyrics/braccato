@@ -7,8 +7,10 @@
 
 /// A disagreement larger than this is a seek, not drift.
 const JUMP_S: f64 = 0.5;
-/// How much of the remaining error each new report removes.
+/// How much of the remaining error each new report removes, and for how long a frame that is. A longer
+/// one, as when the view slept through a rest, removes as much as the frames it stands for.
 const CORRECTION: f64 = 0.15;
+const CORRECTION_S: f64 = 1. / 60.;
 /// A stale report is carried forward at most this far.
 const MAX_CARRY_S: f64 = 0.25;
 
@@ -49,7 +51,8 @@ impl Clock {
                     jumped = true;
                     self.smoothed = reported_s;
                 } else {
-                    self.smoothed = predicted + error * CORRECTION;
+                    let frames = (elapsed_s / CORRECTION_S).max(1.);
+                    self.smoothed = predicted + error * (1. - (1. - CORRECTION).powf(frames));
                 }
             } else {
                 // No new report: keep running, but not unboundedly past the last one.
@@ -91,6 +94,20 @@ mod tests {
             last = reading.time_s;
         }
         assert!((last - (10.0 + 99.0 * 4.166 / 1000.0)).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_long_frame_corrects_as_much_as_the_frames_it_stands_for() {
+        // A player 100 ms ahead of where the clock has got to.
+        let left = |frames: &[f64]| {
+            let mut clock = Clock::default();
+            clock.sample(10., true, 1., 0.);
+            let time = frames.iter().map(|now| clock.sample(10.1 + now / 1000., true, 1., *now).time_s);
+            10.1 + frames.last().unwrap() / 1000. - time.last().unwrap()
+        };
+        let steady: Vec<f64> = (1..=15).map(|frame| f64::from(frame) * 1000. / 60.).collect();
+        assert!((left(&steady) - left(&[250.])).abs() < 1e-9);
+        assert!((left(&[4.]) - 0.085).abs() < 1e-9, "a short frame corrects as before");
     }
 
     #[test]

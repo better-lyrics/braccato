@@ -56,10 +56,14 @@ fn monochrome(glyphs: &[Quad]) -> bool {
 }
 
 impl Gpu {
-    pub(crate) fn compact_glows<'a>(&self, mut jobs: impl ExactSizeIterator<Item = &'a [Quad]>) -> bool {
-        (1..=MAX_JOBS).contains(&jobs.len())
-            && self.context.as_ref().is_some_and(|c| c.glow.is_some())
-            && jobs.all(monochrome)
+    pub(crate) fn compact_glows<'a>(&self, mut jobs: impl Iterator<Item = &'a [Quad]>) -> bool {
+        let mut count = 0;
+        self.context.as_ref().is_some_and(|c| c.glow.is_some())
+            && jobs.all(|job| {
+                count += 1;
+                count <= MAX_JOBS && monochrome(job)
+            })
+            && count > 0
     }
 }
 

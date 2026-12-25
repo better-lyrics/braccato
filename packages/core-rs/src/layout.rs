@@ -184,6 +184,8 @@ pub struct LineLayout {
     /// Last rendered weights in timed glyph order, only in exact mode.
     pub(crate) exact_weights: Vec<f32>,
     pub(crate) motion_end_s: f32,
+    /// When the line moves while it is sung.
+    pub(crate) schedule: crate::paint::Schedule,
     pub(crate) history: crate::animation::History,
     pub(crate) timings: Vec<crate::animation::Timing>,
     pub(crate) effects: Vec<Theme>,
@@ -262,7 +264,13 @@ impl LineLayout {
         }
         self.timings = crate::paint::prepare_timings(line, self, theme).unwrap_or_default();
         self.flow = crate::paint::flow::cells(line, self, theme);
+        self.time_motions(line, theme);
+    }
+
+    /// Works out when the line moves, from where `line` now has its words.
+    pub(crate) fn time_motions(&mut self, line: &Line, theme: &Theme) {
         self.motion_end_s = crate::paint::motion_end(line, self, theme);
+        self.schedule = crate::paint::schedule(line, self, theme);
     }
 
     pub(crate) fn finishing(&self, line: &Line, lyric: f32) -> bool {

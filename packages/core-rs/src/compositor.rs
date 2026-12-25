@@ -2,6 +2,7 @@
 use crate::gpu::{BlurInput, BlurRegion, Gpu, Quad};
 use crate::layout::Rect;
 use crate::paint::Blur;
+use std::ops::Range;
 /// A blur narrower than this many device pixels is not worth blurring: drawn as it is.
 const MIN_BLUR_PX: f32 = 1.0;
 
@@ -9,12 +10,28 @@ const MIN_BLUR_PX: f32 = 1.0;
 /// deviation in CSS pixels, and which canvas quad is its composite.
 struct BlurJob {
     upload: u64,
-    quads: std::ops::Range<usize>,
+    quads: Range<usize>,
     /// Apply the line glide to the composite so the cached source geometry stays stable.
     dy: f32,
     whole_line: bool,
     sigma: f32,
     composite: usize,
+}
+
+#[derive(Default)]
+struct Jobs {
+    jobs: Vec<BlurJob>,
+    quads: Vec<Quad>,
+}
+
+impl Jobs {
+    fn clear(&mut self) {
+        self.jobs.clear();
+        self.quads.clear();
+    }
+    fn iter(&self) -> impl Iterator<Item = (&BlurJob, &[Quad])> {
+        self.jobs.iter().map(|job| (job, &self.quads[job.quads.clone()]))
+    }
 }
 
 /// Keep at least one texel per sigma for compact glows and 1.5 for
@@ -58,158 +75,276 @@ fn shift(quads: &mut [Quad], dy: f32) {
     }
 }
 
+/// The blur atlas: every job's quads moved to where they are drawn in it, left to right in rows.
+#[derive(Default)]
+struct Atlas {
+    quads: Vec<Quad>,
+    regions: Vec<BlurInput>,
+    /// One to two texels per sigma, for a frame with only small glows.
+    compact: bool,
+    shelf: Shelf,
+    /// How far lines that stand still have filled it.
+    still: (usize, usize, Shelf),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Shelf {
+    x: f32,
+    y: f32,
+    height: f32,
+    /// The widest row.
+    width: f32,
+}
+
+impl Atlas {
+    const ROW_WIDTH: f32 = 1024.0;
+
+    /// Lays out a job and returns its composite, or `None` with no room left.
+    fn place(&mut self, job: &BlurJob, source: &[Quad], dpr: f32, gpu: &mut Gpu) -> Option<Quad> {
+        let sigma_px = job.sigma * dpr;
+        // What the job covers, and three sigma around it where the blur still shows.
+        let mut region = source
+            .iter()
+            .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or_default();
+        let mut ds = coarseness(sigma_px, self.compact, region.w.max(region.h) * dpr);
+        region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
+        // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
+        // until it fits; its blur hides the difference.
+        let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
+        while (size(ds).0 > Self::ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
+            ds *= 2.0;
+        }
+        let scale = dpr / ds;
+        let (w, h) = size(ds);
+        let shelf = &mut self.shelf;
+        if shelf.x + w > Self::ROW_WIDTH {
+            (shelf.x, shelf.y, shelf.height) = (0.0, shelf.y + shelf.height, 0.0);
+        }
+        let (x, y) = (shelf.x, shelf.y);
+        if w > Self::ROW_WIDTH || y + h > crate::gpu::MAX_ATLAS as f32 {
+            return None;
+        }
+        shelf.x += w;
+        shelf.width = shelf.width.max(shelf.x);
+        shelf.height = shelf.height.max(h);
+        let mip = if ds == 1. {
+            0.
+        } else if filter_in_atlas(ds, self.compact, gpu.hdr(), source) {
+            -ds
+        } else {
+            let level = ds.log2();
+            gpu.require_mip(job.upload, level as u32);
+            level
+        };
+        let first = self.quads.len();
+        self.quads.extend(source.iter().map(|q| {
+            let mut q = *q;
+            q.rect = [
+                (q.rect[0] - region.x) * scale + x + 1.0,
+                (q.rect[1] - region.y) * scale + y + 1.0,
+                q.rect[2] * scale,
+                q.rect[3] * scale,
+            ];
+            if q.wave[2] != Quad::RING {
+                q.wave[3] = mip;
+            }
+            q
+        }));
+        self.regions.push(BlurInput {
+            upload: job.upload,
+            quads: first..self.quads.len(),
+            region: BlurRegion { rect: [x, y, w, h], params: [blur_sigma(sigma_px, ds) / ds, 0.0, 0.0, 0.0] },
+        });
+        Some(Quad {
+            rect: [region.x, region.y + job.dy, region.w, region.h],
+            uv: [x + 1.0, y + 1.0, x + 1.0 + region.w * scale, y + 1.0 + region.h * scale],
+            wave: [0.0, 0.0, Quad::BLURRED, 0.0],
+            ..Default::default()
+        })
+    }
+}
+
+/// The scene, kept from frame to frame: a frame in which only a few lines move draws just those
+/// again, over what they drew before, and submits the rest as it was.
 #[derive(Default)]
 pub(crate) struct Compositor {
     pub quads: Vec<Quad>,
-    blur_jobs: Vec<BlurJob>,
-    blur_quads: Vec<Quad>,
-    blur_regions: Vec<BlurInput>,
+    /// Blurs of lines that stand still. They come first in the atlas and keep their places there.
+    still: Jobs,
+    moving: Jobs,
+    atlas: Atlas,
+    /// The line being drawn.
+    line: Vec<Quad>,
+    /// The last frame had more blurs than room for them, and drew some sharp.
+    pub crowded: bool,
 }
+
 impl Compositor {
     pub fn clear(&mut self) {
-        self.restart(0);
+        self.quads.clear();
+        self.still.clear();
+        self.moving.clear();
+        self.atlas.still = Default::default();
     }
-    pub fn restart(&mut self, retained: usize) {
-        self.quads.truncate(retained);
-        self.blur_jobs.clear();
-        self.blur_quads.clear();
+
+    /// Starts from the last frame, for the lines that moved to be drawn over.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn restart(&mut self) {
+        self.moving.clear();
     }
-    pub fn line(&mut self, upload: u64, dy: f32, line_blur: f32, dpr: f32, layers: (&[Quad], &[Quad], &[Blur])) {
-        let (under, quads, blurs) = layers;
-        let mut queue_blur = |canvas: &mut Vec<Quad>, first, end, sigma, whole_line| {
-            self.blur_jobs.push(BlurJob { upload, quads: first..end, dy, whole_line, sigma, composite: canvas.len() });
-            canvas.push(Quad::default());
+
+    /// Draws a line `dy` further down in place of the quads `over`, which are empty at the end for a
+    /// new one, and returns how many it takes. The blurs of a `still` line outlast `restart`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn line(
+        &mut self,
+        over: Range<usize>,
+        still: bool,
+        upload: u64,
+        dy: f32,
+        line_blur: f32,
+        dpr: f32,
+        (under, quads, blurs): (&[Quad], &[Quad], &[Blur]),
+    ) -> usize {
+        let earlier = self.still.jobs.len();
+        let jobs = if still { &mut self.still } else { &mut self.moving };
+        let line = &mut self.line;
+        line.clear();
+        let mut blur = |line: &mut Vec<Quad>, sources: &mut dyn Iterator<Item = &[Quad]>, sigma, whole_line| {
+            let first = jobs.quads.len();
+            for source in sources {
+                jobs.quads.extend_from_slice(source);
+            }
+            let composite = over.start + line.len();
+            jobs.jobs.push(BlurJob { upload, quads: first..jobs.quads.len(), dy, whole_line, sigma, composite });
+            line.push(Quad::default());
         };
-        // All jobs share one allocation. Pack whole lines before the glows that
-        // change width on every beat, while preserving canvas stacking order.
         if line_blur * dpr >= MIN_BLUR_PX {
-            let first = self.blur_quads.len();
-            self.blur_quads.extend_from_slice(under);
-            for blur in blurs {
-                self.blur_quads.extend_from_slice(&blur.quads);
+            let glows = blurs.iter().map(|blur| &blur.quads[..]);
+            blur(line, &mut [under].into_iter().chain(glows).chain([quads]), line_blur, true);
+        } else {
+            line.extend_from_slice(under);
+            for glow in blurs {
+                if glow.sigma * dpr >= MIN_BLUR_PX {
+                    blur(line, &mut [&glow.quads[..]].into_iter(), glow.sigma, false);
+                } else {
+                    line.extend_from_slice(&glow.quads);
+                }
             }
-            self.blur_quads.extend_from_slice(quads);
-            queue_blur(&mut self.quads, first, self.blur_quads.len(), line_blur, true);
-            return;
+            line.extend_from_slice(quads);
+            shift(line, dy);
         }
-        let start = self.quads.len();
-        self.quads.extend_from_slice(under);
-        for blur in blurs {
-            if blur.sigma * dpr >= MIN_BLUR_PX {
-                let first = self.blur_quads.len();
-                self.blur_quads.extend_from_slice(&blur.quads);
-                queue_blur(&mut self.quads, first, self.blur_quads.len(), blur.sigma, false);
-            } else {
-                self.quads.extend_from_slice(&blur.quads);
+        let len = line.len();
+        if over.len() == len {
+            self.quads[over].copy_from_slice(line);
+        } else {
+            // What is drawn after it moves along, and with it where the blurs there go.
+            for job in self.still.jobs[..earlier].iter_mut().filter(|job| job.composite >= over.end) {
+                job.composite = job.composite + len - over.len();
             }
+            self.quads.splice(over, line.iter().copied());
         }
-        self.quads.extend_from_slice(quads);
-        shift(&mut self.quads[start..], dy);
+        len
     }
+
     /// Draws the frame: the blur jobs into the atlas and blurred there, then the canvas, where each
-    /// job is one quad of the atlas in the place its quads would have been.
-    pub fn submit(&mut self, gpu: &mut Gpu, dpr: f32) {
+    /// job is one quad of the atlas in the place its quads would have been. `kept` is how many quads
+    /// at the start and the end are the last frame's.
+    pub fn submit(&mut self, gpu: &mut Gpu, dpr: f32, kept: (usize, usize)) {
+        let Self { quads, still, moving, atlas, .. } = self;
         // A compact glow pass keeps one to two texels per sigma. Preserve
         // the finer grid for whole lines, oversized radii and complex effects.
-        let compact = self.blur_jobs.iter().all(|j| !j.whole_line && j.sigma * dpr < 32.)
-            && gpu.compact_glows(self.blur_jobs.iter().map(|j| &self.blur_quads[j.quads.clone()]));
-        const ROW_WIDTH: f32 = 1024.0;
-        let mut used_width = 0f32;
-        let (mut x, mut y, mut row_h) = (0.0f32, 0.0f32, 0.0f32);
-        self.blur_regions.clear();
-        let mut unplaced = Vec::new();
-        let jobs = self.blur_jobs.iter().enumerate();
-        let lines = jobs.clone().filter(|(_, job)| job.whole_line);
-        let glows = jobs.filter(|(_, job)| !job.whole_line);
-        for (job_index, job) in lines.chain(glows) {
-            let source = &mut self.blur_quads[job.quads.clone()];
-            let sigma_px = job.sigma * dpr;
-            // What the job covers, and three sigma around it where the blur still shows.
-            let mut region = source
-                .iter()
-                .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
-                .reduce(|a, b| a.union(&b))
-                .unwrap_or_default();
-            let mut ds = coarseness(sigma_px, compact, region.w.max(region.h) * dpr);
-            region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
-            // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
-            // until it fits; its blur hides the difference.
-            let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
-            while (size(ds).0 > ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
-                ds *= 2.0;
-            }
-            let scale = dpr / ds;
-            let (w, h) = size(ds);
-            if x + w > ROW_WIDTH {
-                (x, y, row_h) = (0.0, y + row_h, 0.0);
-            }
-            if w > ROW_WIDTH || y + h > crate::gpu::MAX_ATLAS as f32 {
-                unplaced.push(job_index);
-                continue;
-            }
-            let mip = if ds == 1. {
-                0.
-            } else if filter_in_atlas(ds, compact, gpu.hdr(), source) {
-                -ds
-            } else {
-                let level = ds.log2();
-                gpu.require_mip(job.upload, level as u32);
-                level
-            };
-            for q in source {
-                q.rect = [
-                    (q.rect[0] - region.x) * scale + x + 1.0,
-                    (q.rect[1] - region.y) * scale + y + 1.0,
-                    q.rect[2] * scale,
-                    q.rect[3] * scale,
-                ];
-                if q.wave[2] != Quad::RING {
-                    q.wave[3] = mip;
-                }
-            }
-            self.blur_regions.push(BlurInput {
-                upload: job.upload,
-                quads: job.quads.clone(),
-                region: BlurRegion { rect: [x, y, w, h], params: [blur_sigma(sigma_px, ds) / ds, 0.0, 0.0, 0.0] },
-            });
-            self.quads[job.composite] = Quad {
-                rect: [region.x, region.y + job.dy, region.w, region.h],
-                uv: [x + 1.0, y + 1.0, x + 1.0 + region.w * scale, y + 1.0 + region.h * scale],
-                wave: [0.0, 0.0, Quad::BLURRED, 0.0],
-                ..Default::default()
-            };
-            x += w;
-            used_width = used_width.max(x);
-            row_h = row_h.max(h);
+        let every = || still.iter().chain(moving.iter());
+        let compact = every().all(|(job, _)| !job.whole_line && job.sigma * dpr < 32.)
+            && gpu.compact_glows(every().map(|(_, source)| source));
+        let regrid = compact != atlas.compact;
+        if regrid {
+            atlas.compact = compact;
+            atlas.still = Default::default();
         }
-        let used = (used_width as u32, (y + row_h).ceil() as u32);
+        let (laid, end, shelf) = atlas.still;
+        atlas.regions.truncate(laid);
+        atlas.quads.truncate(end);
+        atlas.shelf = shelf;
+        let mut crowded = Vec::new();
+        let mut place = |atlas: &mut Atlas, (job, source): (&BlurJob, &[Quad])| match atlas.place(job, source, dpr, gpu)
+        {
+            Some(composite) => quads[job.composite] = composite,
+            None => crowded.push((job.composite, job.dy, source.to_vec())),
+        };
+        for job in still.iter().skip(laid) {
+            place(atlas, job);
+        }
+        atlas.still = (atlas.regions.len(), atlas.quads.len(), atlas.shelf);
+        // Pack whole lines before the glows that change width on every beat.
+        for whole_line in [true, false] {
+            for job in moving.iter().filter(|(job, _)| job.whole_line == whole_line) {
+                place(atlas, job);
+            }
+        }
+        self.crowded = !crowded.is_empty();
         // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
         // not at all.
-        if !unplaced.is_empty() {
-            unplaced.sort_unstable();
-            let mut quads = Vec::with_capacity(self.quads.len());
-            let mut next = unplaced.iter().map(|&i| &self.blur_jobs[i]).peekable();
-            for (index, quad) in self.quads.iter().enumerate() {
-                match next.peek() {
-                    Some(job) if job.composite == index => {
-                        let start = quads.len();
-                        quads.extend_from_slice(&self.blur_quads[job.quads.clone()]);
-                        shift(&mut quads[start..], job.dy);
-                        next.next();
-                    }
-                    _ => quads.push(*quad),
-                }
-            }
-            self.quads = quads;
+        crowded.sort_unstable_by_key(|&(composite, ..)| std::cmp::Reverse(composite));
+        for (composite, dy, mut source) in crowded {
+            shift(&mut source, dy);
+            self.quads.splice(composite..composite + 1, source);
         }
-
-        gpu.draw(&self.quads, &self.blur_quads, &self.blur_regions, used, compact);
+        #[cfg(target_arch = "wasm32")]
+        if !regrid && !self.crowded {
+            gpu.kept_edges(kept.0, kept.1);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (regrid, kept);
+        let Atlas { quads: sources, regions, shelf, .. } = &self.atlas;
+        let used = (shelf.width as u32, (shelf.y + shelf.height).ceil() as u32);
+        gpu.draw(&self.quads, sources, regions, used, compact);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_drawn_over_itself_leaves_the_scene_a_full_pass_would() {
+        let quad = |x: f32| Quad { rect: [x, 0., 1., 1.], ..Quad::default() };
+        let glow = |x: f32| Blur { quads: vec![quad(x)], sigma: 4. };
+        let scene = |glows: &[Blur], sung: &[Quad]| {
+            let mut scene = Compositor::default();
+            let mut lines = vec![];
+            for (still, blur, glows, quads) in [
+                (true, 3., &[][..], &[quad(1.), quad(2.)][..]),
+                (false, 0., glows, sung),
+                (true, 0., &[glow(9.)], &[quad(3.)]),
+                (true, 3., &[], &[quad(4.)]),
+            ] {
+                let end = scene.quads.len();
+                lines.push(end..end + scene.line(end..end, still, 7, 5., blur, 1., (&[], quads, glows)));
+            }
+            (scene, lines)
+        };
+        let jobs = |jobs: &Jobs| -> Vec<_> {
+            jobs.iter()
+                .map(|(job, source)| (job.composite, job.whole_line, bytemuck::cast_slice::<_, u8>(source).to_vec()))
+                .collect()
+        };
+        let (mut kept, lines) = scene(&[glow(5.)], &[quad(6.), quad(7.)]);
+        assert_eq!((kept.quads.len(), lines[1].clone()), (7, 1..4));
+        for (glows, sung) in
+            [(vec![glow(5.), glow(6.)], vec![quad(6.5)]), (vec![], vec![quad(8.); 5]), (vec![], vec![])]
+        {
+            let (full, fresh) = scene(&glows, &sung);
+            kept.restart();
+            let over = lines[1].start..kept.quads.len() - 3;
+            assert_eq!(kept.line(over, false, 7, 5., 0., 1., (&[], &sung, &glows)), fresh[1].len());
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&kept.quads), bytemuck::cast_slice::<_, u8>(&full.quads));
+            assert_eq!(jobs(&kept.moving), jobs(&full.moving));
+            assert_eq!(jobs(&kept.still), jobs(&full.still));
+        }
+    }
 
     #[test]
     fn small_highlights_keep_the_regular_filter_grid() {

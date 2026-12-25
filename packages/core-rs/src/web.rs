@@ -1,4 +1,5 @@
 use crate::*;
+use hold::Wake;
 use renderer::{TickOptions, View};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -16,6 +17,10 @@ type FrameCallback = Closure<dyn FnMut(f64)>;
 type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut()>);
 type IntersectionWatch = (web_sys::IntersectionObserver, Closure<dyn FnMut(js_sys::Array)>);
 
+/// A view with nothing to draw for a while wakes this long ahead of what comes next, to be drawing at
+/// the display's pace again by then even if the timer is late.
+const WAKE_AHEAD_MS: f64 = 34.0;
+
 struct Shared {
     /// The window the view is in. Its animation frames, not this module's window's, are the ones to
     /// draw on: a Picture-in-Picture window keeps getting frames while the tab behind it is hidden.
@@ -25,6 +30,9 @@ struct Shared {
     view: RefCell<View>,
     frame: RefCell<Option<FrameCallback>>,
     scheduled: Cell<Option<i32>>,
+    /// Asks for the next frame when the last one said that nothing would move for a while.
+    wake: RefCell<Option<Closure<dyn FnMut()>>>,
+    waking: Cell<Option<i32>>,
     suspended: Cell<bool>,
     font_wait: Cell<u32>,
     /// A host or input change must paint even if a clock tick is already queued.
@@ -113,6 +121,9 @@ impl Shared {
         if let Some(id) = self.scheduled.take() {
             let _ = self.win.cancel_animation_frame(id);
         }
+        if let Some(id) = self.waking.take() {
+            self.win.clear_timeout_with_handle(id);
+        }
         if let Some(id) = self.idle_id.take() {
             self.win.cancel_idle_callback(id);
         }
@@ -122,6 +133,9 @@ impl Shared {
         if self.suspended.get() || self.scheduled.get().is_some() {
             return;
         }
+        if let Some(id) = self.waking.take() {
+            self.win.clear_timeout_with_handle(id);
+        }
         let frame = self.frame.borrow();
         if let Some(closure) = frame.as_ref() {
             if let Ok(id) = self.win.request_animation_frame(closure.as_ref().unchecked_ref()) {
@@ -130,11 +144,27 @@ impl Shared {
         }
     }
 
+    /// Has the next frame drawn at `at_ms`, or right away if that is too close to sleep until.
+    fn sleep(self: &Rc<Self>, at_ms: f64) {
+        let delay = at_ms - WAKE_AHEAD_MS - self.now.ms();
+        if self.suspended.get() || self.scheduled.get().is_some() {
+            return;
+        }
+        let id = self.wake.borrow().as_ref().filter(|_| delay >= 1.0).and_then(|wake| {
+            let wake = wake.as_ref().unchecked_ref();
+            self.win.set_timeout_with_callback_and_timeout_and_arguments_0(wake, delay as i32).ok()
+        });
+        match id {
+            Some(id) => self.waking.set(Some(id)),
+            None => self.schedule(),
+        }
+    }
+
     fn run_frame(self: &Rc<Self>, now_ms: f64) {
         self.scheduled.set(None);
         self.view.borrow_mut().profile.begin();
         let started = self.now.ms();
-        let again = self.view.borrow_mut().frame(now_ms, !self.dirty.take());
+        let wake = self.view.borrow_mut().frame(now_ms, !self.dirty.take());
         {
             let mut view = self.view.borrow_mut();
             let spent = self.now.ms() - started;
@@ -166,8 +196,10 @@ impl Shared {
                 }
             }
         }
-        if again {
-            self.schedule();
+        match wake {
+            Wake::Next => self.schedule(),
+            Wake::At(ms) => self.sleep(ms),
+            Wake::Idle => {}
         }
     }
 
@@ -235,6 +267,8 @@ impl Renderer {
             view: RefCell::new(view),
             frame: RefCell::new(None),
             scheduled: Cell::new(None),
+            wake: RefCell::new(None),
+            waking: Cell::new(None),
             suspended: Cell::new(document.hidden()),
             font_wait: Cell::new(0),
             dirty: Cell::new(true),
@@ -251,6 +285,14 @@ impl Renderer {
         *shared.frame.borrow_mut() = Some(Closure::new(move |now: f64| {
             if let Some(shared) = weak.upgrade() {
                 shared.run_frame(now);
+            }
+        }));
+
+        let weak = Rc::downgrade(&shared);
+        *shared.wake.borrow_mut() = Some(Closure::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.waking.set(None);
+                shared.schedule();
             }
         }));
 
@@ -741,6 +783,7 @@ impl Renderer {
     #[wasm_bindgen(js_name = resetClock)]
     pub fn reset_clock(&self) {
         self.shared.view.borrow_mut().reset_clock();
+        self.shared.request_frame();
     }
 
     /// Whether the host has the view off the screen. A hidden view draws nothing until shown.
@@ -953,6 +996,7 @@ impl Renderer {
             observer.disconnect();
         }
         self.shared.frame.borrow_mut().take();
+        self.shared.wake.borrow_mut().take();
     }
 }
 

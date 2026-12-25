@@ -851,6 +851,7 @@ impl Typesetter {
             stages: if theme.animations.axes { crate::weights::Stages::Exact } else { theme.weight_stages },
             exact_weights: Vec::new(),
             motion_end_s: 0.,
+            schedule: Default::default(),
             history: Default::default(),
             timings: Vec::new(),
             flow: Vec::new(),

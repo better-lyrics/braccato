@@ -28,14 +28,15 @@ runCheck(async check => {
       performance.now = () => read() + ++sample * .001;
       view.setProfiling(true);
       const tick = async seconds => {
+        view.takeProfile();
         frozenAt += 17;
         view.setSnapshot(seconds, true, Date.now());
         await frame();
       };
+      // Whether the last tick painted anything. A view at rest may ask for no frame at all.
       const painted = () => {
         const { fields, frames } = view.takeProfile();
-        if (!frames.length) throw Error("no callback");
-        return frames[frames.length - fields.length + fields.indexOf("paint")] > 0;
+        return frames.length > 0 && frames[frames.length - fields.length + fields.indexOf("paint")] > 0;
       };
       for (let i = 0; i < 14; i++) await tick(4 + i * .017);
       const held = !painted();

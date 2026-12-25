@@ -7,6 +7,12 @@ pub(super) struct Plan {
     duration: f64,
 }
 
+impl Plan {
+    pub(super) fn duration(&self) -> f64 {
+        self.duration
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Transition {
     winners: u16,

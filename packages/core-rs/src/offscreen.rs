@@ -452,7 +452,8 @@ impl Renderer {
                 && texture.is_some();
             if reusable && *idle == Some(placement) {
                 if let Some(tex) = texture.as_ref() {
-                    self.compositor.line(tex.upload, y, look.blur, 1., (under, quads, blurs));
+                    let end = self.compositor.quads.len();
+                    self.compositor.line(end..end, true, tex.upload, y, look.blur, 1., (under, quads, blurs));
                     continue;
                 }
             }
@@ -484,9 +485,18 @@ impl Renderer {
                 texture.place(&mut blur.quads);
             }
             *idle = reusable.then_some(placement);
-            self.compositor.line(texture.upload, y, look.blur, 1., (under, quads, blurs));
+            let end = self.compositor.quads.len();
+            self.compositor.line(
+                end..end,
+                *idle == Some(placement),
+                texture.upload,
+                y,
+                look.blur,
+                1.,
+                (under, quads, blurs),
+            );
         }
-        self.compositor.submit(&mut self.gpu, 1.);
+        self.compositor.submit(&mut self.gpu, 1., (0, 0));
         Ok(())
     }
 }
