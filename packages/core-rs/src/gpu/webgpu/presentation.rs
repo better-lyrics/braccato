@@ -239,6 +239,8 @@ fn can_split(style: &web_sys::CssStyleDeclaration) -> bool {
         .all(|key| style.get_property_value(key).is_ok_and(|s| s == "none"))
         && style.get_property_value("opacity").is_ok_and(|s| s == "1")
         && style.get_property_value("mix-blend-mode").is_ok_and(|s| s == "normal")
+        // The strips' own boxes must not be animated, so they would jump to what the page fades to.
+        && style.get_property_value("transition-duration").is_ok_and(|s| s.split(", ").all(|time| time == "0s"))
         && can_inset(style)
 }
 
