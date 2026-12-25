@@ -97,13 +97,15 @@ export function backgroundSettings(input, video, overrides = {}) {
 	const config = { ...preset, ...overrides };
 	const number = (key, fallback, min, max) => (Number.isFinite(config[key]) ? clamp(config[key], min, max) : fallback);
 	const mode = (key, fallback, min, max) => number((video ? "video" : "kawarp") + key, fallback, min, max);
+	const passes = Math.floor(mode("BlurPasses", 8, 0, 40));
+	const speed = mode("AnimationSpeed", 1, 0, 4);
 	return {
 		enabled: config.enabled !== false && (!video || config.videoEnabled !== false),
 		brightness: mode("Brightness", number("backgroundBrightness", 0.5, 0, 1), 0, 1),
 		opacity: mode("Opacity", 1, 0, 1),
 		warp: mode("WarpIntensity", 1, 0, 1),
-		passes: Math.floor(mode("BlurPasses", 8, 0, 40)),
-		speed: mode("AnimationSpeed", 1, 0, 4),
+		passes,
+		speed,
 		saturation: mode("Saturation", 1.5, 0, 3),
 		dither: mode("Dithering", 0.008, 0, 0.1),
 		hdrDither: number("videoHdrDitheringScale", 1, 0, 2),
@@ -116,8 +118,9 @@ export function backgroundSettings(input, video, overrides = {}) {
 		width: Math.round(number("videoSampleWidth", 208, 32, 512)),
 		height: Math.round(number("videoSampleHeight", 117, 32, 512)),
 		// The motion is slow and heavily blurred: at the defaults it moves a color by about
-		// 4/255 at most from one 60 Hz refresh to the next. 0 paints on every refresh.
-		drawRate: number("backgroundFrameRate", 30, 0, Number.MAX_SAFE_INTEGER),
+		// 4/255 at most from one 60 Hz refresh to the next. Sharper or faster motion would
+		// show the steps. 0 paints on every refresh.
+		drawRate: number("backgroundFrameRate", passes >= 8 && speed <= 1 ? 30 : 0, 0, Number.MAX_SAFE_INTEGER),
 		rate: number("videoFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
 		response: number("videoColorResponse", 250, 0, 2000),
 		mediaRate: number("mediaFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
@@ -356,6 +359,7 @@ function start(
 	let generation = 0;
 	let last = -1;
 	let nextDraw = 0;
+	let nextCapture = 0;
 	let pendingPresentation = false;
 	let imported = Number.NEGATIVE_INFINITY;
 	let turn = 0;
@@ -374,7 +378,7 @@ function start(
 	let fadeStart = 0;
 	let faded = 1;
 	function resetAnalysis() {
-		nextDraw = 0;
+		nextDraw = nextCapture = 0;
 		pendingPresentation = false;
 		if (published) surface.publishPalette(false);
 		published = false;
@@ -614,7 +618,9 @@ function start(
 			const capturePeriod = Math.max(period, video && config.rate ? 1000 / config.rate : 0);
 			// Newer frames replace one that came too early. If none do, the video stays on it.
 			const overdue = late && !dirty && elapsed >= 2 * capturePeriod;
-			const capture = (fresh || overdue) && (drawing ? elapsed >= capturePeriod - 1 : palette && !video);
+			// A frame almost a refresh early is on time: the next chance may be much too late.
+			const ready = now + Math.max(0.5, 0.9 * dt) >= nextCapture;
+			const capture = (fresh || overdue) && (drawing ? ready : palette && !video);
 			const age = now - lastPalette;
 			const publish = palette && fresh && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
 			if (video && (fresh || overdue)) {
@@ -635,7 +641,9 @@ function start(
 					schedule();
 			}
 			if (!capture && !present && !publish) {
-				continueAnimation();
+				// Stay behind the lyrics, which ask for their next frame once this returns.
+				if (joined) queueMicrotask(continueAnimation);
+				else continueAnimation();
 				return;
 			}
 			const timed = (present || capture) && timer && timer.result.mapState === "unmapped";
@@ -693,6 +701,7 @@ function start(
 					index = 1 - index;
 					haveMap = true;
 					imported = now;
+					nextCapture = Math.max(nextCapture + capturePeriod, now);
 					pendingPresentation = drawing;
 				}
 				// Analyze a video's own frame, never the smoothed map.

@@ -773,7 +773,7 @@ pub const EASINGS: &[Guide] = guides! {
 };
 
 pub const PROPERTIES: &[Guide] = guides! {
-    "framerate", "native or FPS", "Limit background draws (30 by default) or video samples per second. Zero means native.", "native";
+    "framerate", "native or FPS", "Limit background draws (30 by default, native with less blur or faster motion) or video samples per second. Zero means native.", "native";
     "color-smoothing", "Time · 0–2000 ms", "Blend successive colors over time. Zero disables blending.", "100ms";
     "color-stability", "Percentage · 0–100%", "Keep a similar lyric accent until a challenger beats its score by this margin.", "15%";
     "scene-cut", "Boolean", "Skip lyric color smoothing and stability on abrupt scene changes.", "true";
