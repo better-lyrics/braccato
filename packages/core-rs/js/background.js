@@ -359,6 +359,10 @@ function start(
 	let pendingPresentation = false;
 	let imported = Number.NEGATIVE_INFINITY;
 	let turn = 0;
+	// The last repaint left a cover frame for the next refresh.
+	let waited = false;
+	// A frame came too early for the map, and no other one came since.
+	let late = false;
 	let lastDim = Number.NEGATIVE_INFINITY;
 	let lastPalette = Number.NEGATIVE_INFINITY;
 	let published = false;
@@ -374,6 +378,7 @@ function start(
 		pendingPresentation = false;
 		if (published) surface.publishPalette(false);
 		published = false;
+		late = false;
 		resetLight = true;
 		dimUntil = 0;
 		lastDim = lastPalette = Number.NEGATIVE_INFINITY;
@@ -466,7 +471,7 @@ function start(
 		nextDraw = 0;
 		if (paused()) {
 			stopFrame();
-			if (!dirty && !pendingPresentation && !dimUntil) return;
+			if (!dirty && !late && !pendingPresentation && !dimUntil) return;
 		}
 		schedule();
 	}
@@ -598,23 +603,30 @@ function start(
 			const period = config.drawRate ? 1000 / config.drawRate : 0;
 			const due = !period || still || !haveMap || now + 0.5 >= nextDraw;
 			const motion = animate && config.speed && (config.warp || config.dither);
-			// With refreshes to spare, take in the cover on one that doesn't paint. A
-			// repaint now makes the next refresh one of those.
-			const wait = due && haveMap && motion && dt > 0 && period > 1.5 * dt;
+			// With refreshes to spare, take in the cover on one that doesn't paint. After a
+			// repaint that is the next one, unless the canvas changes on every refresh.
+			const wait = !waited && due && haveMap && motion && dt > 0 && period > 1.5 * dt;
+			waited = wait && dirty;
 			const fresh = dirty && !wait;
 			const elapsed = now - imported;
 			// Capture alongside palette analysis, even between display ticks.
 			// Keep the filtered map until presentation instead of importing twice.
 			const capturePeriod = Math.max(period, video && config.rate ? 1000 / config.rate : 0);
-			const capture = fresh && (drawing ? elapsed >= capturePeriod - 1 : palette && !video);
+			// Newer frames replace one that came too early. If none do, the video stays on it.
+			const overdue = late && !dirty && elapsed >= 2 * capturePeriod;
+			const capture = (fresh || overdue) && (drawing ? elapsed >= capturePeriod - 1 : palette && !video);
 			const age = now - lastPalette;
 			const publish = palette && fresh && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
-			if (video && fresh) dirty = false;
+			if (video && (fresh || overdue)) {
+				late = drawing && !capture;
+				dirty = false;
+			}
 			const present = drawing && due && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
 			function continueAnimation() {
 				watchVideo();
 				if (
 					dirty ||
+					late ||
 					pendingPresentation ||
 					motion ||
 					dimUntil ||
@@ -707,6 +719,8 @@ function start(
 			const samples = gridWidth * gridHeight;
 			// A picture stays for a whole period, so paint the moment in the middle of it.
 			const ahead = animate && dt ? (Math.max(period - dt, 0) * config.speed) / 2000 : 0;
+			// Little blur or a short memory would show single samples as flicker.
+			const whole = config.passes < 4 || response > 0.5;
 			data.set([
 				clock + ahead,
 				config.warp,
@@ -731,9 +745,9 @@ function start(
 				1 / gridHeight,
 				video && published ? config.stability : 0,
 				Number(video && published && config.sceneCut),
-				video ? (palette && (!capture || response < 1) ? 0 : 0.5) : -1,
+				video ? (palette && !(capture && whole) ? 0 : 0.5) : -1,
 				config.brightness,
-				0,
+				Number(whole),
 				(turn % 2 ? -0.25 : 0.25) / options.width,
 				(turn % 3 ? -0.25 : 0.25) / options.height,
 				blurred?.scale ?? 1,
@@ -741,7 +755,8 @@ function start(
 				(WARP_GRID - 1) / WARP_GRID,
 				0.5 / WARP_GRID,
 			]);
-			if (importing) turn = (turn + 1) % 4;
+			// An import for the palette alone must not skip a place for the map.
+			if (importing && (capture || !drawing)) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
 			if (present) {
 				p = encoder.beginComputePass({ timestampWrites: stamp(2) });

@@ -8,6 +8,7 @@ struct Params {
     timing: vec4f, // now, dim transition, strength, palette blend (-1 skips palette)
     palette: vec4f, // inverse grid height, stability, cut detection, place in a texel (-1 off)
     brightness: f32, // fixed linear gain, independent of automatic dimming
+    whole: f32, // whether a map texel takes all four of its places
     corner: vec2f, // from the middle of a map texel to the place this frame samples
     picture: vec2f, // scale and offset to a place in the blurred picture
     bend: vec2f,    // the same for the displacement, whose outer texels lie on the edges
@@ -18,7 +19,7 @@ struct Params {
 @group(0) @binding(3) var history: texture_2d<f32>;
 @group(0) @binding(4) var frame: texture_external;
 
-// Taking in a picture is one compute pass, and each step of it a dispatch that writes here.
+// Where a dispatch writes its picture: the map, a step of the blur or the displacement.
 @group(0) @binding(8) var into: texture_storage_2d<rgba16float, write>;
 
 fn sampleAt(uv:vec2f) -> vec3f {
@@ -40,12 +41,12 @@ fn spatial(uv: vec2f) -> vec3f {
 // The frame before it is blended with history, for its analysis.
 @group(0) @binding(9) var raw: texture_storage_2d<rgba16float, write>;
 // Nearly every sample of a large frame misses the cache. While history averages over
-// many frames, each of them can do with one of the four places, taken in turn.
+// many frames and the blur hides the rest, one place will do, all four of them in turn.
 @compute @workgroup_size(8,8) fn video(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
     if any(uv > vec2f(1.)) { return; }
     var c: vec3f;
-    if params.light.x == 1. { c = spatial(uv); } else { c = videoAt(uv+params.corner); }
+    if params.whole == 1. { c = spatial(uv); } else { c = videoAt(uv+params.corner); }
     textureStore(raw,id.xy,vec4f(c,1.));
     blend(id.xy,c);
 }
