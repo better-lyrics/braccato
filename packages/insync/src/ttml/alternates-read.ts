@@ -184,10 +184,10 @@ function parseTransliterations(
 
 // -- Inline -------------------------------------------------------------------
 
-// The text of each inline span of a role among those the reader takes from a container, by language.
-function inlineTexts(alternates: ReadonlyMap<XmlReadElement, string>, wantedRole: string): Map<string, string> {
+// The text of each inline span of a role the reader takes from a container, by language.
+function inlineTexts(container: XmlReadElement | null, wantedRole: string): Map<string, string> {
 	const texts = new Map<string, string>();
-	for (const [span, language] of alternates) {
+	for (const [span, language] of container ? readInlineAlternates(container) : []) {
 		const text = span.textContent.trim();
 		if (role(span) === wantedRole && text) texts.set(language, text);
 	}
@@ -201,11 +201,8 @@ function withInlineAlternates(
 	background: XmlReadElement | null,
 	splitChar: string,
 ): LyricLine {
-	const inMain = readInlineAlternates(paragraph);
-	const inBackground = background ? readInlineAlternates(background) : new Map<XmlReadElement, string>();
-	if (inMain.size + inBackground.size === 0) return line;
-	const main = inlineTexts(inMain, "x-translation");
-	const bg = inlineTexts(inBackground, "x-translation");
+	const main = inlineTexts(paragraph, "x-translation");
+	const bg = inlineTexts(background, "x-translation");
 	const translations: LineTranslations = {};
 	for (const language of new Set([...main.keys(), ...bg.keys()])) {
 		const bgText = bg.get(language);
@@ -222,8 +219,8 @@ function withInlineAlternates(
 		};
 	}
 	const withTranslations = main.size + bg.size > 0 ? { ...line, ...withLanguages(line, { translations }) } : line;
-	const romanMain = inlineTexts(inMain, "x-roman");
-	const romanBg = inlineTexts(inBackground, "x-roman");
+	const romanMain = inlineTexts(paragraph, "x-roman");
+	const romanBg = inlineTexts(background, "x-roman");
 	const [romanLanguage] = [...romanMain.keys(), ...romanBg.keys()];
 	if (romanLanguage === undefined) return withTranslations;
 	const text = decodeTransliterationText(romanMain.get(romanLanguage) ?? "");
