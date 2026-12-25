@@ -187,7 +187,7 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
         }
         if let Some(timings) = layout.timings.get(style.timing_base..style.timing_base + style.letters as usize) {
             for (from, until) in timings.iter().filter_map(|timing| timing.span()) {
-                push(start, from, until);
+                push(start, from, until + tracks.letter.handover_s());
             }
         }
     }

@@ -161,33 +161,67 @@ impl Clips {
         history: &History,
         key: (u8, usize, usize),
         now: f64,
-        mut pose: Pose,
+        pose: Pose,
     ) -> Pose {
         let Some(plan) = &self.1 else { return pose.compose(self.sample(clock)) };
         if self.uses_cues() && clock.expression.is_some() {
             clock.inputs.cues = super::Inputs::channels(clock.expression, clock.elapsed / clock.duration.max(0.001));
         }
+        let samples = self.0.iter().map(|binding| match binding {
+            Binding::Keyframes(c) => c.active_sample(&clock),
+            Binding::Formula(p) if (0.0..=clock.duration).contains(&clock.elapsed) => {
+                clock.value(p).map(|v| p.with_value(v))
+            }
+            _ => None,
+        });
+        plan.stack(samples, clock.weight, history, key, now, pose)
+    }
+
+    /// `resolve` for a letter with a prepared timing, or `None` without layers.
+    pub(crate) fn resolve_prepared(
+        &self,
+        timing: super::Timing,
+        elapsed_ms: f32,
+        weight: f32,
+        history: &History,
+        key: (u8, usize, usize),
+        now: f64,
+    ) -> Option<Pose> {
+        let plan = self.1.as_ref()?;
+        let progress = timing.progress(elapsed_ms);
+        let samples = self.0.iter().enumerate().map(|(i, binding)| match binding {
+            Binding::Keyframes(clip) if timing.enabled & 1 << i != 0 => progress.map(|t| clip.at(t, weight)),
+            _ => None,
+        });
+        Some(plan.stack(samples, weight, history, key, now, Pose::REST))
+    }
+}
+
+impl Plan {
+    /// Lays what each animation has now over `pose`, and hands over from the ones that had it before.
+    fn stack(
+        &self,
+        samples: impl Iterator<Item = Option<Pose>>,
+        weight: f32,
+        history: &History,
+        key: (u8, usize, usize),
+        now: f64,
+        mut pose: Pose,
+    ) -> Pose {
         let mut active = 0u16;
-        for (i, binding) in self.0.iter().enumerate() {
-            let sample = match binding {
-                Binding::Keyframes(c) => c.active_sample(&clock),
-                Binding::Formula(p) if (0.0..=clock.duration).contains(&clock.elapsed) => {
-                    clock.value(p).map(|v| p.with_value(v))
-                }
-                _ => None,
-            };
+        for (i, sample) in samples.enumerate() {
             if let Some(sample) = sample {
                 active |= 1 << i;
-                pose.reset(plan.masks[i]);
+                pose.reset(self.masks[i]);
                 pose = pose.compose(sample);
             }
         }
-        if plan.duration == 0. {
+        if self.duration == 0. {
             return pose;
         }
         let mut covered = 0;
         let mut winners = 0;
-        for (i, &bits) in plan.masks.iter().enumerate().rev() {
+        for (i, &bits) in self.masks.iter().enumerate().rev() {
             if active & (1 << i) != 0 && (bits == 0 || bits & !covered != 0) {
                 winners |= 1 << i;
                 covered |= bits;
@@ -198,8 +232,8 @@ impl Clips {
             .borrow_mut()
             .get_or_insert_with(Default::default)
             .entry(key)
-            .or_insert(Transition { winners, from: pose, last: pose, start: now - plan.duration, end: now, time: now })
-            .update(winners, pose, now, plan.duration, clock.weight)
+            .or_insert(Transition { winners, from: pose, last: pose, start: now - self.duration, end: now, time: now })
+            .update(winners, pose, now, self.duration, weight)
     }
 }
 

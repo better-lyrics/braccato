@@ -688,16 +688,16 @@ impl Clips {
             };
             span = (span.0.min(from), span.1.max(until));
         }
-        if let Some(plan) = &self.1 {
-            span.1 += crate::paint::handover_s(plan.duration());
-        }
+        span.1 += self.handover_s();
         Some(span)
     }
 
+    /// How much longer than its span an animation can last, in seconds, for being handed over at its end.
+    pub(crate) fn handover_s(&self) -> f32 {
+        self.1.as_ref().map_or(0., |plan| crate::paint::handover_s(plan.duration()))
+    }
+
     pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
-        if self.1.is_some() {
-            return None;
-        }
         let Binding::Keyframes(first) = self.0.first()? else {
             return None;
         };
@@ -1211,6 +1211,10 @@ mod tests {
             let clips =
                 Clips(vec![Binding::Keyframes(Box::new(first.clone())), Binding::Keyframes(Box::new(second))], None);
             let schedule = clips.schedule().unwrap();
+            let mut layered = clips.clone();
+            layered.plan("opacity+scale transform+font-weight", "70ms");
+            let histories = [History::default(), History::default()];
+            let mut now = 0.;
             for length in [0., 500., 501.] {
                 let mut inputs = Inputs { part_ms: length, word_ms: 900., ..Default::default() };
                 inputs.letter.start = 25.;
@@ -1223,15 +1227,20 @@ mod tests {
                     } else {
                         ((ms - 25.) / inputs.letter.duration).clamp(0., 1.)
                     };
-                    let expected = clips.sample(Clock {
+                    let clock = Clock {
                         inputs,
                         weight: 420.,
                         index: 0,
                         duration: length / 1000.,
                         elapsed: ms / 1000.,
                         expression: None,
-                    });
+                    };
+                    let expected = clips.sample(clock);
                     assert_eq!(clips.sample_prepared(timing, ms, 420., 0.), expected, "{code} at {ms} / {length}");
+                    now += 30.;
+                    let expected = layered.resolve(clock, &histories[0], (3, 0, 0), now, Pose::REST);
+                    let pose = layered.resolve_prepared(timing, ms, 420., &histories[1], (3, 0, 0), now);
+                    assert_eq!(pose, Some(expected), "{code} at {ms} / {length}, in layers");
                 }
             }
         }

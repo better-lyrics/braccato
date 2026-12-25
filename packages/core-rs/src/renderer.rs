@@ -133,6 +133,25 @@ struct Scene {
     effects: Option<f32>,
 }
 
+impl Scene {
+    /// Where a line that does not glide is drawn: on whole device pixels. Its glides start and end on
+    /// such places, so it is never pulled to the grid while it moves.
+    fn rest(&self, line: &LineGeometry, dpr: f32) -> f32 {
+        let rest = line.top - self.canvas_top;
+        rest + scroll::pixel_shift(rest, dpr)
+    }
+
+    /// Whether a line drawn at `y` shows.
+    fn shows(&self, line: &LineGeometry, y: f32) -> bool {
+        y + line.height + line.font_px > 0. && y - line.font_px < self.height
+    }
+
+    /// Whether a line at `y` is too far from the view to stay built.
+    fn distant(&self, line: &LineGeometry, y: f32) -> bool {
+        y + line.height < -self.height * self.keep_above || y > self.height * (1. + EVICT_VIEWPORTS)
+    }
+}
+
 /// What the last frame drew, which the next one starts from.
 struct PaintWindow {
     scene: Scene,
@@ -178,6 +197,11 @@ impl Pass {
             last_line_offset: 0.,
         }
     }
+
+    /// Has the next pass look at line `index` as well.
+    fn keep(&mut self, index: usize) {
+        self.lines = self.lines.start.min(index)..self.lines.end.max(index + 1);
+    }
 }
 
 /// What a line carries from frame to frame.
@@ -209,6 +233,8 @@ struct LineState {
     browse_scale: Tween,
     browse_blur: Tween,
     held_pulse: Option<f32>,
+    /// Nothing eased when it was last looked at, with no reader near the lyrics.
+    settled: bool,
     /// Whether the line is being sung, which `brs-sung` on its layout line says (its cursor).
     sung: bool,
     media_epoch: Option<u32>,
@@ -2770,33 +2796,44 @@ impl View {
         pass: &mut Pass,
     ) -> Option<(Row, f32)> {
         let &Tick { now_ms, lyric, playing, mut moment, .. } = tick;
-        let &Scene { canvas_top, height: view_h, browsing, animating, .. } = scene;
+        let &Scene { height: view_h, browsing, animating, .. } = scene;
         let has_browsing = !self.stage && !song.no_lyrics && self.theme.tracks_browsing();
         let tracks_hover = self.tracks_hover();
         let line = &song.lines[index];
         let Some(measured) = &self.measured else { return None };
         let layout = &measured.lines[index];
         let state = &mut self.lines[index];
+        if state.settled
+            && !self.stage
+            && state.curves.is_empty()
+            && state.phase == Phase::Idle
+            && state.texture.is_some()
+            && !state.needs_ink
+            && !browsing
+            && scene.pointed != Some(index)
+            && index + 1 < song.lines.len()
+        {
+            // Most lines rest out of view, where all they have to do is stay built.
+            let y = scene.rest(layout, self.dpr);
+            if !scene.shows(layout, y) && !scene.distant(layout, y) {
+                pass.keep(index);
+                return None;
+            }
+        }
         let offset = scroll::offset(&mut state.curves, now_ms);
         if self.track_velocity && !self.stage && !state.curves.is_empty() {
             // Sample the same glide one millisecond ahead. A seek needs no prior frame.
             moment.frame.velocity = (offset - state.glide_offset(now_ms + 1.)) * 1000.;
         }
+        let gliding = !state.curves.is_empty();
+        pass.moving |= gliding;
         if index + 1 == song.lines.len() {
             pass.last_line_offset = offset;
-        }
-        if !state.curves.is_empty() {
-            pass.moving = true;
         }
         let (y, mut opacity) = match self.stage_motion.get(index) {
             Some(motion) if self.stage => (motion.y(now_ms), motion.opacity(now_ms)),
             _ if self.stage => (0.0, 0.0),
-            _ => {
-                // Its place at rest is on whole device pixels, and its glides start and end on
-                // such places, so the line is never pulled to the grid while it moves.
-                let rest = layout.top - canvas_top;
-                (rest + scroll::pixel_shift(rest, self.dpr) + offset, 1.0)
-            }
+            _ => (scene.rest(layout, self.dpr) + offset, 1.0),
         };
         let at = index as f32;
         let focus_lines = if self.stage {
@@ -2877,18 +2914,18 @@ impl View {
         let distant = if self.stage {
             !self.windows.stage_near.contains(&index) && opacity <= 0.
         } else {
-            y + layout.height < -view_h * scene.keep_above || y > view_h * (1.0 + EVICT_VIEWPORTS)
+            scene.distant(layout, y)
         };
-        if !distant
-            || !state.curves.is_empty()
+        let easing = gliding
             || state.hover.moving(now_ms, hover.duration_s)
             || state.shadow_hover.moving(now_ms, theme.shadow_duration)
             || state.hover_plate.moving(now_ms, theme.hover_plate_duration)
             || state.browse_scale.moving(now_ms, scale_timing.0)
             || state.browse.moving(now_ms, browse_timing.0)
-            || (browsing_blur.is_some() && state.browse_blur.moving(now_ms, blur_timing.0))
-        {
-            pass.lines = pass.lines.start.min(index)..pass.lines.end.max(index + 1);
+            || (browsing_blur.is_some() && state.browse_blur.moving(now_ms, blur_timing.0));
+        state.settled = !easing && !browsing && target == 0.;
+        if !distant || easing {
+            pass.keep(index);
         }
         if distant {
             state.previous = None;
@@ -2971,8 +3008,7 @@ impl View {
         } else {
             hover.scale.map(|to| (to, hovered)).unwrap_or((1., 0.))
         };
-        let margin = layout.font_px;
-        let visible = opacity > 0.001 && y + layout.height + margin > 0.0 && y - margin < view_h;
+        let visible = opacity > 0.001 && scene.shows(layout, y);
         let near = y + layout.height > -view_h * PREFETCH_VIEWPORTS && y < view_h * (1.0 + PREFETCH_VIEWPORTS);
         if state.needs_ink || state.texture.is_none() && state.ink.as_ref().is_some_and(|i| !i.slots.is_empty()) {
             if !visible {

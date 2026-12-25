@@ -940,22 +940,27 @@ impl<'a> Frame<'a> {
         frame
     }
 
+    /// Whether anything animates its letters one by one.
+    fn lettered(&self) -> bool {
+        self.live && !self.advance_only && !self.theme.animations.letter.is_empty()
+    }
+
     /// The letter's own pose, if anything animates it.
     fn letter(&self, index: usize, glyph: &Glyph, style: &PartStyle, group: Rect, layout: &LineLayout) -> Option<Pose> {
-        if self.advance_only {
-            return None;
-        }
+        let i = glyph.letter.filter(|_| self.lettered())?;
         let clips = &self.theme.animations.letter;
-        let i = glyph.letter.filter(|_| self.live && !clips.is_empty())?;
+        let key = (3, index, i as usize);
         if let Some(timing) = layout.timings.get(style.timing_base + i as usize) {
             let elapsed = (self.moment.lyric - self.line.parts[index].start_s) * 1000.;
-            return Some(clips.sample_prepared(*timing, elapsed, self.weight, self.release));
+            let layered =
+                clips.resolve_prepared(*timing, elapsed, self.weight, &layout.history, key, self.moment.now_ms);
+            return layered.or_else(|| Some(clips.sample_prepared(*timing, elapsed, self.weight, self.release)));
         }
         let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
         clock.inputs.letter =
             letter_inputs(self.part_themes.get(index).unwrap_or(self.theme), &clock.inputs, glyph, style, group);
         clock.index = i as usize;
-        Some(clips.resolve(clock, &layout.history, (3, index, i as usize), self.moment.now_ms, Pose::REST))
+        Some(clips.resolve(clock, &layout.history, key, self.moment.now_ms, Pose::REST))
     }
 
     fn pulse(&self, index: usize) -> f32 {
@@ -991,7 +996,7 @@ impl<'a> Frame<'a> {
         let mut letters = self.poses.letters.iter();
         let mut dirty = axes;
         let mut i = 0;
-        let mut joint: Option<(usize, Pose, f32)> = None;
+        let mut joint: Option<(usize, Pose, f32, f32)> = None;
         for slot in &layout.slots {
             let Owner::Part(index) = slot.owner else { continue };
             let style = &layout.parts[index];
@@ -1001,11 +1006,13 @@ impl<'a> Frame<'a> {
             if !slot.weighted() {
                 continue;
             }
-            let (_, pose, pulse) = match &joint {
+            let (_, pose, pulse, shared) = match &joint {
                 Some(shared) if shared.0 == index => shared,
-                _ => &*joint.insert((index, self.joint(index, style, placement), self.pulse(index))),
+                _ => {
+                    let (pose, pulse) = (self.joint(index, style, placement), self.pulse(index));
+                    &*joint.insert((index, pose, pulse, target(&pose, pulse)))
+                }
             };
-            let pulse = change.map_or(*pulse, |change| change.share);
             let custom = if cached.is_some() {
                 cached.copied()
             } else if letter_weight {
@@ -1014,7 +1021,11 @@ impl<'a> Frame<'a> {
             } else {
                 None
             };
-            let target = custom.map_or_else(|| target(pose, pulse), |custom| target(&pose.compose(custom), pulse));
+            let target = match (custom, change) {
+                (None, None) => *shared,
+                (None, Some(change)) => target(pose, change.share),
+                (Some(custom), change) => target(&pose.compose(custom), change.map_or(*pulse, |change| change.share)),
+            };
             if i == layout.exact_weights.len() {
                 layout.exact_weights.push(style.weight);
             }
@@ -1032,14 +1043,22 @@ fn target(pose: &Pose, pulse: f32) -> f32 {
 }
 
 /// What the letters of a timed part have in common.
-struct Word {
+struct Word<'a> {
     part: usize,
+    /// The next letter of the part can go by it as well.
+    shared: bool,
+    theme: &'a Theme,
+    group: &'a crate::song::Group,
+    group_rect: Rect,
     affine: Affine,
     opacity: f32,
     look: WordLook,
     unlit: [f32; 4],
     lit: [f32; 4],
     glow: [f32; 4],
+    /// The colour it is sung in, where the theme or its row sets one.
+    sung: Option<Rgba>,
+    feather: f32,
     pulse: f32,
     pose: Pose,
 }
@@ -1201,7 +1220,95 @@ fn draw_line<const EFFECTS: bool>(
         blurs.push(Blur { quads: Vec::new(), sigma, part: None });
     }
     let mut glow_part = None;
-    let mut word: Option<Word> = None;
+    let word_of = |index: usize, rect: &Rect| {
+        let part = &line.parts[index];
+        let style = &layout.parts[index];
+        let group = &line.groups[part.group];
+        let group_rect = layout.groups.get(part.group).copied().unwrap_or(*rect);
+        let bounds = style.bounds.as_ref().unwrap_or(rect);
+        let theme = frame.part_themes.get(index).or_else(|| layout.effects.get(index)).unwrap_or(theme);
+        let sung = if part.background {
+            theme.backing_active.or(theme.backing_color).or(theme.word_active)
+        } else if group.kind == RowKind::Romanization {
+            layout.romanization_active.or(theme.word_active)
+        } else {
+            theme.word_active
+        };
+        let (pose, of_word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
+        let per_part = theme.wobble_per_syllable && !group.joining;
+        let motion = if per_part { &theme.animations.syllable } else { &theme.animations.word };
+        let (wobble, wobble_centre) = if motion.controls_motion() {
+            (Motion::IDENTITY, centre(bounds))
+        } else if per_part {
+            (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(bounds))
+        } else {
+            let first = &line.parts[group.parts[0]];
+            let last = &line.parts[group.parts[group.parts.len() - 1]];
+            let duration = last.end_s() - first.start_s;
+            (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
+        };
+        let rest = rest_pose(part, style, phase, moment, theme);
+        // The timed words enter with their pill, including their shadows and glows.
+        let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
+            (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
+        } else {
+            (line_affine, placement.opacity)
+        };
+        let affine = line_affine
+            .then(Affine { sx: 1., sy: 1., tx: shift, ty: 0. })
+            .then(Affine::about(centre(&group_rect), of_word.motion, style.em))
+            .then(Affine::about(centre(bounds), pose.motion, style.em))
+            .then(Affine::about(wobble_centre, wobble, style.em))
+            .then(Affine::about(centre(&group_rect), rest, style.em));
+        let opacity = alpha
+            * of_word.alpha
+            * pose.alpha
+            * word_opacity(part, style, phase, moment, theme)
+            * if part.background { theme.typography.backing_opacity } else { 1. };
+        let mut look = word_look(part, phase, moment, theme, style.glow);
+        if theme.animate_glow && of_word.envelope < 1. {
+            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            look.glow = mix(1., look.glow, of_word.envelope);
+            look.glow_alpha = mix(style.glow[3] * look.lit * theme.glow_opacity, look.glow_alpha, of_word.envelope);
+        }
+
+        let backing = theme.backing_color.filter(|_| part.background);
+        let resting = backing.map_or(style.inactive, |mut color| {
+            color[3] *= style.inactive[3];
+            color
+        });
+        let resting =
+            if part.background { theme.backing_inactive.unwrap_or(resting) } else { word_color.unwrap_or(resting) };
+        let inactive = match placement.hover_color {
+            Some((color, share)) if share > 0.0 && !(keep_sweep && word_timed(part, moment)) => {
+                mix(resting, color, share)
+            }
+            _ => resting,
+        };
+        let (inactive, active) = (filtered(inactive, &placement), filtered(sung.unwrap_or(style.active), &placement));
+        let unlit = premultiply(inactive, opacity);
+        let lit = premultiply(mix(inactive, active, look.lit), opacity);
+        let glow = premultiply(filtered(style.glow, &placement), look.glow_alpha / style.glow[3].max(1e-6) * opacity);
+        Word {
+            part: index,
+            shared: style.bounds.is_some() && part.group < layout.groups.len(),
+            theme,
+            group,
+            group_rect,
+            affine,
+            opacity,
+            look,
+            unlit,
+            lit,
+            glow,
+            sung,
+            feather: theme.swipe_fade(),
+            pulse: frame.pulse(index),
+            pose: frame.joint(index, style, &placement),
+        }
+    };
+    let lettered = frame.lettered();
+    let mut word: Option<Word<'_>> = None;
     for (idx, slot) in layout.slots.iter().enumerate() {
         if parts.is_some_and(|parts| !matches!(slot.owner, Owner::Part(index) if parts[index])) {
             continue;
@@ -1218,97 +1325,18 @@ fn draw_line<const EFFECTS: bool>(
         }
         match slot.owner {
             Owner::Part(index) => {
-                let part = &line.parts[index];
-                let style = &layout.parts[index];
-                let group = &line.groups[part.group];
-                let group_rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-                let bounds = style.bounds.as_ref().unwrap_or(&slot.rect);
-                let theme = frame.part_themes.get(index).or_else(|| layout.effects.get(index)).unwrap_or(theme);
-                let active_color = if part.background {
-                    theme.backing_active.or(theme.backing_color).or(theme.word_active)
-                } else if group.kind == RowKind::Romanization {
-                    layout.romanization_active.or(theme.word_active)
-                } else {
-                    theme.word_active
-                };
-                let shared = style.bounds.is_some() && part.group < layout.groups.len();
                 let word = match &word {
-                    Some(word) if word.part == index && shared => word,
-                    _ => {
-                        let (pose, of_word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
-                        let per_part = theme.wobble_per_syllable && !group.joining;
-                        let motion = if per_part { &theme.animations.syllable } else { &theme.animations.word };
-                        let (wobble, wobble_centre) = if motion.controls_motion() {
-                            (Motion::IDENTITY, centre(bounds))
-                        } else if per_part {
-                            (wobble(part.start_s, part.duration_s, group.long, phase, moment, theme), centre(bounds))
-                        } else {
-                            let first = &line.parts[group.parts[0]];
-                            let last = &line.parts[group.parts[group.parts.len() - 1]];
-                            let duration = last.end_s() - first.start_s;
-                            (wobble(first.start_s, duration, group.long, phase, moment, theme), centre(&group_rect))
-                        };
-                        let rest = rest_pose(part, style, phase, moment, theme);
-                        // The timed words enter with their pill, including their shadows and glows.
-                        let (line_affine, alpha) = if group.kind == RowKind::Romanization && romanization < 1.0 {
-                            (line_affine.then(entry_slide(romanization)), placement.opacity * romanization)
-                        } else {
-                            (line_affine, placement.opacity)
-                        };
-                        let affine = line_affine
-                            .then(Affine { sx: 1., sy: 1., tx: shift, ty: 0. })
-                            .then(Affine::about(centre(&group_rect), of_word.motion, style.em))
-                            .then(Affine::about(centre(bounds), pose.motion, style.em))
-                            .then(Affine::about(wobble_centre, wobble, style.em))
-                            .then(Affine::about(centre(&group_rect), rest, style.em));
-                        let opacity = alpha
-                            * of_word.alpha
-                            * pose.alpha
-                            * word_opacity(part, style, phase, moment, theme)
-                            * if part.background { theme.typography.backing_opacity } else { 1. };
-                        let mut look = word_look(part, phase, moment, theme, style.glow);
-                        if theme.animate_glow && of_word.envelope < 1. {
-                            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-                            look.glow = mix(1., look.glow, of_word.envelope);
-                            look.glow_alpha =
-                                mix(style.glow[3] * look.lit * theme.glow_opacity, look.glow_alpha, of_word.envelope);
-                        }
-
-                        let pulse = frame.pulse(index);
-                        let backing = theme.backing_color.filter(|_| part.background);
-                        let resting = backing.map_or(style.inactive, |mut color| {
-                            color[3] *= style.inactive[3];
-                            color
-                        });
-                        let resting = if part.background {
-                            theme.backing_inactive.unwrap_or(resting)
-                        } else {
-                            word_color.unwrap_or(resting)
-                        };
-                        let sung = active_color.unwrap_or(style.active);
-                        let inactive = match placement.hover_color {
-                            Some((color, share)) if share > 0.0 && !(keep_sweep && word_timed(part, moment)) => {
-                                mix(resting, color, share)
-                            }
-                            _ => resting,
-                        };
-                        let (inactive, active) = (filtered(inactive, &placement), filtered(sung, &placement));
-                        let unlit = premultiply(inactive, opacity);
-                        let lit = premultiply(mix(inactive, active, look.lit), opacity);
-                        let glow = premultiply(
-                            filtered(style.glow, &placement),
-                            look.glow_alpha / style.glow[3].max(1e-6) * opacity,
-                        );
-                        let pose = frame.joint(index, style, &placement);
-                        &*word.insert(Word { part: index, affine, opacity, look, unlit, lit, glow, pulse, pose })
-                    }
+                    Some(word) if word.part == index && word.shared => word,
+                    _ => &*word.insert(word_of(index, &slot.rect)),
                 };
+                let (part, style, theme) = (&line.parts[index], &layout.parts[index], word.theme);
                 let &Word { opacity, mut look, mut unlit, mut lit, glow: mut glow_color, .. } = word;
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
                 let mut custom = match letters.next() {
                     Some(pose) => Some(*pose).filter(|pose| *pose != Pose::REST),
-                    None => frame.letter(index, &slot.glyph, style, group_rect, layout),
+                    None if lettered => frame.letter(index, &slot.glyph, style, word.group_rect, layout),
+                    None => None,
                 };
                 if let Some(p) = ink {
                     let mut own = custom.map_or(row, |custom| custom.compose(row));
@@ -1326,7 +1354,7 @@ fn draw_line<const EFFECTS: bool>(
                     }
                     // A general paint color may change the unsung ink, but an
                     // explicit active color still wins on the sung side.
-                    if let Some(c) = backing.or(p.color(Fx::Active)).or(active_color).or(base) {
+                    if let Some(c) = backing.or(p.color(Fx::Active)).or(word.sung).or(base) {
                         let to = filtered(c, &placement);
                         lit = if unlit[0] < 0. || to[0] < 0. {
                             let scale = unlit[3].max(1e-8);
@@ -1338,7 +1366,9 @@ fn draw_line<const EFFECTS: bool>(
                             mix(unlit, premultiply(to, opacity), look.lit)
                         };
                     }
-                    if let Some(c) = group.long.then(|| p.color(Fx::LongColor)).flatten().or(p.color(Fx::GlowColor)) {
+                    if let Some(c) =
+                        word.group.long.then(|| p.color(Fx::LongColor)).flatten().or(p.color(Fx::GlowColor))
+                    {
                         glow_color =
                             premultiply(filtered(c, &placement), opacity * look.glow_alpha / style.glow[3].max(1e-6));
                     }
@@ -1396,7 +1426,7 @@ fn draw_line<const EFFECTS: bool>(
                     let filters = Placement { saturate, brightness, tint: Tint::new(sepia, hue), ..placement };
                     (unlit, lit) = (filtered(unlit, &filters), filtered(lit, &filters));
                 }
-                let feather = ink.and_then(|p| p.get(Fx::Feather)).map_or_else(|| theme.swipe_fade(), |f| f.max(0.001));
+                let feather = ink.and_then(|p| p.get(Fx::Feather)).map_or(word.feather, |f| f.max(0.001));
                 let mut quad = Quad {
                     rect: to_canvas(affine.rect(rect), &placement),
                     uv,
@@ -1415,7 +1445,7 @@ fn draw_line<const EFFECTS: bool>(
                     }
                     p.transform(&mut quad, affine, &placement);
                 }
-                if shadow_mix > 0. && group.kind == RowKind::Main {
+                if shadow_mix > 0. && word.group.kind == RowKind::Main {
                     let mut i = accent_start;
                     for (layers, alpha) in accent_layers {
                         if alpha <= 0. {
