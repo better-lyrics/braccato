@@ -19,6 +19,8 @@ pub(super) struct Owner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub(super) fault: Rc<Cell<Option<DeviceFault>>>,
+    #[cfg_attr(feature = "webgl", expect(dead_code))]
+    pub(super) refused: Rc<Cell<bool>>,
     listeners: Listeners,
     pub(super) palette: wgpu::Buffer,
     pub(super) generation: Cell<u64>,
@@ -68,8 +70,10 @@ impl Owner {
             .map_err(|e| e.to_string())?;
         let listeners: Listeners = Default::default();
         let subscribers = listeners.clone();
+        let refused = Rc::<Cell<bool>>::default();
         let fault = watch_device(
             &device,
+            refused.clone(),
             Rc::new(move || {
                 for wake in subscribers.borrow().iter().filter_map(Weak::upgrade) {
                     wake();
@@ -84,6 +88,7 @@ impl Owner {
                 device,
                 queue,
                 fault,
+                refused,
                 listeners,
                 palette,
                 generation: Cell::new(0),

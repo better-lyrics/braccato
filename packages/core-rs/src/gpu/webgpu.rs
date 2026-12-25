@@ -572,7 +572,7 @@ struct Context {
     /// The changing strip's rows, and the ends of the scene that do not reach them.
     #[cfg(target_arch = "wasm32")]
     window: Option<(Rows, rows::Ends)>,
-    /// A batch failed, and frames keep to the regular encoder.
+    /// A batch failed or was refused, and frames keep to the regular encoder.
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
     unbatched: bool,
     shown_atlas: Option<(u32, u32)>,
@@ -627,10 +627,12 @@ fn canvas_import_failed(message: &str) -> bool {
         || message.contains("Unknown VkResult: -1000072003")
 }
 
+/// Sets `refused` for commands that the browser would not take, which it only says afterwards.
 #[cfg(target_arch = "wasm32")]
-fn watch_device(device: &wgpu::Device, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<DeviceFault>>> {
+fn watch_device(device: &wgpu::Device, refused: Rc<Cell<bool>>, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<DeviceFault>>> {
     let fault = Rc::new(Cell::new(None));
     let flag = fault.clone();
+    let refusal = SendWrapper::new((refused, wake.clone()));
     let report = Arc::new(SendWrapper::new(move |why| {
         let first = flag.get().is_none();
         // One bad canvas can trigger both callbacks. Preserve the cause
@@ -647,6 +649,11 @@ fn watch_device(device: &wgpu::Device, wake: Rc<dyn Fn()>) -> Rc<Cell<Option<Dev
         let message = error.to_string();
         if canvas_import_failed(&message) {
             on_error(DeviceFault::CanvasImport);
+        } else if matches!(error, wgpu::Error::Validation { .. }) {
+            let (refused, wake) = &*refusal;
+            if !refused.replace(true) {
+                wake();
+            }
         }
         web_sys::console::error_1(&format!("[braccato] GPU error: {message}").into());
     }));
@@ -1384,6 +1391,12 @@ impl Gpu {
                 self.preference = wgpu::PowerPreference::HighPerformance;
             }
             self.connect();
+        }
+        // The frames since then may be missing with all they were to leave in the pages.
+        #[cfg(not(feature = "webgl"))]
+        if let Some(context) = self.context.as_mut().filter(|c| !c.unbatched && c.owner.refused.get()) {
+            context.unbatched = true;
+            self.reset_wanted = true;
         }
         None
     }

@@ -513,6 +513,10 @@ function start(
 		faded = 0;
 		schedule();
 	}
+	// What the browser refuses takes the whole submission along, the lyrics' commands or these.
+	function refused({ error }) {
+		if (source && error instanceof GPUValidationError) invalidate();
+	}
 	function visibility() {
 		stopFrame();
 		last = -1;
@@ -901,6 +905,7 @@ function start(
 		disposed = true;
 		leave?.();
 		detach();
+		device.removeEventListener("uncapturederror", refused);
 		high.removeEventListener("change", display);
 		reduced.removeEventListener("change", visibility);
 		canvas.ownerDocument.removeEventListener("visibilitychange", visibility);
@@ -920,6 +925,7 @@ function start(
 	}
 	const leave = joinPresentation?.(device, prepare);
 	watchLoss(device, fail);
+	device.addEventListener("uncapturederror", refused, { once: true });
 	high.addEventListener("change", display);
 	reduced.addEventListener("change", visibility);
 	canvas.ownerDocument.addEventListener("visibilitychange", visibility);

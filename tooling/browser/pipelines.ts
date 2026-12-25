@@ -1,6 +1,6 @@
 // The lyrics and the background start with pipelines from the asynchronous calls, whatever a theme asks
 // for. A theme that changes on screen has its own at once. A compile that fails ends on a new device or
-// on WebGL2.
+// on WebGL2, and commands that the browser refuses on the regular encoder.
 import { runReport } from "./harness";
 
 runReport(`
@@ -155,6 +155,30 @@ runReport(`
       const turned = pixels(view);
       report["a theme set in the meantime is drawn as usual"] = same(late, turned);
 
+      // A browser says only later that it does not take the commands. The regular encoder does it all again.
+      const bindGroup = GPURenderPassEncoder.prototype.setBindGroup;
+      let refused = 0;
+      GPURenderPassEncoder.prototype.setBindGroup = function(...group) {
+        if (!new Error().stack.includes("commands.js")) return bindGroup.apply(this, group);
+        refused++;
+      };
+      view.setLyrics(lyrics.map(line => ({ ...line, words: line.words + "!", parts: undefined })), { songKey: "other" });
+      view.setTime(2, false);
+      await wait(20);
+      const attempts = refused;
+      view.setTime(2.1, false);
+      await wait(5);
+      view.setTime(2, false);
+      const again = pixels(view);
+      report["commands that the browser refuses are given up"] = attempts > 0 && refused === attempts && !!gpuErrors.length;
+      gpuErrors.length = 0;
+      GPURenderPassEncoder.prototype.setBindGroup = bindGroup;
+      stop(view);
+      view = await start(themes["turned letters"]);
+      view.setLyrics(lyrics.map(line => ({ ...line, words: line.words + "!", parts: undefined })), { songKey: "other" });
+      view.setTime(2, false);
+      await wait(20);
+      report["and their picture is drawn without them"] = same(pixels(view), again);
       stop(view);
 
       const backends = [];
