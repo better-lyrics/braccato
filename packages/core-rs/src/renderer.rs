@@ -3040,7 +3040,7 @@ impl View {
         let fits = key.is_some() && state.painted_for == key;
         if !fits || stale {
             state.painted_for = None;
-            let frame = paint::Frame::new(line, layout, state.phase, moment, theme);
+            let frame = painted.frame(fits, line, layout, state.phase, moment, theme);
             if frame.update_exact(layout, &at) {
                 self.profile.lap(profile::Phase::Paint);
                 let texture = state.texture.take().unwrap();
@@ -3051,14 +3051,13 @@ impl View {
                 pass.complete = false;
                 return None;
             };
-            painted.paint(layout, at, &frame, fits && layout.schedule.apart(), |quads| texture.place(quads));
+            painted.paint(layout, at, frame, fits && layout.schedule.apart(), |quads| texture.place(quads));
             state.painted_for = key.map(|key| PaintKey { spot: texture.spot(), ..key });
         }
         // Until when all of it stands.
         let still = gap.zip(until).map(|(gap, until)| gap.1.min(until));
         let upload = state.texture.as_ref().unwrap().upload;
-        let layers = (&painted.under[..], &painted.quads[..], &painted.blurs[..]);
-        let quads = self.compositor.line(over, still.is_some(), upload, dy, line_blur, self.dpr, layers);
+        let quads = self.compositor.line(over, still.is_some(), upload, dy, line_blur, self.dpr, painted.layers());
         Some((Row { line: index, quads, moving: still.is_none() }, still.unwrap_or(f32::INFINITY)))
     }
 

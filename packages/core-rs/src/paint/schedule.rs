@@ -294,6 +294,8 @@ mod tests {
         let mut engine = Typesetter::bundled();
         engine.measure(640., false, &song, &theme).unwrap();
         let layout = engine.take_line(0, line, &theme).unwrap();
+        // With its own memory of which animation had each letter last.
+        let afresh = layout.clone();
         let placement = super::super::tests::placement(1., 1.);
         let (mut painted, mut at) = (Painted::default(), None);
         let (mut kept, mut apart) = (0, 0);
@@ -308,16 +310,18 @@ mod tests {
                 sync: song.sync,
                 ring_motion: 0.,
             };
-            let frame = Frame::new(line, &layout, Phase::Live, moment, &theme);
             let mut fresh = Painted::default();
-            fresh.paint(&layout, placement, &frame, false, |_| {});
+            let frame = Frame::new(line, &afresh, Phase::Live, moment, &theme);
+            fresh.paint(&afresh, placement, frame, false, |_| {});
             let gap = layout.schedule.line_gap(lyric);
             let (stale, until) = if gap.is_some() { painted.look(&layout.schedule, lyric) } else { (true, None) };
             // As the renderer does.
             if gap.is_none() || at != gap || stale {
-                let parts = gap.is_some() && at == gap && layout.schedule.apart();
+                let fits = gap.is_some() && at == gap;
+                let parts = fits && layout.schedule.apart();
                 apart += usize::from(parts);
-                painted.paint(&layout, placement, &frame, parts, |_| {});
+                let frame = painted.frame(fits, line, &layout, Phase::Live, moment, &theme);
+                painted.paint(&layout, placement, frame, parts, |_| {});
             } else {
                 assert!(until.is_some());
                 kept += 1;

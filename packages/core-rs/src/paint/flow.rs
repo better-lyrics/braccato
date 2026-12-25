@@ -110,17 +110,21 @@ pub(super) fn sample(
     frame: &Frame<'_>,
     layout: &LineLayout,
     letters: &mut Vec<Pose>,
+    changes: &mut Vec<Change>,
     advance: Option<crate::animation::AdvanceTrack<'_>>,
-) -> Vec<Change> {
+    stale: Option<&[bool]>,
+) {
     let (line, theme, phase, moment) = (frame.line, frame.theme, frame.phase, frame.moment);
     let reflow =
         frame.line_pose.width != 0. || frame.line_pose.spacing != [0.; 2] || frame.live && theme.animations.reflows();
-    if reflow && frame.live && advance.is_none() && !theme.animations.letter.is_empty() {
-        letters.resize(layout.flow.len(), Pose::REST);
-    }
+    let count = layout.flow.len();
+    let posed = frame.live && advance.is_none() && !theme.animations.letter.is_empty();
+    let stale = stale.filter(|_| changes.len() == count && letters.len() == if posed { count } else { 0 });
+    letters.resize(if posed { count } else { 0 }, Pose::REST);
     let dynamic = &theme.numeric.pulse;
     if !frame.live && !reflow && phase == Phase::Idle {
-        return Vec::new();
+        changes.clear();
+        return;
     }
     let fade = if phase != Phase::Live && dynamic.timeline.as_ref().is_some_and(|p| p.window().is_none()) {
         match phase {
@@ -131,14 +135,18 @@ pub(super) fn sample(
         f32::from(frame.live)
     };
     let time = moment.lyric;
-    let mut changes = vec![Change::default(); layout.flow.len()];
+    changes.resize(count, Change::default());
     let live = dynamic.live();
     let has_pulse = theme.pulse.weight != 0. || theme.pulse.width != 0. || !dynamic.fields.is_empty();
     for row in layout.flow.chunk_by(|a, b| a.row == b.row && (a.y - b.y).abs() < 0.5) {
         for cell in row {
             let part = &line.parts[cell.part];
             let group = &line.groups[part.group];
+            if stale.is_some_and(|stale| !stale[cell.part]) {
+                continue;
+            }
             let change = &mut changes[cell.draw];
+            *change = Change::default();
             let elapsed = time - part.start_s;
             if has_pulse {
                 let mut pulse = cell.prepared.unwrap_or(theme.pulse);
@@ -187,7 +195,7 @@ pub(super) fn sample(
                     spacing[0] += pose.spacing[0];
                     spacing[1] += pose.spacing[1];
                 };
-                if let Some((part, word, _)) = frame.poses.get(cell.part) {
+                if let Some((part, word, _)) = frame.poses.parts.get(cell.part) {
                     apply(word);
                     apply(part);
                 }
@@ -204,11 +212,16 @@ pub(super) fn sample(
                 }
                 change.extra = (change.extra + width).clamp(-0.95, 8.);
                 change.spacing = (spacing[0] + spacing[1] * style.em).clamp(-style.em, style.em * 8.);
+            } else if let Some(letter) = letters.get_mut(cell.draw) {
+                let slot = &layout.slots[cell.slot];
+                let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
+                // Joined letters stay together, whatever was drawn here before.
+                let own = || frame.letter(cell.part, &slot.glyph, &layout.parts[cell.part], rect, layout);
+                *letter = if reflow { Pose::REST } else { own() };
             }
         }
-        place(row, &mut changes, layout.geometry.width, layout.geometry.origin_x);
+        place(row, changes, layout.geometry.width, layout.geometry.origin_x);
     }
-    changes
 }
 
 // Move each cell by the extra advances before it. Only a full row needs
@@ -384,7 +397,7 @@ mod tests {
                     empty_elapsed: None,
                 };
                 let frame = Frame::new(line, &layout, phase, moment, &theme);
-                frame.changes.first().map_or((0., 0.), |c| (c.share, c.extra))
+                frame.poses.changes.first().map_or((0., 0.), |c| (c.share, c.extra))
             };
             let exit = Phase::Exiting { lyric_s: 1.05, since_ms: 1000. };
             assert_eq!(sample(exit, 1.05, 1000.), sample(Phase::Live, 1.05, 1000.));

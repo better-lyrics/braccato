@@ -10,13 +10,20 @@ pub(crate) struct Painted {
     pub under: Vec<Quad>,
     pub blurs: Vec<Blur>,
     /// The gap each part was in when it was painted, `None` while it moves.
+    #[cfg(any(target_arch = "wasm32", test))]
     gaps: Vec<Option<Gap>>,
     /// The parts to paint again.
     stale: Vec<bool>,
+    poses: Poses,
     fresh: (Vec<Quad>, Vec<Quad>, Vec<Blur>),
 }
 
 impl Painted {
+    /// The quads that go under its glows, those over them, and the glows.
+    pub fn layers(&self) -> (&[Quad], &[Quad], &[Blur]) {
+        (&self.under, &self.quads, &self.blurs)
+    }
+
     /// Looks up what each part does at `lyric`. Returns whether any must be painted again, and until
     /// when none has to be, unless one moves now.
     #[cfg(any(target_arch = "wasm32", test))]
@@ -39,28 +46,43 @@ impl Painted {
         (stale.contains(&true), until)
     }
 
+    /// The line at `moment`. If it `fits` what was painted, only the parts `look` found to be stale are
+    /// worked out again.
+    pub fn frame<'a>(
+        &mut self,
+        fits: bool,
+        line: &'a Line,
+        layout: &LineLayout,
+        phase: Phase,
+        moment: Moment,
+        theme: &'a Theme,
+    ) -> Frame<'a> {
+        let stale = fits.then_some(&self.stale[..]).filter(|stale| stale.len() == line.parts.len());
+        Frame::after(std::mem::take(&mut self.poses), stale, line, layout, phase, moment, theme)
+    }
+
     /// Paints the line, or with `parts` only those `look` found to need it.
     pub fn paint(
         &mut self,
         layout: &LineLayout,
         placement: Placement,
-        frame: &Frame<'_>,
+        frame: Frame<'_>,
         parts: bool,
         place: impl Fn(&mut [Quad]),
     ) {
-        if parts && self.paint_parts(layout, placement, frame, &place) {
-            return;
+        if !parts || !self.paint_parts(layout, placement, &frame, &place) {
+            let Self { quads, under, blurs, .. } = self;
+            quads.clear();
+            under.clear();
+            blurs.clear();
+            paint_line(quads, under, blurs, layout, placement, &frame);
+            place(quads);
+            place(under);
+            for blur in blurs {
+                place(&mut blur.quads);
+            }
         }
-        let Self { quads, under, blurs, .. } = self;
-        quads.clear();
-        under.clear();
-        blurs.clear();
-        paint_line(quads, under, blurs, layout, placement, frame);
-        place(quads);
-        place(under);
-        for blur in blurs {
-            place(&mut blur.quads);
-        }
+        self.poses = frame.poses;
     }
 
     /// Whether what is there now could be painted over.

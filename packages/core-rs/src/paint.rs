@@ -13,11 +13,9 @@ mod effects;
 mod trail;
 pub(crate) use effects::PaintState;
 pub(crate) mod flow;
-#[cfg(any(target_arch = "wasm32", test))]
 mod painted;
 mod schedule;
 use crate::animation::Property as Fx;
-#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use painted::Painted;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use schedule::resting_gap;
@@ -805,23 +803,46 @@ pub(crate) struct Frame<'a> {
     theme: &'a Theme,
     phase: Phase,
     moment: Moment,
-    poses: Vec<(Pose, Pose, f32)>,
+    poses: Poses,
     part_themes: Vec<Theme>,
     release: f32,
     advance_only: bool,
     line_pose: Pose,
-    changes: Vec<flow::Change>,
-    letters: Vec<Pose>,
     live: bool,
     weight: f32,
 }
 
+/// What a `Frame` works out for each part and letter, which holds for as long as a part stands still.
+#[derive(Default)]
+struct Poses {
+    /// For each part its own, its word's, and how far wider parts move it along the row.
+    parts: Vec<(Pose, Pose, f32)>,
+    /// For each letter in drawing order, unless they are worked out as they are drawn.
+    letters: Vec<Pose>,
+    changes: Vec<flow::Change>,
+}
+
 impl<'a> Frame<'a> {
+    #[cfg(test)]
     pub fn new(line: &'a Line, layout: &LineLayout, phase: Phase, moment: Moment, theme: &'a Theme) -> Self {
+        Self::after(Poses::default(), None, line, layout, phase, moment, theme)
+    }
+
+    /// Takes over the `last` frame's poses, but for the parts that are `stale`.
+    fn after(
+        last: Poses,
+        stale: Option<&[bool]>,
+        line: &'a Line,
+        layout: &LineLayout,
+        phase: Phase,
+        moment: Moment,
+        theme: &'a Theme,
+    ) -> Self {
         let live = moment.sync != SyncType::None && (phase == Phase::Live || layout.finishing(line, moment.lyric));
         let tracks = &theme.animations;
         let weight = layout.parts.first().map_or(400., |part| part.weight);
-        let poses = if live
+        let Poses { mut parts, mut letters, mut changes } = last;
+        if live
             && ((!theme.pulse.letter
                 && theme.numeric.pulse.fields.is_empty()
                 && theme.numeric.pulse.timeline.is_none()
@@ -830,10 +851,10 @@ impl<'a> Frame<'a> {
                 || !tracks.syllable.is_empty()
                 || line.parts.iter().any(|p| p.expression.is_some()))
         {
-            part_poses(line, layout, theme, moment, weight, phase)
+            part_poses(&mut parts, stale, line, layout, theme, moment, weight, phase);
         } else {
-            Vec::new()
-        };
+            parts.clear();
+        }
         let line_clock = if let Some(elapsed) = moment.empty_elapsed {
             Ok(tracks.empty.empty_pose(elapsed, weight))
         } else if phase == Phase::Live && live && !tracks.line.is_empty() {
@@ -891,7 +912,7 @@ impl<'a> Frame<'a> {
             theme,
             phase,
             moment,
-            poses,
+            poses: Poses { parts, ..Default::default() },
             part_themes,
             release: if live && phase != Phase::Live {
                 let span = (layout.motion_end_s - line.end_s()).max(0.001);
@@ -901,18 +922,18 @@ impl<'a> Frame<'a> {
             },
             advance_only: false,
             line_pose,
-            changes: Vec::new(),
-            letters: Vec::new(),
             live,
             weight,
         };
         if !layout.flow.is_empty() && moment.sync != SyncType::None {
-            let mut letters = Vec::new();
             let advance = if live && !layout.timings.is_empty() { tracks.letter.advance_track() } else { None };
             frame.advance_only = advance.is_some();
-            frame.changes = flow::sample(&frame, layout, &mut letters, advance);
-            frame.letters = letters;
+            flow::sample(&frame, layout, &mut letters, &mut changes, advance, stale);
+        } else {
+            letters.clear();
+            changes.clear();
         }
+        (frame.poses.letters, frame.poses.changes) = (letters, changes);
         if tracks.paint || !tracks.rows.is_empty() {
             frame.effects = Some(frame.effects(layout));
         }
@@ -950,11 +971,12 @@ impl<'a> Frame<'a> {
     fn target(&self, index: usize, style: &PartStyle, placement: &Placement, custom: Pose, pulse: f32) -> f32 {
         let base = style.weight;
         let rest = placement.weight.map_or(base, |(w, s)| base + (w - base) * s);
-        let part = self.poses.get(index).and_then(|(pose, word, _)| pose.weight.or(word.weight));
+        let part = self.poses.parts.get(index).and_then(|(pose, word, _)| pose.weight.or(word.weight));
         let weight = custom.weight.or(part).or(self.line_pose.weight).unwrap_or(rest);
-        let delta = self.poses.get(index).map_or(0., |(a, b, _)| a.weight_delta + b.weight_delta);
-        let pulse =
-            pulse * custom.pulse_weight * self.poses.get(index).map_or(1., |(a, b, _)| a.pulse_weight * b.pulse_weight);
+        let delta = self.poses.parts.get(index).map_or(0., |(a, b, _)| a.weight_delta + b.weight_delta);
+        let pulse = pulse
+            * custom.pulse_weight
+            * self.poses.parts.get(index).map_or(1., |(a, b, _)| a.pulse_weight * b.pulse_weight);
         (weight + pulse + self.line_pose.weight_delta + delta + custom.weight_delta).clamp(100., 900.)
     }
 
@@ -966,8 +988,8 @@ impl<'a> Frame<'a> {
             return axes;
         }
         let letter_weight = self.live && self.theme.animations.letter.animates_weight();
-        let mut changes = self.changes.iter();
-        let mut letters = self.letters.iter();
+        let mut changes = self.poses.changes.iter();
+        let mut letters = self.poses.letters.iter();
         let mut dirty = axes;
         let mut i = 0;
         for slot in &layout.slots {
@@ -1032,7 +1054,15 @@ fn draw_line<const EFFECTS: bool>(
     frame: &Frame<'_>,
     parts: Option<&[bool]>,
 ) {
-    let &Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
+    let &Frame {
+        line,
+        theme,
+        phase,
+        moment,
+        line_pose,
+        poses: Poses { parts: ref poses, ref letters, ref changes },
+        ..
+    } = frame;
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;
@@ -1113,7 +1143,7 @@ fn draw_line<const EFFECTS: bool>(
     // Native clusters in a timed part share the same word transform, sweep
     // and colours. Keep one entry on the stack, including for its shadows.
     let mut changes = changes.iter();
-    let mut letters = frame.letters.iter();
+    let mut letters = letters.iter();
     let typ = &theme.typography;
     let shadow_mix = if placement.hide_shadow || (typ.active_shadows.is_empty() && typ.hot_shadows.is_empty()) {
         0.
@@ -1998,17 +2028,25 @@ fn part_clock<'a>(line: &'a Line, index: usize, theme: &Theme, moment: Moment, w
 
 /// Evaluate once per timed part, independent of the number of glyphs, masks
 /// and shadows it owns. Width changes propagate in visual order on each row.
+#[allow(clippy::too_many_arguments)]
 fn part_poses(
+    poses: &mut Vec<(Pose, Pose, f32)>,
+    stale: Option<&[bool]>,
     line: &Line,
     layout: &LineLayout,
     theme: &Theme,
     moment: Moment,
     weight: f32,
     phase: Phase,
-) -> Vec<(Pose, Pose, f32)> {
+) {
     let lyric = moment.lyric;
-    let mut poses = Vec::with_capacity(line.parts.len());
+    let stale = stale.filter(|_| poses.len() == line.parts.len());
+    poses.resize(line.parts.len(), (Pose::REST, Pose::REST, 0.));
     for (index, part) in line.parts.iter().enumerate() {
+        poses[index].2 = 0.;
+        if stale.is_some_and(|stale| !stale[index]) {
+            continue;
+        }
         let group = &line.groups[part.group];
         let clock = part_clock(line, index, theme, moment, weight);
         let mut pose;
@@ -2073,7 +2111,7 @@ fn part_poses(
             pose.motion.sx *= 1.
                 + word.pulse_width * pose.pulse_width * theme.pulse.width * word_pulse(line, group, lyric, theme.pulse);
         }
-        poses.push((pose, word, 0.));
+        poses[index] = (pose, word, 0.);
     }
     // A letter, shadow and glow inherit the same offset. Never change line breaks
     // during playback or displace the next row when a word wraps.
@@ -2105,7 +2143,6 @@ fn part_poses(
             *shift += (side - origin) * extra;
         }
     }
-    poses
 }
 
 /// Credits: static text at the resting line scale.
