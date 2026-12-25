@@ -249,6 +249,8 @@ pub(super) struct Split {
     frames: u32,
     /// Frames to stay on a whole canvas first.
     wait: u32,
+    /// Frames in a row that changed the whole view.
+    run: u32,
     /// Frames since the view was split, and since the strip last moved.
     age: u32,
     since: u32,
@@ -274,6 +276,8 @@ impl Split {
     const BRIEF: u32 = 10;
     /// Changes this many frames apart can belong to one animation, such as the words of a duet.
     const PAUSE: u32 = 60;
+    /// A view that changes for this many frames in a row is on its way elsewhere.
+    const GLIDE: u32 = 4;
 
     /// The page's styles or position do not allow a strip. They seldom change, so do not look
     /// at them again on every other frame.
@@ -291,8 +295,9 @@ impl Split {
         self.since = self.since.saturating_add(1);
         let whole = |rows: Rows| height < 144 || rows.len() * 4 >= height * 3;
         let Some(rows) = changed.filter(|&rows| !whole(rows)) else {
-            return self.join();
+            return self.join(changed.is_some());
         };
+        self.run = 0;
         let Some(at) = self.at else {
             if self.wait > 0 {
                 self.wait -= 1;
@@ -318,7 +323,7 @@ impl Split {
             let keep = if again { self.held } else { self.seen }.filter(|_| near);
             let to = keep.map_or(rows, |keep| keep.union(rows));
             if whole(to) {
-                return self.join();
+                return self.join(true);
             }
             // Rows that change once in a while, with a video's colors for example, would
             // have it shrink and grow for as long as they do.
@@ -345,10 +350,17 @@ impl Split {
         Step::Strip
     }
 
-    fn join(&mut self) -> Step {
+    fn join(&mut self, whole: bool) -> Step {
         let brief = self.at.is_some() && self.age < Self::BRIEF;
-        let wait = if brief { Self::PAUSE } else { self.wait.saturating_sub(1) };
-        *self = Self { wait, ..Self::default() };
+        let run = if whole { self.run + 1 } else { 0 };
+        // The pause is for changes that flicker. After a glide it would only last until the next one,
+        // in a song with evenly timed lines.
+        let wait = match (run < Self::GLIDE, brief) {
+            (false, _) => 0,
+            (true, true) => Self::PAUSE,
+            (true, false) => self.wait.saturating_sub(1),
+        };
+        *self = Self { wait, run, ..Self::default() };
         Step::Whole
     }
 
@@ -665,6 +677,25 @@ mod tests {
         // Two voices whose words start a little or half a word apart.
         for apart in [5, 21] {
             assert!(moves(&|i| rows(300 - glow(i, 1), 480 + glow(i + apart, 1))) <= 12);
+        }
+    }
+
+    #[test]
+    fn the_strip_returns_after_every_glide_of_evenly_timed_lines() {
+        for glide in [6, 18, 32] {
+            for apart in glide + 14..=90 {
+                for start in 0..apart {
+                    let mut split = Split::default();
+                    let mut whole = 0;
+                    for i in 0..apart * 12 {
+                        let gliding = (i + start) % apart < glide;
+                        let rows = if gliding { Rows { top: 0, bottom: 800 } } else { Rows { top: 300, bottom: 380 } };
+                        let step = split.next(Some(rows), 800);
+                        whole += usize::from(i >= apart * 2 && !gliding && step == Step::Whole);
+                    }
+                    assert!(whole <= 20, "{whole} whole frames, {glide} of {apart} gliding from {start}");
+                }
+            }
         }
     }
 
