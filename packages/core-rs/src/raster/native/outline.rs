@@ -24,15 +24,15 @@ use rows::{Points, Rows};
 /// Four words of what `glyphs.wgsl` reads.
 type Record = [u32; 4];
 
-/// One glyph's mask among those of its batch.
+/// One glyph's mask.
 #[derive(Clone, Debug)]
 pub(super) struct Outline {
-    /// Where it starts among the records of the batch.
-    pub(super) records: u32,
-    /// How the shader reads them: what `Geometry` adds to the channel.
+    /// Its shape among all records.
+    pub(super) records: Range<u32>,
+    /// How the shader reads them: what `Batch::glyphs` adds to the channel.
     pub(super) info: u32,
     pub(super) placement: Placement,
-    /// Identifies the shape and its phase.
+    /// Identifies the shape and, in the last two bits, its phase.
     pub(super) stamp: u64,
 }
 
@@ -88,11 +88,6 @@ pub(super) struct Outlines {
     shapes: HashMap<u64, Shape>,
     /// Which shape a glyph has. Animated ones rarely come back exactly.
     glyphs: HashMap<Key, u64>,
-    /// Counts the batches.
-    batch: u32,
-    /// The records of the current batch, and how many they are.
-    pub(super) parts: Vec<Range<u32>>,
-    len: u32,
     points: Points,
     rows: Rows,
     templates: variable::Templates,
@@ -103,9 +98,6 @@ pub(super) struct Outlines {
 struct Shape {
     records: Range<u32>,
     bounds: Bounds,
-    /// The last batch which has it, and where it starts there.
-    batch: u32,
-    at: u32,
 }
 
 impl Outlines {
@@ -113,8 +105,11 @@ impl Outlines {
     /// Room for some thousand letters, and for one long line past the limit.
     const CAPACITY: usize = 8 * 1024 * 1024 / size_of::<Record>();
     const LIMIT: usize = Self::CAPACITY / 8 * 7;
+    /// The CPU draws lines which need more. A texture of the usual 2048 rows
+    /// holds as much.
+    const MOST: usize = 4 * Self::CAPACITY;
 
-    /// Starts a new batch.
+    /// Starts a new line, which may drop the records of those before it.
     pub(super) fn clear(&mut self) {
         if self.records.len() > Self::LIMIT || self.glyphs.len() > Self::GLYPHS {
             self.records.clear();
@@ -124,12 +119,9 @@ impl Outlines {
         }
         // Growing would copy megabytes in the middle of an animation.
         self.records.reserve_exact(Self::CAPACITY.saturating_sub(self.records.len()));
-        self.batch = self.batch.wrapping_add(1);
-        self.parts.clear();
-        self.len = 0;
     }
 
-    /// Adds the glyph's mask at a horizontal phase to the batch.
+    /// The glyph's mask at a horizontal phase.
     pub(super) fn draw<'a>(
         &mut self,
         font: FontRef<'a>,
@@ -149,17 +141,12 @@ impl Outlines {
                 id
             }
         };
-        let shape = self.shapes.get_mut(&id)?;
-        if shape.batch != self.batch {
-            (shape.batch, shape.at) = (self.batch, self.len);
-            self.len += shape.records.len() as u32;
-            self.parts.push(shape.records.clone());
-        }
+        let shape = self.shapes.get(&id)?;
         let (placement, shift) = shape.bounds.place(phase);
         let info = rows::bits(shape.bounds.width()) << 8 | ((shift + 3) as u32) << 16;
         // Zero marks a cell with more than one glyph, or none.
         let stamp = id << 3 | 4 | u64::from(phase);
-        Some(Outline { records: shape.at, info, placement, stamp })
+        Some(Outline { records: shape.records.clone(), info, placement, stamp })
     }
 
     /// Finds the glyph's shape, or cuts it into rows.
@@ -182,9 +169,8 @@ impl Outlines {
                 None => self.pen.path.flatten(&bounds, &mut self.points),
             }
             let start = self.records.len() as u32;
-            self.rows.trace(&self.points, (bounds.width(), bounds.height()), &mut self.records);
-            let records = start..self.records.len() as u32;
-            entry.insert(Shape { records, bounds, batch: self.batch.wrapping_sub(1), at: 0 });
+            self.rows.trace(&self.points, (bounds.width(), bounds.height()), &mut self.records)?;
+            entry.insert(Shape { records: start..self.records.len() as u32, bounds });
         }
         Some(id)
     }
@@ -334,18 +320,11 @@ impl OutlinePen for Pen {
 
 #[cfg(test)]
 impl Outline {
-    /// The mask the shader draws, given the records of the batch.
+    /// The mask the shader draws, given all records.
     pub(super) fn coverage(&self, records: &[Record]) -> Vec<u8> {
         let (bits, shift) = (self.info >> 8 & 255, (self.info >> 16) as f32 * 0.25 - 0.75);
-        rows::coverage(&records[self.records as usize..], bits, shift, (self.placement.width, self.placement.height))
-    }
-}
-
-#[cfg(test)]
-impl Outlines {
-    /// The records of the batch.
-    pub(super) fn batch(&self) -> Vec<Record> {
-        self.parts.iter().flat_map(|part| &self.records[part.start as usize..part.end as usize]).copied().collect()
+        let records = &records[self.records.start as usize..self.records.end as usize];
+        rows::coverage(records, bits, shift, (self.placement.width, self.placement.height))
     }
 }
 
@@ -366,7 +345,7 @@ mod tests {
             let (bounds, _) = pen.path.bounds()?;
             pen.path.flatten(&bounds, &mut points);
             let size = (bounds.width(), bounds.height());
-            Rows::default().trace(&points, size, &mut records);
+            Rows::default().trace(&points, size, &mut records)?;
             Some((rows::coverage(&records, rows::bits(size.0), 0., (width as u32, size.1)), size))
         };
         for (width, height) in [(1023., 1.), (1., 1024.)] {
@@ -392,8 +371,18 @@ mod tests {
         }
         let (mut points, mut records) = (Points::default(), Vec::new());
         pen.path.flatten(&bounds, &mut points);
-        Rows::default().trace(&points, (bounds.width(), 0), &mut records);
+        Rows::default().trace(&points, (bounds.width(), 0), &mut records).unwrap();
         assert_eq!(records, [[1, 1, 0, 0]]);
+        // Neither is there an end to the lines of an outline, only to its size.
+        pen.reset();
+        pen.move_to(0., 0.);
+        (0..5000).for_each(|i| pen.line_to(i as f32 / 5., (i % 2) as f32 * 1000.));
+        pen.close();
+        let (bounds, _) = pen.path.bounds().unwrap();
+        pen.path.flatten(&bounds, &mut points);
+        records.clear();
+        assert!(Rows::default().trace(&points, (bounds.width(), bounds.height()), &mut records).is_none());
+        assert!(records.is_empty());
     }
 
     #[test]
@@ -416,8 +405,8 @@ mod tests {
         let mut masks = Vec::new();
         for phase in 0..4 {
             let outline = draw(&mut outlines, phase, 1000, phase > 1);
-            assert_eq!((outline.records, outlines.records.len()), (0, one));
-            let sum: u32 = outline.coverage(&outlines.batch()).iter().map(|&v| u32::from(v)).sum();
+            assert_eq!((outline.records.clone(), outlines.records.len()), (0..one as u32, one));
+            let sum: u32 = outline.coverage(&outlines.records).iter().map(|&v| u32::from(v)).sum();
             masks.push((outline.placement.left, sum));
         }
         // Only the pixels' own rounding tells their areas apart.
@@ -426,15 +415,14 @@ mod tests {
             "{masks:?}"
         );
         let other = draw(&mut outlines, 0, 2000, true);
-        assert_eq!((other.records as usize, outlines.parts.len()), (one, 2));
-        // The next line finds both, wherever they are.
+        assert_eq!(other.records.start as usize, one);
+        // The next line finds both.
         outlines.clear();
         let again = draw(&mut outlines, 0, 2000, true);
-        assert_eq!((again.records, again.stamp, outlines.parts.len()), (0, other.stamp, 1));
-        assert_eq!(again.coverage(&outlines.batch()), other.coverage(&outlines.records));
+        assert_eq!((again.records, again.stamp), (other.records.clone(), other.stamp));
         // Only a new line starts over, once little room is left.
         outlines.records.resize(Outlines::LIMIT + 1, [0; 4]);
-        assert_eq!(draw(&mut outlines, 0, 2000, true).records, 0);
+        assert_eq!(draw(&mut outlines, 0, 2000, true).records, other.records);
         outlines.clear();
         assert!(outlines.records.is_empty() && outlines.records.capacity() >= Outlines::CAPACITY);
         assert_eq!(draw(&mut outlines, 1, 2000, false).stamp, other.stamp + 1);
@@ -478,7 +466,7 @@ mod tests {
                     let (size, shift) = ((bounds.width(), bounds.height()), f32::from(glyph % 4) * -0.25);
                     let [got, want] = [&points, &scaler.points].map(|points| {
                         let mut records = Vec::new();
-                        rows.trace(points, size, &mut records);
+                        rows.trace(points, size, &mut records).unwrap();
                         rows::coverage(&records, rows::bits(size.0), shift, size)
                     });
                     let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();

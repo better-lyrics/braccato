@@ -1,10 +1,13 @@
 //! The records of one mask submission. `shaders/glyphs.wgsl` describes them.
 use super::{Batch, MaskEdit};
+use foldhash::HashMap;
 
 /// It holds nothing between submissions, so nothing on the GPU can go stale.
 #[derive(Default)]
 pub(crate) struct Geometry {
     pub(crate) pending: Vec<[u32; 4]>,
+    /// Where each shape starts, which all lines share.
+    shapes: HashMap<u64, u32>,
 }
 
 impl Geometry {
@@ -23,6 +26,7 @@ impl Geometry {
         const KEEP: usize = 256 * 1024 / size_of::<[u32; 4]>();
         self.pending.clear();
         self.pending.shrink_to(KEEP);
+        self.shapes.clear();
     }
 
     pub(crate) fn append(
@@ -32,26 +36,28 @@ impl Geometry {
         page: (u32, u32),
         edits: &[MaskEdit],
     ) -> std::ops::Range<u32> {
-        if self.pending.is_empty() {
-            self.pending.push([page.0 | page.1 << 16, 0, 0, 0]);
+        let Self { pending, shapes } = self;
+        if pending.is_empty() {
+            pending.push([page.0 | page.1 << 16, 0, 0, 0]);
         }
         // The shader fetches instance i at record i.
-        let start = self.pending.len();
+        let start = pending.len();
         for edit in edits.iter().filter(|edit| edit.clear) {
             let [x, y, w, h] = edit.rect;
-            self.pending.push([(at.0 + x) | (at.1 + y) << 16, w | h << 16, 0, Self::CLEAR]);
+            pending.push([(at.0 + x) | (at.1 + y) << 16, w | h << 16, 0, Self::CLEAR]);
         }
-        let first = self.pending.len();
+        let first = pending.len();
         for glyph in batch.glyphs() {
             let [x, y, w, h] = glyph.rect;
-            self.pending.push([(at.0 + x) | (at.1 + y) << 16, w | h << 16, glyph.records, glyph.info]);
+            pending.push([(at.0 + x) | (at.1 + y) << 16, w | h << 16, 0, glyph.info]);
         }
-        let end = self.pending.len();
-        for [_, _, records, _] in &mut self.pending[first..] {
-            *records += end as u32;
-        }
-        for part in batch.parts {
-            self.pending.extend_from_slice(&batch.records[part.start as usize..part.end as usize]);
+        let end = pending.len();
+        for (i, glyph) in (first..).zip(batch.glyphs()) {
+            pending[i][2] = *shapes.entry(glyph.shape).or_insert_with(|| {
+                let at = pending.len() as u32;
+                pending.extend_from_slice(glyph.records);
+                at
+            });
         }
         start as u32..end as u32
     }
@@ -68,12 +74,12 @@ mod tests {
         let mut geometry = Geometry::default();
         test_batch(|batch| {
             let count = batch.size();
-            assert_eq!(batch.parts.len(), 2);
             let [a, b] = [((10, 20), true), ((30, 40), false)]
                 .map(|(at, edit)| geometry.append(batch, at, (1200, 1024), &clear(edit)));
             assert_eq!((a, b), (1..4, 4 + count as u32..6 + count as u32));
             let records = &geometry.pending;
-            assert_eq!(records.len(), 1 + 3 + count + 2 + count);
+            // The second line needs nothing the first one does not have.
+            assert_eq!(records.len(), 1 + 3 + count + 2);
             assert_eq!(records[0], [1200 | 1024 << 16, 0, 0, 0]);
             assert_eq!(records[1], [11 | 22 << 16, 3 | 4 << 16, 0, 5]);
             let glyphs: Vec<_> = batch.glyphs().collect();
@@ -82,9 +88,7 @@ mod tests {
                     let [x, y, w, h] = glyph.rect;
                     assert_eq!(record[..2], [(at.0 + x) | (at.1 + y) << 16, w | h << 16]);
                     assert_eq!(record[3], glyph.info);
-                    // The records of each outline follow those of the glyphs.
-                    let outline = &records[record[2] as usize..][..4];
-                    assert_eq!(outline, &batch.records[glyph.records as usize..][..4]);
+                    assert_eq!(records[record[2] as usize..][..glyph.records.len()], *glyph.records);
                 }
             }
             // The clearing instance is counted whether or not it is needed.
@@ -95,6 +99,8 @@ mod tests {
             assert!(!geometry.fits(batch, 1));
             geometry.clear();
             assert!(geometry.pending.is_empty() && geometry.pending.capacity() < Geometry::CAPACITY / 16);
+            geometry.append(batch, (0, 0), (1024, 1024), &[]);
+            assert_eq!(geometry.pending.len(), 1 + 2 + count);
         });
     }
 }

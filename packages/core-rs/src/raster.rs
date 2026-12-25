@@ -17,9 +17,8 @@ pub(crate) struct MaskEdit {
 pub struct Batch<'a> {
     layout: &'a LineLayout,
     stamps: &'a [native::Stamp],
-    /// Everything drawn so far, and which parts of it this line needs.
+    /// Those of every shape, of which this line needs some.
     records: &'a [[u32; 4]],
-    parts: &'a [std::ops::Range<u32>],
 }
 
 pub enum Pixels<'a> {

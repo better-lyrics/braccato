@@ -403,14 +403,10 @@ impl Masks {
         Some(())
     }
 
-    /// The glyphs `prepare` outlined, once their cells are packed. None when
-    /// they take more memory than one submission may.
+    /// The glyphs `prepare` outlined, once their cells are packed.
     pub(super) fn batch<'a>(&'a self, layout: &'a LineLayout) -> Option<Batch<'a>> {
-        // A texture of the usual 2048 rows holds as much.
-        const LIMIT: usize = 32 * 1024 * 1024;
-        let batch =
-            Batch { layout, stamps: &self.stamps, records: &self.outlines.records, parts: &self.outlines.parts };
-        (!self.stamps.is_empty() && batch.size() * size_of::<[u32; 4]>() <= LIMIT).then_some(batch)
+        let batch = Batch { layout, stamps: &self.stamps, records: &self.outlines.records };
+        (!self.stamps.is_empty()).then_some(batch)
     }
 
     pub(super) fn draw(&self, layout: &LineLayout, w: u32, h: u32) -> Option<Vec<u8>> {
@@ -419,26 +415,27 @@ impl Masks {
 }
 
 /// One glyph of a batch, in the shader's own terms.
-pub(super) struct Instance {
+pub(super) struct Instance<'a> {
     pub(super) rect: [u32; 4],
-    /// Where its outline starts among the records of the batch.
-    pub(super) records: u32,
+    /// Identifies its shape, whose records follow.
+    pub(super) shape: u64,
+    pub(super) records: &'a [[u32; 4]],
     /// Its channel, and how to read the outline.
     pub(super) info: u32,
 }
 
-impl Batch<'_> {
+impl<'a> Batch<'a> {
     pub(crate) fn len(&self) -> usize {
         self.stamps.len()
     }
 
-    /// How many records its outlines have.
+    /// How many records its outlines have, counting repeated ones again.
     pub(super) fn size(&self) -> usize {
-        self.parts.iter().map(|part| part.len()).sum()
+        self.glyphs().map(|glyph| glyph.records.len()).sum()
     }
 
-    pub(super) fn glyphs(&self) -> impl Iterator<Item = Instance> + '_ {
-        let (layout, stamps) = (self.layout, self.stamps);
+    pub(super) fn glyphs(&self) -> impl Iterator<Item = Instance<'a>> {
+        let Self { layout, stamps, records } = *self;
         stamps.iter().filter_map(move |stamp| {
             let Glyph::Outline(outline) = &stamp.glyph else { return None };
             let (x, y) = stamp.position(layout);
@@ -449,7 +446,8 @@ impl Batch<'_> {
             };
             Some(Instance {
                 rect: [x as u32, y as u32, outline.placement.width, outline.placement.height],
-                records: outline.records,
+                shape: outline.stamp | 3,
+                records: &records[outline.records.start as usize..outline.records.end as usize],
                 info: channel | outline.info,
             })
         })
@@ -744,15 +742,17 @@ mod tests {
         layout.slots = vec![layout.slots[0].clone(); 3000];
         masks.prepare(&mut layout, 2., true, None).unwrap();
         let batch = masks.batch(&layout).unwrap();
-        assert_eq!((batch.len(), batch.size(), masks.outlines.records.len()), (3000, one, one));
+        assert_eq!((batch.len(), masks.outlines.records.len()), (3000, one));
+        let mut geometry = crate::raster::Geometry::default();
+        geometry.append(&batch, (0, 0), (1024, 1024), &[]);
+        assert_eq!(geometry.pending.len(), 1 + 3000 + one);
     }
 
     /// Where each outline goes, its phase and its mask.
     fn shapes(masks: &Masks) -> Vec<(f32, f32, u64, Vec<u8>)> {
-        let records = masks.outlines.batch();
         let shape = |stamp: &Stamp| {
             let Glyph::Outline(outline) = &stamp.glyph else { unreachable!() };
-            (stamp.left, stamp.top, outline.stamp & 3, outline.coverage(&records))
+            (stamp.left, stamp.top, outline.stamp & 3, outline.coverage(&masks.outlines.records))
         };
         masks.stamps.iter().map(shape).collect()
     }
@@ -777,7 +777,7 @@ mod tests {
                 let image = masks.image(font, key).clone();
                 let [a, b] = [outline.placement, image.placement].map(|p| (p.left, p.top, p.width, p.height));
                 assert_eq!(a, b, "{c} at {size} {weight}");
-                for (got, want) in outline.coverage(&masks.outlines.batch()).iter().zip(&image.data) {
+                for (got, want) in outline.coverage(&masks.outlines.records).iter().zip(&image.data) {
                     // Swash flattens curves more coarsely.
                     assert!(got.abs_diff(*want) <= 24, "{c} at {size} {weight}: {got} for {want}");
                 }
@@ -810,7 +810,7 @@ mod tests {
             let key = Key { phase: 0, font: [0, 0], size: 40f32.to_bits(), coords, glyph };
             masks.outlines.clear();
             let outline = masks.outlines.draw(font, &key, 1, &mut None, true).unwrap();
-            (outline, masks.outlines.batch())
+            (outline, masks.outlines.records.clone())
         };
         let (w, h) = (64, 48);
         gpu.resize(w as f32, h as f32, 1.);
@@ -823,8 +823,7 @@ mod tests {
             let (heavy, records) = outline(900.);
             layout.slots[0].placement = Default::default();
             let stamps = stamp(&heavy, Coverage::All);
-            let all = |records: &[_]| [0..records.len() as u32];
-            let batch = Batch { layout: &layout, stamps: &stamps, records: &records, parts: &all(&records) };
+            let batch = Batch { layout: &layout, stamps: &stamps, records: &records };
             let mut mask = gpu.upload_line(Pixels::Outlines(batch, w, h)).unwrap();
             let mut canvas = [Quad {
                 rect: [0., 0., w as f32, h as f32],
@@ -838,7 +837,7 @@ mod tests {
             for (weight, clear) in [(100., true), (900., true), (411.5, true), (100., true), (100., false)] {
                 let (next, records) = outline(weight);
                 let stamps = stamp(&next, if clear { Coverage::All } else { Coverage::Replace });
-                let batch = Batch { layout: &layout, stamps: &stamps, records: &records, parts: &all(&records) };
+                let batch = Batch { layout: &layout, stamps: &stamps, records: &records };
                 assert!(gpu.patch_line(&mut mask, batch, vec![MaskEdit { rect: [0, 0, w, h], clear }]));
                 gpu.draw(&canvas, &[], &[], (0, 0), false);
                 let pixels = gpu.readback().unwrap();
@@ -848,6 +847,62 @@ mod tests {
                     let inside = x < p.width as usize && y < p.height as usize;
                     let want = if inside { want[y * p.width as usize + x] } else { 0 };
                     assert!(pixel[3].abs_diff(want) <= 1, "{weight}: {} for {want} at {x}, {y}", pixel[3]);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn wide_masks_and_weights_land_anywhere_on_a_page() {
+        use crate::gpu::{Gpu, Quad};
+        use crate::raster::Pixels;
+        let mut layout = single_glyph(&crate::program::ThemeProgram::default().theme(10.));
+        layout.slots[0].placement = Default::default();
+        let Ink::Native(shape, ..) = &layout.slots[0].ink else { unreachable!() };
+        #[allow(irrefutable_let_patterns)]
+        let (font, GlyphSource::Font(glyph)) = (shape.font.clone(), shape.glyphs[0].0) else {
+            unreachable!()
+        };
+        let font = FontRef::from_index(font.data.as_ref(), font.index as usize).unwrap();
+        let axis = font.variations().find_by_tag(swash::tag_from_bytes(b"wght")).unwrap();
+        // Pages follow the canvas, so these are wider than they are tall.
+        let (w, h) = (960, 256);
+        let mut gpu = pollster::block_on(Gpu::offscreen()).unwrap();
+        gpu.set_sampled_masks(true);
+        gpu.resize(w as f32, h as f32, 1.);
+        let mut masks = Masks::default();
+        for size in [40f32, 160., 300.] {
+            masks.outlines.clear();
+            let stamps = [(500., 0), (100., 1), (900., 2)].map(|(weight, channel)| {
+                let coords = smallvec::smallvec![axis.normalize(weight)];
+                let key = Key { phase: 0, font: [0, 0], size: size.to_bits(), coords, glyph };
+                let outline = masks.outlines.draw(font, &key, channel + 1, &mut None, true).unwrap();
+                let (glyph, left) = (Glyph::Outline(outline), 100. * f32::from(channel));
+                Stamp { index: 0, glyph, left, top: 3., strip: 0, coverage: Coverage::Weight(channel) }
+            });
+            let records = &masks.outlines.records;
+            let mut upload = || {
+                let batch = Batch { layout: &layout, stamps: &stamps, records };
+                gpu.upload_line(Pixels::Outlines(batch, w, h)).unwrap()
+            };
+            let (first, mask) = (upload(), upload());
+            assert!(first.spot() != mask.spot());
+            for (stamp, side) in stamps.iter().zip([0., 1., -1.]) {
+                let rect = [0., 0., w as f32, h as f32];
+                let wave = [side, 0., Quad::TEXT, 0.];
+                let mut canvas = [Quad { rect, uv: rect, unlit: [1.; 4], lit: [1.; 4], wave, ..Default::default() }];
+                mask.place(&mut canvas);
+                gpu.draw(&canvas, &[], &[], (0, 0), false);
+                let pixels = gpu.readback().unwrap();
+                let Glyph::Outline(outline) = &stamp.glyph else { unreachable!() };
+                let (want, p) = (outline.coverage(records), outline.placement);
+                for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let (x, y) = ((i % w as usize).wrapping_sub(stamp.left as usize), (i / w as usize).wrapping_sub(3));
+                    let inside = x < p.width as usize && y < p.height as usize;
+                    let want = if inside { want[y * p.width as usize + x] } else { 0 };
+                    assert!(pixel[3].abs_diff(want) <= 1, "{:?}: {} for {want} at {x}, {y}", stamp.coverage, pixel[3]);
                 }
             }
         }

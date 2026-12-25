@@ -5,7 +5,7 @@ use super::{Bounds, Key, Points};
 use foldhash::HashMap;
 use skrifa::{
     raw::{
-        tables::glyf::{Glyph, PointFlags},
+        tables::glyf::{Glyph, PointFlags, PointMarker},
         types::{Fixed, Point as Raw},
         TableProvider,
     },
@@ -161,27 +161,24 @@ impl Template {
             if peak == 0 || start < -16384 || end > 16384 || start > peak || peak > end || (start < 0 && end > 0) {
                 return None;
             }
-            let mut interpolate = Vec::new();
-            let mut deltas = vec![[0; 2]; count];
-            let mut assigned = vec![false; count];
-            let mut prev = None;
-            for d in tuple.deltas() {
-                let i = d.position as usize;
-                if prev.is_some_and(|p| p >= i) || i >= count + 4 {
-                    return None;
-                }
-                prev = Some(i);
-                if i < count {
-                    deltas[i] = [d.x_delta, d.y_delta];
-                    assigned[i] = true;
-                } else if i == count && d.x_delta != 0 {
-                    return None;
-                }
+            // Four phantom points follow those of the outline.
+            let mut all = vec![Raw::new(0i32, 0); count + 4];
+            let mut marks = vec![PointFlags::default(); count + 4];
+            let sparse = !tuple.has_deltas_for_all_points();
+            if sparse {
+                tuple.accumulate_sparse_deltas(&mut all, &mut marks, Fixed::ONE).ok()?;
+            } else {
+                tuple.accumulate_dense_deltas(&mut all, Fixed::ONE).ok()?;
             }
-            if !tuple.has_deltas_for_all_points() {
-                fill(&points, &contours, &mut deltas, &assigned, &mut interpolate)?;
-            } else if prev != Some(count + 3) || !assigned.iter().all(|b| *b) {
+            // The scaler keeps the lower half of larger ones.
+            if all[count].x != 0 || all.iter().any(|d| [d.x, d.y].iter().any(|&v| i16::try_from(v).is_err())) {
                 return None;
+            }
+            let mut deltas: Vec<_> = all[..count].iter().map(|d| [d.x, d.y]).collect();
+            let mut interpolate = Vec::new();
+            if sparse {
+                let assigned: Vec<_> = marks.iter().map(|mark| mark.has_marker(PointMarker::HAS_DELTA)).collect();
+                fill(&points, &contours, &mut deltas, &assigned, &mut interpolate)?;
             }
             regions.push(Region { start, end, peak, deltas, interpolate });
         }
@@ -219,7 +216,10 @@ impl Template {
             // Round the delta to 26.6 font units. This scale includes a factor
             // of 64. Round it back out only after the multiply, just like the
             // unhinted scaler.
-            [0, 1].map(|i| (mul(p[i] * 64 + (d[i].wrapping_add(0x200) >> 10)) + 32) >> 6)
+            [0, 1].map(|i| {
+                let v = p[i].wrapping_mul(64).wrapping_add(d[i].wrapping_add(0x200) >> 10);
+                mul(v).wrapping_add(32) >> 6
+            })
         }));
     }
 
@@ -289,6 +289,10 @@ fn bounds(points: &[[i32; 2]]) -> Option<Bounds> {
     for p in points {
         min = [min[0].min(p[0]), min[1].min(p[1])];
         max = [max[0].max(p[0]), max[1].max(p[1])];
+    }
+    // Every point has to stay in the box, so no float may round.
+    if min.iter().chain(&max).any(|v| v.unsigned_abs() > 1 << 24) {
+        return None;
     }
     let [min, max] = [min, max].map(|[x, y]| Point::new(x as f32 / 64., y as f32 / 64.));
     Bounds::new(min, max)

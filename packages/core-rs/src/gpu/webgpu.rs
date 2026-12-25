@@ -997,7 +997,7 @@ impl Context {
         let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
         let page_pipelines = {
             let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("glyph edges"),
+                label: Some("glyph records"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1284,7 +1284,7 @@ impl Context {
         }
     }
 
-    /// Write all edge lists once. Render consecutive lines on the same page layer in
+    /// Write all records once. Render consecutive lines on the same page layer in
     /// one pass, retaining clear/draw order for shelf allocations reused in this frame.
     fn record_masks(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if self.lines.is_empty() {
@@ -1332,13 +1332,13 @@ impl Context {
         let size = bytes.len() as u64;
         if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("glyph edges"),
+                label: Some("glyph records"),
                 size: size.next_power_of_two().max(crate::raster::Geometry::CAPACITY as u64),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("glyph edges"),
+                label: Some("glyph records"),
                 layout: &pages.pipelines.glyphs.get_bind_group_layout(0),
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
             });

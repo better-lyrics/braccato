@@ -1,6 +1,6 @@
 //! Cuts the lines of an outline into the rows of its mask, as `glyphs.wgsl`
 //! reads them.
-use super::Record;
+use super::{Outlines, Record};
 use wide::{f32x4, i32x4, u32x4};
 
 /// log2 of the horizontal steps the shader sees in one pixel. Wider masks have
@@ -74,7 +74,7 @@ impl Points {
         self.len += lines;
     }
 
-    /// Room for one more curve, and for reading four points past the last.
+    /// Room for one more curve, and for reading three points past the last.
     #[inline(always)]
     fn reserve(&mut self) {
         if self.len + Self::LINES + 4 > self.x.len() {
@@ -119,8 +119,13 @@ struct Four {
 
 impl Rows {
     /// Appends where the lines of each row start and end, two rows a record,
-    /// then the lines, also in pairs.
-    pub(super) fn trace(&mut self, points: &Points, (width, height): (u32, u32), records: &mut Vec<Record>) {
+    /// then the lines, also in pairs. None if they do not fit.
+    pub(super) fn trace(
+        &mut self,
+        points: &Points,
+        (width, height): (u32, u32),
+        records: &mut Vec<Record>,
+    ) -> Option<()> {
         let height = height as usize;
         self.lines.clear();
         let ends = points.starts.iter().skip(1).copied().chain([points.len]);
@@ -142,7 +147,11 @@ impl Rows {
         // One more row, which stays empty.
         let head = height / 2 + 1;
         let start = records.len();
-        records.resize(start + head + (parts as usize + height) / 2, [0; 4]);
+        let size = start + head + (parts as usize + height) / 2;
+        if size > Outlines::MOST {
+            return None;
+        }
+        records.resize(size, [0; 4]);
         let (rows, lines) = records[start..].split_at_mut(head);
         let [rows, lines] = [rows, lines].map(|records| records.as_flattened_mut().as_chunks_mut::<2>().0);
         let (mut end, mut count) = (head as i32, 0);
@@ -155,6 +164,7 @@ impl Rows {
         }
         self.place(lines);
         records.truncate(start + end as usize);
+        Some(())
     }
 
     /// Four lines at a time. The last three points belong to other contours.
@@ -214,12 +224,13 @@ impl Rows {
                     continue;
                 }
                 let [x, slope, height] = [four.x[i], four.slope[i], four.height[i]].map(f32x4::splat);
-                let mut x = x + slope * (f32x4::splat(first as f32) + f32x4::from_array([1., 2., 3., 4.]));
-                let four_down = slope * f32x4::splat(4.);
+                let mut row = f32x4::splat(first as f32) + f32x4::from_array([1., 2., 3., 4.]);
                 for rows in between.chunks_mut(4) {
-                    let parts = convert(x, x + slope, height);
+                    // Adding up slopes instead would add up their rounding.
+                    let from = x + slope * row;
+                    let parts = convert(from, from + slope, height);
                     rows.iter_mut().zip(&parts).for_each(|(next, part)| put(next, *part));
-                    x += four_down;
+                    row += f32x4::splat(4.);
                 }
             }
         }
@@ -247,7 +258,8 @@ fn convert(from: f32x4, to: f32x4, height: f32x4) -> [Line; 4] {
     let b = from + to + (f32x4::splat(2. * ZERO) - a);
     let (left, right) = (a.fast_min(b), a.fast_max(b));
     // Even an upright line needs some width to state its height for. It gets
-    // one more step on each side, which is 0xffff in both halves of the word.
+    // one more step on each side: 0xffff takes one from the left end, which is
+    // never zero, and carries one into the right end.
     let width = right - left;
     let upright = width.simd_lt(f32x4::splat(2.));
     let height = height / (width + (upright & f32x4::splat(2.)));
@@ -295,7 +307,7 @@ mod tests {
             contour[1..].iter().for_each(|&point| points.line(point.into()));
             points.line(contour[0].into());
         }
-        Rows::default().trace(&points, (width, height), &mut records);
+        Rows::default().trace(&points, (width, height), &mut records).unwrap();
         let mask = coverage(&records, bits(width), 0., (width, height));
         (records, mask)
     }
@@ -361,6 +373,18 @@ mod tests {
                 // A step is 4/255 of a pixel here.
                 assert!((f32::from(*cover) - want).abs() <= 3., "{cover} for {want} at {pixel} from {x}");
             }
+        }
+    }
+
+    #[test]
+    fn long_lines_stay_where_they_are() {
+        // This far right, a slope added up row by row always rounds one way.
+        let lean = 0.9995;
+        let (_, mask) = trace(920, 1000, &[&[(0., 0.), (0., 1000.), (900.5, 1000.), (900.5 + lean, 0.)]]);
+        for (row, mask) in mask.chunks(920).enumerate() {
+            let side = 900.5 + lean * (1. - (row as f32 + 0.5) / 1000.);
+            let got = 890. + mask[890..].iter().map(|&v| f32::from(v)).sum::<f32>() / 255.;
+            assert!((got - side).abs() <= 2. / 255., "{got} for {side} in row {row}");
         }
     }
 
