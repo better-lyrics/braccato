@@ -20,6 +20,7 @@ jobs:
     env:
       # Fail rather than skip the Rust renderer (packages/core-rs) when the Rust toolchain is missing.
       BRACCATO_REQUIRE_RUST: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - uses: actions/checkout@v4
@@ -41,13 +42,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: packages/core-rs
+          workspaces: |
+            packages/core-rs
+            packages/theme-compiler
 
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
 
       - name: Build
+        # Exercise all Wasm targets here. The release workflow runs the fully optimized builds.
+        env:
+          BRACCATO_FAST_WASM: "1"
         run: pnpm build
 
       - name: Lint
