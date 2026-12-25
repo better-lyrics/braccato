@@ -94,7 +94,7 @@ pub(super) struct Outlines {
     pub(super) parts: Vec<Range<u32>>,
     len: u32,
     points: Points,
-    rows: Rows<64>,
+    rows: Rows,
     templates: variable::Templates,
     pen: Pen,
     coords: Vec<NormalizedCoord>,
@@ -181,12 +181,8 @@ impl Outlines {
                 Some(_) => self.templates.flatten(key, &bounds, &mut self.points)?,
                 None => self.pen.path.flatten(&bounds, &mut self.points),
             }
-            let size = (bounds.width(), bounds.height());
             let start = self.records.len() as u32;
-            self.rows.trace(&self.points, size, &mut self.records).or_else(|| {
-                // Dozens of strokes side by side are rare enough to start over.
-                Rows::<1024>::default().trace(&self.points, size, &mut self.records)
-            })?;
+            self.rows.trace(&self.points, (bounds.width(), bounds.height()), &mut self.records);
             let records = start..self.records.len() as u32;
             entry.insert(Shape { records, bounds, batch: self.batch.wrapping_sub(1), at: 0 });
         }
@@ -245,12 +241,12 @@ impl Path {
     fn flatten(&self, bounds: &Bounds, points: &mut Points) {
         let (left, top) = (bounds.origin(), bounds.top as f32);
         points.clear();
-        // Never negative, so this rounds to the nearest step.
-        let step = |p: Point| [p.x - left, top - p.y].map(|v| (v * rows::ONE as f32 + 0.5) as i32);
+        // Curves may leave their box by the last bit of a float.
+        let place = |p: Point| [p.x - left, (top - p.y).clamp(0., bounds.height() as f32)];
         let ends = self.starts.iter().skip(1).copied().chain([self.points.len()]);
         for (&start, end) in self.starts.iter().zip(ends) {
-            points.start(step(self.points[start]));
-            self.points[start + 1..end].iter().for_each(|&point| points.line(step(point)));
+            points.start(place(self.points[start]));
+            self.points[start + 1..end].iter().for_each(|&point| points.line(place(point)));
         }
     }
 }
@@ -370,7 +366,7 @@ mod tests {
             let (bounds, _) = pen.path.bounds()?;
             pen.path.flatten(&bounds, &mut points);
             let size = (bounds.width(), bounds.height());
-            Rows::<64>::default().trace(&points, size, &mut records)?;
+            Rows::default().trace(&points, size, &mut records);
             Some((rows::coverage(&records, rows::bits(size.0), 0., (width as u32, size.1)), size))
         };
         for (width, height) in [(1023., 1.), (1., 1024.)] {
@@ -396,8 +392,8 @@ mod tests {
         }
         let (mut points, mut records) = (Points::default(), Vec::new());
         pen.path.flatten(&bounds, &mut points);
-        Rows::<64>::default().trace(&points, (bounds.width(), 0), &mut records).unwrap();
-        assert_eq!(records, vec![[0; 4]]);
+        Rows::default().trace(&points, (bounds.width(), 0), &mut records);
+        assert_eq!(records, [[1, 1, 0, 0]]);
     }
 
     #[test]
@@ -463,7 +459,7 @@ mod tests {
                 continue;
             }
             let mut fresh = None;
-            let (mut points, mut rows) = (Points::default(), Rows::<64>::default());
+            let (mut points, mut rows) = (Points::default(), Rows::default());
             let mut templates = variable::Templates::default();
             let mut scaler = Outlines::default();
             for glyph in 0..f.metrics(&[]).glyph_count {
@@ -482,7 +478,7 @@ mod tests {
                     let (size, shift) = ((bounds.width(), bounds.height()), f32::from(glyph % 4) * -0.25);
                     let [got, want] = [&points, &scaler.points].map(|points| {
                         let mut records = Vec::new();
-                        rows.trace(points, size, &mut records).unwrap();
+                        rows.trace(points, size, &mut records);
                         rows::coverage(&records, rows::bits(size.0), shift, size)
                     });
                     let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();

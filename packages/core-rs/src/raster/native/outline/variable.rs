@@ -1,7 +1,7 @@
 //! Simple TrueType glyphs can reuse their decoded contour points and variation tuples.
 //! Scale in exactly the same order as Skrifa's unhinted FreeType path, including
 //! rounding the design-space deltas to F26.6 before applying the size.
-use super::{rows::ONE, Bounds, Key, Points};
+use super::{Bounds, Key, Points};
 use foldhash::HashMap;
 use skrifa::{
     raw::{
@@ -13,6 +13,7 @@ use skrifa::{
 };
 use std::hash::BuildHasher;
 use swash::zeno::Point;
+use wide::{f32x4, i32x4};
 
 #[derive(Default)]
 pub(super) struct Templates {
@@ -224,52 +225,62 @@ impl Template {
 
     /// Flattens the scaled outline, given where its mask starts.
     fn flatten(&self, scaled: &[[i32; 2]], left: i32, top: i32, points: &mut Points) {
-        const SCALE: i32 = ONE / 64;
         points.clear();
-        let step = |[x, y]: [i32; 2]| [(x - left) * SCALE, (top - y) * SCALE];
-        let middle = |a: [i32; 2], b: [i32; 2]| [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        // A point's coordinates, twice.
+        let twice = |[x, y]: [i32; 2]| i32x4::from_array([x, y, x, y]);
+        let once = |p: f32x4| bytemuck::cast::<_, [[f32; 2]; 2]>(p)[0];
+        let (origin, scale) = (twice([left, top]), f32x4::from_array([1. / 64., -1. / 64., 1. / 64., -1. / 64.]));
+        let pixels = |p: i32x4| f32x4::from_i32x4(p - origin) * scale;
+        // Rounds towards zero.
+        let middle = |a: i32x4, b: i32x4| {
+            let sum = a + b;
+            (sum - (sum >> 31)) >> 1
+        };
         // Every curve starts where the one before it ends.
-        let mut a = [0; 2];
+        let mut a = f32x4::ZERO;
         for curve in &self.curves {
-            let [c, mut b] = [curve.control, curve.to].map(|i| scaled[usize::from(i)]);
+            let [c, mut b] = [curve.control, curve.to].map(|i| twice(scaled[usize::from(i)]));
             if curve.shape & Curve::TO_MIDDLE != 0 {
                 b = middle(c, b);
             }
             if curve.shape & Curve::FIRST != 0 {
-                a = scaled[usize::from(curve.from)];
+                let mut from = twice(scaled[usize::from(curve.from)]);
                 if curve.shape & Curve::FROM_MIDDLE != 0 {
-                    a = middle(a, c);
+                    from = middle(from, c);
                 }
-                points.start(step(a));
+                a = pixels(from);
+                points.start(once(a));
             }
+            let b = pixels(b);
             if curve.shape & Curve::STRAIGHT != 0 {
-                points.line(step(b));
+                points.line(once(b));
             } else {
-                let along = [0, 1].map(|i| (2 * (c[i] - a[i])) as f32);
-                let bend = [0, 1].map(|i| (a[i] - 2 * c[i] + b[i]) as f32);
-                let [along, steps] = [along, bend].map(|v| [v[0] * SCALE as f32, v[1] * -SCALE as f32]);
-                points.curve(step(a), along, steps, lines(bend), step(b));
+                let along = pixels(c) - a;
+                let bend = b - a - (along + along);
+                points.curve(a, along + along, bend, lines(bend), once(b));
             }
             a = b;
         }
     }
 }
 
-/// How many lines a curve needs, given its bend in 26.6 pixels: as many as
-/// `super::steps` gives, but most curves need no square root.
-#[inline]
-fn lines([x, y]: [f32; 2]) -> usize {
+/// How many lines a curve needs, given its bend: as many as `super::steps`
+/// gives, but most curves need no square root.
+#[inline(always)]
+fn lines(bend: f32x4) -> usize {
     // The bend at which n lines are not enough is 0.2 n² pixels long.
     const fn limit(n: f32) -> f32 {
-        let bend = 0.2 * 64. * n * n;
+        let bend = 0.2 * n * n;
         bend * bend
     }
     const LIMITS: [f32; 4] = [limit(1.), limit(2.), limit(3.), limit(4.)];
-    let bend = x * x + y * y;
-    if bend > LIMITS[3] {
-        return super::steps(bend.sqrt() / 32.);
+    let square = bend * bend;
+    let square = square + square.shuffle_consts::<1, 0, 3, 2>();
+    let over = square.simd_gt(f32x4::from_array(LIMITS)).to_bitmask();
+    if over == 15 {
+        return super::steps(2. * square.to_array()[0].sqrt());
     }
-    1 + LIMITS.iter().map(|&limit| usize::from(bend > limit)).sum::<usize>()
+    1 + over.count_ones() as usize
 }
 
 /// The box around the given 26.6 points.

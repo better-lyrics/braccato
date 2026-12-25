@@ -10,10 +10,10 @@ fn clip_position(uv: vec2<f32>) -> vec2<f32> {
 // An outline starts with where the records of each row start and end, counted
 // from its own first one, two rows a record. Those hold two lines each:
 //   left end | right end << 16, height for each pixel in between
-// Ends are in steps from the outline's left edge, 1 << bits of them a pixel. The
-// mask starts `shift` quarters of a pixel to the right of that, so that every
-// horizontal phase shares the records. The height is negative for a line which
-// goes up, and zero after an odd one.
+// Ends are in steps, 1 << bits of them a pixel, and start at 2 on the outline's
+// left edge. The mask starts `shift` quarters of a pixel to the right of that
+// edge, so that every horizontal phase shares the records. The height is
+// negative for a line which goes up, and zero after an odd one.
 
 struct Vertex {
     @builtin(position) position: vec4<f32>,
@@ -31,9 +31,9 @@ fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Ve
     let uv = vec2<f32>(vec2(glyph.x & 0xffffu, glyph.x >> 16u) + pixel) / vec2<f32>(vec2(page & 0xffffu, page >> 16u));
     var out: Vertex;
     out.position = vec4<f32>(clip_position(uv), 0., 1.);
-    out.local = vec2<f32>(pixel) + vec2(0.25 * f32(glyph.w >> 16u) - 0.75, 0.);
     out.source = vec2(glyph.z, glyph.w & 255u);
     out.step = 1. / f32(1u << ((glyph.w >> 8u) & 255u));
+    out.local = vec2<f32>(pixel) + vec2(0.25 * f32(glyph.w >> 16u) - 0.75 + 2. * out.step, 0.);
     return out;
 }
 
