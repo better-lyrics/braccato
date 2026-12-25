@@ -276,38 +276,52 @@ fn noise(v:vec2f)->f32 {
     return 130.*dot(weights,u*vec3f(a.x,b.x,d.x)+h*vec3f(a.y,b.y,d.y));
 }
 // The two noise octaves span less than one cell across the canvas.
-// Interpolate just their displacement on a grid. Sampling, grain, and
-// the complete HDR output transform still run at every output pixel.
+// Interpolate just their displacement on a grid. Its falloff, sampling, grain
+// and the brightness transform still run at every output pixel. Against noise at
+// every pixel, 28 cells are as close as 40 were with an interpolated falloff.
 struct Warp {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
-    @location(1) warped: vec2f,
+    @location(1) shift: vec2f,
+    // The same for every pixel: automatic dimming, and the fixed brightness as a
+    // factor on encoded color.
+    @location(2) @interpolate(flat) light: vec2f,
 }
-override grid: u32 = 40u;
+override grid: u32 = 28u;
 @vertex fn warp(@builtin(vertex_index) id: u32, @builtin(instance_index) row: u32) -> Warp {
     let uv = vec2f(f32(id >> 1u), f32(row + (id & 1u))) / f32(grid);
     let t = params.motion.x*0.05;
-    let center = uv-0.5;
-    let weight = 1.-smoothstep(0.,0.7,length(center));
     let large = vec2f(noise(uv*0.35+vec2f(t,t*0.7)),noise(uv*0.35+vec2f(-t*0.8,t*0.5)+50.));
     let small = vec2f(noise(uv*0.9+vec2f(t*1.2,-t)+vec2f(100,0)),noise(uv*0.9+vec2f(-t,t*1.1)+vec2f(0,100)));
-    let warped = uv+mix(large,small,0.35)*weight*params.motion.y;
-    return Warp(vec4f(uv*2.-1.,0.,1.),uv,vec2f(warped.x,1.-warped.y));
+    let light = vec2f(gainAt(lighting.dim),pow(params.brightness,1./2.4));
+    return Warp(vec4f(uv*2.-1.,0.,1.),uv,mix(large,small,0.35)*params.motion.y,light);
+}
+// encode(decode(c) * linear) without a power for each channel. Above its toe sRGB
+// is a power of 2.4 of c + 0.055, so scaling light only scales that sum. `encoded`
+// is linear^(1/2.4). Where the two pieces meet this is off by 0.25/255 at the default
+// brightness of 0.5, up to 1.4/255 at 0.1, and exact at 1.
+fn scaleLight(c:vec3f,linear:f32,encoded:f32) -> vec3f {
+    let toe = c*linear;
+    let curve = (c+0.055)*encoded-0.055;
+    return select(max(toe,curve),min(toe,curve),linear>1.);
 }
 @fragment fn output(v:Warp) -> @location(0) vec4f {
     let uv = v.uv;
     let center = uv-0.5;
-    let c = sampleAt(v.warped)*(1.-dot(center,center)*0.3);
+    let warped = uv+v.shift*(1.-smoothstep(0.,0.7,length(center)));
+    let c = sampleAt(vec2f(warped.x,1.-warped.y))*(1.-dot(center,center)*0.3);
     let gray = dot(c,vec3f(0.299,0.587,0.114));
     let p = fract(vec3f(floor(uv/params.map.zw),floor(params.motion.x*60.))*0.1031);
     let q = p+dot(p,p.zyx+31.32);
     let grain = (fract((q.x+q.y)*q.z)-0.5)*params.motion.w;
     let rgb = mix(vec3f(gray),c,params.motion.z)+grain;
-    let dim = gainAt(lighting.dim);
-    let hdr = params.light.w > 0.5;
-    let base = select(saturate(rgb), max(rgb,vec3f(0.)), hdr) * dim;
-    if !hdr && params.brightness == 1. { return vec4f(base,1.); }
-    let gain = mix(1.,params.light.z,smoothstep(0.65,1.,gray));
-    let linear = min(vec3f(4.),decode(base)*gain) * params.brightness;
-    return vec4f(encode(linear),1.);
+    let base = select(saturate(rgb), max(rgb,vec3f(0.)), params.light.w > 0.5) * v.light.x;
+    var gain = vec2f(1.);
+    if params.light.z != 1. {
+        gain.x = mix(1.,params.light.z,smoothstep(0.65,1.,gray));
+        gain.y = pow(gain.x,1./2.4);
+    }
+    // Highlights stop at four times reference white before the fixed brightness.
+    let lit = min(base,vec3f(1.8798/gain.y-0.055));
+    return vec4f(scaleLight(lit,params.brightness*gain.x,v.light.y*gain.y),1.);
 }

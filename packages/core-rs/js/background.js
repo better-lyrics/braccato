@@ -1,6 +1,6 @@
 // Optional browser side of a BackgroundSurface. The build embeds the validated
 // WGSL here, outside the lyrics bundle. Palette and brightness stay on the device.
-const WARP_GRID = 40;
+const WARP_GRID = 28;
 const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
