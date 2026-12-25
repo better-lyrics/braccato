@@ -593,7 +593,7 @@ fn wobble(start_s: f32, duration_s: f32, group_long: bool, phase: Phase, moment:
 /// Nominal sweep window for a logical cluster, relative to the timed part in ms.
 /// The two gradient edges cross opposite sides of the cluster.
 fn highlight_window(theme: &Theme, d: f32, index: u16, count: u16) -> (f32, f32) {
-    if d <= 0. {
+    if !(d > 0. && d.is_finite()) {
         return (0., 0.);
     }
     let n = count.max(1) as f32;
@@ -2228,6 +2228,16 @@ pub(crate) fn paint_static(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_without_a_usable_duration_has_no_sweep() {
+        let mut theme = crate::program::ThemeProgram::default().theme(16.);
+        for duration in [f32::NAN, f32::INFINITY, 0., -5.] {
+            assert_eq!(highlight_window(&theme, duration, 1, 4), (0., 0.));
+        }
+        theme.settings.apply("blyrics-swipe-duration-ratio", "-0.5");
+        assert_eq!(highlight_window(&theme, 100., 1, 4), (-10., 1.));
+    }
 
     #[test]
     fn hover_replaces_active_shadows_only_when_configured() {

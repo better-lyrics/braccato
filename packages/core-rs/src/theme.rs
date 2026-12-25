@@ -87,7 +87,7 @@ impl CommentSettings {
             "blyrics-line-synced-animation-delay" => self.line_synced_delay_ms = time(value).unwrap_or(50.0) as f32,
             "blyrics-hide-credits" => self.hide_credits = flag,
             "blyrics-swipe-lead-ratio" => self.swipe_lead_ratio = float(0.1),
-            "blyrics-swipe-duration-ratio" => self.swipe_duration_ratio = float(1.6),
+            "blyrics-swipe-duration-ratio" => self.swipe_duration_ratio = float(1.6).max(0.),
             "blyrics-passive-scroll-enabled" => self.passive_scroll_enabled = flag,
             "blyrics-passive-scroll-seconds-per-line" => self.passive_seconds_per_line = duration(3.5),
             "blyrics-passive-scroll-bottom-pause-s" => self.passive_bottom_pause_s = duration(1.5),
