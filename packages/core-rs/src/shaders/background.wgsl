@@ -6,7 +6,7 @@ struct Params {
     grid: vec4f,   // width, sample count, percentile index, inverse width
     map: vec4f,    // inverse map size, inverse canvas size
     timing: vec4f, // now, dim transition, strength, palette blend (-1 skips palette)
-    palette: vec4f, // inverse grid height, stability, cut detection, places in a video's texel to analyze (-1 for a cover)
+    palette: vec4f, // inverse grid height, stability, cut detection, places in a video's texel to analyze, 4 more for a loop (-1 for a cover)
     brightness: f32, // fixed linear gain, independent of automatic dimming
     whole: f32, // whether a map texel takes all four of its places
     corner: vec2f, // from the middle of a map texel to the place this frame samples
@@ -58,21 +58,41 @@ fn keep(id: vec2u,uv: vec2f) {
     if params.palette.w > 1. { c = spatial(uv); } else { c = videoAt((cell+.5)*grid); }
     textureStore(raw,id,vec4f(c,1.));
 }
+// All of a loop's frame, stored for when it comes around again. Dimming alone looks at one
+// place and not at four, so that one's brightness goes along as the alpha.
+fn keepAll(id: vec2u,uv: vec2f,c: vec3f) {
+    let grid = vec2f(params.grid.w,params.palette.x);
+    let cell = floor(uv/grid);
+    var level = 255u;
+    if all(vec2u(texelIn(cell)) == id) { level = levelOf(encode(videoAt((cell+.5)*grid))); }
+    textureStore(raw,id,vec4f(c,f32(level)/255.));
+}
 // Nearly every sample of a large frame misses the cache. While history averages over
 // many frames and the blur hides the rest, one place will do, all four of them in turn.
+fn taken(uv: vec2f) -> vec3f {
+    if params.whole == 1. { return spatial(uv); }
+    return pixelAt(uv+params.corner);
+}
 @compute @workgroup_size(8,8) fn video(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
     if any(uv > vec2f(1.)) { return; }
-    var c: vec3f;
-    if params.whole == 1. { c = spatial(uv); } else { c = pixelAt(uv+params.corner); }
+    let c = taken(uv);
     blend(id.xy,c);
-    keep(id.xy,uv);
+    if params.palette.w > 4. { keepAll(id.xy,uv,c); } else { keep(id.xy,uv); }
 }
 // Only for the analysis.
 @compute @workgroup_size(8,8) fn pick(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
-    if all(uv < vec2f(1.)) { keep(id.xy,uv); }
+    if any(uv > vec2f(1.)) { return; }
+    if params.palette.w > 4. { keepAll(id.xy,uv,taken(uv)); } else { keep(id.xy,uv); }
 }
+// A frame's map, stored for when the video comes around to it again.
+@group(0) @binding(11) var kept: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8,8) fn store(@builtin(global_invocation_id) id: vec3u) {
+    let c = textureLoad(source,id.xy,0);
+    textureStore(kept,id.xy,vec4f(encode(c.rgb),c.a));
+}
+// The map of a still cover, or of a frame that was kept.
 @compute @workgroup_size(8,8) fn artwork(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
     if all(uv < vec2f(1.)) { blend(id.xy,decode(sampleAt(uv))); }
@@ -107,11 +127,13 @@ fn gainAt(dim: vec4f) -> f32 {
     let t = saturate((params.timing.x - dim.z) / params.timing.y);
     return mix(dim.x,dim.y,0.5 - 0.5 * cos(t * 3.14159265));
 }
-fn addPixel(pixel: vec3f) {
-    let rgb = vec3u(round(255. * saturate(pixel)));
-    let level = u32(round(dot(vec3f(rgb),vec3f(0.2126,0.7152,0.0722))));
+fn levelOf(pixel: vec3f) -> u32 {
+    return u32(round(dot(round(255. * saturate(pixel)),vec3f(0.2126,0.7152,0.0722))));
+}
+fn addPixel(pixel: vec3f,level: u32) {
     atomicAdd(&levels[level],1u);
     if params.timing.w < 0. { return; }
+    let rgb = vec3u(round(255. * saturate(pixel)));
     let i = (rgb.r >> 5u) * 64u + (rgb.g >> 5u) * 8u + (rgb.b >> 5u);
     atomicAdd(&bins[i].count,1u);
     atomicAdd(&bins[i].r,rgb.r);
@@ -254,7 +276,9 @@ fn analyze(@builtin(local_invocation_index) lane:u32) {
         let cell = vec2f(f32(i%w),f32(i/w));
         var uv = (cell+.5)*vec2f(params.grid.w,params.palette.x);
         if params.palette.w >= 0. { uv = (texelIn(cell)+.5)*params.map.xy; }
-        addPixel(encode(sampleAt(uv)));
+        let texel = textureSampleLevel(source,linearSampler,uv,0.);
+        let pixel = encode(texel.rgb);
+        addPixel(pixel,select(levelOf(pixel),u32(round(255.*texel.a)),params.palette.w == 5.));
     }
     reduce(lane);
 }
