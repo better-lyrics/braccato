@@ -69,18 +69,17 @@ impl Painted {
         (some || whole, whole)
     }
 
-    /// The line at `moment`. If it `fits` what was painted, only the parts `look` found to be stale are
-    /// worked out again.
+    /// The line at `moment`. With `kept`, the last poses hold but for the parts `look` found to be stale.
     pub fn frame<'a>(
         &mut self,
-        fits: bool,
+        kept: bool,
         line: &'a Line,
         layout: &LineLayout,
         phase: Phase,
         moment: Moment,
         theme: &'a Theme,
     ) -> Frame<'a> {
-        let stale = fits.then_some(&self.stale[..]).filter(|stale| stale.len() == line.parts.len());
+        let stale = kept.then_some(&self.stale[..]).filter(|stale| stale.len() == line.parts.len());
         Frame::after(std::mem::take(&mut self.poses), stale, line, layout, phase, moment, theme)
     }
 

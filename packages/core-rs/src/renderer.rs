@@ -217,6 +217,13 @@ struct PaintKey {
     gap: paint::Gap,
 }
 
+impl PaintKey {
+    /// Whether the two differ at most in where and how the line is placed, which its poses don't follow.
+    fn same_poses(self, other: Self) -> bool {
+        self == Self { spot: self.spot, placement: self.placement, ..other }
+    }
+}
+
 /// A value easing from `from` to `to` since `since_ms`.
 #[derive(Clone, Copy, Debug, Default)]
 struct Tween {
@@ -3072,8 +3079,9 @@ impl View {
         };
         let fits = key.is_some() && state.painted_for == key;
         if !fits || stale {
-            state.painted_for = None;
-            let frame = painted.frame(fits, line, layout, state.phase, moment, theme);
+            let last = state.painted_for.take();
+            let posed = state.phase == Phase::Live && last.zip(key).is_some_and(|(last, key)| key.same_poses(last));
+            let frame = painted.frame(posed, line, layout, state.phase, moment, theme);
             if frame.update_exact(layout, &at) {
                 self.profile.lap(profile::Phase::Paint);
                 let texture = state.texture.take().unwrap();

@@ -1,5 +1,5 @@
 use super::{time, Binding, Clips, Clock, Pose};
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::BTreeMap};
 
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
@@ -24,7 +24,7 @@ struct Transition {
     time: f64,
 }
 
-type States = HashMap<(u8, usize, usize), Transition>;
+type States = BTreeMap<(u8, usize, usize), Transition>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct History(RefCell<Option<Box<States>>>);
 

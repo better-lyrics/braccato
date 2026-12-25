@@ -267,9 +267,10 @@ mod tests {
         assert_eq!(Schedule(None).line_gap(0.), None);
     }
 
-    /// Paints a line all through its life, and after seeks into and out of its motions, and checks that leaving what the schedule lets stand, and
-    /// painting only the parts it says have moved, gives the very same quads as painting it all. Returns
-    /// how many frames stood, and how many were painted in parts.
+    /// Paints a line all through its life, dimmed now and then, and after seeks into and out of its
+    /// motions, and checks that leaving what the schedule lets stand, and working out only the parts it
+    /// says have moved, gives the very same quads as painting it all. Returns how many frames stood, and
+    /// how many were painted in parts.
     fn holds(values: &[(&str, &str)], frames: &str, synced: bool) -> (usize, usize) {
         let mut source = ThemeProgram::from_stylesheet(frames);
         for (name, value) in values {
@@ -304,7 +305,6 @@ mod tests {
         let layout = engine.take_line(0, line, &theme).unwrap();
         // With its own memory of which animation had each letter last.
         let afresh = layout.clone();
-        let placement = super::super::tests::placement(1., 1.);
         let (mut painted, mut at) = (Painted::default(), None);
         let (mut kept, mut apart) = (0, 0);
         let seeks = [(2.9, 20), (6.5, 60), (9.35, 10), (5., 60), (12.1, 5), (8., 60), (2.1, 30), (11., 30)];
@@ -319,17 +319,20 @@ mod tests {
                 sync: song.sync,
                 ring_motion: 0.,
             };
+            let dimmed = if tick / 32 % 8 == 7 { (tick % 32) as f32 * 0.02 } else { 0. };
+            let placement = Placement { opacity: 1. - dimmed, ..super::super::tests::placement(1., 1.) };
             let mut fresh = Painted::default();
             let frame = Frame::new(line, &afresh, Phase::Live, moment, &theme);
             fresh.paint(&afresh, placement, frame, false, |_| {});
             let mut gap = layout.schedule.line_gap(lyric);
             let (stale, until) = if gap.is_some() { painted.look(&layout.schedule, lyric) } else { (true, None) };
             // As the renderer does.
-            if gap.is_none() || at != gap || stale {
-                let fits = gap.is_some() && at == gap;
+            let posed = gap.is_some_and(|gap| at.is_some_and(|(last, _)| last == gap));
+            let fits = posed && at.is_some_and(|(_, last)| last == placement);
+            if !fits || stale {
                 let parts = fits && layout.schedule.apart();
                 apart += usize::from(parts);
-                let frame = painted.frame(fits, line, &layout, Phase::Live, moment, &theme);
+                let frame = painted.frame(posed, line, &layout, Phase::Live, moment, &theme);
                 painted.paint(&layout, placement, frame, parts, |_| {});
                 if gap.is_some() && painted.handing_over(!fits, line, &layout, moment.now_ms).1 {
                     gap = None;
@@ -338,7 +341,7 @@ mod tests {
                 assert!(until.is_some());
                 kept += 1;
             }
-            at = gap;
+            at = gap.map(|gap| (gap, placement));
             assert!(same(&fresh, &painted), "{values:?} moved in {gap:?}, by {lyric}");
         }
         (kept, apart)
