@@ -18,11 +18,10 @@ struct Params {
 struct Vertex {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
-    @location(1) @interpolate(flat) offset: f32,
 }
-@vertex fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) step: u32) -> Vertex {
+@vertex fn vertex(@builtin(vertex_index) id: u32) -> Vertex {
     let uv = vec2f(f32((id << 1u) & 2u), f32(id & 2u));
-    return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1), 0, 1), uv, f32(step) + 0.5);
+    return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1), 0, 1), uv);
 }
 
 fn sampleAt(uv:vec2f) -> vec3f {
@@ -243,16 +242,46 @@ fn analyzeMap(@builtin(local_invocation_index) lane:u32) {
     }
     reduce(lane);
 }
-@fragment fn tint(v:Vertex) -> @location(0) vec4f {
-    let c = encode(sampleAt(v.uv));
+// Kawarp's blur averages four samples a few times over, further apart each time, at
+// 128 x 128. Every round is linear and treats the axes alike, so all of them together
+// are one matrix for each axis (see blurKernel in background.js). Its rows are smooth
+// enough to work with fewer texels in and out.
+struct Kernel {
+    cells: f32, // texels of the input
+    taps: f32,  // longest run of inputs that matter to an output
+    share: array<f32, 128>, // of each of the 128 samples in its cell
+    rows: array<f32>,       // for each output its first input, then a weight for each tap
+}
+@group(0) @binding(7) var<storage, read> kernel: Kernel;
+
+fn tinted(uv: vec2f) -> vec3f {
+    let c = encode(sampleAt(uv));
     let dark = 1. - smoothstep(0.,0.5,dot(c,vec3f(0.299,0.587,0.114)));
-    return vec4f(mix(c,vec3f(0.157,0.157,0.235),dark*0.15),1.);
+    return mix(c,vec3f(0.157,0.157,0.235),dark*0.15);
 }
-@fragment fn blur(v:Vertex) -> @location(0) vec4f {
-    let d = vec2f(v.offset)/vec2f(textureDimensions(source));
-    let e = vec2f(d.x,-d.y);
-    return vec4f((sampleAt(v.uv+d)+sampleAt(v.uv-d)+sampleAt(v.uv+e)+sampleAt(v.uv-e))*0.25,1.);
+@fragment fn tint(v:Vertex) -> @location(0) vec4f {
+    let step = 128u / u32(kernel.cells);
+    let first = vec2u(v.position.xy) * step;
+    var sum = vec3f(0.);
+    for (var y = first.y; y < first.y + step; y++) {
+        for (var x = first.x; x < first.x + step; x++) {
+            sum += tinted((vec2f(vec2u(x,y)) + 0.5) / 128.) * kernel.share[x] * kernel.share[y];
+        }
+    }
+    return vec4f(sum,1.);
 }
+fn gather(at: vec2u, axis: vec2u) -> vec4f {
+    let taps = u32(kernel.taps);
+    let row = dot(at,axis) * (taps + 1u);
+    let start = at * (1u - axis) + axis * u32(kernel.rows[row]);
+    var sum = vec3f(0.);
+    for (var i = 0u; i < taps; i++) {
+        sum += textureLoad(source,start + axis * i,0).rgb * kernel.rows[row + 1u + i];
+    }
+    return vec4f(sum,1.);
+}
+@fragment fn across(v:Vertex) -> @location(0) vec4f { return gather(vec2u(v.position.xy),vec2u(1,0)); }
+@fragment fn down(v:Vertex) -> @location(0) vec4f { return gather(vec2u(v.position.xy),vec2u(0,1)); }
 
 // Kawarp's two-octave simplex domain warp, evaluated in bottom-up coordinates.
 fn permute(x:vec3f) -> vec3f {

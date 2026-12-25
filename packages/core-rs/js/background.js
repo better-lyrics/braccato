@@ -5,6 +5,56 @@ const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
 
+// All of Kawarp's blur passes as one matrix for each axis. Pass i samples halfway
+// between the texels i and i + 1 to either side of 128, where the edges repeat. The
+// more passes, the smoother the rows, and the fewer texels carry the same picture.
+function blurKernel(passes) {
+	const n = 128;
+	const cells = passes < 5 ? n : passes < 8 ? 64 : 32;
+	const size = passes < 8 ? n : 64;
+	const rows = [];
+	const share = new Float32Array(n);
+	for (let r = 0; r < size; r++) {
+		// With half the outputs, each is the average of two rows.
+		let row = new Float32Array(n).fill(size / n, (r * n) / size, ((r + 1) * n) / size);
+		for (let pass = passes - 1; pass >= 0; pass--) {
+			const next = new Float32Array(n);
+			for (let k = 0; k < n; k++) {
+				const w = row[k] / 4;
+				next[Math.max(k - pass - 1, 0)] += w;
+				next[Math.max(k - pass, 0)] += w;
+				next[Math.min(k + pass, n - 1)] += w;
+				next[Math.min(k + pass + 1, n - 1)] += w;
+			}
+			row = next;
+		}
+		const sums = new Float32Array(cells);
+		row.forEach((w, c) => {
+			share[c] += w;
+			sums[Math.floor((c * cells) / n)] += w;
+		});
+		rows.push(sums);
+	}
+	// Edge samples count more than others in the same cell.
+	const step = n / cells;
+	for (let c = 0; c < n; c += step) {
+		const cell = share.subarray(c, c + step);
+		const total = cell.reduce((sum, w) => sum + w);
+		cell.forEach((w, i) => {
+			cell[i] = w / total;
+		});
+	}
+	const used = (w) => w > 1e-5;
+	const spans = rows.map((row) => [row.findIndex(used), row.findLastIndex(used) + 1]);
+	const taps = Math.max(...spans.map(([first, end]) => end - first));
+	const data = [cells, taps, ...share];
+	rows.forEach((row, r) => {
+		const first = Math.min(spans[r][0], cells - taps);
+		data.push(first, ...row.subarray(first, first + taps));
+	});
+	return { cells, size, data: new Float32Array(data) };
+}
+
 // Accept flat settings and versioned presets. Never copy arbitrary
 // fields onto a GPU descriptor or apply an imported preset to user storage.
 export function backgroundSettings(input, video, overrides = {}) {
@@ -149,7 +199,7 @@ function start(
 	const videoPipe = render && pipeline(!options.response ? "direct" : shareVideo ? "videoShared" : "video");
 	let artPipe;
 	const tintPipe = render && pipeline("tint");
-	const blurPipe = render && pipeline("blur");
+	const blurPipes = render ? [pipeline("across"), pipeline("down")] : [];
 	const compute = (entryPoint) =>
 		device.createComputePipeline({
 			label: `Braccato ${entryPoint}`,
@@ -186,7 +236,6 @@ function start(
 		if (!maps.length) maps.push(texture(options.width, options.height), texture(options.width, options.height));
 	}
 	if (render) allocateMaps();
-	const blurred = render ? [texture(128, 128), texture(128, 128)] : [];
 	const analysis = device.createBuffer({
 		label: "Palette and dimming",
 		// Three swatches, dimming state, two held accents and scene statistics.
@@ -203,19 +252,43 @@ function start(
 				}
 			: null;
 	function bind(pipe, src, old, external) {
-		const entries = [{ binding: 0, resource: sampler }];
+		const entries = blurPipes.includes(pipe) ? [] : [{ binding: 0, resource: sampler }];
 		if (src) entries.push({ binding: 1, resource: src.view });
-		if (pipe !== blurPipe && pipe !== tintPipe) entries.push({ binding: 2, resource: { buffer: uniforms } });
+		const blurs = pipe === tintPipe || blurPipes.includes(pipe);
+		if (!blurs) entries.push({ binding: 2, resource: { buffer: uniforms } });
 		if (old) entries.push({ binding: 3, resource: old.view });
 		if (external) entries.push({ binding: 4, resource: external });
 		if (pipe === output) entries.push({ binding: 6, resource: { buffer: analysis } });
+		if (blurs) entries.push({ binding: 7, resource: { buffer: blurred.kernel } });
 		return device.createBindGroup({ layout: pipe.layout, entries });
 	}
 	let output;
-	const tintGroups = render ? maps.map((m) => bind(tintPipe, m)) : [];
-
-	const blurGroups = blurred.map((m) => bind(blurPipe, m));
-	let outputGroups;
+	let outputGroup;
+	// The textures and bindings of the blur. Only another number of passes replaces them.
+	let blurred;
+	function configureBlur(passes) {
+		if (blurred?.passes === passes) return;
+		blurred?.release();
+		const { cells, size, data } = blurKernel(passes);
+		const kernel = device.createBuffer({
+			size: data.byteLength,
+			usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+		});
+		device.queue.writeBuffer(kernel, 0, data);
+		const textures = [texture(cells, cells), texture(size, cells), texture(size, size)];
+		blurred = {
+			passes,
+			kernel,
+			textures,
+			release() {
+				kernel.destroy();
+				for (const t of textures) t.release();
+			},
+		};
+		blurred.tint = maps.map((m) => bind(tintPipe, m));
+		blurred.groups = blurPipes.map((pipe, i) => bind(pipe, textures[i]));
+		if (output) outputGroup = bind(output, textures[2]);
+	}
 	let extended = false;
 	let size = "";
 	let source;
@@ -265,7 +338,7 @@ function start(
 		const format = ctx.getConfiguration()?.format;
 		if (!format) throw Error("Missing background canvas configuration");
 		output = pipeline("output", format);
-		outputGroups = blurred.map((m) => bind(output, m));
+		outputGroup = blurred && bind(output, blurred.textures[2]);
 		size = `${canvas.width}x${canvas.height}`;
 		canvas.dataset.range = extended ? "hdr" : "sdr";
 	}
@@ -278,6 +351,7 @@ function start(
 	}
 	if (render) {
 		setOpacity(0);
+		configureBlur(options.passes);
 		configure();
 	}
 	function stopFrame() {
@@ -376,6 +450,7 @@ function start(
 		video = source?.tagName === "VIDEO";
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
+		if (drawing) configureBlur(config.passes);
 		resetAnalysis();
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
 		if (!source || (!drawing && !palette)) {
@@ -409,7 +484,7 @@ function start(
 		}
 		schedule();
 	}
-	function pass(encoder, pipe, group, view, offset, timestampWrites) {
+	function pass(encoder, pipe, group, view, timestampWrites) {
 		const attachments = [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }];
 		if (raw && pipe === videoPipe) attachments.push({ ...attachments[0], view: raw.view });
 		const p = encoder.beginRenderPass({
@@ -419,7 +494,7 @@ function start(
 		p.setPipeline(pipe.p);
 		p.setBindGroup(0, group);
 		if (pipe === output) p.draw(2 * (WARP_GRID + 1), WARP_GRID);
-		else p.draw(3, 1, 0, offset);
+		else p.draw(3);
 		p.end();
 	}
 	function analysisGroup(pipe, input) {
@@ -555,7 +630,6 @@ function start(
 						videoPipe,
 						bind(videoPipe, null, config.response ? maps[index] : null, external),
 						maps[1 - index].view,
-						0,
 						stamp(0),
 					);
 				} else {
@@ -564,15 +638,17 @@ function start(
 					response = (next - faded) / Math.max(1 - faded, 1e-8);
 					faded = next;
 					dirty = faded < 1;
-					pass(encoder, artPipe, artGroups[index], maps[1 - index].view, 0, stamp(0));
+					pass(encoder, artPipe, artGroups[index], maps[1 - index].view, stamp(0));
 				}
 				index = 1 - index;
 				haveMap = true;
 				imported = now;
 				if (drawing) {
-					pass(encoder, tintPipe, tintGroups[index], blurred[0].view);
-					for (let i = 0; i < config.passes; i++)
-						pass(encoder, blurPipe, blurGroups[i % 2], blurred[1 - (i % 2)].view, i);
+					const { tint, groups, textures } = blurred;
+					pass(encoder, tintPipe, tint[index], textures[0].view);
+					groups.forEach((group, i) => {
+						pass(encoder, blurPipes[i], group, textures[i + 1].view);
+					});
 				}
 			}
 			const dim =
@@ -627,7 +703,7 @@ function start(
 			if (present) {
 				pendingPresentation = false;
 				if (now >= dimUntil) dimUntil = 0;
-				pass(encoder, output, outputGroups[config.passes % 2], ctx.getCurrentTexture().createView(), 0, stamp(2));
+				pass(encoder, output, outputGroup, ctx.getCurrentTexture().createView(), stamp(2));
 				// Keep fractional periods across refresh ticks, discarding missed frames.
 				nextDraw = (now - nextDraw >= period ? now : nextDraw) + period;
 			}
@@ -687,6 +763,7 @@ function start(
 		reduced.removeEventListener("change", visibility);
 		canvas.ownerDocument.removeEventListener("visibilitychange", visibility);
 		for (const view of views) view.release();
+		blurred?.kernel.destroy();
 		uniforms.destroy();
 		resetAnalysis();
 		analysis.destroy();
