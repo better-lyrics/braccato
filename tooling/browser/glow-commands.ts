@@ -56,13 +56,13 @@ runCheck(async check => {
       return copy.apply(this, args);
     };
     compute.setPipeline = function(pipeline) {
-      if (pipeline.label === "glow" && fromBatch()) glow++;
+      if (/^(compact )?glow$/.test(pipeline.label) && fromBatch()) glow++;
       return dispatch.call(this, pipeline);
     };
     let batched = 0, general = 0, masks = 0, clears = 0, failNext = false, last = "";
     proto.setPipeline = function(pipeline) {
       if (pipeline.label === "glyph masks") masks++;
-      if (pipeline.label === "a line's mip levels" && fromBatch()) mips++;
+      if (pipeline.label.endsWith("mip levels") && fromBatch()) mips++;
       if (pipeline.label === "clear blur regions") clears++;
       if (canvasLabels.includes(pipeline.label)) {
         if (!fromBatch()) general++;

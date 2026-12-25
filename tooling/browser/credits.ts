@@ -21,6 +21,8 @@ runReport(`
       const footer = document.createElement("div");
       footer.style.cssText = "height:0;margin-top:60px";
       row.after(footer);
+      // How long the first picture takes is up to the graphics driver.
+      for (let i = 0; i < 300 && !view.stats().drawnFrames; i++) await wait();
       await wait(40);
       scroll.scrollTop = scroll.scrollHeight;
       await wait(20);
