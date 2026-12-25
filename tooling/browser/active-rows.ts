@@ -1,5 +1,5 @@
-// Compare the live WebGPU strips, including textures left untouched this
-// frame, with a fresh full-size render of the same synthetic lyrics.
+// Compare the live WebGPU canvases, the strip that changes and the base one that
+// keeps its last frame, with a fresh full-size render of the same synthetic lyrics.
 import { runReport } from "./harness";
 
 runReport(`
@@ -12,7 +12,7 @@ runReport(`
   const gpu = GPUCanvasContext.prototype, queue = GPUQueue.prototype;
   const acquire = gpu.getCurrentTexture, submit = queue.submit;
   const pending = new Set(), saved = new Map();
-  let submits = 0, combined = 0, baseDraws = 0, widest = 0;
+  let submits = 0, baseDraws = 0, widest = 0;
   const base = mount.querySelector("canvas");
   gpu.getCurrentTexture = function() {
     if (this.canvas.parentElement === mount) pending.add(this.canvas);
@@ -23,7 +23,6 @@ runReport(`
     if (!pending.size) return;
     submits++;
     if (pending.has(base)) baseDraws++;
-    else if (pending.size > 1) combined++;
     widest = Math.max(widest, pending.size);
     for (const canvas of pending) {
       const copy = saved.get(canvas) ?? document.createElement("canvas");
@@ -78,26 +77,25 @@ runReport(`
     };
     for (let i=0; i<12; i++) await tick(.25 + i/30);
     const strips = [...mount.querySelectorAll("canvas")].slice(1);
-    const entered = widest > 1 && strips.length > 1;
-    const hidden = getComputedStyle(base).visibility === "hidden" &&
-      strips.every(c => getComputedStyle(c).visibility === "visible");
-    submits = combined = baseDraws = 0;
+    const entered = widest === 2 && strips.length === 1 && strips[0].height < base.height / 2;
+    submits = baseDraws = 0;
     const start = view.stats().drawnFrames;
     for (let i=0; i<54; i++) await tick(.65 + i/30);
-    const stable = !baseDraws && strips.every(c => c.isConnected);
-    const batched = combined > 0 && submits === view.stats().drawnFrames - start;
-    const forward = mount.querySelectorAll("canvas").length > 1 && matches();
-    // The reference snapshot collapsed the strips. When the next split
-    // finds artwork on the canvas it must stay behind the changing lyrics.
-    const restored = getComputedStyle(base).visibility === "visible";
+    const frames = view.stats().drawnFrames - start;
+    // Both canvases change only when the strip follows the lyrics to another line.
+    const stable = frames > 40 && baseDraws <= 6 && strips.every(c => c.isConnected);
+    const batched = submits === frames;
+    const forward = mount.querySelectorAll("canvas").length === 2 && matches();
+    // The reference snapshot put everything back on the base canvas. Artwork the next
+    // split finds on it must stay behind the changing lyrics.
     base.style.backgroundColor = "rgb(21, 43, 65)";
     base.style.backdropFilter = "blur(4px)";
     base.style.outline = "2px solid blue";
     let rejected = false;
     pass.setPipeline = function(next) {
-      if (!rejected && pending.size > 1 && !pending.has(base) && next.label.startsWith("batched ")) {
+      if (!rejected && pending.size > 1 && next.label.startsWith("batched ")) {
         rejected = true;
-        throw new Error("reject a multi-strip batch");
+        throw new Error("reject a two-canvas batch");
       }
       return pipeline.call(this, next);
     };
@@ -106,16 +104,15 @@ runReport(`
       getComputedStyle(c).visibility === "visible" && getComputedStyle(c).backgroundColor === "rgb(21, 43, 65)");
     const decorated = [...mount.querySelectorAll("canvas")].filter(c =>
       getComputedStyle(c).backdropFilter !== "none" || getComputedStyle(c).outlineStyle !== "none");
-    const backward = mount.querySelectorAll("canvas").length > 1 && matches();
+    const backward = mount.querySelectorAll("canvas").length === 2 && matches();
     return {
-      "initial split paints all strips together": entered,
-      "a blank base leaves the compositor until the snapshot": hidden && restored,
+      "the changing lines move to one short strip": entered,
       "a themed background stays visible exactly once": painted.length === 1 && painted[0] === base,
       "only the base paints the backdrop filter and outline": decorated.length === 1 && decorated[0] === base,
-      "overlapping lines leave the base and unchanged strips in place": stable,
-      "crossing strips uses one submission per lyric frame": batched,
+      "changing words leave the base canvas alone": stable,
+      "moving the strip takes one submission": batched,
       "overlapping glows match a complete redraw": forward,
-      "multi-strip fallback leaves no old pixels on rewind": rejected && backward
+      "a two-canvas fallback leaves no old pixels on rewind": rejected && backward
     };
   } finally {
     gpu.getCurrentTexture = acquire;

@@ -34,7 +34,7 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        extra: Option<&js_sys::Array>,
+        base: Option<&js_sys::Array>,
         pointer: u32,
         length: u32,
         tiles: u32,
@@ -62,7 +62,7 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        extra: Option<&js_sys::Array>,
+        base: Option<&js_sys::Array>,
         pointer: u32,
         length: u32,
         edges_ptr: u32,
@@ -154,12 +154,10 @@ fn pack_ranges<'a>(ranges: &'a mut Ranges, lines: &[MaskLine], mips: &[LineMips]
 
 impl Context {
     pub(super) fn submit_batch(&mut self, frame: &presentation::Surfaces, draw: Draw<'_>) -> bool {
-        let (texture, globals) = if let Some((index, texture)) = frame.bands.first() {
-            (texture, &self.bands[*index].globals)
-        } else if let Some(texture) = &frame.base {
-            (texture, &self.canvas_globals)
-        } else {
-            return false;
+        let (texture, globals) = match (&frame.strip, &self.strip, &frame.base) {
+            (Some(texture), Some(strip), _) => (texture, &strip.globals),
+            (None, _, Some(texture)) => (texture, &self.canvas_globals),
+            _ => return false,
         };
         let Some(pages) = &self.pages else { return false };
         let stream = &self.instances;
@@ -234,19 +232,15 @@ impl Context {
             }
             let texture = texture.texture.as_webgpu()?;
             let globals = globals.buffer.as_webgpu()?;
-            // Keep the common single-target call allocation-free. The remaining
-            // surfaces use the same upload and one shared command encoder.
-            let extra = if frame.bands.len() > 1 || (frame.base.is_some() && !frame.bands.is_empty()) {
-                let targets = js_sys::Array::new();
-                for (index, band) in frame.bands.iter().skip(1) {
-                    targets.push(band.texture.as_webgpu()?.as_ref());
-                    targets.push(self.bands[*index].globals.buffer.as_webgpu()?.as_ref());
-                }
-                if let Some(base) = &frame.base {
-                    targets.push(base.texture.as_webgpu()?.as_ref());
-                    targets.push(&JsValue::NULL);
-                }
-                Some(targets)
+            // Keep the common single-target call allocation-free. Where the strip
+            // moves, the base is drawn from the same upload without its rows.
+            let base = if let (Some(base), Some(cut)) = (&frame.base, frame.cut) {
+                Some(js_sys::Array::of4(
+                    base.texture.as_webgpu()?.as_ref(),
+                    self.canvas_globals.buffer.as_webgpu()?.as_ref(),
+                    &cut.top.into(),
+                    &cut.bottom.into(),
+                ))
             } else {
                 None
             };
@@ -298,7 +292,7 @@ impl Context {
                     &groups.masks.as_ref()?.1,
                     texture.as_ref(),
                     globals.as_ref(),
-                    extra.as_ref(),
+                    base.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     records.as_ptr() as u32,
@@ -336,7 +330,7 @@ impl Context {
                     bindings,
                     texture.as_ref(),
                     globals.as_ref(),
-                    extra.as_ref(),
+                    base.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     tiles,

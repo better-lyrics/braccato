@@ -42,9 +42,9 @@ mod presentation;
 mod rows;
 use crate::raster::Pixels;
 #[cfg(target_arch = "wasm32")]
-use presentation::Band;
+use presentation::Strip;
 #[cfg(target_arch = "wasm32")]
-use rows::{Candidate, Patch, Rows};
+use rows::{Patch, Rows, Split};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -251,7 +251,7 @@ struct Bindings {
     commands: commands::Targets<commands::Groups>,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
-    bands: Vec<wgpu::BindGroup>,
+    strip: Option<wgpu::BindGroup>,
     jobs: Option<wgpu::BindGroup>,
     /// Reading the atlas's first texture, and its second.
     blur: Option<[wgpu::BindGroup; 2]>,
@@ -569,9 +569,10 @@ struct Context {
     #[cfg(target_arch = "wasm32")]
     patches: Vec<Patch>,
     #[cfg(target_arch = "wasm32")]
-    candidate: Candidate,
+    split: Split,
     #[cfg(target_arch = "wasm32")]
-    bands: Vec<Band>,
+    strip: Option<Strip>,
+    /// The strip's rows, and the ends of the scene that do not reach them.
     #[cfg(target_arch = "wasm32")]
     window: Option<(Rows, rows::Ends)>,
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
@@ -1088,9 +1089,9 @@ impl Context {
             #[cfg(target_arch = "wasm32")]
             patches: Vec::new(),
             #[cfg(target_arch = "wasm32")]
-            candidate: Candidate::default(),
+            split: Split::default(),
             #[cfg(target_arch = "wasm32")]
-            bands: Vec::new(),
+            strip: None,
             #[cfg(target_arch = "wasm32")]
             window: None,
             #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
@@ -1509,8 +1510,8 @@ impl Context {
             self.bindings.canvas = Some(quad(&self.canvas_globals.buffer, result));
         }
         #[cfg(target_arch = "wasm32")]
-        for band in &self.bands[self.bindings.bands.len()..] {
-            self.bindings.bands.push(quad(&band.globals.buffer, result));
+        if let (None, Some(strip)) = (&self.bindings.strip, &self.strip) {
+            self.bindings.strip = Some(quad(&strip.globals.buffer, result));
         }
         if self.bindings.jobs.is_none() {
             // Not the atlas, which the jobs are drawn into.
@@ -2198,7 +2199,7 @@ impl Gpu {
             context.bindings.canvas = None;
             #[cfg(target_arch = "wasm32")]
             {
-                context.bindings.bands.clear();
+                context.bindings.strip = None;
             }
         }
         if tiled {
@@ -2217,7 +2218,7 @@ impl Gpu {
             }
         }
         // Store the complete scene for the next comparison. When the base
-        // image stays put, the GPU only needs instances crossing the band.
+        // image stays put, the GPU only needs instances crossing the strip.
         let scene = canvas;
         #[cfg(target_arch = "wasm32")]
         let canvas = frame.hidden.middle(canvas);
@@ -2373,25 +2374,31 @@ impl Gpu {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            let last = frame.bands.is_empty();
+            let (last, cut) = (frame.strip.is_none(), frame.cut.map_or((0, 0), |rows| (rows.top, rows.bottom)));
             #[cfg(not(target_arch = "wasm32"))]
-            let last = true;
+            let (last, cut) = (true, (0, 0));
             if let Some(view) = &view {
                 let mut pass = render_pass(&mut encoder, view, transparent, writes(last));
-                if let (true, Some(bind)) = (last && !canvas.is_empty() && pages.is_some(), bindings.canvas.as_ref()) {
+                if let (true, Some(bind)) = (!canvas.is_empty() && pages.is_some(), bindings.canvas.as_ref()) {
                     pass.set_pipeline(canvas_pipeline);
                     pass.set_bind_group(0, bind, &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
-                    pass.draw(0..4, 0..canvas.len() as u32);
+                    // Leave out the rows the strip shows.
+                    for (from, to) in [(0, cut.0), (cut.1, size.1)] {
+                        if from < to {
+                            pass.set_scissor_rect(0, from, size.0, to - from);
+                            pass.draw(0..4, 0..canvas.len() as u32);
+                        }
+                    }
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            for (i, (index, texture)) in frame.bands.iter().enumerate() {
+            if let Some(texture) = &frame.strip {
                 let view = texture.texture.create_view(&Default::default());
-                let mut pass = render_pass(&mut encoder, &view, transparent, writes(i + 1 == frame.bands.len()));
-                if !canvas.is_empty() {
+                let mut pass = render_pass(&mut encoder, &view, transparent, writes(true));
+                if let (false, Some(bind)) = (canvas.is_empty(), bindings.strip.as_ref()) {
                     pass.set_pipeline(canvas_pipeline);
-                    pass.set_bind_group(0, &bindings.bands[*index], &[]);
+                    pass.set_bind_group(0, bind, &[]);
                     pass.set_vertex_buffer(0, instances.buffer.slice(canvas_at..jobs_at));
                     pass.draw(0..4, 0..canvas.len() as u32);
                 }

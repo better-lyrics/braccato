@@ -181,44 +181,112 @@ impl Rows {
     }
 }
 
-/// Bound compositor layers, even on very tall displays. A band owns
-/// every pixel between its two edges, including transparent space.
-pub(super) const MAX_BANDS: usize = 8;
-
 impl Rows {
-    pub fn partition(height: u32) -> impl Iterator<Item = Self> {
-        let count = (height / 144).clamp(2, MAX_BANDS as u32);
-        (0..count).map(move |i| Self { top: height * i / count, bottom: height * (i + 1) / count })
+    fn contains(self, other: Self) -> bool {
+        self.top <= other.top && other.bottom <= self.bottom
     }
 
-    pub fn intersects(self, other: Self) -> bool {
-        self.top < other.bottom && other.top < self.bottom
+    fn union(self, other: Self) -> Self {
+        Self { top: self.top.min(other.top), bottom: self.bottom.max(other.bottom) }
+    }
+
+    fn len(self) -> u32 {
+        self.bottom - self.top
     }
 }
 
-/// Wait for localized updates before paying to split a stationary view.
-/// Once split, the changing lines can cross boundaries in either direction.
+/// What a frame presents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Step {
+    /// The base canvas, with everything on it.
+    Whole,
+    /// The strip in a new place, and the base with everything but the strip's rows.
+    Place(Rows),
+    /// The strip alone, where it is.
+    Strip,
+}
+
+/// Every canvas Chrome presents costs it about as much as the lyrics' own frame logic, so what
+/// changes is kept on one: a strip over the base canvas, as tall as the lines that are moving.
+/// Moving it draws both, so it only goes where the changes have settled.
 #[derive(Default)]
-pub(super) struct Candidate {
-    frames: u32,
+pub(super) struct Split {
+    at: Option<Rows>,
+    /// Localized updates in a row on a whole canvas.
+    frames: i32,
+    /// What changed since the strip was last as short as it could be, and for how many frames.
+    seen: Option<Rows>,
+    loose: u32,
 }
 
-impl Candidate {
-    pub fn split(&mut self, active: bool, changed: Option<Rows>, height: u32) -> bool {
-        let Some(rows) = changed else {
-            self.frames = 0;
-            return false;
+impl Split {
+    /// Rows kept on each side of a change, for the next words and their glow.
+    const PAD: u32 = 24;
+    /// A strip this much taller than it has to be, for this many frames, shrinks.
+    const SLACK: u32 = 96;
+    const PATIENCE: u32 = 10;
+    /// Heights come in steps, so most moves keep the canvas's size and with it its textures.
+    const STEP: u32 = 32;
+
+    /// The page's styles or position do not allow a strip. They seldom change, so do not look
+    /// at them again on every other frame.
+    #[cfg(target_arch = "wasm32")]
+    pub fn refused() -> Self {
+        Self { frames: -120, ..Self::default() }
+    }
+
+    pub fn active(&self) -> bool {
+        self.at.is_some()
+    }
+
+    pub fn next(&mut self, changed: Option<Rows>, height: u32) -> Step {
+        let whole = |rows: Rows| height < 144 || rows.len() * 4 >= height * 3;
+        let Some(rows) = changed.filter(|&rows| !whole(rows)) else {
+            *self = Self::default();
+            return Step::Whole;
         };
-        let span = rows.bottom - rows.top;
-        if height < 144 || span * 4 >= height * 3 || (!active && span > height / 2) {
-            self.frames = 0;
-            return false;
+        let Some(at) = self.at else {
+            if rows.len() > height / 2 {
+                self.frames = 0;
+                return Step::Whole;
+            }
+            // Wait for localized updates before paying to split a stationary view.
+            self.frames += 1;
+            if self.frames < if rows.len() <= height / 4 { 2 } else { 4 } {
+                return Step::Whole;
+            }
+            return self.place(rows, height);
+        };
+        if !at.contains(rows) {
+            // Growing keeps the rows that were changing; a line elsewhere starts over.
+            let near = rows.top < at.bottom && at.top < rows.bottom;
+            let to = if near { self.seen.map_or(rows, |seen| seen.union(rows)) } else { rows };
+            if whole(to) {
+                *self = Self::default();
+                return Step::Whole;
+            }
+            return self.place(to, height);
         }
-        if active {
-            return true;
+        let seen = self.seen.map_or(rows, |seen| seen.union(rows));
+        if at.len() > seen.len() + 2 * Self::PAD + Self::STEP + Self::SLACK {
+            self.loose += 1;
+            if self.loose >= Self::PATIENCE {
+                return self.place(seen, height);
+            }
+            self.seen = Some(seen);
+        } else {
+            self.loose = 0;
+            self.seen = Some(rows);
         }
-        self.frames += 1;
-        self.frames >= if span <= height / 4 { 2 } else { 4 }
+        Step::Strip
+    }
+
+    fn place(&mut self, rows: Rows, height: u32) -> Step {
+        let tall = (rows.len() + 2 * Self::PAD).next_multiple_of(Self::STEP).min(height);
+        let top = rows.top.saturating_sub((tall - rows.len()) / 2).min(height - tall);
+        let at = Rows { top, bottom: top + tall };
+        *self = Self { at: Some(at), seen: Some(rows), ..Self::default() };
+        Step::Place(at)
     }
 }
 
@@ -457,34 +525,42 @@ mod tests {
     }
 
     #[test]
-    fn bands_partition_odd_heights_and_share_boundary_damage() {
-        let bands: Vec<_> = Rows::partition(1441).collect();
-        assert_eq!(bands.len(), MAX_BANDS);
-        assert_eq!(bands.first().unwrap().top, 0);
-        assert_eq!(bands.last().unwrap().bottom, 1441);
-        for pair in bands.windows(2) {
-            let edge = pair[0].bottom;
-            assert_eq!(edge, pair[1].top);
-            assert!(!pair[0].intersects(pair[1]));
-            let glow = Rows { top: edge - 2, bottom: edge + 1 };
-            assert!(pair.iter().all(|b| b.intersects(glow)));
+    fn the_strip_stays_for_changes_inside_it_and_follows_the_ones_outside() {
+        let rows = |top, bottom| Some(Rows { top, bottom });
+        let mut split = Split::default();
+        assert_eq!(split.next(rows(300, 380), 800), Step::Whole);
+        let Step::Place(first) = split.next(rows(300, 380), 800) else { panic!("two local frames split the view") };
+        assert!(first.contains(Rows { top: 276, bottom: 404 }) && first.len() == 128);
+        for _ in 0..100 {
+            assert_eq!(split.next(rows(310, 395), 800), Step::Strip);
         }
+        // A second row joins in: one move covers both.
+        let Step::Place(both) = split.next(rows(390, 460), 800) else { panic!("grows") };
+        assert!(both.contains(Rows { top: 310, bottom: 460 }));
+        // A line elsewhere takes the strip with it, and the last rows end it at the edge.
+        let Step::Place(last) = split.next(rows(760, 800), 800) else { panic!("moves") };
+        assert_eq!((last.bottom, last.len()), (800, 96));
+        // A glide has the whole view move.
+        assert_eq!(split.next(rows(0, 800), 800), Step::Whole);
+        assert!(!split.active());
+        assert_eq!(split.next(rows(300, 380), 800), Step::Whole);
+        assert_eq!(split.next(None, 800), Step::Whole);
+        assert_eq!(split.next(rows(300, 380), 800), Step::Whole);
     }
 
     #[test]
-    fn overlap_and_rewind_keep_the_partition_until_a_glide_or_reset() {
-        let mut c = Candidate::default();
-        let one = Some(Rows { top: 120, bottom: 150 });
-        let several = Some(Rows { top: 110, bottom: 630 });
-        let far = Some(Rows { top: 560, bottom: 580 });
-        assert!(!c.split(false, one, 800));
-        assert!(c.split(false, one, 800));
-        for change in [several, far, one] {
-            assert!(c.split(true, change, 800));
+    fn a_strip_left_tall_by_a_transition_shrinks_to_what_still_changes() {
+        let mut split = Split::default();
+        let tall = Some(Rows { top: 100, bottom: 480 });
+        let steps: Vec<_> = (0..4).map(|_| split.next(tall, 800)).collect();
+        assert!(matches!(steps[..], [Step::Whole, Step::Whole, Step::Whole, Step::Place(_)]));
+        let line = Some(Rows { top: 200, bottom: 280 });
+        // The transition's own rows count for one more frame.
+        let moved = (0..20).map(|_| split.next(line, 800)).position(|step| step != Step::Strip);
+        assert!(moved.is_some_and(|frame| frame <= Split::PATIENCE as usize + 1), "{moved:?}");
+        assert!(split.at.unwrap().len() <= 160);
+        for _ in 0..50 {
+            assert_eq!(split.next(line, 800), Step::Strip);
         }
-        assert!(!c.split(true, Some(Rows { top: 0, bottom: 800 }), 800));
-        assert!(!c.split(false, one, 800));
-        assert!(!c.split(false, None, 800));
-        assert!(!c.split(false, one, 800));
     }
 }

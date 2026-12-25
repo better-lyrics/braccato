@@ -75,12 +75,13 @@ function draw(pass, program, group, buffer, offset, count) {
 }
 
 // The base canvas and the moving rows have separate uniforms. Their groups
-// live with the corresponding page bindings, including across band changes.
-function paintTarget(groups, encoder, texture, globals, offset, count) {
+// live with the corresponding page bindings, including across strip moves.
+// Rows from `top` to `bottom` stay clear, for another canvas to show.
+function paintTarget(groups, encoder, texture, globals, offset, count, top = 0, bottom = 0) {
 	const { programs, pages, atlas, buffer, targets } = groups;
 	const { device, text, line, blur } = programs;
 	let target = targets.get(globals);
-	if (globals && !target) {
+	if (!target) {
 		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur, { buffer: programs.palette });
 		targets.set(globals, target);
 	}
@@ -95,19 +96,21 @@ function paintTarget(groups, encoder, texture, globals, offset, count) {
 		programs.needsView = true;
 		pass = begin(encoder, texture.createView());
 	}
-	// Clear the original canvas once when switching to strips. Its CSS
-	// background remains behind the full set of persistent textures.
-	if (target) draw(pass, text, target, buffer, offset, count);
+	if (bottom) {
+		const { width, height } = texture;
+		if (top) {
+			pass.setScissorRect(0, 0, width, top);
+			draw(pass, text, target, buffer, offset, count);
+		}
+		if (bottom < height) pass.setScissorRect(0, bottom, width, height - bottom);
+	}
+	if (!bottom || bottom < texture.height) draw(pass, text, target, buffer, offset, count);
 	pass.end();
 }
 
-function present(groups, encoder, texture, globals, extra, offset, count, background) {
+function present(groups, encoder, texture, globals, base, offset, count, background) {
 	paintTarget(groups, encoder, texture, globals, offset, count);
-	if (extra) {
-		for (let i = 0; i < extra.length; i += 2) {
-			paintTarget(groups, encoder, extra[i], extra[i + 1], offset, count);
-		}
-	}
+	if (base) paintTarget(groups, encoder, base[0], base[1], offset, count, base[2], base[3]);
 	const { device } = groups.programs;
 	const lyrics = encoder.finish();
 	device.queue.submit(background?.buffer ? [background.buffer, lyrics] : [lyrics]);
@@ -141,7 +144,7 @@ function dispatchGlow(groups, encoder, tiles) {
 	compute.end();
 }
 
-export function submitBatch(groups, texture, globals, extra, pointer, length, tiles, count) {
+export function submitBatch(groups, texture, globals, base, pointer, length, tiles, count) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
@@ -150,7 +153,7 @@ export function submitBatch(groups, texture, globals, extra, pointer, length, ti
 	const encoder = device.createCommandEncoder();
 	const background = backgrounds?.get(device)?.(encoder);
 	if (tiles) dispatchGlow(groups, encoder, tiles);
-	present(groups, encoder, texture, globals, extra, groups.source ? length - count * stride : 0, count, background);
+	present(groups, encoder, texture, globals, base, groups.source ? length - count * stride : 0, count, background);
 }
 
 // The single-channel coverage pass uses source alpha to clear stale ink.
@@ -254,7 +257,7 @@ export function submitMasks(
 	groups,
 	texture,
 	globals,
-	extra,
+	base,
 	pointer,
 	length,
 	edgesPtr,
@@ -292,11 +295,11 @@ export function submitMasks(
 	if (ranges.length > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
 	if (glow) {
 		if (tiles) dispatchGlow(glow, encoder, tiles);
-		present(glow, encoder, texture, globals, extra, length - count * stride, count, background);
+		present(glow, encoder, texture, globals, base, length - count * stride, count, background);
 		return;
 	}
 	if (!dirty) {
-		present(groups, encoder, texture, globals, extra, 0, count, background);
+		present(groups, encoder, texture, globals, base, 0, count, background);
 		return;
 	}
 	// The upload packs text, blur sources, horizontal and vertical regions
@@ -313,5 +316,5 @@ export function submitMasks(
 	const second = begin(encoder, atlas, partial);
 	draw(second, filter, down, buffer, vertical, dirty);
 	second.end();
-	present(groups, encoder, texture, globals, extra, 0, count, background);
+	present(groups, encoder, texture, globals, base, 0, count, background);
 }
