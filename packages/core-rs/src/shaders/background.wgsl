@@ -50,8 +50,9 @@ fn spatial(uv: vec2f) -> vec3f {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
     if all(uv < vec2f(1.)) { blend(id.xy,decode(sampleAt(uv))); }
 }
-// One workgroup builds the RGB and luminance histograms. The reduction
-// never leaves this command buffer. The first 48 bytes also feed lyric ink.
+// One workgroup builds the RGB and luminance histograms, with as many lanes as every
+// device has. The reduction never leaves this command buffer. The first 48 bytes also
+// feed lyric ink.
 struct Analysis {
     colors: array<vec4f, 3>,
     dim: vec4f, // initial gain, target gain, start time, initialized
@@ -64,8 +65,9 @@ struct Analysis {
 struct Bin { r: atomic<u32>, g: atomic<u32>, b: atomic<u32>, count: atomic<u32> }
 var<workgroup> bins: array<Bin, 512>;
 var<workgroup> levels: array<atomic<u32>, 256>;
+var<workgroup> runs: array<atomic<u32>, 16>; // of 16 levels each
 var<workgroup> sectors: array<atomic<u32>, 28>;
-var<workgroup> sums: array<vec3f, 128>;
+var<workgroup> sums: array<vec3f, 256>;
 var<workgroup> previous: array<vec3f, 2>;
 var<workgroup> cut: u32;
 var<workgroup> primary: atomic<u32>;
@@ -118,12 +120,14 @@ fn rank(score: f32, i: u32, c: vec3f, slot: u32) -> u32 {
 }
 fn reduce(lane:u32) {
     workgroupBarrier();
+    atomicAdd(&runs[lane >> 4u],atomicLoad(&levels[lane]));
+    workgroupBarrier();
     if params.timing.w >= 0. {
-        var candidates: array<vec4f,4>;
-        var groups: array<u32,4>;
+        var candidates: array<vec4f,2>;
+        var groups: array<u32,2>;
         var sum = vec3f(0.);
-        for (var k = 0u; k < 4u; k++) {
-            let i = lane + k*128u;
+        for (var k = 0u; k < 2u; k++) {
+            let i = lane + k*256u;
             let n = atomicLoad(&bins[i].count);
             if n == 0u { continue; }
             atomicMax(&dominant,(n << 9u) | i);
@@ -136,7 +140,7 @@ fn reduce(lane:u32) {
         }
         sums[lane] = sum;
         workgroupBarrier();
-        for (var step = 64u; step > 0u; step >>= 1u) {
+        for (var step = 128u; step > 0u; step >>= 1u) {
             if lane < step { sums[lane] += sums[lane+step]; }
             workgroupBarrier();
         }
@@ -144,10 +148,12 @@ fn reduce(lane:u32) {
         if lane == 0u {
             // Compare raw consecutive distributions, never the eased colors.
             var change = 0.;
-            for (var h = 0u; h < 28u; h++) {
-                let p = f32(atomicLoad(&sectors[h]))/params.grid.y;
-                change += abs(result.distribution[h/4u][h%4u]-p);
-                result.distribution[h/4u][h%4u] = p;
+            for (var i = 0u; i < 7u; i++) {
+                let h = 4u*i;
+                let p = vec4f(vec4u(atomicLoad(&sectors[h]),atomicLoad(&sectors[h+1u]),
+                    atomicLoad(&sectors[h+2u]),atomicLoad(&sectors[h+3u])))/params.grid.y;
+                change += dot(abs(result.distribution[i]-p),vec4f(1.));
+                result.distribution[i] = p;
             }
             let shift = distance(mean,result.mean.xyz);
             cut = u32(params.palette.z > 0. && (shift > .18 || (change > 1.3 && shift > .06)));
@@ -156,20 +162,20 @@ fn reduce(lane:u32) {
             previous[1] = result.held[1].xyz;
         }
         workgroupBarrier();
-        for (var k = 0u; k < 4u; k++) {
+        for (var k = 0u; k < 2u; k++) {
             let c = candidates[k];
             if c.w == 0. { continue; }
             let score = accent(c.xyz,u32(c.w),groups[k],mean);
             candidates[k].w = score;
-            if score > 0. { atomicMax(&primary,rank(score,lane+k*128u,c.xyz,0u)); }
+            if score > 0. { atomicMax(&primary,rank(score,lane+k*256u,c.xyz,0u)); }
         }
         workgroupBarrier();
         let winner = select(atomicLoad(&primary),atomicLoad(&dominant),atomicLoad(&primary)==0u);
         let first = lab(decode(swatch(winner & 511u)));
-        for (var k = 0u; k < 4u; k++) {
+        for (var k = 0u; k < 2u; k++) {
             let c = candidates[k];
             let score = c.w * distance(c.xyz,first);
-            if score > 0. { atomicMax(&secondary,rank(score,lane+k*128u,c.xyz,1u)); }
+            if score > 0. { atomicMax(&secondary,rank(score,lane+k*256u,c.xyz,1u)); }
         }
         workgroupBarrier();
         if lane == 0u {
@@ -180,10 +186,17 @@ fn reduce(lane:u32) {
     if lane != 0u { return; }
     var count = 0u;
     var level = 0u;
-    // The host supplies floor(0.9 * sample count).
+    // The host supplies floor(0.9 * sample count). One lane walks the levels, and every
+    // step waits for the last one, so skip whole runs first.
+    let limit = u32(params.grid.z);
+    for (; level < 240u; level += 16u) {
+        let run = atomicLoad(&runs[level >> 4u]);
+        if count + run > limit { break; }
+        count += run;
+    }
     for (; level < 255u; level++) {
         count += atomicLoad(&levels[level]);
-        if count > u32(params.grid.z) { break; }
+        if count > limit { break; }
     }
     let light = f32(level) / 255.;
     if params.timing.z >= 0. {
@@ -211,9 +224,9 @@ fn gridUV(i: u32) -> vec2f {
     let w = u32(params.grid.x);
     return (vec2f(f32(i%w),f32(i/w)) + .5)*vec2f(params.grid.w,params.palette.x);
 }
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn analyzeVideo(@builtin(local_invocation_index) lane:u32) {
-    for (var i = lane; i < u32(params.grid.y); i += 128u) {
+    for (var i = lane; i < u32(params.grid.y); i += 256u) {
         let uv = gridUV(i);
         if params.palette.w > 0. {
             // The nearest texel of the map, before it is blended with history.
@@ -224,9 +237,9 @@ fn analyzeVideo(@builtin(local_invocation_index) lane:u32) {
     }
     reduce(lane);
 }
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn analyzeMap(@builtin(local_invocation_index) lane:u32) {
-    for (var i = lane; i < u32(params.grid.y); i += 128u) {
+    for (var i = lane; i < u32(params.grid.y); i += 256u) {
         addPixel(encode(sampleAt(gridUV(i))));
     }
     reduce(lane);
