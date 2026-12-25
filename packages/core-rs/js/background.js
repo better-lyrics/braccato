@@ -524,6 +524,8 @@ function start(
 	}
 	if (render) {
 		setOpacity(0);
+		// Tells the browser that nothing shows through the canvas, as its own alpha doesn't.
+		canvas.style.backgroundColor = "#000";
 		configureBlur(options.passes);
 		configure();
 	}

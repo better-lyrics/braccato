@@ -197,6 +197,9 @@ impl BackgroundSurface {
         let mut config = surface
             .get_default_config(adapter, self.canvas.width().max(1), self.canvas.height().max(1))
             .ok_or("no canvas configuration")?;
+        // The output is opaque already. For a canvas that says so, Chrome sets every pixel's alpha
+        // once more, in a pass and a submission of its own. The canvas has a background color instead.
+        config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
         let caps = surface.get_capabilities(adapter);
         if hdr
             && caps.color_spaces(wgpu::TextureFormat::Rgba16Float).contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB)
