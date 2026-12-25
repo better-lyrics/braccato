@@ -14,6 +14,10 @@ import type {
 	TtmlRootObject,
 } from "./ttmlTypes.js";
 import type { Lyric, LyricMetadata, LyricParser, LyricPart } from "./types.js";
+import { scanXml } from "./xml.js";
+
+// How nearly every document writes its times, read without the clean-up the odd ones need.
+const CLOCK_TIME = /^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/;
 
 /**
  * Parse time in hh:mm:ss.xx or offset-time with unit indicators "h", "m", "s", "ms" (e.g 432.25s)
@@ -21,6 +25,12 @@ import type { Lyric, LyricMetadata, LyricParser, LyricPart } from "./types.js";
 function parseTime(timeStr: string | number | undefined): number {
 	if (!timeStr) return 0;
 	if (typeof timeStr === "number") return timeStr;
+
+	const clock = CLOCK_TIME.exec(timeStr);
+	if (clock) {
+		const [, hours = 0, minutes, seconds] = clock;
+		return Math.round(Number(hours) * 3600 * 1000 + Number(minutes) * 60 * 1000 + Number(seconds) * 1000);
+	}
 
 	const offsetTimeMatch = timeStr.match(/^([\d.]+)(h|m|s|ms)$/);
 	if (offsetTimeMatch) {
@@ -214,7 +224,7 @@ function declareMissingNamespaces(content: string): string {
 
 // -- Parser --------------------------------------------
 
-const PARSER_OPTIONS: X2jOptions = {
+export const PARSER_OPTIONS: X2jOptions = {
 	ignoreAttributes: false,
 	attributeNamePrefix: "@_",
 	attributesGroupName: false,
@@ -270,14 +280,15 @@ function findInMetadata(
  */
 function readTtmlRoot(xml: string): TtmlRootObject | null {
 	const expressive = xml.includes(EXPRESSION_NS);
-	const parser = new XMLParser(expressive ? { ...PARSER_OPTIONS, removeNSPrefix: false } : PARSER_OPTIONS);
-
 	// A TTML document that arrived inside a JSON string keeps its escaped quotes.
 	const cleanedXml = xml.replace(/\\"/g, '"');
 
 	let rawObj: TtmlRoot;
 	try {
-		rawObj = parser.parse(declareMissingNamespaces(cleanedXml)) as TtmlRoot;
+		rawObj = (scanXml(cleanedXml, !expressive) ??
+			new XMLParser({ ...PARSER_OPTIONS, removeNSPrefix: !expressive }).parse(
+				declareMissingNamespaces(cleanedXml),
+			)) as TtmlRoot;
 		if (expressive) normalizeExpressions(rawObj as unknown as Record<string, unknown>[]);
 	} catch {
 		return null;
