@@ -168,8 +168,7 @@ export function attachEditor(textarea: HTMLTextAreaElement, options: EditorOptio
 	const painter = tokenPainter(view);
 	const paintLine = (index: number) => {
 		if (!painter) return;
-		painter.clear(painted[index]);
-		painted[index] = painter.paint(lineTexts[index], shown[index]);
+		painted[index] = painter.paint(lineTexts[index], shown[index], painted[index]);
 	};
 	const replaceLines = (start: number, prevEnd: number, nextEnd: number) => {
 		for (let k = start; k < prevEnd; k++) painter?.clear(painted[k]);
