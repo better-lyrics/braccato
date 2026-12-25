@@ -20,7 +20,19 @@ export function runRust(steps) {
 	}
 
 	for (const [command, ...args] of step.run) {
-		const result = spawnSync(command, args, { stdio: "inherit" });
+		const fastWasm = command === "wasm-pack" && process.env.BRACCATO_FAST_WASM === "1";
+		if (fastWasm) args.splice(1, 0, "--no-opt");
+		const result = spawnSync(command, args, {
+			stdio: "inherit",
+			env: fastWasm
+				? {
+						...process.env,
+						CARGO_PROFILE_RELEASE_LTO: "off",
+						CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16",
+						CARGO_PROFILE_RELEASE_OPT_LEVEL: "1",
+					}
+				: process.env,
+		});
 		if (result.status !== 0) process.exit(result.status ?? 1);
 		// wasm-pack adds a nested "*" ignore file that strips the binaries
 		// from npm pack. The package's own .gitignore already excludes pkg/.

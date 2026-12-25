@@ -1,5 +1,6 @@
 {
 	"$schema": "https://turbo.build/schema.json",
+	"globalPassThroughEnv": ["BRACCATO_REQUIRE_RUST", "BRACCATO_FAST_WASM", "CARGO_PROFILE_DEV_DEBUG"],
 	"tasks": {
 		"build": {
 			"dependsOn": ["^build"],

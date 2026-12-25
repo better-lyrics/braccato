@@ -14,6 +14,9 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    env:
+      BRACCATO_REQUIRE_RUST: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     permissions:
       contents: write
       id-token: write
@@ -36,6 +39,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: pnpm
           registry-url: "https://registry.npmjs.org"
 
       - name: Install dependencies
@@ -47,20 +51,22 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy, rustfmt
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            packages/core-rs
+            packages/theme-compiler
+
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
 
       - name: Build packages
         run: pnpm build:packages
-        env:
-          BRACCATO_REQUIRE_RUST: "1"
 
       # The same checks as CI on the code being published, in case master moved past them.
       - name: Check
         run: pnpm lint && pnpm typecheck && pnpm test && pnpm selfcheck
-        env:
-          BRACCATO_REQUIRE_RUST: "1"
 
       - name: Set committer identity
         run: |
