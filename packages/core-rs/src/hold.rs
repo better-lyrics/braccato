@@ -13,13 +13,16 @@ use crate::theme::Theme;
 pub const PREPARE_S: f32 = 2.0;
 /// Taken around each event, for the clocks rounding it differently.
 const SLACK_S: f32 = 0.002;
+/// How long before the next motion a view with nothing to draw wakes, to be drawing at the display's
+/// pace again by then even if the timer is late.
+const WAKE_AHEAD_MS: f64 = 34.;
 
 /// When the next frame is wanted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Wake {
     /// On the next refresh: something moves.
     Next,
-    /// Nothing moves before this time, in `performance.now()` milliseconds.
+    /// At this time, in `performance.now()` milliseconds: nothing moves until just after it.
     At(f64),
     /// Nothing does until something is changed.
     #[cfg(target_arch = "wasm32")]
@@ -34,7 +37,7 @@ pub struct Hold {
     /// Lyric seconds.
     pub from: f32,
     pub until: f32,
-    /// What the page or the wall clock can change is looked at again by then.
+    /// When a reader's scroll stops holding autoscroll back.
     pub until_ms: f64,
     /// Whether any line does move.
     pub moving: bool,
@@ -46,11 +49,13 @@ impl Hold {
         rate == self.rate && (self.from..self.until).contains(&lyric) && now_ms < self.until_ms
     }
 
-    pub fn wake(&self, lyric: f32, now_ms: f64) -> Wake {
+    /// When the next frame is wanted after one at `lyric`, and at `recheck_ms` at the latest.
+    pub fn wake(&self, lyric: f32, now_ms: f64, recheck_ms: f64) -> Wake {
         if self.moving {
             return Wake::Next;
         }
-        Wake::At((now_ms + f64::from(self.until - lyric) * 1000. / self.rate).min(self.until_ms))
+        let moves_ms = (now_ms + f64::from(self.until - lyric) * 1000. / self.rate).min(self.until_ms);
+        Wake::At((moves_ms - WAKE_AHEAD_MS).min(recheck_ms))
     }
 }
 
@@ -140,10 +145,12 @@ mod tests {
     #[test]
     fn a_hold_wakes_for_whichever_clock_ends_it_first() {
         let hold = Hold { rate: 2., from: 10., until: 14., until_ms: 6000., moving: false };
-        assert_eq!(hold.wake(11., 1000.), Wake::At(2500.));
-        assert_eq!(hold.wake(11., 5000.), Wake::At(6000.));
-        assert_eq!(Hold { moving: true, ..hold }.wake(11., 1000.), Wake::Next);
-        assert_eq!(Hold { until: f32::INFINITY, ..hold }.wake(11., 1000.), Wake::At(6000.));
+        let late = f64::INFINITY;
+        assert_eq!(hold.wake(11., 1000., late), Wake::At(2500. - WAKE_AHEAD_MS));
+        assert_eq!(hold.wake(11., 5000., late), Wake::At(6000. - WAKE_AHEAD_MS));
+        assert_eq!(hold.wake(11., 1000., 1250.), Wake::At(1250.));
+        assert_eq!(Hold { moving: true, ..hold }.wake(11., 1000., 1250.), Wake::Next);
+        assert_eq!(Hold { until: f32::INFINITY, ..hold }.wake(11., 1000., late), Wake::At(6000. - WAKE_AHEAD_MS));
         assert!(hold.covers(10., 2., 0.));
         // A step back, the end, another rate and a late look at the page.
         assert!(!hold.covers(9.99, 2., 0.) && !hold.covers(14., 2., 0.));

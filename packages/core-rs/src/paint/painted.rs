@@ -46,6 +46,29 @@ impl Painted {
         (stale.contains(&true), until)
     }
 
+    /// Finds the animations still being handed over to the next at `now_ms`, which goes by the wall
+    /// clock: one that starts where the song leaves the line at rest, as after a seek, is in no span of
+    /// its schedule. The parts at rest it moves are painted again until it is over. Returns whether there
+    /// are any, and whether the line as a whole is, after painting `all` of it or what was stale.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn handing_over(&mut self, all: bool, line: &Line, layout: &LineLayout, now_ms: f64) -> (bool, bool) {
+        let Self { gaps, stale, .. } = self;
+        let (mut some, mut whole) = (false, false);
+        if all || gaps.iter().zip(&*stale).any(|(gap, stale)| gap.is_some() && *stale) {
+            layout.history.running(now_ms, |(kind, index, _)| {
+                whole |= kind == 0;
+                for (part, gap) in gaps.iter_mut().enumerate() {
+                    let moved = if kind == 1 { line.parts[part].group } else { part };
+                    if kind != 0 && moved == index && gap.is_some() {
+                        *gap = None;
+                        some = true;
+                    }
+                }
+            });
+        }
+        (some || whole, whole)
+    }
+
     /// The line at `moment`. If it `fits` what was painted, only the parts `look` found to be stale are
     /// worked out again.
     pub fn frame<'a>(

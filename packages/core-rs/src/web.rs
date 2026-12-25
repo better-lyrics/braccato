@@ -17,10 +17,6 @@ type FrameCallback = Closure<dyn FnMut(f64)>;
 type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut()>);
 type IntersectionWatch = (web_sys::IntersectionObserver, Closure<dyn FnMut(js_sys::Array)>);
 
-/// A view with nothing to draw for a while wakes this long ahead of what comes next, to be drawing at
-/// the display's pace again by then even if the timer is late.
-const WAKE_AHEAD_MS: f64 = 34.0;
-
 struct Shared {
     /// The window the view is in. Its animation frames, not this module's window's, are the ones to
     /// draw on: a Picture-in-Picture window keeps getting frames while the tab behind it is hidden.
@@ -144,9 +140,9 @@ impl Shared {
         }
     }
 
-    /// Has the next frame drawn at `at_ms`, or right away if that is too close to sleep until.
+    /// Has the next frame drawn after `at_ms`, or right away if that is too close to sleep until.
     fn sleep(self: &Rc<Self>, at_ms: f64) {
-        let delay = at_ms - WAKE_AHEAD_MS - self.now.ms();
+        let delay = at_ms - self.now.ms();
         if self.suspended.get() || self.scheduled.get().is_some() {
             return;
         }
@@ -782,8 +778,9 @@ impl Renderer {
 
     #[wasm_bindgen(js_name = resetClock)]
     pub fn reset_clock(&self) {
-        self.shared.view.borrow_mut().reset_clock();
-        self.shared.request_frame();
+        if self.shared.view.borrow_mut().reset_clock() {
+            self.shared.request_frame();
+        }
     }
 
     /// Whether the host has the view off the screen. A hidden view draws nothing until shown.

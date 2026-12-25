@@ -27,10 +27,10 @@ use web_sys::{Document, Element, HtmlCanvasElement, HtmlElement, HtmlMediaElemen
 /// How often a bound media element's time is read while none of its events says it changed.
 const MEDIA_READ_MS: f64 = 100.0;
 
-/// A player snapshot this close to where the clock already is asks for no frame of its own.
-const SNAPSHOT_SLACK_S: f64 = 0.02;
+/// A player this close to where the view's clock is needs no frame to catch up with it.
+const CLOCK_SLACK_S: f64 = 0.02;
 
-/// How often the element's place in the scroll element is read again (see `frame_with`).
+/// How often the element's place in the scroll element is read again (see `host_moved`).
 const HOST_RECHECK_MS: f64 = 250.0;
 /// Scrolls this soon after the lines were built or measured are the page settling (a scroll position
 /// clamped to new content), not a reader.
@@ -940,6 +940,7 @@ impl View {
         for ink in drawn.into_iter().chain(state.pending_ink.as_deref_mut()) {
             ink.time_motions(line, &self.theme);
         }
+        state.painted_for = None;
         self.time_overrides.retain(|o| (o.line, o.part) != (index, part));
         self.windows = Windows::default();
         self.time_overrides.push(TimeOverride { line: index, part, start_s });
@@ -1106,9 +1107,10 @@ impl View {
         self.manual_time = seconds;
         self.manual_playing = playing;
         self.manual_event_ms = event_ms;
-        let moved = (self.manual_now() - expected).abs();
+        let time = self.manual_now();
+        let moved = (time - expected).abs();
         let Some(song) = &self.song else { return false };
-        if self.stage {
+        if self.stage && !(playing && song.sync != SyncType::None) {
             return true;
         }
         if song.no_lyrics {
@@ -1120,8 +1122,14 @@ impl View {
             return flipped;
         }
         // Playing, the frames run on their own, and come when the last one said they would have to: a
-        // snapshot is news only where it disagrees with that. Paused, only a move shows.
-        flipped || moved > if playing { SNAPSHOT_SLACK_S } else { 0. }
+        // snapshot is news only where it disagrees with that, or if it adds up to that with the ones
+        // before it. Paused, only a move shows.
+        if playing {
+            let lag = || self.clock.lag_at(time, self.tick_options.rate, self.now.ms()).abs();
+            flipped || moved > CLOCK_SLACK_S || self.on_page && !self.hidden && lag() > CLOCK_SLACK_S
+        } else {
+            flipped || moved > 0.
+        }
     }
 
     /// The time of the player a host reports, carried on from the last report.
@@ -1133,12 +1141,13 @@ impl View {
         self.manual_time + elapsed.max(0.) * self.tick_options.rate.max(0.)
     }
 
-    /// Forgets the player's time, as a new song should, as 1.x's `resetPlaybackClock` did.
-    pub fn reset_clock(&mut self) {
+    /// Forgets the player's time, as a new song should, as 1.x's `resetPlaybackClock` did. Returns
+    /// whether it was playing, and so whether that shows.
+    pub fn reset_clock(&mut self) -> bool {
         self.clock.reset();
         self.manual_time = 0.0;
-        self.manual_playing = false;
         self.manual_event_ms = -1.0;
+        std::mem::take(&mut self.manual_playing)
     }
 
     pub fn set_profiling(&mut self, on: bool) -> bool {
@@ -1373,11 +1382,7 @@ impl View {
         let entered = self.pointer.is_some() != client.is_some();
         self.pointer = client;
         let Some(song) = &self.song else { return false };
-        if self.theme.credits_hover_color.is_some()
-            || self.theme.credits_hover_opacity.is_some()
-            || self.theme.numeric.credits
-            || entered && self.theme.tracks_browsing()
-        {
+        if self.hovers_credits() || self.theme.numeric.credits || entered && self.theme.tracks_browsing() {
             return true;
         }
         let previous = match &self.windows.paint {
@@ -1391,6 +1396,10 @@ impl View {
     /// hovered line's among them), or the browsing opacity leaves that line alone.
     fn tracks_hover(&self) -> bool {
         self.theme.tracks_hover()
+    }
+
+    fn hovers_credits(&self) -> bool {
+        self.theme.credits_hover_color.is_some() || self.theme.credits_hover_opacity.is_some()
     }
 
     /// The line drawn under the pointer, if the theme has a hover look.
@@ -2214,9 +2223,13 @@ impl View {
 
     fn frame_with(&mut self, song: &Song, now_ms: f64) -> Wake {
         let tick = self.read_clock(song, now_ms);
+        // The page can move the lines under a resting pointer without an event for it.
+        let hovering = self.pointer.is_some() && self.tracks_hover();
+        let pointed = |view: &Self| view.windows.paint.as_ref().and_then(|window| window.scene.pointed);
+        let moved = self.host_moved(now_ms) || hovering && self.pointed_line(song, now_ms) != pointed(self);
         let mut window = self.windows.paint.take();
         if let Some(window) = &mut window {
-            let steady = tick.playing && !tick.jumped && self.gpu.can_hold();
+            let steady = tick.playing && !tick.jumped && !moved && self.gpu.can_hold();
             let hold = window.hold.take().filter(|hold| steady && hold.covers(tick.lyric, tick.rate, now_ms));
             window.hold = match hold {
                 Some(hold) if hold.moving => self.follow(song, &tick, window, hold),
@@ -2225,18 +2238,46 @@ impl View {
         }
         let held = window.as_ref().and_then(|w| w.hold);
         self.windows.paint = window;
-        if let Some(hold) = held {
-            return hold.wake(tick.lyric, now_ms);
-        }
-
-        let (scene, moving, committed) = self.update(song, &tick);
-        self.profile.lap(profile::Phase::Update);
-        let (hold, moving) = self.redraw(song, &tick, scene, moving, committed);
+        let (hold, moving) = held.map_or_else(
+            || {
+                let (scene, moving, committed) = self.update(song, &tick);
+                self.profile.lap(profile::Phase::Update);
+                self.redraw(song, &tick, scene, moving, committed)
+            },
+            |hold| (Some(hold), false),
+        );
         match hold {
-            Some(hold) => hold.wake(tick.lyric, now_ms),
-            None if moving || tick.playing && scene.animating || self.gpu.needs_page_reset() => Wake::Next,
+            // The clock still has to catch up with the player, which brings what comes next closer.
+            Some(_) if hovering || self.clock.lag().abs() > CLOCK_SLACK_S => Wake::Next,
+            Some(hold) => {
+                let checked = if self.stage { f64::INFINITY } else { self.host_checked_ms };
+                hold.wake(tick.lyric, now_ms, checked.min(self.pixel_ratio_checked_ms) + HOST_RECHECK_MS)
+            }
+            None if moving || tick.playing && self.animates(song) || self.gpu.needs_page_reset() => Wake::Next,
             None => Wake::Idle,
         }
+    }
+
+    /// Whether lines light with the song, once it has started.
+    fn animates(&self, song: &Song) -> bool {
+        self.started && !song.no_lyrics && song.sync != SyncType::None
+    }
+
+    /// Something above the element in the scroller can appear or go (a loader, the page's own
+    /// panel content) and move it without resizing it, which no observer reports, so where it
+    /// sits is read again a few times a second. Returns whether it has moved.
+    fn host_moved(&mut self, now_ms: f64) -> bool {
+        if self.stage || now_ms - self.host_checked_ms < HOST_RECHECK_MS {
+            return false;
+        }
+        self.host_checked_ms = now_ms;
+        let top = self.host_top_now();
+        let moved = (top - self.host_top_in_scroll).abs() >= 0.5;
+        if moved {
+            self.host_top_in_scroll = top;
+            self.autoscroll.force = true;
+        }
+        moved
     }
 
     fn read_clock(&mut self, song: &Song, now_ms: f64) -> Tick {
@@ -2259,7 +2300,8 @@ impl View {
         }
         let lyric = (reading.time_s + self.lyric_shift(song.sync)) as f32;
         let scroll_time = lyric + self.theme.scroll_offset_s;
-        let jumped = reading.jumped || (lyric - self.last_lyric).abs() > 0.5 && !playing;
+        let moved = f64::from(lyric - self.last_lyric);
+        let jumped = reading.jumped || !playing && !(-0.5..=0.5 + reading.played_s).contains(&moved);
         self.last_lyric = lyric;
         let wave = playing && self.theme.animate_instrumental && !self.theme.reduced_motion;
         self.ring_motion.aim(if wave { 1. } else { 0. }, now_ms, 0.4, Easing::EASE_OUT);
@@ -2290,7 +2332,7 @@ impl View {
     /// wall clock, and whether autoscroll moved this frame, which has the glide's start to draw.
     fn update(&mut self, song: &Song, tick: &Tick) -> (Scene, bool, bool) {
         let &Tick { now_ms, lyric, scroll_time, playing, jumped, moment, .. } = tick;
-        let animating = self.started && !song.no_lyrics && song.sync != SyncType::None;
+        let animating = self.animates(song);
 
         // Phases.
         let prepare = if playing { PREPARE_S } else { 0.0 };
@@ -2374,18 +2416,6 @@ impl View {
             }
             if let Some(credits) = credits {
                 self.credits_color_from = credits.static_color;
-            }
-        }
-
-        // Something above the element in the scroller can appear or go (a loader, the page's own
-        // panel content) and move it without resizing it, which no observer reports, so where it
-        // sits is read again a few times a second.
-        if !self.stage && now_ms - self.host_checked_ms >= HOST_RECHECK_MS {
-            self.host_checked_ms = now_ms;
-            let top = self.host_top_now();
-            if (top - self.host_top_in_scroll).abs() >= 0.5 {
-                self.host_top_in_scroll = top;
-                self.autoscroll.force = true;
             }
         }
 
@@ -2664,9 +2694,10 @@ impl View {
             return None;
         }
         self.submit(tick, (first.unwrap_or(end), self.compositor.quads.len() - end));
-        let steady = !pass.moving && !self.compositor.crowded;
+        let steady = !pass.moving && !self.compositor.crowded && self.gpu.can_hold();
         let moving = !steady || window.rows.iter().any(|row| row.moving);
-        Some(Hold { until: if steady { until } else { tick.lyric }, moving, ..hold })
+        // Not from before this frame: a line may have come to rest in it.
+        Some(Hold { from: tick.lyric, until: if steady { until } else { tick.lyric }, moving, ..hold })
     }
 
     /// Puts the scene on the screen, of which `kept` quads at either end are the last frame's.
@@ -2695,11 +2726,13 @@ impl View {
             && !pass.moving
             && !pass.committed
             && !self.compositor.crowded
+            && self.gpu.can_hold()
             && self.settling_frames == 0
             && self.ink_queue.is_empty()
             // A formula can bring the song's time into any of these.
             && theme.numeric.line.is_empty()
             && !theme.numeric.credits
+            && !(self.pointer.is_some() && self.hovers_credits())
             && (theme.lead_blur.is_none() || theme.lead_blur_timing.0 <= 0.)
             && !(scene.effects.is_some() && theme.line_effects.timed());
         if !steady {
@@ -2707,15 +2740,10 @@ impl View {
         }
         let events = self.windows.events.get_or_insert_with(|| hold::events(song, theme));
         let mut until = hold::uneventful(events, tick.lyric)?.min(still_until);
-        let mut until_ms = if self.stage {
+        if self.stage {
             until = until.min(self.windows.stage_time.end);
-            tick.now_ms + HOST_RECHECK_MS
-        } else {
-            self.host_checked_ms + HOST_RECHECK_MS
-        };
-        if self.user_paused_until > 0. {
-            until_ms = until_ms.min(self.user_paused_until);
         }
+        let until_ms = if self.user_paused_until > 0. { self.user_paused_until } else { f64::INFINITY };
         Some(Hold { rate: tick.rate, from: tick.lyric, until, until_ms, moving })
     }
 
@@ -2953,7 +2981,7 @@ impl View {
         }
         let state = &mut self.lines[index];
         // Faded out by a cue, a line comes back by one too.
-        pass.complete &= visible || !(line_cues && in_view && scene.effects.is_some());
+        pass.complete &= visible || !(line_cues && in_view && scene.effects.is_some() && state.phase == Phase::Live);
         if !visible || state.texture.is_none() {
             pass.complete &= !visible || (!state.needs_ink && state.ink.as_ref().is_some_and(|l| l.slots.is_empty()));
             return None;
@@ -2962,7 +2990,12 @@ impl View {
         let line = state.previous.as_deref().unwrap_or(line);
         let Some(layout) = &mut state.ink else { return None };
         if state.media_epoch != Some(self.paint_epoch) {
+            let glows = |layout: &LineLayout| layout.parts.iter().filter(|part| part.glow[3] > 0.).count();
+            let before = glows(layout);
             self.media_paint.paint(layout, line, theme, song.no_lyrics);
+            if glows(layout) != before {
+                layout.time_motions(line, theme);
+            }
             state.media_epoch = Some(self.paint_epoch);
         }
         let translation_dy = scroll::offset(&mut state.translation_curves, now_ms);
@@ -3033,7 +3066,7 @@ impl View {
         });
         let painted = &mut state.painted;
         // The words of a line being sung each move in their own time.
-        let (stale, until) = match gap {
+        let (stale, mut until) = match gap {
             Some(_) if state.phase == Phase::Live => painted.look(&layout.schedule, lyric),
             _ => (false, Some(f32::INFINITY)),
         };
@@ -3053,6 +3086,11 @@ impl View {
             };
             painted.paint(layout, at, frame, fits && layout.schedule.apart(), |quads| texture.place(quads));
             state.painted_for = key.map(|key| PaintKey { spot: texture.spot(), ..key });
+            if gap.is_some() && state.phase == Phase::Live {
+                let (some, whole) = painted.handing_over(!fits, line, layout, now_ms);
+                until = until.filter(|_| !some);
+                state.painted_for = state.painted_for.filter(|_| !whole);
+            }
         }
         // Until when all of it stands.
         let still = gap.zip(until).map(|(gap, until)| gap.1.min(until));

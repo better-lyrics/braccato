@@ -19,6 +19,8 @@ struct Transition {
     from: Pose,
     last: Pose,
     start: f64,
+    /// When the last handover is over.
+    end: f64,
     time: f64,
 }
 
@@ -26,11 +28,22 @@ type States = HashMap<(u8, usize, usize), Transition>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct History(RefCell<Option<Box<States>>>);
 
+#[cfg(any(target_arch = "wasm32", test))]
+impl History {
+    /// What is being handed over at `now`, by the keys `resolve` was given.
+    pub(crate) fn running(&self, now: f64, mut each: impl FnMut((u8, usize, usize))) {
+        if let Some(states) = &*self.0.borrow() {
+            states.iter().filter(|(_, state)| now < state.end).for_each(|(&key, _)| each(key));
+        }
+    }
+}
+
 impl Transition {
     fn update(&mut self, winners: u16, value: Pose, now: f64, duration: f64, weight: f32) -> Pose {
         if self.winners != winners {
             self.from = self.last;
             self.start = now;
+            self.end = now + duration;
             self.winners = winners;
         }
         let t = ((now - self.start) / duration).clamp(0., 1.) as f32;
@@ -185,7 +198,7 @@ impl Clips {
             .borrow_mut()
             .get_or_insert_with(Default::default)
             .entry(key)
-            .or_insert(Transition { winners, from: pose, last: pose, start: now - plan.duration, time: now })
+            .or_insert(Transition { winners, from: pose, last: pose, start: now - plan.duration, end: now, time: now })
             .update(winners, pose, now, plan.duration, clock.weight)
     }
 }

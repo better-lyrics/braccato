@@ -99,6 +99,14 @@ struct Shelf {
 impl Atlas {
     const ROW_WIDTH: f32 = 1024.0;
 
+    /// Back to what holds from frame to frame.
+    fn rewind(&mut self) {
+        let (regions, quads, shelf) = self.still;
+        self.regions.truncate(regions);
+        self.quads.truncate(quads);
+        self.shelf = shelf;
+    }
+
     /// Lays out a job and returns its composite, or `None` with no room left.
     fn place(&mut self, job: &BlurJob, source: &[Quad], dpr: f32, gpu: &mut Gpu) -> Option<Quad> {
         let sigma_px = job.sigma * dpr;
@@ -264,33 +272,32 @@ impl Compositor {
             atlas.compact = compact;
             atlas.still = Default::default();
         }
-        let (laid, end, shelf) = atlas.still;
-        atlas.regions.truncate(laid);
-        atlas.quads.truncate(end);
-        atlas.shelf = shelf;
-        let mut crowded = Vec::new();
-        let mut place = |atlas: &mut Atlas, (job, source): (&BlurJob, &[Quad])| match atlas.place(job, source, dpr, gpu)
-        {
-            Some(composite) => quads[job.composite] = composite,
-            None => crowded.push((job.composite, job.dy, source.to_vec())),
+        let mut place = |atlas: &mut Atlas, (job, source): (&BlurJob, &[Quad])| {
+            let composite = atlas.place(job, source, dpr, gpu);
+            composite.map(|composite| quads[job.composite] = composite).is_some()
         };
-        for job in still.iter().skip(laid) {
-            place(atlas, job);
-        }
+        atlas.rewind();
+        let mut fits = still.iter().skip(atlas.still.0).all(|job| place(atlas, job));
         atlas.still = (atlas.regions.len(), atlas.quads.len(), atlas.shelf);
         // Pack whole lines before the glows that change width on every beat.
         for whole_line in [true, false] {
-            for job in moving.iter().filter(|(job, _)| job.whole_line == whole_line) {
-                place(atlas, job);
-            }
+            fits = fits && moving.iter().filter(|(job, _)| job.whole_line == whole_line).all(|job| place(atlas, job));
         }
-        self.crowded = !crowded.is_empty();
-        // With the atlas full, what is left is drawn sharp, in place of its composite, rather than
-        // not at all.
-        crowded.sort_unstable_by_key(|&(composite, ..)| std::cmp::Reverse(composite));
-        for (composite, dy, mut source) in crowded {
-            shift(&mut source, dy);
-            self.quads.splice(composite..composite + 1, source);
+        self.crowded = !fits;
+        if !fits {
+            // Which ones find no room must not change as a line starts and stops moving.
+            atlas.still = Default::default();
+            atlas.rewind();
+            let mut jobs: Vec<_> = still.iter().chain(moving.iter()).collect();
+            jobs.sort_unstable_by_key(|(job, _)| (!job.whole_line, job.composite));
+            jobs.retain(|job| !place(atlas, *job));
+            // They are drawn sharp, in place of their composites, rather than not at all.
+            jobs.sort_unstable_by_key(|(job, _)| std::cmp::Reverse(job.composite));
+            for (job, source) in jobs {
+                let mut source = source.to_vec();
+                shift(&mut source, job.dy);
+                quads.splice(job.composite..job.composite + 1, source);
+            }
         }
         #[cfg(target_arch = "wasm32")]
         if !regrid && !self.crowded {

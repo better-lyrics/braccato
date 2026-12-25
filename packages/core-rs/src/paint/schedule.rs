@@ -138,8 +138,9 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
     let whole = Spans::new(spans)?;
     let mut parts = vec![Vec::new(); line.parts.len()];
     let pulses = theme.pulse.weight != 0. || theme.pulse.width != 0. || !theme.numeric.pulse.fields.is_empty();
+    let layered = [&tracks.word, &tracks.syllable].into_iter().any(crate::animation::Clips::controls_motion);
     for (index, (part, style)) in line.parts.iter().zip(&layout.parts).enumerate() {
-        let theme = layout.effects.get(index).unwrap_or(theme);
+        let (shared, theme) = (theme, layout.effects.get(index).unwrap_or(theme));
         let group = &line.groups[part.group];
         let mut push = |start, from, until| parts[index].extend(span(start, from, until));
         let d = part.duration_s;
@@ -150,7 +151,7 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
         let start = part.start_s;
         let run = if d > 0. { d } else { line.duration_s };
         push(start, 0., if swept(part) { sweep_span(theme, d) } else { theme.fade_in_s });
-        if style.past_opacity != text.active_opacity {
+        if style.past_opacity != theme.typography.active_opacity {
             push(start, 0., d + theme.fade_out_s);
         }
         if style.rest != Motion::IDENTITY {
@@ -163,13 +164,19 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
             push(start, 0., wobble_span(d, theme));
             push(word, 0., wobble_span(word_d, theme));
         }
+        if layered && shared.animate_wobble && !group.long {
+            push(start, 0., wobble_span(d, shared));
+            push(word, 0., wobble_span(word_d, shared));
+        }
         if part.expression.is_some() {
             push(start, 0., run);
         }
         if !tracks.word.is_empty() {
             let run = if word_d > 0. { word_d } else { line.duration_s };
             let (from, until) = tracks.word.span(&inputs, run, part.group)?;
+            // One that goes by the syllable's clock starts again with each.
             push(word, from, until);
+            push(start, from, until);
         }
         if !tracks.syllable.is_empty() {
             let (from, until) = tracks.syllable.span(&inputs, run, index - group.parts[0])?;
@@ -196,8 +203,7 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
             let part = &line.parts[i];
             part_durations(line, i, &mut inputs);
             let group = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-            inputs.letter =
-                letter_inputs(layout.effects.get(i).unwrap_or(theme), &inputs, &slot.glyph, &layout.parts[i], group);
+            inputs.letter = letter_inputs(theme, &inputs, &slot.glyph, &layout.parts[i], group);
             let run = if part.duration_s > 0. { part.duration_s } else { line.duration_s };
             let (from, until) = tracks.letter.span(&inputs, run, letter as usize)?;
             parts[i].extend(span(part.start_s, from, until));
@@ -225,7 +231,7 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
 
 /// How long a sweep moves for, its trail with it.
 fn sweep_span(theme: &Theme, d: f32) -> f32 {
-    let end = (theme.settings.swipe_duration_ratio - theme.settings.swipe_lead_ratio) * d;
+    let end = ((theme.settings.swipe_duration_ratio - theme.settings.swipe_lead_ratio) * d).max(0.);
     if theme.edge_color.is_some() {
         end + 12. * theme.edge_half_life_s
     } else {
@@ -261,7 +267,7 @@ mod tests {
         assert_eq!(Schedule(None).line_gap(0.), None);
     }
 
-    /// Paints a line all through its life, and checks that leaving what the schedule lets stand, and
+    /// Paints a line all through its life, and after seeks into and out of its motions, and checks that leaving what the schedule lets stand, and
     /// painting only the parts it says have moved, gives the very same quads as painting it all. Returns
     /// how many frames stood, and how many were painted in parts.
     fn holds(values: &[(&str, &str)], frames: &str, synced: bool) -> (usize, usize) {
@@ -280,10 +286,12 @@ mod tests {
             part("Held ", 2000., 1800.),
             part("then ", 3800., 200.),
             part("ov", 9000., 0.),
-            part("er", 9300., 400.),
+            part("er ", 9300., 400.),
+            // Joined letters, which pulse together.
+            part("\u{633}\u{644}\u{627}\u{645}", 12000., 150.),
         ];
         let lyric = Lyric {
-            words: "Held then over".into(),
+            words: "Held then over \u{633}\u{644}\u{627}\u{645}".into(),
             start_time_ms: 2000.,
             duration_ms: 14000.,
             parts: (!synced).then_some(parts),
@@ -299,21 +307,22 @@ mod tests {
         let placement = super::super::tests::placement(1., 1.);
         let (mut painted, mut at) = (Painted::default(), None);
         let (mut kept, mut apart) = (0, 0);
-        for tick in 0..1700 {
-            let lyric = tick as f32 * 0.01;
+        let seeks = [(2.9, 20), (6.5, 60), (9.35, 10), (5., 60), (12.1, 5), (8., 60), (2.1, 30), (11., 30)];
+        let sought = seeks.iter().flat_map(|&(from, ticks)| (0..ticks).map(move |tick| from + tick as f32 * 0.01));
+        for (tick, lyric) in (0..1700).map(|tick| tick as f32 * 0.01).chain(sought).enumerate() {
             let moment = Moment {
                 empty_elapsed: None,
                 frame: crate::formula::FrameInputs { time: lyric, rate: 1., viewport: (640., 480.), velocity: 0. },
                 distance: 0.,
                 lyric,
-                now_ms: 1e5 + lyric as f64 * 1000.,
+                now_ms: 1e5 + tick as f64 * 10.,
                 sync: song.sync,
                 ring_motion: 0.,
             };
             let mut fresh = Painted::default();
             let frame = Frame::new(line, &afresh, Phase::Live, moment, &theme);
             fresh.paint(&afresh, placement, frame, false, |_| {});
-            let gap = layout.schedule.line_gap(lyric);
+            let mut gap = layout.schedule.line_gap(lyric);
             let (stale, until) = if gap.is_some() { painted.look(&layout.schedule, lyric) } else { (true, None) };
             // As the renderer does.
             if gap.is_none() || at != gap || stale {
@@ -322,6 +331,9 @@ mod tests {
                 apart += usize::from(parts);
                 let frame = painted.frame(fits, line, &layout, Phase::Live, moment, &theme);
                 painted.paint(&layout, placement, frame, parts, |_| {});
+                if gap.is_some() && painted.handing_over(!fits, line, &layout, moment.now_ms).1 {
+                    gap = None;
+                }
             } else {
                 assert!(until.is_some());
                 kept += 1;
@@ -345,7 +357,8 @@ mod tests {
     #[test]
     fn what_a_schedule_lets_stand_is_what_would_be_painted() {
         let lift = "@keyframes lift { from { transform: translateY(0) } 40% { transform: translateY(-0.2em) } to { transform: scale(1.1) } }";
-        let cases: [&[(&str, &str)]; 10] = [
+        let off = [("animate-word-wobble", "0"), ("animate-highlight-glow", "0")];
+        let cases: [&[(&str, &str)]; 16] = [
             &[],
             &[("animate-word-wobble", "1"), ("animate-highlight-glow", "1"), ("glow-color", "red")],
             &[(
@@ -362,17 +375,41 @@ mod tests {
                 ("word-animation", "lift 2s"),
             ],
             &[("line-animation", "lift 3s"), ("edge-color", "red"), ("edge-trail-half-life", "200ms")],
-            &[
-                ("animate-word-wobble", "0"),
-                ("animate-highlight-glow", "0"),
-                ("line-animation", "lift formula(duration number line.words 700 mul)"),
-            ],
+            &[off[0], off[1], ("line-animation", "lift formula(duration number line.words 700 mul)")],
             &[("word-pulse-weight", "300"), ("word-pulse-width", "0.1"), ("word-pulse-scope", "letter")],
             &[("word-pulse-weight", "300"), ("word-pulse-width", "0.1"), ("word-past-opacity", "0.4")],
             &[
                 ("word-rest-transform", "translateY(0.2em)"),
                 ("scale", "0.9"),
                 ("line-active-shadow", "1px 1px 4px red"),
+            ],
+            &[off[0], off[1], ("swipe-duration-ratio", "formula(value number 0)")],
+            &[
+                off[0],
+                off[1],
+                ("word-pulse-weight", "300"),
+                ("word-pulse-scope", "letter"),
+                ("word-pulse-attack", "400ms"),
+                ("word-pulse-settle", "600ms"),
+            ],
+            &[off[0], off[1], ("word-animation", "lift formula(animation-timeline number syllable.elapsed 900 div)")],
+            &[
+                off[0],
+                off[1],
+                ("letter-animation", "lift formula(animation-timeline number highlight.progress)"),
+                ("letter-layers", "transform"),
+                ("swipe-duration-ratio", "formula(value number 1)"),
+            ],
+            &[
+                off[0],
+                off[1],
+                ("word-active-opacity", "formula(value number 1 word.index 0.1 mul sub)"),
+                ("lyric-highlight-fade-out-duration", "2s"),
+            ],
+            &[
+                ("word-animation", "lift 2s"),
+                ("word-layers", "transform"),
+                ("wobble-duration", "formula(value number word.duration)"),
             ],
         ];
         let mut partly = 0;

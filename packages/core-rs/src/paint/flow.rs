@@ -39,11 +39,20 @@ impl Cell {
     /// Its part, and the lyric seconds its pulse moves the row over.
     pub(super) fn pulse_span(&self, line: &Line, theme: &Theme) -> (usize, (f32, f32)) {
         let part = &line.parts[self.part];
-        let start = match self.window {
-            Some((start, _)) => part.start_s + start * 0.001,
-            None => line.parts[line.groups[part.group].parts[0]].start_s,
-        };
-        (self.part, (start, self.pulse_end(line, theme)))
+        let mut end = self.pulse_end(line, theme);
+        if let Some((start, _)) = self.window {
+            let start = part.start_s + start * 0.001;
+            return (self.part, (start.min(end), start.max(end)));
+        }
+        let group = &line.groups[part.group];
+        let (first, last) = (&line.parts[group.parts[0]], &line.parts[*group.parts.last().unwrap()]);
+        let pulse = self.prepared.unwrap_or(theme.pulse);
+        if pulse.letter && group.joining {
+            // It can still be rising when a short word is over.
+            let peak = first.start_s + (last.end_s() - first.start_s) * pulse.start + pulse.attack_s;
+            end = end.max(peak + pulse.hold_s + pulse.settle_s);
+        }
+        (self.part, (first.start_s.min(part.start_s), end))
     }
 }
 
