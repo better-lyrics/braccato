@@ -139,6 +139,53 @@ function watchLoss(device, callback) {
 	device.lost.then(() => weak.deref()?.(new Error("Background device lost")));
 }
 
+// Compiles pipelines away from the GPU process's main thread, where the plain calls would hold up
+// every canvas and the page.
+function compiler(device) {
+	device.pushErrorScope("validation");
+	const module = device.createShaderModule({ label: "Braccato background", code: shader });
+	// Its pipelines only tell that something is wrong with it, not what.
+	const refused = device.popErrorScope().catch(() => null);
+	const outputs = new Map();
+	const describe = (p) => ({ p, layout: p.getBindGroupLayout(0) });
+	return {
+		refused,
+		// One for each entry point, by its name.
+		async compute(entryPoints) {
+			const pipes = {};
+			await Promise.all(
+				entryPoints.map(async (entryPoint) => {
+					const label = `Braccato ${entryPoint}`;
+					pipes[entryPoint] = describe(
+						await device.createComputePipelineAsync({ label, layout: "auto", compute: { module, entryPoint } }),
+					);
+				}),
+			);
+			return pipes;
+		},
+		// The one that paints a canvas of this format. It has a `p` once it is `ready`.
+		output(format) {
+			let output = outputs.get(format);
+			if (!output) {
+				output = {};
+				output.ready = device
+					.createRenderPipelineAsync({
+						label: "background output",
+						layout: "auto",
+						vertex: { module, entryPoint: "cover" },
+						fragment: { module, entryPoint: "output", targets: [{ format }] },
+					})
+					.then((p) => Object.assign(output, describe(p)));
+				outputs.set(format, output);
+			}
+			return output;
+		},
+	};
+}
+
+// The format that the canvas will most likely get.
+const canvasFormat = (win, hdr) => (hdr ? "rgba16float" : win.navigator.gpu.getPreferredCanvasFormat());
+
 export async function createBackground(
 	acquire,
 	canvas,
@@ -154,16 +201,33 @@ export async function createBackground(
 		fullMap = false,
 	} = {},
 ) {
+	// Firefox 162 has WebGPU without video frames, and refuses the shaders over them.
+	if (!globalThis.GPUDevice?.prototype.importExternalTexture) throw new Error("WebGPU cannot read video here");
 	const surface = await acquire(canvas);
 	const device = surface.device;
 	let background;
 	let validation;
-	device.pushErrorScope("validation");
+	let pipelines;
 	try {
+		pipelines = compiler(device);
+		const win = canvas.ownerDocument.defaultView;
+		const extended = hdr && win.matchMedia("(dynamic-range: high)").matches;
+		const [pipes] = await Promise.all([
+			pipelines.compute([
+				"analyze",
+				"artwork",
+				...(palette ? ["pick"] : []),
+				...(render ? ["video", "tint", "across", "down", "displace"] : []),
+			]),
+			render && pipelines.output(canvasFormat(win, extended)).ready,
+		]);
+		device.pushErrorScope("validation");
 		try {
 			background = start(
 				surface,
 				canvas,
+				pipes,
+				pipelines.output,
 				{ settings, hdr, overrides, palette, render, onError, profile, fullMap },
 				batch ? acquire.joinPresentation : undefined,
 			);
@@ -176,13 +240,16 @@ export async function createBackground(
 	} catch (error) {
 		if (background) background.destroy();
 		else surface.free();
-		throw error;
+		const refused = await pipelines?.refused;
+		throw refused ? new Error(refused.message) : error;
 	}
 }
 
 function start(
 	surface,
 	canvas,
+	pipes,
+	outputFor,
 	{ settings, hdr, overrides, palette, render, onError, profile, fullMap },
 	joinPresentation,
 ) {
@@ -191,7 +258,6 @@ function start(
 	const win = canvas.ownerDocument.defaultView;
 	const high = win.matchMedia("(dynamic-range: high)");
 	const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
-	const module = device.createShaderModule({ label: "Braccato background", code: shader });
 	const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
 	const uniforms = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 	const data = new Float32Array(32);
@@ -211,25 +277,14 @@ function start(
 		textureBytes: 0,
 	};
 	const options = backgroundSettings(settings, true, overrides);
-	const compute = (entryPoint) => {
-		const p = device.createComputePipeline({
-			label: `Braccato ${entryPoint}`,
-			layout: "auto",
-			compute: { module, entryPoint },
-		});
-		return { p, layout: p.getBindGroupLayout(0) };
-	};
 	const bind = (pipe, resources) =>
 		device.createBindGroup({
 			layout: pipe.layout,
 			entries: Object.entries(resources).map(([binding, resource]) => ({ binding: Number(binding), resource })),
 		});
 	// A video frame goes into the map, or only to its analysis.
-	const videoCapture = render && compute("video");
-	let videoPick;
-	const analyze = compute("analyze");
-	const blurPipes = render && ["tint", "across", "down"].map((entryPoint) => compute(entryPoint));
-	let artCapture;
+	const { video: videoCapture, pick: videoPick, analyze, artwork: artCapture, displace: warp } = pipes;
+	const blurPipes = [pipes.tint, pipes.across, pipes.down];
 	const views = new Set();
 	function texture(width, height, format = "rgba16float", usage = GPUTextureUsage.STORAGE_BINDING) {
 		const tex = device.createTexture({
@@ -260,7 +315,6 @@ function start(
 	}
 	if (render) allocateMaps();
 	const shifts = render && texture(WARP_GRID, WARP_GRID);
-	const warp = render && compute("displace");
 	const warpGroup = render && bind(warp, { [PARAMS]: { buffer: uniforms }, [INTO]: shifts.view });
 	const analysis = device.createBuffer({
 		label: "Palette and dimming",
@@ -329,7 +383,7 @@ function start(
 		bindOutput();
 	}
 	function bindOutput() {
-		if (!output || !blurred) return;
+		if (!output?.p || !blurred) return;
 		outputGroup = bind(output, {
 			[SAMPLER]: sampler,
 			[SOURCE]: blurred.picture.view,
@@ -387,20 +441,25 @@ function start(
 		dimUntil = 0;
 		lastDim = lastPalette = Number.NEGATIVE_INFINITY;
 	}
-	function configure() {
+	function whenReady({ ready }, then) {
+		ready
+			.then(() => {
+				if (disposed) return;
+				bindOutput();
+				then();
+			})
+			.catch(fail);
+	}
+	const wanted = () => !!hdr && high.matches;
+	function configure(range = wanted()) {
 		// Reconfiguring clears the canvas, even if playback is paused.
 		pendingPresentation = drawing && haveMap;
 		nextDraw = 0;
-		extended = surface.configure(!!hdr && high.matches);
+		extended = surface.configure(range);
 		const format = ctx.getConfiguration()?.format;
 		if (!format) throw Error("Missing background canvas configuration");
-		const p = device.createRenderPipeline({
-			label: "background output",
-			layout: "auto",
-			vertex: { module, entryPoint: "cover" },
-			fragment: { module, entryPoint: "output", targets: [{ format }] },
-		});
-		output = { p, layout: p.getBindGroupLayout(0) };
+		output = outputFor(format);
+		if (!output.p) whenReady(output, schedule);
 		bindOutput();
 		size = `${canvas.width}x${canvas.height}`;
 		canvas.dataset.range = extended ? "hdr" : "sdr";
@@ -463,12 +522,11 @@ function start(
 	}
 	function display() {
 		if (!render) return;
-		try {
+		// Keep the picture until the next one can follow it at once.
+		whenReady(outputFor(canvasFormat(win, wanted())), () => {
 			configure();
 			schedule();
-		} catch (error) {
-			fail(error);
-		}
+		});
 	}
 	function playbackChanged() {
 		last = -1;
@@ -542,7 +600,6 @@ function start(
 				height,
 			]);
 			allocateMaps();
-			artCapture ??= compute("artwork");
 			artGroups = maps.map(({ view }, i) =>
 				bind(artCapture, {
 					[SAMPLER]: sampler,
@@ -594,7 +651,10 @@ function start(
 		}
 		try {
 			if (surface.lost) throw Error("Background device lost");
-			if (render && size !== `${canvas.width}x${canvas.height}`) configure();
+			if (render && size !== `${canvas.width}x${canvas.height}`) {
+				// While the display changes, the output for its new range may still be on its way.
+				configure(outputFor(canvasFormat(win, wanted())).p ? wanted() : extended);
+			}
 			if (video && (source.readyState < 2 || source.seeking || !source.videoWidth)) return;
 			const dt = last < 0 ? 0 : clamp(now - last, 0, 100);
 			last = now;
@@ -627,7 +687,8 @@ function start(
 				late = drawing && !capture;
 				dirty = false;
 			}
-			const present = drawing && due && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
+			const present =
+				drawing && due && output.p && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
 			function continueAnimation() {
 				watchVideo();
 				if (
@@ -662,7 +723,6 @@ function start(
 				metrics.imports++;
 				position = source.currentTime;
 				dirty = false;
-				if (!capture) videoPick ??= compute("pick");
 				frame = bind(capture ? videoCapture : videoPick, {
 					[PARAMS]: { buffer: uniforms },
 					[FRAME]: external,

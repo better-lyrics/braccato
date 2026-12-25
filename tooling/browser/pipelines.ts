@@ -1,10 +1,11 @@
-// The lyrics start with pipelines from the asynchronous calls, whatever a theme asks
+// The lyrics and the background start with pipelines from the asynchronous calls, whatever a theme asks
 // for. A theme that changes on screen has its own at once. A compile that fails ends on a new device or
 // on WebGL2.
 import { runReport } from "./harness";
 
 runReport(`
     const core = await import("/js/renderer.js");
+    const { createBackground } = await import("/dist/background.js");
     const media = window.matchMedia;
     const high = Object.assign(new EventTarget(), { matches: false });
     window.matchMedia = q => q === "(dynamic-range: high)" ? high : media.call(window, q);
@@ -171,6 +172,43 @@ runReport(`
       };
       report["one refused pipeline at the start is tried again"] = await create(1) === "webgpu";
       report["with all of them refused WebGL2 draws the lyrics"] = await create(Infinity) === "webgl2";
+
+      const cover = document.createElement("canvas");
+      cover.width = cover.height = 64;
+      cover.getContext("2d").fillRect(0, 0, 64, 64);
+      for (const palette of [false, true]) {
+        const before = blocking.length, canvas = document.createElement("canvas");
+        mount.append(canvas);
+        let error;
+        const background = await createBackground(core.load.acquireBackground, canvas, {
+          palette, hdr: true, onError: e => { error = e },
+        });
+        background.setSource(cover);
+        await until(() => error || background.metrics.presentations > 1);
+        // Moved to another display, the canvas can change its size with the range.
+        const release = hold();
+        high.matches = true;
+        high.dispatchEvent(new Event("change"));
+        canvas.width += 40;
+        background.resize();
+        const kept = background.metrics.presentations;
+        await until(() => error || background.metrics.presentations > kept);
+        report["a background" + (palette ? " with a palette" : "") + " is drawn at a new size while the display changes"] =
+          !error && canvas.dataset.range === "sdr";
+        release();
+        for (const range of ["hdr", "sdr"]) {
+          high.matches = range === "hdr";
+          high.dispatchEvent(new Event("change"));
+          await until(() => error || canvas.dataset.range === range);
+          const shown = background.metrics.presentations;
+          background.resize();
+          await until(() => error || background.metrics.presentations > shown);
+        }
+        background.destroy();
+        canvas.remove();
+        if (error) throw error;
+        report["no pipeline of a background" + (palette ? " with a palette" : "") + " is made at once"] = blocking.length === before;
+      }
       return report;
     } finally {
       window.matchMedia = media;
