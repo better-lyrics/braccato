@@ -2,7 +2,7 @@ import type { LineLanguages } from "./language";
 import type { BackgroundSource, BackgroundTrack, LyricLine, MainTrack, Syllable, TrackTiming } from "./line";
 import { groupFieldsOf } from "./line-group-fields";
 import { textSyllables } from "./line-syllables-from-text";
-import { trackText } from "./line-text";
+import { syllablesText, trackText } from "./line-text";
 import { backgroundTrack, isSpanTimed, mainTrack, timedSyllables } from "./line-track";
 import type { WordTiming } from "./word-timing";
 
@@ -33,6 +33,8 @@ interface LineFields {
 
 const LETTER = /[\p{L}\p{N}\p{M}]/u;
 const TEXT_WORD = /\S+/g;
+// Text whose letters fold one by one, so words that spell it leave nothing over.
+const ASCII_TEXT = /^[\t\n -~]*$/;
 
 const isLetter = (char: string | undefined) => char !== undefined && LETTER.test(char);
 
@@ -52,6 +54,7 @@ function textAfterWords(text: string, count: number): string {
 // words as the text has leave only letters they did not spell, and words that do not spell the text keep the text
 // words after theirs.
 function untimedRest(text: string, words: readonly WordTiming[], splitChar: string): string {
+	if (ASCII_TEXT.test(text) && !LETTER.test(splitChar) && text === syllablesText(words, splitChar)) return "";
 	const spelled = words.map((word) => word.text + word.sep).join("");
 	const covered = [...spelled.matchAll(TEXT_WORD)].length;
 	const coversEveryTextWord = [...text.matchAll(TEXT_WORD)].length <= covered;

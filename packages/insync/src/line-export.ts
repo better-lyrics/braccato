@@ -1,5 +1,6 @@
 import type { LyricLine } from "./line";
 import { anyTrackBounds, effectiveBounds } from "./line-bounds";
+import { hasMainLyrics } from "./line-predicates";
 import { type SyncProgress, isSyncableLine } from "./line-sync-progress";
 import { backgroundText } from "./line-text";
 import { memoBySplitCharacter } from "./memo-by-identity";
@@ -8,7 +9,7 @@ import type { Bounds } from "./word-bounds";
 // -- Predicates ---------------------------------------------------------------
 
 function isExportedLine(line: LyricLine, splitChar: string): boolean {
-	if (isSyncableLine(line, splitChar)) return anyTrackBounds(line) !== null;
+	if (hasMainLyrics(line, splitChar)) return anyTrackBounds(line) !== null;
 	return effectiveBounds(line) !== null && !!backgroundText(line, splitChar)?.trim();
 }
 

@@ -189,9 +189,11 @@ function readInlineAlternates(container: XmlReadElement): ReadonlyMap<XmlReadEle
 		translated.add(language);
 		read.set(span, language);
 	}
+	const romanized = directWithRole(container, "x-roman");
+	if (romanized.length === 0) return read;
 	const paragraph = paragraphOf(container);
 	const romanLanguage = paragraph ? romanLanguageOf(paragraph) : undefined;
-	const roman = directWithRole(container, "x-roman").find((span) => inlineLanguage(span) === romanLanguage);
+	const roman = romanized.find((span) => inlineLanguage(span) === romanLanguage);
 	if (roman && romanLanguage) read.set(roman, romanLanguage);
 	return read;
 }
