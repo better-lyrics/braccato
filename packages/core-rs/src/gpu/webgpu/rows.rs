@@ -3,6 +3,29 @@
 
 use super::{BlurInput, Quad};
 
+/// How far a quad turned or skewed about its centre reaches from there, across and down. It is
+/// packed as in vs_affine.
+fn turned(quad: &Quad) -> Option<(f32, f32)> {
+    if quad.ramp[3] > -524288. || quad.wave[2] <= 0. {
+        return None;
+    }
+    let packed = -quad.ramp[3] as u32;
+    let (sin, cos) = ((packed & 1023) as f32 * std::f32::consts::TAU / 1024.).sin_cos();
+    let skew = |bits: u32| (((bits & 127) as f32 - 64.) / 0.75).to_radians().tan().abs();
+    let (w, h) = (quad.rect[2].abs() / 2., quad.rect[3].abs() / 2.);
+    let (across, down) = (w + h * skew(packed >> 10), h + w * skew(packed >> 17));
+    Some((cos.abs() * across + sin.abs() * down, sin.abs() * across + cos.abs() * down))
+}
+
+/// The columns of a quad that is not a plate.
+fn sides(quad: &Quad) -> (f32, f32) {
+    let [x, _, w, _] = quad.rect;
+    match turned(quad) {
+        Some((reach, _)) => (x + w / 2. - reach, x + w / 2. + reach),
+        None => (x.min(x + w), x.max(x + w)),
+    }
+}
+
 /// Overshooting animations can put a quad's far edge above its origin.
 pub(super) fn span(quad: &Quad) -> (f32, f32) {
     // Custom plate vertices are fractions of the line box and can extend
@@ -13,6 +36,9 @@ pub(super) fn span(quad: &Quad) -> (f32, f32) {
     }
     let y = quad.rect[1];
     let h = quad.rect[3];
+    if let Some((_, reach)) = turned(quad) {
+        return (y + h / 2. - reach, y + h / 2. + reach);
+    }
     if h < 0. {
         (y + h, y)
     } else {
@@ -212,33 +238,48 @@ pub(super) enum Step {
     Strip,
 }
 
-/// Every canvas Chrome presents costs it about as much as the lyrics' own frame logic, so what
-/// changes is kept on one: a strip over the base canvas, as tall as the lines that are moving.
-/// Moving it draws both, so it only goes where the changes have settled.
+/// Every canvas Chrome presents costs it about as much as the lyrics' own frame logic, and it
+/// blends every pixel of the ones that changed. So what changes is kept on one strip, only as tall
+/// as the lines that are moving. Moving it draws the rows around it too, so it goes where the
+/// changes have settled, and less readily once a move turns out not to last.
 #[derive(Default)]
 pub(super) struct Split {
     at: Option<Rows>,
     /// Localized updates in a row on a whole canvas.
-    frames: i32,
+    frames: u32,
+    /// Frames to stay on a whole canvas first.
+    wait: u32,
+    /// Frames since the view was split, and since the strip last moved.
+    age: u32,
+    since: u32,
     /// What changed since the strip was last as short as it could be, and for how many frames.
     seen: Option<Rows>,
     loose: u32,
+    /// The rows the strip was placed for.
+    held: Option<Rows>,
+    /// Whether the last move made the strip shorter, and how often it then had to grow right back.
+    shrank: bool,
+    regrown: u32,
 }
 
 impl Split {
     /// Rows kept on each side of a change, for the next words and their glow.
-    const PAD: u32 = 24;
+    const PAD: u32 = 8;
     /// A strip this much taller than it has to be, for this many frames, shrinks.
-    const SLACK: u32 = 96;
-    const PATIENCE: u32 = 10;
+    const SLACK: u32 = 64;
+    const PATIENCE: u32 = 6;
     /// Heights come in steps, so most moves keep the canvas's size and with it its textures.
-    const STEP: u32 = 32;
+    const STEP: u32 = 16;
+    /// A split that ends within this many frames was not worth its cost.
+    const BRIEF: u32 = 10;
+    /// Changes this many frames apart can belong to one animation, such as the words of a duet.
+    const PAUSE: u32 = 60;
 
     /// The page's styles or position do not allow a strip. They seldom change, so do not look
     /// at them again on every other frame.
     #[cfg(target_arch = "wasm32")]
     pub fn refused() -> Self {
-        Self { frames: -120, ..Self::default() }
+        Self { wait: 2 * Self::PAUSE, ..Self::default() }
     }
 
     pub fn active(&self) -> bool {
@@ -246,12 +287,17 @@ impl Split {
     }
 
     pub fn next(&mut self, changed: Option<Rows>, height: u32) -> Step {
+        self.age = self.age.saturating_add(1);
+        self.since = self.since.saturating_add(1);
         let whole = |rows: Rows| height < 144 || rows.len() * 4 >= height * 3;
         let Some(rows) = changed.filter(|&rows| !whole(rows)) else {
-            *self = Self::default();
-            return Step::Whole;
+            return self.join();
         };
         let Some(at) = self.at else {
+            if self.wait > 0 {
+                self.wait -= 1;
+                return Step::Whole;
+            }
             if rows.len() > height / 2 {
                 self.frames = 0;
                 return Step::Whole;
@@ -261,23 +307,35 @@ impl Split {
             if self.frames < if rows.len() <= height / 4 { 2 } else { 4 } {
                 return Step::Whole;
             }
+            *self = Self::default();
             return self.place(rows, height);
         };
         if !at.contains(rows) {
-            // Growing keeps the rows that were changing; a line elsewhere starts over.
-            let near = rows.top < at.bottom && at.top < rows.bottom;
-            let to = if near { self.seen.map_or(rows, |seen| seen.union(rows)) } else { rows };
+            // Growing keeps the rows that were changing; a line elsewhere starts over, unless
+            // the two take turns.
+            let near = (rows.top < at.bottom && at.top < rows.bottom) || self.since < Self::BRIEF;
+            let again = self.since < Self::PAUSE;
+            let keep = if again { self.held } else { self.seen }.filter(|_| near);
+            let to = keep.map_or(rows, |keep| keep.union(rows));
             if whole(to) {
-                *self = Self::default();
-                return Step::Whole;
+                return self.join();
+            }
+            // Rows that change once in a while, with a video's colors for example, would
+            // have it shrink and grow for as long as they do.
+            if !again {
+                self.regrown = 0;
+            } else if near && self.shrank {
+                self.regrown = (self.regrown + 1).min(4);
             }
             return self.place(to, height);
         }
         let seen = self.seen.map_or(rows, |seen| seen.union(rows));
         if at.len() > seen.len() + 2 * Self::PAD + Self::STEP + Self::SLACK {
             self.loose += 1;
-            if self.loose >= Self::PATIENCE {
-                return self.place(seen, height);
+            if self.loose >= Self::PATIENCE << self.regrown {
+                let step = self.place(seen, height);
+                self.shrank = true;
+                return step;
             }
             self.seen = Some(seen);
         } else {
@@ -287,11 +345,25 @@ impl Split {
         Step::Strip
     }
 
+    fn join(&mut self) -> Step {
+        let brief = self.at.is_some() && self.age < Self::BRIEF;
+        let wait = if brief { Self::PAUSE } else { self.wait.saturating_sub(1) };
+        *self = Self { wait, ..Self::default() };
+        Step::Whole
+    }
+
     fn place(&mut self, rows: Rows, height: u32) -> Step {
         let tall = (rows.len() + 2 * Self::PAD).next_multiple_of(Self::STEP).min(height);
         let top = rows.top.saturating_sub((tall - rows.len()) / 2).min(height - tall);
         let at = Rows { top, bottom: top + tall };
-        *self = Self { at: Some(at), seen: Some(rows), ..Self::default() };
+        *self = Self {
+            at: Some(at),
+            seen: Some(rows),
+            held: Some(rows),
+            age: self.age,
+            regrown: self.regrown,
+            ..Self::default()
+        };
         Step::Place(at)
     }
 }
@@ -328,9 +400,9 @@ impl Columns {
             if q.wave[2] == Quad::PLATE {
                 return None;
             }
-            let [x, _, w, _] = q.rect;
-            first = first.min(x.min(x + w));
-            last = last.max(x.max(x + w));
+            let (left, right) = sides(q);
+            first = first.min(left);
+            last = last.max(right);
         }
         if last <= first {
             return None;
@@ -350,12 +422,8 @@ impl Columns {
 
     pub fn fits(self, quads: &[Quad]) -> bool {
         quads.iter().all(|q| {
-            let [x, _, w, _] = q.rect;
-            if w < 0. {
-                x + w >= self.left && x <= self.right
-            } else {
-                x >= self.left && x + w <= self.right
-            }
+            let (left, right) = sides(q);
+            left >= self.left && right <= self.right
         })
     }
 }
@@ -536,16 +604,19 @@ mod tests {
         let mut split = Split::default();
         assert_eq!(split.next(rows(300, 380), 800), Step::Whole);
         let Step::Place(first) = split.next(rows(300, 380), 800) else { panic!("two local frames split the view") };
-        assert!(first.contains(Rows { top: 276, bottom: 404 }) && first.len() == 128);
+        assert_eq!(first, Rows { top: 292, bottom: 388 });
         for _ in 0..100 {
-            assert_eq!(split.next(rows(310, 395), 800), Step::Strip);
+            assert_eq!(split.next(rows(310, 385), 800), Step::Strip);
         }
         // A second row joins in: one move covers both.
-        let Step::Place(both) = split.next(rows(390, 460), 800) else { panic!("grows") };
+        let Step::Place(both) = split.next(rows(380, 460), 800) else { panic!("grows") };
         assert!(both.contains(Rows { top: 310, bottom: 460 }));
+        for _ in 0..20 {
+            assert_eq!(split.next(rows(320, 450), 800), Step::Strip);
+        }
         // A line elsewhere takes the strip with it, and the last rows end it at the edge.
         let Step::Place(last) = split.next(rows(760, 800), 800) else { panic!("moves") };
-        assert_eq!((last.bottom, last.len()), (800, 96));
+        assert_eq!((last.bottom, last.len()), (800, 64));
         // A glide has the whole view move.
         assert_eq!(split.next(rows(0, 800), 800), Step::Whole);
         assert!(!split.active());
@@ -568,5 +639,53 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(split.next(line, 800), Step::Strip);
         }
+    }
+
+    #[test]
+    fn changes_that_keep_coming_back_stop_moving_the_strip() {
+        let rows = |top, bottom| Some(Rows { top, bottom });
+        let moves = |changed: &dyn Fn(usize) -> Option<Rows>| {
+            let mut split = Split::default();
+            (0..1200).filter(|&i| matches!(split.next(changed(i), 800), Step::Place(_))).count()
+        };
+        // A sung row in a video's color, over the one being sung, on a fast display.
+        assert!(moves(&|i| if i % 8 == 0 { rows(400, 620) } else { rows(515, 620) }) <= 6);
+        // Every line in such a color: the view is whole again before a strip can pay for itself.
+        assert!(moves(&|i| if i % 4 == 0 { None } else { rows(300, 380) }) <= 20);
+        // Two lines that take turns.
+        assert!(moves(&|i| if i % 2 == 0 { rows(100, 180) } else { rows(420, 500) }) <= 2);
+        // Each word's glow grows for `up` frames and fades before the next one.
+        let glow = |i: usize, up: u32| match i as u32 % 42 {
+            i if i < up => 58 * (i + 1) / up,
+            i => 58 * (42 - i) / (42 - up),
+        };
+        for up in [1, 3, 6, 12] {
+            assert!(moves(&|i| rows(300 - glow(i, up), 380 + glow(i, up))) <= 12);
+        }
+        // Two voices whose words start a little or half a word apart.
+        for apart in [5, 21] {
+            assert!(moves(&|i| rows(300 - glow(i, 1), 480 + glow(i + apart, 1))) <= 12);
+        }
+    }
+
+    #[test]
+    fn a_turned_word_reaches_past_its_box() {
+        let word = Quad { rect: [0., 100., 200., 40.], wave: [0., 0., 5., 0.], ..Default::default() };
+        let packed =
+            |turn: u32, x: u32, y: u32| Quad { ramp: [0., 0., 0., -((turn | x << 10 | y << 17) as f32)], ..word };
+        let close = |quad: &Quad, top: f32, bottom: f32| {
+            let (a, b) = span(quad);
+            assert!((a - top).abs() < 0.1 && (b - bottom).abs() < 0.1, "{a} {b}");
+        };
+        close(&packed(0, 64, 64), 100., 140.);
+        close(&packed(256, 64, 64), 20., 220.);
+        // An eighth of a turn, either way.
+        close(&packed(128, 64, 64), 120. - 84.85, 120. + 84.85);
+        close(&packed(896, 64, 64), 120. - 84.85, 120. + 84.85);
+        // The sides stay upright while the top and bottom edges slope by 20 degrees.
+        close(&packed(0, 64, 79), 120. - 56.4, 120. + 56.4);
+        let (left, right) = sides(&packed(0, 109, 64));
+        assert!((left + 34.64).abs() < 0.1 && (right - 234.64).abs() < 0.1, "{left} {right}");
+        assert_eq!(sides(&Quad { rect: [50., 0., -20., 9.], ..word }), (30., 50.));
     }
 }
