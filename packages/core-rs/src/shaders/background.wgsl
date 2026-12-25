@@ -6,7 +6,7 @@ struct Params {
     grid: vec4f,   // width, sample count, percentile index, inverse width
     map: vec4f,    // inverse map size, inverse canvas size
     timing: vec4f, // now, dim transition, strength, palette blend (-1 skips palette)
-    palette: vec4f, // inverse grid height, stability, cut detection, filtered direct input
+    palette: vec4f, // inverse grid height, stability, cut detection, place in a texel (-1 off)
     brightness: f32, // fixed linear gain, independent of automatic dimming
     corner: vec2f, // from the middle of a map texel to the place this frame samples
 }
@@ -35,16 +35,22 @@ fn spatial(uv: vec2f) -> vec3f {
     let e = vec2f(d.x,-d.y);
     return 0.25*(videoAt(uv+d)+videoAt(uv-d)+videoAt(uv+e)+videoAt(uv-e));
 }
+// The frame before it is blended with history, for its analysis.
+@group(0) @binding(9) var raw: texture_storage_2d<rgba16float, write>;
 // Nearly every sample of a large frame misses the cache. While history averages over
 // many frames, each of them can do with one of the four places, taken in turn.
 @compute @workgroup_size(8,8) fn video(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
     if any(uv > vec2f(1.)) { return; }
-    if params.light.x == 1. {
-        textureStore(into,id.xy,vec4f(spatial(uv),1.));
-    } else {
-        blend(id.xy,videoAt(uv+params.corner));
-    }
+    var c: vec3f;
+    if params.light.x == 1. { c = spatial(uv); } else { c = videoAt(uv+params.corner); }
+    textureStore(raw,id.xy,vec4f(c,1.));
+    blend(id.xy,c);
+}
+// Only for the analysis.
+@compute @workgroup_size(8,8) fn pick(@builtin(global_invocation_id) id: vec3u) {
+    let uv = (vec2f(id.xy)+.5)*params.map.xy;
+    if all(uv < vec2f(1.)) { textureStore(raw,id.xy,vec4f(videoAt(uv+params.corner),1.)); }
 }
 @compute @workgroup_size(8,8) fn artwork(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
@@ -225,22 +231,15 @@ fn gridUV(i: u32) -> vec2f {
     return (vec2f(f32(i%w),f32(i/w)) + .5)*vec2f(params.grid.w,params.palette.x);
 }
 @compute @workgroup_size(256)
-fn analyzeVideo(@builtin(local_invocation_index) lane:u32) {
+fn analyze(@builtin(local_invocation_index) lane:u32) {
     for (var i = lane; i < u32(params.grid.y); i += 256u) {
-        let uv = gridUV(i);
-        if params.palette.w > 0. {
-            // The nearest texel of the map, before it is blended with history.
-            addPixel(encode(spatial((floor(uv/params.map.xy)+.5)*params.map.xy)));
-        } else {
-            addPixel(textureSampleBaseClampToEdge(frame,linearSampler,uv).rgb);
+        var uv = gridUV(i);
+        // 0.5 is the nearest texel. 0 averages the four around the nearest corner: with
+        // one sample in each, fine detail would otherwise look brighter than it is.
+        if params.palette.w >= 0. {
+            uv = (floor(uv/params.map.xy+0.5-params.palette.w)+params.palette.w)*params.map.xy;
         }
-    }
-    reduce(lane);
-}
-@compute @workgroup_size(256)
-fn analyzeMap(@builtin(local_invocation_index) lane:u32) {
-    for (var i = lane; i < u32(params.grid.y); i += 256u) {
-        addPixel(encode(sampleAt(gridUV(i))));
+        addPixel(encode(sampleAt(uv)));
     }
     reduce(lane);
 }

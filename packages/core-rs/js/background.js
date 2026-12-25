@@ -11,6 +11,7 @@ const RESULT = 5;
 const LIGHTING = 6;
 const KERNEL = 7;
 const INTO = 8;
+const RAW = 9;
 const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
@@ -189,10 +190,10 @@ function start(
 		textureBytes: 0,
 	};
 	const options = backgroundSettings(settings, true, overrides);
-	const compute = (entryPoint, layout = "auto") => {
+	const compute = (entryPoint) => {
 		const p = device.createComputePipeline({
 			label: `Braccato ${entryPoint}`,
-			layout,
+			layout: "auto",
 			compute: { module, entryPoint },
 		});
 		return { p, layout: p.getBindGroupLayout(0) };
@@ -202,28 +203,12 @@ function start(
 			layout: pipe.layout,
 			entries: Object.entries(resources).map(([binding, resource]) => ({ binding: Number(binding), resource })),
 		});
-	// Every video frame is a new external texture, so what reads it shares one group.
-	const frameLayout =
-		render &&
-		device.createPipelineLayout({
-			bindGroupLayouts: [
-				device.createBindGroupLayout({
-					entries: [
-						{ binding: SAMPLER, sampler: {} },
-						{ binding: PARAMS, buffer: {} },
-						{ binding: HISTORY, texture: {} },
-						{ binding: FRAME, externalTexture: {} },
-						{ binding: RESULT, buffer: { type: "storage" } },
-						{ binding: INTO, storageTexture: { format: "rgba16float" } },
-					].map((entry) => ({ ...entry, visibility: GPUShaderStage.COMPUTE })),
-				}),
-			],
-		});
-	const videoCapture = render && compute("video", frameLayout);
-	const videoAnalysis = compute("analyzeVideo", frameLayout || undefined);
+	// A video frame goes into the map, or only to its analysis.
+	const videoCapture = render && compute("video");
+	let videoPick;
+	const analyze = compute("analyze");
 	const blurPipes = render && ["tint", "across", "down"].map((entryPoint) => compute(entryPoint));
 	let artCapture;
-	let mapAnalysis;
 	const views = new Set();
 	function texture(width, height, format = "rgba16float", usage = GPUTextureUsage.STORAGE_BINDING) {
 		const tex = device.createTexture({
@@ -259,6 +244,15 @@ function start(
 		size: 224,
 		usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
 	});
+	const analysisGroup = ({ view }) =>
+		bind(analyze, {
+			[SAMPLER]: sampler,
+			[SOURCE]: view,
+			[PARAMS]: { buffer: uniforms },
+			[RESULT]: { buffer: analysis },
+		});
+	const raw = texture(options.width, options.height);
+	const rawGroup = analysisGroup(raw);
 	const shared = surface.palette;
 	const timer =
 		profile && device.features.has("timestamp-query")
@@ -486,8 +480,8 @@ function start(
 		video = source?.tagName === "VIDEO";
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
-		if (drawing) configureBlur(config.passes);
 		resetAnalysis();
+		if (drawing) configureBlur(config.passes);
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
 		if (!source || (!drawing && !palette)) {
 			source = null;
@@ -514,7 +508,6 @@ function start(
 			]);
 			allocateMaps();
 			artCapture ??= compute("artwork");
-			mapAnalysis ??= compute("analyzeMap");
 			artGroups = maps.map(({ view }, i) =>
 				bind(artCapture, {
 					[SAMPLER]: sampler,
@@ -524,14 +517,7 @@ function start(
 					[INTO]: maps[1 - i].view,
 				}),
 			);
-			mapGroups ??= maps.map(({ view }) =>
-				bind(mapAnalysis, {
-					[SAMPLER]: sampler,
-					[SOURCE]: view,
-					[PARAMS]: { buffer: uniforms },
-					[RESULT]: { buffer: analysis },
-				}),
-			);
+			mapGroups ??= maps.map(analysisGroup);
 			fadeStart = win.performance.now();
 			faded = 0;
 		}
@@ -630,12 +616,13 @@ function start(
 				metrics.imports++;
 				position = source.currentTime;
 				dirty = false;
-				frame = bind(videoAnalysis, {
+				if (!capture) videoPick ??= compute("pick");
+				frame = bind(capture ? videoCapture : videoPick, {
 					[SAMPLER]: sampler,
 					[PARAMS]: { buffer: uniforms },
 					[FRAME]: external,
-					[RESULT]: { buffer: analysis },
-					...(render ? { [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
+					[RAW]: raw.view,
+					...(capture ? { [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
 				});
 			}
 			if (capture && video) {
@@ -657,13 +644,14 @@ function start(
 			}
 			if (capture || publish) {
 				const p = encoder.beginComputePass({ timestampWrites: capture ? stamp(0) : undefined });
-				const run = (pipe, group, width = 1, height = 1) => {
+				const run = (pipe, group, x = 1, y = 1) => {
 					p.setPipeline(pipe.p);
 					p.setBindGroup(0, group);
-					p.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+					p.dispatchWorkgroups(Math.ceil(x), Math.ceil(y));
 				};
+				const pipe = !video ? artCapture : capture ? videoCapture : videoPick;
+				run(pipe, video ? frame : artGroups[index], options.width / 8, options.height / 8);
 				if (capture) {
-					run(video ? videoCapture : artCapture, video ? frame : artGroups[index], options.width, options.height);
 					index = 1 - index;
 					haveMap = true;
 					imported = now;
@@ -671,10 +659,10 @@ function start(
 				}
 				if (capture && drawing)
 					for (const { pipe, groups, width, height } of blurred.steps)
-						run(pipe, groups[index % groups.length], width, height);
-				// Sample a video's own frame, never the smoothed map.
+						run(pipe, groups[index % groups.length], width / 8, height / 8);
+				// Analyze a video's own frame, never the smoothed map.
 				if (dim || publish) {
-					run(video ? videoAnalysis : mapAnalysis, video ? frame : mapGroups[index]);
+					run(analyze, video ? rawGroup : mapGroups[index]);
 					metrics.analyses++;
 				}
 				p.end();
@@ -717,13 +705,13 @@ function start(
 				1 / gridHeight,
 				video && published ? config.stability : 0,
 				Number(video && published && config.sceneCut),
-				Number(video && palette),
+				video ? (palette && (!capture || response < 1) ? 0 : 0.5) : -1,
 				config.brightness,
 				0,
 				(turn % 2 ? -0.25 : 0.25) / options.width,
 				(turn % 3 ? -0.25 : 0.25) / options.height,
 			]);
-			if (capture) turn = (turn + 1) % 4;
+			if (importing) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
 			if (present) {
 				pendingPresentation = false;
