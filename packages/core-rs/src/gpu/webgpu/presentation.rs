@@ -36,7 +36,7 @@ pub(super) struct Viewport<'a> {
     pub step: u32,
 }
 
-/// The rows of the lyric image that are changing, on a canvas over the base one. Its sticky
+/// Some rows of the lyric image, on a canvas over the base one. Its sticky
 /// CSS box matches the base canvas, with only its own rows backed by
 /// pixels. Keep the device resources across glides, but detach the canvas.
 pub(super) struct Strip {
@@ -56,12 +56,12 @@ impl Drop for Strip {
 }
 
 impl Strip {
-    fn new(ctx: &Context, source: &HtmlCanvasElement) -> Option<Self> {
+    fn new(ctx: &Context, source: &HtmlCanvasElement, class: &str) -> Option<Self> {
         use wasm_bindgen::JsCast;
         let canvas: HtmlCanvasElement = source.owner_document()?.create_element("canvas").ok()?.unchecked_into();
         let surface = ctx._instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).ok()?;
         canvas.set_attribute("aria-hidden", "true").ok()?;
-        canvas.set_class_name("brs-canvas");
+        canvas.set_class_name(class);
         let globals = Globals::new(&ctx.device, "moving rows");
         Some(Self { surface, canvas, globals, config: None, columns: None, attached: false })
     }
@@ -77,6 +77,7 @@ impl Strip {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         mut config: wgpu::SurfaceConfiguration,
         view: Viewport<'_>,
+        after: &HtmlCanvasElement,
         area: Rows,
         columns: Option<Columns>,
     ) -> Option<()> {
@@ -89,7 +90,7 @@ impl Strip {
         config.height = area.bottom - area.top;
         self.canvas.style().set_css_text(&source.style().css_text());
         // The theme may paint artwork directly on the canvas (Sunset FM).
-        // Draw that background exactly once, behind the strip.
+        // Draw that background exactly once, behind the strips.
         // Moves must not be animated either.
         for property in ["background", "box-shadow", "backdrop-filter", "outline", "transition"] {
             self.canvas.style().set_property_with_priority(property, "none", "important").ok()?;
@@ -122,7 +123,7 @@ impl Strip {
             self.config = Some(config);
         }
         if !self.attached {
-            source.parent_node()?.insert_before(&self.canvas, source.next_sibling().as_ref()).ok()?;
+            source.parent_node()?.insert_before(&self.canvas, after.next_sibling().as_ref()).ok()?;
             self.attached = true;
         }
         Some(())
@@ -141,7 +142,7 @@ fn acquire(surface: &wgpu::Surface<'_>) -> Option<wgpu::SurfaceTexture> {
 impl Gpu {
     pub fn reset_presentation(&mut self) {
         if let Some(context) = self.context.as_mut() {
-            context.detach_strip();
+            context.detach_strips();
         }
         self.redraw();
     }
@@ -221,14 +222,13 @@ impl Gpu {
     }
 }
 
-/// The canvases a frame presents. While the strip shows the changing rows, the base canvas keeps
-/// its last presentation, with nothing in those rows.
+/// The canvases a frame presents: the base one with everything on it, or strips. The first strip
+/// has the changing rows. The other two have the rows above and below it, and keep their last
+/// presentation until it moves.
 #[derive(Default)]
 pub(super) struct Surfaces {
     pub base: Option<wgpu::SurfaceTexture>,
-    pub strip: Option<wgpu::SurfaceTexture>,
-    /// The rows to leave out of the base, as the strip has them.
-    pub cut: Option<Rows>,
+    pub strips: [Option<wgpu::SurfaceTexture>; 3],
     pub hidden: Ends,
 }
 
@@ -247,10 +247,16 @@ impl Context {
         self.split.active()
     }
 
-    fn detach_strip(&mut self) {
-        self.window = None;
+    fn detach_strips(&mut self) {
         self.split = Split::default();
-        if let Some(strip) = &mut self.strip {
+        self.show_base();
+    }
+
+    /// Without the strips the base canvas shows its image again (see `.brs-strip` in style.rs).
+    /// The policy keeps counting towards the next split.
+    fn show_base(&mut self) {
+        self.window = None;
+        for strip in &mut self.strips {
             strip.detach();
         }
     }
@@ -282,14 +288,14 @@ impl Context {
         let fresh = !self.split.active();
         let step = self.split.next(damage, self.config.height);
         if step != Step::Whole {
-            if let Some(frame) = self.acquire_strip(view, canvas, step, matched, fresh) {
+            if let Some(frame) = self.acquire_strips(view, canvas, step, matched, fresh) {
                 return Some(frame);
             }
-            // A failed configuration or acquisition must never leave a
-            // stale strip over the complete fallback image.
-            self.detach_strip();
+            // A failed configuration or acquisition must never leave a mix
+            // of new and stale strips over the complete fallback image.
+            self.detach_strips();
             self.split = Split::refused();
-            if let Some(strip) = &mut self.strip {
+            for strip in &mut self.strips {
                 strip.config = None;
             }
         }
@@ -304,23 +310,15 @@ impl Context {
     pub(super) fn present_surfaces(&mut self, frame: Surfaces) {
         if let Some(texture) = frame.base {
             self.queue.present(texture);
+            self.show_base();
         }
-        match frame.strip {
-            Some(texture) => self.queue.present(texture),
-            None => self.detach_strip_after_whole(),
+        for texture in frame.strips.into_iter().flatten() {
+            self.queue.present(texture);
         }
         self.patches.clear();
     }
 
-    /// The base has the whole image again. The policy keeps counting towards the next split.
-    fn detach_strip_after_whole(&mut self) {
-        self.window = None;
-        if let Some(strip) = &mut self.strip {
-            strip.detach();
-        }
-    }
-
-    fn acquire_strip(
+    fn acquire_strips(
         &mut self,
         view: Viewport<'_>,
         canvas: &[Quad],
@@ -333,21 +331,35 @@ impl Context {
             (view.step < width).then(|| Columns::fit(hidden.middle(canvas), width, view.css.0, view.step)).flatten()
         };
         let mut frame = Surfaces::default();
-        let (area, hidden) = match step {
+        self.window = Some(match step {
             Step::Whole => return None,
             Step::Place(area) => {
                 if !one_to_one(view.source, height) || (fresh && !can_split(&crate::dom::computed(view.source))) {
                     return None;
                 }
-                if self.strip.is_none() {
-                    self.strip = Some(Strip::new(self, view.source)?);
+                if self.strips.is_empty() {
+                    let classes = ["brs-canvas brs-strip", "brs-canvas", "brs-canvas"];
+                    let strips = classes.into_iter().map(|class| Strip::new(self, view.source, class));
+                    self.strips = strips.collect::<Option<_>>()?;
                 }
-                let hidden = area.hidden(canvas, height, view.css.1);
-                let strip = self.strip.as_mut()?;
-                strip.place((&self.device, &self.queue), self.config.clone(), view, area, columns(hidden))?;
-                frame.base = Some(acquire(&self.surface)?);
-                frame.cut = Some(area);
-                (area, hidden)
+                let strip = area.hidden(canvas, height, view.css.1);
+                let mut after = view.source.clone();
+                for (index, rows) in area.split(height).into_iter().enumerate() {
+                    let moving = index == 0;
+                    let part = &mut self.strips[index];
+                    let blank = |rows: Rows| rows.hidden(canvas, height, view.css.1).middle(canvas).is_empty();
+                    if !moving && (rows.len() == 0 || blank(rows)) {
+                        part.detach();
+                        continue;
+                    }
+                    let columns = if moving { columns(strip) } else { None };
+                    part.place((&self.device, &self.queue), self.config.clone(), view, &after, rows, columns)?;
+                    frame.strips[index] = Some(acquire(&part.surface)?);
+                    if moving {
+                        after = part.canvas.clone();
+                    }
+                }
+                (area, strip)
             }
             Step::Strip => {
                 // A word often stays in the same rows for hundreds of frames.
@@ -358,18 +370,17 @@ impl Context {
                 if hidden != last {
                     hidden = area.hidden(canvas, height, view.css.1);
                 }
-                let strip = self.strip.as_mut()?;
+                let strip = self.strips.first_mut()?;
                 if strip.columns.is_some_and(|c| !c.fits(matched.middle(canvas)) && !c.fits(hidden.middle(canvas))) {
                     // A duet can introduce text on the opposite side.
                     let to = columns(hidden);
-                    strip.place((&self.device, &self.queue), self.config.clone(), view, area, to)?;
+                    strip.place((&self.device, &self.queue), self.config.clone(), view, view.source, area, to)?;
                 }
+                frame.strips[0] = Some(acquire(&strip.surface)?);
                 frame.hidden = hidden;
                 (area, hidden)
             }
-        };
-        self.window = Some((area, hidden));
-        frame.strip = Some(acquire(&self.strip.as_ref()?.surface)?);
+        });
         Some(frame)
     }
 }

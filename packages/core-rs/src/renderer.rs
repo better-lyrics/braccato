@@ -1212,7 +1212,8 @@ impl View {
         if !self.typesetter.has_fonts() {
             self.measured = None;
             self.prior = None;
-            self.gpu.reset_presentation();
+            // No frame can be drawn, so what is on the strips stays.
+            self.gpu.redraw();
         }
         self.relayout(true);
         self.release_textures();
@@ -3203,16 +3204,18 @@ fn distance(rect: layout::Rect, x: f32, y: f32) -> f32 {
 }
 
 fn install_stylesheet(doc: &web_sys::Document) {
-    if doc.get_element_by_id(style::STYLE_ID).is_some() {
+    let Some(head) = doc.head() else { return };
+    // A page can hold another build of this package, whose rules may differ.
+    let sheets = head.children();
+    let ours = |el: Element| el.id() == style::STYLE_ID && el.text_content().as_deref() == Some(style::CSS);
+    if (0..sheets.length()).filter_map(|i| sheets.item(i)).any(ours) {
         return;
     }
     let el = element(doc, "style", "");
     el.set_id(style::STYLE_ID);
     el.set_text_content(Some(style::CSS));
-    if let Some(head) = doc.head() {
-        // First in the head, so every page stylesheet comes after it in the cascade.
-        let _ = head.insert_before(&el, head.first_child().as_ref());
-    }
+    // First in the head, so every page stylesheet comes after it in the cascade.
+    let _ = head.insert_before(&el, head.first_child().as_ref());
 }
 
 impl Drop for View {

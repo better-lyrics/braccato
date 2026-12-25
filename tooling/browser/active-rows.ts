@@ -1,5 +1,5 @@
-// Compare the live WebGPU canvases, the strip that changes and the base one that
-// keeps its last frame, with a fresh full-size render of the same synthetic lyrics.
+// Compare the live WebGPU canvases, the strip that changes and the ones that keep the
+// rows above and below it, with a fresh full-size render of the same synthetic lyrics.
 import { runReport } from "./harness";
 
 runReport(`
@@ -12,7 +12,7 @@ runReport(`
   const gpu = GPUCanvasContext.prototype, queue = GPUQueue.prototype;
   const acquire = gpu.getCurrentTexture, submit = queue.submit;
   const pending = new Set(), saved = new Map();
-  let submits = 0, baseDraws = 0, widest = 0;
+  let submits = 0, moves = 0, widest = 0;
   const base = mount.querySelector("canvas");
   gpu.getCurrentTexture = function() {
     if (this.canvas.parentElement === mount) pending.add(this.canvas);
@@ -22,7 +22,7 @@ runReport(`
     submit.call(this, buffers);
     if (!pending.size) return;
     submits++;
-    if (pending.has(base)) baseDraws++;
+    if (pending.size > 1 || pending.has(base)) moves++;
     widest = Math.max(widest, pending.size);
     for (const canvas of pending) {
       const copy = saved.get(canvas) ?? document.createElement("canvas");
@@ -33,17 +33,21 @@ runReport(`
     }
     pending.clear();
   };
+  const strips = () => [...mount.querySelectorAll("canvas")].filter(c => c !== base);
+  const top = c => Math.round((parseFloat(c.style.paddingTop) || 0) * base.height / parseFloat(base.style.height));
+  // Chrome blends everything under the changing strip again on each frame.
+  const apart = () => getComputedStyle(base).contentVisibility === "hidden" &&
+    strips().sort((a, b) => top(a) - top(b)).every((c, i, all) => !i || top(all[i-1]) + all[i-1].height <= top(c));
   const matches = () => {
     const whole = document.createElement("canvas");
     whole.width = base.width;
     whole.height = base.height;
     const ctx = whole.getContext("2d");
-    for (const canvas of mount.querySelectorAll("canvas")) {
+    for (const canvas of strips()) {
       const copy = saved.get(canvas);
       if (!copy) return false;
       const x = Math.round((parseFloat(canvas.style.paddingLeft) || 0) * base.width / parseFloat(base.style.width));
-      const y = Math.round((parseFloat(canvas.style.paddingTop) || 0) * base.height / parseFloat(base.style.height));
-      ctx.drawImage(copy, x, y);
+      ctx.drawImage(copy, x, top(canvas));
     }
     const actual = ctx.getImageData(0, 0, whole.width, whole.height).data;
     const expected = pixels(view);
@@ -76,16 +80,24 @@ runReport(`
       await wait();
     };
     for (let i=0; i<12; i++) await tick(.25 + i/30);
-    const strips = [...mount.querySelectorAll("canvas")].slice(1);
-    const entered = widest === 2 && strips.length === 1 && strips[0].height < base.height / 2;
-    submits = baseDraws = 0;
+    const first = strips();
+    const entered = widest > 1 && widest < 4 && first.length === widest && first[0].height < base.height / 2;
+    submits = moves = 0;
     const start = view.stats().drawnFrames;
     for (let i=0; i<54; i++) await tick(.65 + i/30);
     const frames = view.stats().drawnFrames - start;
-    // Both canvases change only when the strip follows the lyrics to another line.
-    const stable = frames > 40 && baseDraws <= 6 && strips.every(c => c.isConnected);
+    // The other canvases change only when the strip follows the lyrics to another line.
+    const stable = frames > 40 && moves <= 6 && first[0].isConnected;
     const batched = submits === frames;
-    const forward = mount.querySelectorAll("canvas").length === 2 && matches();
+    const alone = apart();
+    // Better Lyrics clones the page before it asks for the picture that goes into the clone.
+    const ghost = mount.cloneNode(true);
+    const forward = strips().length > 1 && matches();
+    const copy = view.snapshot();
+    ghost.querySelector("canvas").replaceWith(copy);
+    mount.after(ghost);
+    const cloned = ghost.querySelectorAll("canvas").length > 1 && getComputedStyle(copy).contentVisibility === "visible";
+    ghost.remove();
     // The reference snapshot put everything back on the base canvas. Artwork the next
     // split finds on it must stay behind the changing lyrics.
     base.style.backgroundColor = "rgb(21, 43, 65)";
@@ -95,7 +107,7 @@ runReport(`
     pass.setPipeline = function(next) {
       if (!rejected && pending.size > 1 && next.label.startsWith("batched ")) {
         rejected = true;
-        throw new Error("reject a two-canvas batch");
+        throw new Error("reject a batch for several canvases");
       }
       return pipeline.call(this, next);
     };
@@ -104,15 +116,23 @@ runReport(`
       getComputedStyle(c).visibility === "visible" && getComputedStyle(c).backgroundColor === "rgb(21, 43, 65)");
     const decorated = [...mount.querySelectorAll("canvas")].filter(c =>
       getComputedStyle(c).backdropFilter !== "none" || getComputedStyle(c).outlineStyle !== "none");
-    const backward = mount.querySelectorAll("canvas").length === 2 && matches();
+    const backward = strips().length > 1 && apart() && matches();
+    for (let i=0; i<12; i++) await tick(1.2 - i/30);
+    const parted = strips().length > 1;
+    submits = 0;
+    view.setFonts([], false, false);
+    const kept = parted && submits === 1 && strips().length === 0;
     return {
       "the changing lines move to one short strip": entered,
       "a themed background stays visible exactly once": painted.length === 1 && painted[0] === base,
       "only the base paints the backdrop filter and outline": decorated.length === 1 && decorated[0] === base,
-      "changing words leave the base canvas alone": stable,
+      "changing words leave the other canvases alone": stable,
+      "nothing lies under the changing strip": alone,
       "moving the strip takes one submission": batched,
+      "a copy shows in a clone of the split view": cloned,
       "overlapping glows match a complete redraw": forward,
-      "a two-canvas fallback leaves no old pixels on rewind": rejected && backward
+      "a fallback for several canvases leaves no old pixels on rewind": rejected && backward,
+      "taking the fonts away leaves the whole picture": kept
     };
   } finally {
     gpu.getCurrentTexture = acquire;

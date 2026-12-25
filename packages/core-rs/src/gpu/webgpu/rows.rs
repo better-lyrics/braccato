@@ -190,8 +190,14 @@ impl Rows {
         Self { top: self.top.min(other.top), bottom: self.bottom.max(other.bottom) }
     }
 
-    fn len(self) -> u32 {
+    pub fn len(self) -> u32 {
         self.bottom - self.top
+    }
+
+    /// These rows, those above them and those below them, which can be none.
+    #[cfg(target_arch = "wasm32")]
+    pub fn split(self, height: u32) -> [Self; 3] {
+        [self, Self { top: 0, bottom: self.top }, Self { top: self.bottom, bottom: height }]
     }
 }
 

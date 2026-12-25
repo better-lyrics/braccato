@@ -34,7 +34,7 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        base: Option<&js_sys::Array>,
+        rest: Option<&js_sys::Array>,
         pointer: u32,
         length: u32,
         tiles: u32,
@@ -62,7 +62,7 @@ extern "C" {
         groups: &JsValue,
         texture: &JsValue,
         globals: &JsValue,
-        base: Option<&js_sys::Array>,
+        rest: Option<&js_sys::Array>,
         pointer: u32,
         length: u32,
         edges_ptr: u32,
@@ -154,9 +154,9 @@ fn pack_ranges<'a>(ranges: &'a mut Ranges, lines: &[MaskLine], mips: &[LineMips]
 
 impl Context {
     pub(super) fn submit_batch(&mut self, frame: &presentation::Surfaces, draw: Draw<'_>) -> bool {
-        let (texture, globals) = match (&frame.strip, &self.strip, &frame.base) {
-            (Some(texture), Some(strip), _) => (texture, &strip.globals),
-            (None, _, Some(texture)) => (texture, &self.canvas_globals),
+        let (texture, globals) = match (&frame.strips[0], &frame.base) {
+            (Some(texture), _) => (texture, &self.strips[0].globals),
+            (None, Some(texture)) => (texture, &self.canvas_globals),
             _ => return false,
         };
         let Some(pages) = &self.pages else { return false };
@@ -232,18 +232,16 @@ impl Context {
             }
             let texture = texture.texture.as_webgpu()?;
             let globals = globals.buffer.as_webgpu()?;
-            // Keep the common single-target call allocation-free. Where the strip
-            // moves, the base is drawn from the same upload without its rows.
-            let base = if let (Some(base), Some(cut)) = (&frame.base, frame.cut) {
-                Some(js_sys::Array::of4(
-                    base.texture.as_webgpu()?.as_ref(),
-                    self.canvas_globals.buffer.as_webgpu()?.as_ref(),
-                    &cut.top.into(),
-                    &cut.bottom.into(),
-                ))
-            } else {
-                None
-            };
+            // Keep the common single-target call allocation-free. Where the strip moves,
+            // the rows above and below it use the same upload and command encoder.
+            let mut rest = None;
+            for (texture, strip) in frame.strips.iter().zip(&self.strips).skip(1) {
+                if let Some(texture) = texture {
+                    let targets = rest.get_or_insert_with(js_sys::Array::new);
+                    targets.push(texture.texture.as_webgpu()?.as_ref());
+                    targets.push(strip.globals.buffer.as_webgpu()?.as_ref());
+                }
+            }
             let count = draw.canvas.len() as u32;
             if self.tiled && (masks.is_some() || draw.dirty != 0) && groups.glow.is_none() {
                 groups.glow = Some(
@@ -292,7 +290,7 @@ impl Context {
                     &groups.masks.as_ref()?.1,
                     texture.as_ref(),
                     globals.as_ref(),
-                    base.as_ref(),
+                    rest.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     records.as_ptr() as u32,
@@ -330,7 +328,7 @@ impl Context {
                     bindings,
                     texture.as_ref(),
                     globals.as_ref(),
-                    base.as_ref(),
+                    rest.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     tiles,

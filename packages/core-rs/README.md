@@ -458,8 +458,9 @@ the same placement, source masks, local quads and kernel. An instanced clear let
 share the atlas with those cached results. A frame with unchanged instances, textures and viewport
 skips the draw.
 
-During a run of small changes in an SDR web view, a second, shorter canvas can cover
-the rows that move. A glide that leaves those rows returns to the full surface.
+During a run of small changes in a scrolling web view, the rows that move get a shorter
+canvas of their own, and two more keep the lyrics above and below them. The full canvas
+then only shows what the page paints on it, such as a background. A glide returns to it.
 Stage views can omit transparent space above the lyrics. Both keep the original CSS
 box and the full viewport coordinates for fades and hit testing. Use `snapshot()` for
 a copy of the full image. Accessing the live `canvas` restores a single full-size

@@ -473,6 +473,11 @@ impl Renderer {
             fonts
         };
         let mut view = self.shared.view.borrow_mut();
+        if !fonts.has_fonts() {
+            // Nothing can be drawn from here on, so put the whole image back on its canvas first.
+            view.gpu.redraw();
+            view.frame(self.shared.now.ms(), false);
+        }
         fonts.dictionaries = std::mem::take(&mut view.typesetter.dictionaries);
         view.typesetter = fonts;
         view.fonts_changed();
@@ -907,6 +912,8 @@ impl Renderer {
         copy.set_height(source.height() + skip);
         let _ = copy.set_attribute("style", &source.get_attribute("style").unwrap_or_default());
         copy.set_class_name(&source.class_name());
+        // The page may have been cloned with the strips, whose rule in style.rs hides what they replace.
+        let _ = copy.style().set_property_with_priority("content-visibility", "visible", "important");
         if skip != 0 {
             let _ = copy.style().remove_property("padding-top");
         }
