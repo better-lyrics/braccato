@@ -24,7 +24,8 @@
 //! 3. Each region is drawn onto the canvas as one quad, scaled back up with bilinear filtering.
 //!
 //! Small single-colour text glows combine steps 1 and 2 in a single compute pass.
-//! They composite and blur scalar coverage in workgroup memory at one to two texels per sigma.
+//! They composite and blur scalar coverage in workgroup memory at one to three texels per sigma.
+//! Beside a cached blur of whole lines, their result is copied into the atlas.
 //!
 //! Coordinates follow WebGPU everywhere: row 0 of a texture, drawn into or read, is its top row.
 //!
@@ -158,7 +159,7 @@ struct Pages {
 /// Two textures the size of the atlas, blurred from one into the other and back.
 struct Atlas {
     // Held so the views stay valid: dropping a texture destroys it.
-    _textures: [wgpu::Texture; 2],
+    textures: [wgpu::Texture; 2],
     views: [wgpu::TextureView; 2],
     width: u32,
     height: u32,
@@ -550,7 +551,7 @@ struct Context {
     blur: wgpu::RenderPipeline,
     clear_blur: wgpu::RenderPipeline,
     glow: Option<wgpu::ComputePipeline>,
-    glow_view: Option<wgpu::TextureView>,
+    glow_target: Option<glow::Target>,
     tiled: bool,
     blur_cache: BlurCache,
     page_pipelines: [PagePipelines; 2],
@@ -1138,7 +1139,7 @@ impl Context {
             blur,
             clear_blur,
             glow,
-            glow_view: None,
+            glow_target: None,
             tiled: false,
             blur_cache: BlurCache::default(),
             page_pipelines,
@@ -1458,14 +1459,18 @@ impl Context {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.atlas_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                // Small glows are copied in. A compute pass could write them here
+                // directly, but storage usage costs the texture its compression.
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
             })
         };
         let textures = [make(), make()];
         let views = [textures[0].create_view(&Default::default()), textures[1].create_view(&Default::default())];
-        Atlas { _textures: textures, views, width, height }
+        Atlas { textures, views, width, height }
     }
 
     fn bind_group<const N: usize>(
@@ -1504,7 +1509,7 @@ impl Context {
             )
         };
         let [atlas, _] = Self::atlas_views(&self.atlas, &self.empty);
-        let result = if self.tiled { self.glow_view.as_ref().unwrap() } else { atlas };
+        let result = if self.tiled { &self.glow_target.as_ref().unwrap().view } else { atlas };
         if self.bindings.canvas.is_none() {
             self.bindings.canvas = Some(quad(&self.canvas_globals.buffer, result));
         }
@@ -2109,7 +2114,11 @@ impl Gpu {
         // rendered earlier. Seeking back always selects the same mip level.
         let video_edge = self.fade.edge_color[0] < 0.;
         let dynamic = |q: &Quad| q.lit[0] < 0. || q.unlit[0] < 0. || (video_edge && q.wave[1] > 0.);
-        let tiled = has_jobs && compact && glow::fits(regions, atlas_used);
+        let tiled = has_jobs
+            && context.glow.is_some()
+            && atlas_used.0 <= glow::SIZE.width
+            && atlas_used.1 <= glow::SIZE.height
+            && glow::fits(regions, jobs, 0..regions.len());
         let atlas_size = has_jobs.then(|| {
             if tiled {
                 (glow::SIZE.width, glow::SIZE.height)
@@ -2201,9 +2210,7 @@ impl Gpu {
                 context.bindings.strips.clear();
             }
         }
-        if tiled {
-            context.glow_view.get_or_insert_with(|| glow::target(&context.device));
-        } else if let Some((width, height)) = atlas_size {
+        if let (false, Some((width, height))) = (tiled, atlas_size) {
             if context.atlas.as_ref().is_none_or(|a| a.width != width || a.height != height) {
                 context.atlas = Some(context.create_atlas(width, height));
                 context.atlas_globals.write(
@@ -2228,7 +2235,18 @@ impl Gpu {
         let dirty_count = dirty.len() as u32;
         let mut upload = std::mem::take(&mut context.upload);
         upload.clear();
-        let tiles = (tiled && blurring).then(|| glow::pack(&mut upload, jobs, regions, dirty, self.fade.hdr));
+        let plain = compact && tiled && regions.iter().all(|r| r.region.params[0] <= 2.);
+        let place = if tiled { glow::Place::Shown { plain } } else { glow::Place::Copied };
+        // Which regions are dirty depends on the last frame, and the render
+        // passes round differently. Offscreen, a frame has to be the same in
+        // any order. The native tests still compare both.
+        let copying = cfg!(any(target_arch = "wasm32", test)) && context.glow.is_some();
+        let tiles = (blurring && (tiled || copying && glow::fits(regions, jobs, dirty.iter().copied()))).then(|| {
+            context.glow_target.get_or_insert_with(|| glow::target(&context.device));
+            glow::pack(&mut upload, jobs, regions, dirty, self.fade.hdr, place)
+        });
+        let mut copies = [[0; 6]; glow::MAX_JOBS];
+        let copies = (tiles.is_some() && !tiled).then(|| glow::copies(&mut copies, regions, dirty));
         let canvas_at = upload.len() as u64;
         let jobs_at = canvas_at + std::mem::size_of_val(canvas) as u64;
         if blurring {
@@ -2272,6 +2290,8 @@ impl Gpu {
                     canvas,
                     upload: data,
                     tiles,
+                    plain,
+                    copies,
                     sources: job_count,
                     dirty: if blurring { dirty_count } else { 0 },
                     partial,
@@ -2340,6 +2360,16 @@ impl Gpu {
                 pass.set_pipeline(context.glow.as_ref().unwrap());
                 pass.set_bind_group(0, &bindings.glow.as_ref().unwrap().1, &[]);
                 pass.dispatch_workgroups(count, 1, 1);
+                drop(pass);
+                if let (Some(copies), Some(from), Some(to)) = (copies, &context.glow_target, atlas) {
+                    for &[from_x, from_y, x, y, width, height] in copies {
+                        encoder.copy_texture_to_texture(
+                            glow::corner(&from.texture, from_x, from_y),
+                            glow::corner(&to.textures[0], x, y),
+                            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                        );
+                    }
+                }
             } else if let (true, Some(atlas), Some(jobs_bind), Some(blur_binds)) =
                 (blurring, atlas.as_ref(), bindings.jobs.as_ref(), bindings.blur.as_ref())
             {

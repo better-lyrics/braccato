@@ -6,6 +6,7 @@ runCheck(async check => {
   for (const mode of [
     "text only",
     "compact glow",
+    "copied glow",
     "blur atlas",
     "exact weights",
     "weighted glow",
@@ -20,7 +21,11 @@ runCheck(async check => {
     const weightedGlow = ${mode === "weighted glow"};
     const masksOnly = ${mode === "weights only"};
     const exact = ${mode === "exact weights"} || weightedGlow || masksOnly;
-    const atlas = ${mode === "blur atlas" || mode === "exact weights"};
+    // Beside a cached line blur, small glows are copied into its atlas.
+    // A sharper glow around a longer word still takes the render passes.
+    const copied = ${mode === "copied glow" || mode === "exact weights"};
+    const passes = ${mode === "blur atlas"};
+    const atlas = copied || passes;
     const plain = ${mode === "text only"};
     const core = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const { memory } = await core.default();
@@ -32,6 +37,7 @@ runCheck(async check => {
     const dispatch = compute.setPipeline;
     const encoder = GPUCommandEncoder.prototype;
     const begin = encoder.beginRenderPass;
+    const copy = encoder.copyTextureToTexture;
     let rejected = 0;
     if (plain) {
       encoder.beginRenderPass = function(descriptor) {
@@ -42,7 +48,11 @@ runCheck(async check => {
         return begin.call(this, descriptor);
       };
     }
-    let glow = 0, mips = 0;
+    let glow = 0, mips = 0, copies = 0;
+    encoder.copyTextureToTexture = function(...args) {
+      copies++;
+      return copy.apply(this, args);
+    };
     compute.setPipeline = function(pipeline) {
       if (pipeline.label === "batched glow") glow++;
       return dispatch.call(this, pipeline);
@@ -71,7 +81,7 @@ runCheck(async check => {
       const settings = plain || masksOnly
         ? "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 0px;"
         : atlas
-          ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: 8px;"
+          ? "--blyrics-line-blur: 0 3px 4px; --blyrics-highlight-glow-radius-from: " + (passes ? "4px;" : "8px;")
           : "--blyrics-line-blur: 0; --blyrics-highlight-glow-radius-from: 16px;";
       const weight = exact
         ? "--blyrics-font-weight-stages: exact; --blyrics-word-pulse-weight: 330; --blyrics-font-weight: 450; " +
@@ -85,7 +95,7 @@ runCheck(async check => {
       const backdrop = gradient ? "--blyrics-backdrop: linear-gradient(180deg, #213344 0%, #161115 100%);" : "";
       view.setTheme(".blyrics-container { --blyrics-font-size: 40px; --blyrics-glow-color: red; " + settings + weight + background + backdrop + " }");
       view.setLyrics(Array.from({ length: atlas ? 4 : 1 }, (_, i) => {
-        const part = { words: "Glowing", startTimeMs: i * 6700, durationMs: atlas || exact ? 1700 : 5000 };
+        const part = { words: passes ? "illuminatinglight" : "Glowing", startTimeMs: i * 6700, durationMs: atlas || exact ? 1700 : 5000 };
         return { ...part, durationMs: 5000, parts: [part] };
       }), {});
       view.setTime(.1, false);
@@ -93,13 +103,13 @@ runCheck(async check => {
       freeze();
       passUndrawn(2000);
       pixels(.15);
-      glow = mips = masks = clears = batched = 0;
+      glow = mips = masks = clears = copies = batched = 0;
       const expected = pixels(.35);
       // Existing command groups must upload from the new Wasm buffer.
       memory.grow(1);
       const other = pixels(.65);
       const fast = batched;
-      const prepared = masks === (exact ? 2 : 0) && clears === (atlas ? 2 : 0);
+      const prepared = masks === (exact ? 2 : 0) && clears === (passes ? 2 : 0) && copies === (copied ? 2 : 0);
       const filtered = {glow, mips, masks, clears, fast};
       general = 0;
       failNext = true;
@@ -120,6 +130,7 @@ runCheck(async check => {
       proto.setPipeline = original;
       compute.setPipeline = dispatch;
       if (plain) encoder.beginRenderPass = begin;
+      encoder.copyTextureToTexture = copy;
       view.destroy();
       view.free();
     }

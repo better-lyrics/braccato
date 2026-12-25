@@ -51,7 +51,7 @@ export function textPipelines(device, format, source, stride, memory, kind, pale
 	const filter = { magFilter: "linear", minFilter: "linear" };
 	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
 	const blur = device.createSampler(filter);
-	return { device, module, stride, text, line, blur, memory, palette };
+	return { device, module, stride, text, line, blur, memory, palette, glows: new Map() };
 }
 
 function bind(device, program, ...resources) {
@@ -116,30 +116,40 @@ export function textBindings(programs, pages, atlas, buffer) {
 	return { programs, pages, atlas, buffer, targets: new Map() };
 }
 
-export function glowBindings(programs, pages, atlas, buffer, code, size) {
-	const { device, line } = programs;
-	programs.glow ??= device.createComputePipeline({
-		label: "batched glow",
-		layout: "auto",
-		compute: { module: device.createShaderModule({ code }), entryPoint: "cs_main" },
-	});
-	const source = bind(device, programs.glow, { buffer, size }, pages, line, atlas, { buffer: programs.palette });
-	return { ...textBindings(programs, pages, atlas, buffer), source };
+// The canvas samples `atlas`. If that isn't where the glows are written, `to`
+// is its texture and submitBatch gets the rectangles to copy there.
+export function glowBindings(programs, pages, atlas, buffer, code, size, result, from, to) {
+	const { device, line, glows } = programs;
+	let glow = glows.get(code);
+	if (!glow) {
+		glow = device.createComputePipeline({
+			label: "batched glow",
+			layout: "auto",
+			compute: { module: device.createShaderModule({ code }), entryPoint: "cs_main" },
+		});
+		glows.set(code, glow);
+	}
+	const source = bind(device, glow, { buffer, size }, pages, line, result, { buffer: programs.palette });
+	return { ...textBindings(programs, pages, atlas, buffer), glow, source, from, to };
 }
 
-function dispatchGlow(groups, encoder, tiles) {
-	const {
-		programs: { glow },
-		source,
-	} = groups;
+function dispatchGlow(groups, encoder, tiles, copies) {
+	const { glow, source, from, to } = groups;
 	const compute = encoder.beginComputePass();
 	compute.setPipeline(glow);
 	compute.setBindGroup(0, source);
 	compute.dispatchWorkgroups(tiles);
 	compute.end();
+	for (let i = 0; i < copies?.length; i += 6) {
+		encoder.copyTextureToTexture(
+			{ texture: from, origin: [copies[i], copies[i + 1]] },
+			{ texture: to, origin: [copies[i + 2], copies[i + 3]] },
+			[copies[i + 4], copies[i + 5]],
+		);
+	}
 }
 
-export function submitBatch(groups, texture, globals, rest, pointer, length, tiles, count) {
+export function submitBatch(groups, texture, globals, rest, pointer, length, tiles, copies, count) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
 	// writeBuffer copies the Wasm slice before it returns. The text instances
@@ -147,7 +157,7 @@ export function submitBatch(groups, texture, globals, rest, pointer, length, til
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
 	const background = backgrounds?.get(device)?.(encoder);
-	if (tiles) dispatchGlow(groups, encoder, tiles);
+	if (tiles) dispatchGlow(groups, encoder, tiles, copies);
 	present(groups, encoder, texture, globals, rest, groups.source ? length - count * stride : 0, count, background);
 }
 
@@ -262,6 +272,7 @@ export function submitMasks(
 	lineCount,
 	glow,
 	tiles,
+	copies,
 	count,
 	sources,
 	dirty,
@@ -289,7 +300,7 @@ export function submitMasks(
 
 	if (ranges.length > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
 	if (glow) {
-		if (tiles) dispatchGlow(glow, encoder, tiles);
+		if (tiles) dispatchGlow(glow, encoder, tiles, copies);
 		present(glow, encoder, texture, globals, rest, length - count * stride, count, background);
 		return;
 	}

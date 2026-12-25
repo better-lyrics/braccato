@@ -12,10 +12,12 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).expect("read WGSL");
         let source = if matches!(shader, "quad" | "glow") {
-            let ink_path = "src/shaders/ink.wgsl";
-            println!("cargo:rerun-if-changed={ink_path}");
-            let ink = std::fs::read_to_string(ink_path).expect("read palette shader");
-            let combined = format!("{source}\n{ink}");
+            let mut combined = source;
+            for shared in ["src/shaders/mask.wgsl", "src/shaders/ink.wgsl"] {
+                println!("cargo:rerun-if-changed={shared}");
+                combined.push('\n');
+                combined.push_str(&std::fs::read_to_string(shared).expect("read shared WGSL"));
+            }
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             std::fs::write(out.join(format!("{name}.wgsl")), &combined).unwrap();
             combined

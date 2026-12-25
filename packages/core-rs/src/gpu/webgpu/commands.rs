@@ -28,6 +28,9 @@ extern "C" {
         buffer: &JsValue,
         shader: &str,
         size: u32,
+        result: &JsValue,
+        from: &JsValue,
+        to: Option<&JsValue>,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = submitBatch)]
     fn submit_frame(
@@ -38,6 +41,8 @@ extern "C" {
         pointer: u32,
         length: u32,
         tiles: u32,
+        // Not a view: recording a background first can grow the Wasm memory.
+        copies: Option<Vec<u32>>,
         count: u32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = maskBindings)]
@@ -72,6 +77,7 @@ extern "C" {
         line_count: u32,
         glow: Option<&JsValue>,
         tiles: u32,
+        copies: Option<Vec<u32>>,
         count: u32,
         sources: u32,
         dirty: u32,
@@ -102,10 +108,11 @@ pub(super) enum Commands {
 #[derive(Default)]
 pub(super) struct Groups {
     capacity: u64,
-    // A cached blur can switch between the compact and regular atlases
-    // without replacing either texture.
-    text: Option<(bool, JsValue)>,
-    glow: Option<JsValue>,
+    // The canvas reads the blur atlas or, second, the glows' own texture. It
+    // can switch between them without replacing either.
+    text: [Option<JsValue>; 2],
+    // To copy, to show, and to show with the plain shader.
+    glow: [Option<JsValue>; 3],
     masks: Option<(u64, JsValue)>,
 }
 
@@ -113,6 +120,10 @@ pub(super) struct Draw<'a> {
     pub canvas: &'a [Quad],
     pub upload: &'a [u8],
     pub tiles: Option<u32>,
+    /// Whether `glow::plain` can draw them.
+    pub plain: bool,
+    /// From `glow::copies`, if the canvas reads the glows from the blur atlas.
+    pub copies: Option<&'a [[u32; 6]]>,
     pub sources: u32,
     /// Number of blur regions to rebuild. Zero draws from resident textures.
     pub dirty: u32,
@@ -187,7 +198,7 @@ impl Context {
 
         let need_mips = pages.mips.iter().any(|line| line.ready < line.wanted);
         let mut ranges = [[0; 3]; 3 * MAX_LINES];
-        let masks = if self.lines.is_empty() && !need_mips && (draw.dirty == 0 || self.tiled) {
+        let masks = if self.lines.is_empty() && !need_mips && (draw.dirty == 0 || draw.tiles.is_some()) {
             None
         } else {
             let Some((edges, _)) = &self.glyph_data else {
@@ -243,15 +254,27 @@ impl Context {
                 }
             }
             let count = draw.canvas.len() as u32;
-            if self.tiled && (masks.is_some() || draw.dirty != 0) && groups.glow.is_none() {
-                groups.glow = Some(
+            let shown = usize::from(self.tiled);
+            let atlas_view = if self.tiled { &self.glow_target.as_ref()?.view } else { atlas };
+            // With new masks, a frame reads the glows from here even if none changed.
+            let glowing = draw.tiles.is_some() || (self.tiled && masks.is_some());
+            let glow = &mut groups.glow[shown + usize::from(draw.plain)];
+            if glowing && glow.is_none() {
+                let target = self.glow_target.as_ref()?;
+                let copied = if self.tiled { None } else { Some(self.atlas.as_ref()?.textures[0].as_webgpu()?) };
+                let shader = self.ink.glow();
+                let plain = draw.plain.then(|| glow::plain(shader));
+                *glow = Some(
                     glow_bindings(
                         program,
                         pages.view.as_webgpu()?.as_ref(),
-                        self.glow_view.as_ref()?.as_webgpu()?.as_ref(),
+                        atlas_view.as_webgpu()?.as_ref(),
                         stream.buffer.as_webgpu()?.as_ref(),
-                        self.ink.glow(),
+                        plain.as_deref().unwrap_or(shader),
                         glow::MAX_BYTES as u32,
+                        target.view.as_webgpu()?.as_ref(),
+                        target.texture.as_webgpu()?.as_ref(),
+                        copied.map(|texture| texture.as_ref()),
                     )
                     .ok()?,
                 );
@@ -298,8 +321,9 @@ impl Context {
                     0,
                     ranges,
                     self.lines.len() as u32,
-                    if self.tiled { groups.glow.as_ref() } else { None },
+                    if glowing { glow.as_ref() } else { None },
                     draw.tiles.unwrap_or(0),
+                    draw.copies.map(|c| c.as_flattened().to_vec()),
                     count,
                     draw.sources,
                     draw.dirty,
@@ -308,21 +332,20 @@ impl Context {
                 .ok()
             } else {
                 let (bindings, tiles) = if draw.dirty == 0 {
-                    if groups.text.as_ref().is_none_or(|(kind, _)| *kind != self.tiled) {
-                        groups.text = Some((
-                            self.tiled,
+                    if groups.text[shown].is_none() {
+                        groups.text[shown] = Some(
                             text_bindings(
                                 program,
                                 pages.view.as_webgpu()?.as_ref(),
-                                (if self.tiled { self.glow_view.as_ref()? } else { atlas }).as_webgpu()?.as_ref(),
+                                atlas_view.as_webgpu()?.as_ref(),
                                 stream.buffer.as_webgpu()?.as_ref(),
                             )
                             .ok()?,
-                        ));
+                        );
                     }
-                    (&groups.text.as_ref()?.1, 0)
+                    (groups.text[shown].as_ref()?, 0)
                 } else {
-                    (groups.glow.as_ref()?, draw.tiles?)
+                    (glow.as_ref()?, draw.tiles?)
                 };
                 submit_frame(
                     bindings,
@@ -332,6 +355,7 @@ impl Context {
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     tiles,
+                    draw.copies.map(|c| c.as_flattened().to_vec()),
                     count,
                 )
                 .ok()
