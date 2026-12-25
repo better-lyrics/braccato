@@ -1,5 +1,29 @@
 # @braccato/core
 
+## 2.0.0-beta.39
+
+### Minor Changes
+
+- 4390dcb: The animated background is painted 30 times a second by default, instead of on every refresh. Themes with fewer than 8 rounds of blur or a speed above 1 keep the display's rate, because the steps would show there. Set `backgroundFrameRate`, or `framerate` in a theme's `background` block, for another rate. Zero follows the display.
+  
+  The background also blurs in fewer passes, and it keeps the small map of each frame of an animated cover, so the browser has to copy each frame for it only once. The maps take up to 64 MB of GPU memory.
+- 4390dcb: Playback takes far less work from the GPU and the CPU. Only the lines that the song moves are worked out and painted, and nothing is drawn while everything stands still. They get a small canvas of their own that follows them, so the browser puts together less of the window for each frame. Glyph shapes are cut from their outlines with SIMD and shared between lines, and small glows are drawn in one pass.
+  
+  While lyrics scroll, the view can now have up to four `.brs-canvas` elements instead of two. A theme or page that styles the canvas should style all of them, not the first one alone.
+- 4390dcb: `covers(area)` says whether lyrics may show in an area of the window. A host that keeps something over the lyrics, like a panel with a `backdrop-filter`, can drop the filter while there is nothing to blur.
+
+### Patch Changes
+
+- 4390dcb: - Letters that a theme turns or skews are no longer drawn upright.
+  - Lyrics stay sharp at every panel height with display scales such as 125% and 150%.
+  - A line far from view no longer stays blank after a seek.
+  - A word moved with `setStart` gets new timings for its letters.
+  - A word with a malformed duration, such as `end="indefinite"` in TTML, no longer stops the renderer.
+  - A paused or stopped animated cover shows its last frame in the background and the lyric colors.
+- 4390dcb: Starting lyrics or a background no longer freezes the page and the other canvases on it while the graphics driver compiles shaders. They are compiled in the background, and the first lyrics appear sooner.
+  
+  Lyrics play with WebGPU in Firefox. The background can't, because Firefox has no way to read video there, and `createBackground` now says so at once.
+
 ## 2.0.0-beta.38
 
 ### Minor Changes
