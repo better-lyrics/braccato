@@ -85,6 +85,7 @@ extern "C" {
 pub(super) struct Targets<T> {
     // One of each per surface format, SDR then HDR.
     text: [T; 2],
+    trails: [T; 2],
     panels: [T; 2],
     quads: [T; 2],
 }
@@ -170,8 +171,12 @@ impl Context {
         let targets = &mut self.bindings.commands;
         let hdr = self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
         let index = usize::from(hdr);
-        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur() || (!hdr && q.wave[1] != 0.));
+        // The most complex quad picks the shader for the whole pass.
+        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur());
         let (programs_for_target, groups, kind) = match other.next() {
+            None if !hdr && draw.canvas.iter().any(|q| q.wave[1] != 0.) => {
+                (&mut commands.trails[index], &mut targets.trails[index], "trails")
+            }
             None => (&mut commands.text[index], &mut targets.text[index], "text"),
             Some(q) if q.wave[2] == Quad::BOX && other.all(|q| q.wave[2] == Quad::BOX) => {
                 (&mut commands.panels[index], &mut targets.panels[index], "panels")

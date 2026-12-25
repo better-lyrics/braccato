@@ -210,8 +210,8 @@ fn fs_text(in: TextVaryings) -> @location(0) vec4<f32> {
     return mix(in.unlit, in.lit, clamp(in.uv_ramp.z, 0.0, 1.0)) * coverage * fade(in.fade);
 }
 
-// HDR also accepts a plain mask or finished blur, but interpolate in
-// texel space to keep the float output identical to the full shader.
+// HDR and trails also accept a plain mask or finished blur, but interpolate in
+// texel space to keep the output identical to the full shader.
 fn plain_text(in: Varyings) -> vec4<f32> {
     if in.wave.z == 3.0 {
         return blurred(in);

@@ -43,8 +43,8 @@ export function textPipelines(device, format, source, stride, memory, kind, pale
 		text = pipeline(device, "batched panels", module, format, stride, over, { fragment: "fs_panels" });
 	} else if (kind === "quads") {
 		text = pipeline(device, "batched quads", module, format, stride, over);
-	} else if (format === "rgba16float") {
-		text = pipeline(device, "batched text", module, format, stride, over, { fragment: "fs_hdr_text" });
+	} else if (kind === "trails" || format === "rgba16float") {
+		text = pipeline(device, `batched ${kind}`, module, format, stride, over, { fragment: "fs_hdr_text" });
 	} else {
 		text = pipeline(device, "batched text", module, format, stride, over, { vertex: "vs_text", fragment: "fs_text" });
 	}
