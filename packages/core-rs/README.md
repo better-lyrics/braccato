@@ -481,7 +481,8 @@ generates the smaller texture levels on demand for blur jobs.
 | `src/clock.rs` | Smoothing the media clock between reports |
 | `src/shaders/*.wgsl` | The page, quad and blur shaders, in WGSL |
 | `build.rs` | Validates the WGSL with naga |
-| `src/gpu.rs`, `src/gpu/webgpu.rs` | wgpu pipelines, instance buffers, the line pages and their allocator, the blur atlas |
+| `src/gpu.rs`, `src/gpu/webgpu.rs` | Instance buffers, the line pages and their allocator, the blur atlas |
+| `src/gpu/webgpu/pipelines.rs`, `js/pipelines.js` | The pipelines, and compiling them without holding up a frame |
 | `src/renderer.rs` | The view: state, a frame, events |
 | `src/profile.rs` | Per-frame timings by phase, for `takeProfile()` and `pnpm bench` |
 | `src/lib.rs` | The `Renderer` exported to JavaScript, and its event wiring |

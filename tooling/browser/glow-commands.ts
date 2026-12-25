@@ -17,7 +17,9 @@ runCheck(async check => {
     const report = await check.evaluate<Record<string, boolean>>(`(async () => {
     const gradient = ${mode === "gradient"};
     const panel = ${mode === "line background"} || gradient;
-    const batch = gradient ? "batched quads" : panel ? "batched panels" : "batched text";
+    // Both encoders draw with the same pipelines, except for panels, once their own is compiled.
+    const fromBatch = () => new Error().stack.includes("commands.js");
+    const canvasLabels = panel ? ["quads onto the canvas", "quads onto the canvas: fs_panels"] : ["text onto the canvas"];
     const weightedGlow = ${mode === "weighted glow"};
     const masksOnly = ${mode === "weights only"};
     const exact = ${mode === "exact weights"} || weightedGlow || masksOnly;
@@ -54,22 +56,25 @@ runCheck(async check => {
       return copy.apply(this, args);
     };
     compute.setPipeline = function(pipeline) {
-      if (pipeline.label === "batched glow") glow++;
+      if (pipeline.label === "glow" && fromBatch()) glow++;
       return dispatch.call(this, pipeline);
     };
-    let batched = 0, general = 0, masks = 0, clears = 0, failNext = false;
+    let batched = 0, general = 0, masks = 0, clears = 0, failNext = false, last = "";
     proto.setPipeline = function(pipeline) {
       if (pipeline.label === "glyph masks") masks++;
-      if (pipeline.label === "batched line mips") mips++;
+      if (pipeline.label === "a line's mip levels" && fromBatch()) mips++;
       if (pipeline.label === "clear blur regions") clears++;
-      if (pipeline.label === batch) {
-        batched++;
-        if (failNext) {
-          failNext = false;
-          throw new Error("reject this command batch");
+      if (canvasLabels.includes(pipeline.label)) {
+        if (!fromBatch()) general++;
+        else {
+          batched++;
+          last = pipeline.label;
+          if (failNext) {
+            failNext = false;
+            throw new Error("reject this command batch");
+          }
         }
       }
-      if (pipeline.label === (panel ? "quads onto the canvas" : "text onto the canvas")) general++;
       return original.call(this, pipeline);
     };
     const pixels = time => {
@@ -100,6 +105,12 @@ runCheck(async check => {
       }), {});
       view.setTime(.1, false);
       for (let i = 0; i < 120 && !view.stats().drawnFrames; i++) await new Promise(requestAnimationFrame);
+      // The shader for plain panels takes over once it is compiled.
+      const settled = () => !panel || gradient || last.endsWith("fs_panels");
+      for (let i = 0; i < 120 && !settled(); i++) {
+        await new Promise(requestAnimationFrame);
+        pixels(.1 + i / 2000);
+      }
       freeze();
       passUndrawn(2000);
       pixels(.15);
@@ -119,6 +130,7 @@ runCheck(async check => {
         ...weightedGlow ? { "weighted glow rebuilds mip levels before computing": filtered.glow === 2 && filtered.mips >= 2 } : {},
         ...masksOnly ? { "unblurred weights require only the glyph masks": !filtered.glow && !filtered.mips && !filtered.clears } : {},
         ...plain ? { "an older browser needs only one retry with a view": rejected === 1 } : {},
+        ...panel ? { "panels get a cheaper shader unless they have gradients": last.endsWith("fs_panels") === !gradient } : {},
         "playback uses the expected batch": prepared && fast === 2 && expected.some((x,i) => x !== other[i]),
         "a rejected batch falls back for this frame and the next": !failNext && batched === fast + 1 && general === 2,
         "the fallback preserves pixels including the failed frame":

@@ -37,11 +37,13 @@ use super::*;
 #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
 mod commands;
 mod glow;
+mod pipelines;
 #[cfg(target_arch = "wasm32")]
 mod presentation;
 #[cfg(any(target_arch = "wasm32", test))]
 mod rows;
 use crate::raster::Pixels;
+use pipelines::{Parts, Pipelines, Variant};
 #[cfg(target_arch = "wasm32")]
 use presentation::Strip;
 #[cfg(target_arch = "wasm32")]
@@ -249,7 +251,7 @@ impl Stream {
 #[derive(Default)]
 struct Bindings {
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
-    commands: commands::Targets<commands::Groups>,
+    commands: commands::Groups,
     canvas: Option<wgpu::BindGroup>,
     #[cfg(target_arch = "wasm32")]
     strips: Vec<wgpu::BindGroup>,
@@ -262,9 +264,9 @@ struct Bindings {
 use bytemuck::cast_slice as as_bytes;
 use send_wrapper::SendWrapper;
 
-/// Where the device the view is waiting for lands, once it has been made or has failed to be.
+/// Where what the view is waiting for lands, once it has been made or has failed to be.
 #[cfg(target_arch = "wasm32")]
-type Connection = Rc<RefCell<Option<Result<Context, String>>>>;
+type Slot<T> = Rc<RefCell<Option<Result<T, String>>>>;
 
 pub struct Gpu {
     pub drawn: u64,
@@ -275,7 +277,7 @@ pub struct Gpu {
     canvas: HtmlCanvasElement,
     context: Option<Context>,
     #[cfg(target_arch = "wasm32")]
-    connecting: Option<Connection>,
+    connecting: Option<Slot<Context>>,
     #[cfg(target_arch = "wasm32")]
     preference: wgpu::PowerPreference,
     /// Asks the view for a frame: when a device arrives or is lost.
@@ -295,7 +297,8 @@ pub struct Gpu {
     /// next frame, at least this large.
     pages_wanted: Option<(u32, u32)>,
     sampled_masks: bool,
-    affine: bool,
+    /// What the theme needs the pipelines to be.
+    wanted: Rc<RefCell<Variant>>,
     pages_generation: u32,
     /// The lines' places are gone with a lost device's pages: the renderer releases every line.
     reset_wanted: bool,
@@ -534,7 +537,7 @@ struct Context {
     config: wgpu::SurfaceConfiguration,
     #[cfg(not(target_arch = "wasm32"))]
     config: OutputSize,
-    affine: bool,
+    #[cfg(target_arch = "wasm32")]
     sdr_format: wgpu::TextureFormat,
     #[cfg(target_arch = "wasm32")]
     can_hdr: bool,
@@ -543,18 +546,11 @@ struct Context {
     #[cfg(target_arch = "wasm32")]
     owner: Rc<shared::Owner>,
 
-    quad_layout: wgpu::BindGroupLayout,
-    blur_layout: wgpu::BindGroupLayout,
-    quad_to_canvas: wgpu::RenderPipeline,
-    text_to_canvas: wgpu::RenderPipeline,
-    quad_to_atlas: wgpu::RenderPipeline,
-    blur: wgpu::RenderPipeline,
-    clear_blur: wgpu::RenderPipeline,
-    glow: Option<wgpu::ComputePipeline>,
+    parts: Parts,
+    pipelines: Pipelines,
     glow_target: Option<glow::Target>,
     tiled: bool,
     blur_cache: BlurCache,
-    page_pipelines: [PagePipelines; 2],
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     geometry: crate::raster::Geometry,
     lines: Vec<MaskLine>,
@@ -576,10 +572,10 @@ struct Context {
     /// The changing strip's rows, and the ends of the scene that do not reach them.
     #[cfg(target_arch = "wasm32")]
     window: Option<(Rows, rows::Ends)>,
+    /// A batch failed, and frames keep to the regular encoder.
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
-    commands: commands::Targets<commands::Commands>,
+    unbatched: bool,
     shown_atlas: Option<(u32, u32)>,
-    ink: Ink,
     palette: wgpu::Buffer,
     #[cfg(target_arch = "wasm32")]
     palette_generation: u64,
@@ -670,17 +666,22 @@ async fn connect(
     canvas: HtmlCanvasElement,
     wake: Rc<dyn Fn()>,
     preference: wgpu::PowerPreference,
+    wanted: Rc<RefCell<Variant>>,
 ) -> Result<Context, String> {
     if cfg!(feature = "webgl") {
         let connected = request_device(&canvas, preference, wgpu::Backends::GL).await?;
-        return Context::new(connected, wake);
+        return Context::new(connected, &wanted, wake).await;
     }
     // An adapter can expire before its device is made, as Chrome's does when it starts its GPU
     // client over; the answer to a failed request is a fresh adapter, so there is a second try.
     let mut webgpu = String::new();
     for _ in 0..2 {
-        match request_device(&canvas, preference, wgpu::Backends::BROWSER_WEBGPU).await {
-            Ok(connected) => return Context::new(connected, wake),
+        let made = match request_device(&canvas, preference, wgpu::Backends::BROWSER_WEBGPU).await {
+            Ok(connected) => Context::new(connected, &wanted, wake.clone()).await,
+            Err(error) => Err(error),
+        };
+        match made {
+            Ok(context) => return Ok(context),
             Err(error) => webgpu = error,
         }
     }
@@ -692,155 +693,12 @@ mod shared;
 #[cfg(target_arch = "wasm32")]
 use shared::request_device;
 
-struct Spec<'a> {
-    label: &'static str,
-    layout: Option<&'a wgpu::PipelineLayout>,
-    module: &'a wgpu::ShaderModule,
-    vertex: &'static str,
-    fragment: &'static str,
-    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
-    strip: bool,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-}
-fn render_pipeline(device: &wgpu::Device, spec: Spec) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(spec.label),
-        layout: spec.layout,
-        vertex: wgpu::VertexState {
-            module: spec.module,
-            entry_point: Some(spec.vertex),
-            compilation_options: Default::default(),
-            buffers: spec.buffers,
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: if spec.strip {
-                wgpu::PrimitiveTopology::TriangleStrip
-            } else {
-                wgpu::PrimitiveTopology::TriangleList
-            },
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: spec.module,
-            entry_point: Some(spec.fragment),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: spec.format,
-                blend: spec.blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-// Specialize once per set of relative colors. Ordinary themes use the
-// original static shaders. Neither path adds a pass or a per-frame upload.
-#[derive(Default)]
-struct Ink {
-    #[cfg(not(feature = "webgl"))]
-    custom: Option<Box<CustomInk>>,
-}
-
-#[cfg(not(feature = "webgl"))]
-struct CustomInk {
-    #[cfg(target_arch = "wasm32")]
-    transforms: String,
-    quad: String,
-    #[cfg(target_arch = "wasm32")]
-    glow: String,
-}
-
-#[cfg(not(feature = "webgl"))]
-impl Ink {
-    fn quad(&self) -> &str {
-        self.custom.as_ref().map_or(QUAD_SHADER, |ink| &ink.quad)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn glow(&self) -> &str {
-        self.custom.as_ref().map_or(glow::SHADER, |ink| &ink.glow)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn update(&mut self, transforms: &str) -> bool {
-        if self.custom.as_ref().map_or("", |ink| ink.transforms.as_str()) == transforms {
-            return false;
-        }
-        self.custom = (!transforms.is_empty()).then(|| {
-            let specialize = |shader: &str| {
-                let mut source = shader.replace("// relative video", transforms);
-                source.push_str(include_str!("../shaders/color.wgsl"));
-                source
-            };
-            Box::new(CustomInk {
-                transforms: transforms.to_owned(),
-                quad: specialize(QUAD_SHADER),
-                glow: specialize(glow::SHADER),
-            })
-        });
-        true
-    }
-}
-
-fn quad_pipelines(
-    _ink: &Ink,
-    device: &wgpu::Device,
-    group: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-    atlas_format: wgpu::TextureFormat,
-    affine: bool,
-) -> [wgpu::RenderPipeline; 3] {
-    let vertex = if affine { "vs_affine" } else { "vs_main" };
-    let quad_module = &device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("quad"),
-        #[cfg(not(feature = "webgl"))]
-        source: wgpu::ShaderSource::Wgsl(_ink.quad().into()),
-        #[cfg(feature = "webgl")]
-        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(postcard::from_bytes(QUAD_SHADER).unwrap())),
-    });
-    let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("quad"),
-        bind_group_layouts: &[Some(group)],
-        immediate_size: 0,
-    });
-    let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-    const QUAD: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
-        1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
-    ];
-
-    let quad_buffers = [Some(wgpu::VertexBufferLayout {
-        array_stride: QUAD_BYTES,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &QUAD,
-    })];
-    let quad_pipeline = |label, format, vertex, fragment| {
-        render_pipeline(
-            device,
-            Spec {
-                label,
-                layout: Some(&quad_pipeline_layout),
-                module: quad_module,
-                vertex,
-                fragment,
-                buffers: &quad_buffers,
-                strip: true,
-                format,
-                blend: over,
-            },
-        )
-    };
-    let quad_to_canvas = quad_pipeline("quads onto the canvas", format, vertex, "fs_main");
-    let text_to_canvas = quad_pipeline("text onto the canvas", format, "vs_text", "fs_text");
-    let quad_to_atlas = quad_pipeline("quads into the atlas", atlas_format, vertex, "fs_main");
-
-    [quad_to_canvas, text_to_canvas, quad_to_atlas]
-}
 impl Context {
-    fn new(connected: Connected, #[cfg(target_arch = "wasm32")] wake: Rc<dyn Fn()>) -> Result<Context, String> {
+    async fn new(
+        connected: Connected,
+        wanted: &RefCell<Variant>,
+        #[cfg(target_arch = "wasm32")] wake: Rc<dyn Fn()>,
+    ) -> Result<Context, String> {
         let Connected {
             instance,
             adapter,
@@ -880,7 +738,6 @@ impl Context {
             (caps, format, config)
         };
 
-        let texture_records = cfg!(feature = "webgl");
         let half = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
         let half_float =
             half.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
@@ -888,172 +745,12 @@ impl Context {
                     .flags
                     .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE | wgpu::TextureFormatFeatureFlags::BLENDABLE);
         let atlas_format = if half_float { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
-        #[cfg(feature = "webgl")]
-        let glow = None;
-        #[cfg(not(feature = "webgl"))]
-        let glow = (half_float && half.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING))
-            .then(|| glow::pipeline(&device, glow::SHADER));
-
-        let texture_entry = |binding: u32, dimension: wgpu::TextureViewDimension| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: dimension,
-                multisampled: false,
-            },
-            count: None,
-        };
-        // The text vertex shader normalizes texel coordinates at each corner.
-        let quad_texture = |binding, dimension| wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ..texture_entry(binding, dimension)
-        };
-        let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let globals_entry = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(GLOBALS_BYTES),
-            },
-            count: None,
-        };
-        let quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("quad"),
-            entries: &[
-                globals_entry,
-                quad_texture(1, wgpu::TextureViewDimension::D2Array),
-                sampler_entry(2),
-                quad_texture(3, wgpu::TextureViewDimension::D2),
-                sampler_entry(4),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(48),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("blur"),
-            entries: &[globals_entry, texture_entry(1, wgpu::TextureViewDimension::D2), sampler_entry(2)],
-        });
-        let module = |label: &'static str, source| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                #[cfg(not(feature = "webgl"))]
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
-                #[cfg(feature = "webgl")]
-                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(postcard::from_bytes(source).unwrap())),
-            })
-        };
-
-        let blur_module = module("blur", BLUR_SHADER);
-        let pages_module = module("pages", PAGES_SHADER);
-        let layout = |label: &'static str, group: &wgpu::BindGroupLayout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(group)],
-                immediate_size: 0,
-            })
-        };
-
-        let blur_pipeline_layout = layout("blur", &blur_layout);
-        const REGION: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
-        let instances = |stride: u64, attributes: &'static [wgpu::VertexAttribute]| wgpu::VertexBufferLayout {
-            array_stride: stride,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes,
-        };
-        let pipeline = |spec| render_pipeline(&device, spec);
-        let region_buffers = [Some(instances(REGION_BYTES, &REGION))];
-
-        let [quad_to_canvas, text_to_canvas, quad_to_atlas] =
-            quad_pipelines(&Ink::default(), &device, &quad_layout, format, atlas_format, false);
-        let blur_pipeline = |label, fragment| {
-            pipeline(Spec {
-                label,
-                layout: Some(&blur_pipeline_layout),
-                module: &blur_module,
-                vertex: "vs_main",
-                fragment,
-                buffers: &region_buffers,
-                strip: true,
-                format: atlas_format,
-                blend: None,
-            })
-        };
-        let blur = blur_pipeline("blur", "fs_main");
-        let clear_blur = blur_pipeline("clear blur regions", "fs_clear");
-        let page_pipelines = {
-            let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("glyph records"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: if texture_records {
-                        wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Uint,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        }
-                    } else {
-                        wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        }
-                    },
-                    count: None,
-                }],
-            });
-            // Coverage is additive, including across overlapping glyphs. Use
-            // source alpha as the destination factor so a draw can also
-            // clear a cell or replace a single glyph in place.
-            let add = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::SrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            };
-            let glyph_layout = layout("glyphs", &inputs);
-            let glyph_module = module("glyphs", GLYPH_SHADER);
-            [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rgba8Unorm].map(|format| PagePipelines {
-                format,
-                glyphs: pipeline(Spec {
-                    label: "glyph masks",
-                    layout: Some(&glyph_layout),
-                    module: &glyph_module,
-                    vertex: "vs_main",
-                    fragment: "fs_main",
-                    buffers: &[],
-                    strip: true,
-                    format,
-                    blend: Some(wgpu::BlendState { color: add, alpha: add }),
-                }),
-                downsample: pipeline(Spec {
-                    label: "a line's mip levels",
-                    layout: None,
-                    module: &pages_module,
-                    vertex: "vs_main",
-                    fragment: "fs_downsample",
-                    buffers: &[],
-                    strip: false,
-                    format,
-                    blend: None,
-                }),
-            })
-        };
+        let compute = half_float && half.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING);
+        let parts = Parts::new(&device, format, atlas_format, compute);
+        #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
+        let pipelines = parts.compile(&owner.palette, wanted).await?;
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "webgl"))))]
+        let pipelines = parts.make(&wanted.borrow(), None, &Default::default());
 
         let sampler = |label: &'static str, mipmaps: wgpu::MipmapFilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1096,9 +793,8 @@ impl Context {
             #[cfg(target_arch = "wasm32")]
             window: None,
             #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
-            commands: commands::Targets::default(),
+            unbatched: false,
             shown_atlas: None,
-            ink: Ink::default(),
             #[cfg(target_arch = "wasm32")]
             palette: owner.palette.clone(),
             #[cfg(target_arch = "wasm32")]
@@ -1121,7 +817,7 @@ impl Context {
             surface,
             #[cfg(target_arch = "wasm32")]
             config,
-            affine: false,
+            #[cfg(target_arch = "wasm32")]
             sdr_format: format,
             #[cfg(target_arch = "wasm32")]
             can_hdr: half_float
@@ -1131,18 +827,11 @@ impl Context {
             configured: false,
             #[cfg(target_arch = "wasm32")]
             owner,
-            quad_layout,
-            blur_layout,
-            quad_to_canvas,
-            text_to_canvas,
-            quad_to_atlas,
-            blur,
-            clear_blur,
-            glow,
+            parts,
+            pipelines,
             glow_target: None,
             tiled: false,
             blur_cache: BlurCache::default(),
-            page_pipelines,
             glyph_data: None,
             geometry: Default::default(),
             lines: Vec::new(),
@@ -1227,7 +916,7 @@ impl Context {
     }
 
     fn create_pages(&self, width: u32, height: u32, generation: u32, sampled: bool) -> Pages {
-        let pipelines = self.page_pipelines[usize::from(sampled)].clone();
+        let pipelines = self.pipelines.pages[usize::from(sampled)].clone();
         let (texture, views) = self.page_texture(width, height, 1, &pipelines);
         let PageViews { view, targets, finer } = views;
         Pages {
@@ -1497,7 +1186,7 @@ impl Context {
             Self::bind_group(
                 &self.device,
                 "quads",
-                &self.quad_layout,
+                &self.parts.quad_layout,
                 [
                     globals.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&pages.view),
@@ -1526,7 +1215,7 @@ impl Context {
                 Self::bind_group(
                     &self.device,
                     "blur",
-                    &self.blur_layout,
+                    &self.parts.blur_layout,
                     [
                         self.atlas_globals.buffer.as_entire_binding(),
                         wgpu::BindingResource::TextureView(source),
@@ -1633,7 +1322,7 @@ impl Gpu {
             single_canvas: cfg!(feature = "webgl"),
             pages_wanted: None,
             sampled_masks: false,
-            affine: false,
+            wanted: Rc::default(),
             pages_generation: 0,
             reset_wanted: false,
             profiling: false,
@@ -1652,12 +1341,13 @@ impl Gpu {
     #[cfg(target_arch = "wasm32")]
     fn connect(&mut self) {
         let Some(wake) = self.wake.clone() else { return };
-        let slot: Connection = Rc::default();
+        let slot = Slot::default();
         self.connecting = Some(slot.clone());
         let canvas = self.canvas.clone();
         let preference = self.preference;
+        let wanted = self.wanted.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = connect(canvas, wake.clone(), preference).await;
+            let result = connect(canvas, wake.clone(), preference, wanted).await;
             *slot.borrow_mut() = Some(result);
             wake();
         });
@@ -1667,6 +1357,20 @@ impl Gpu {
     /// is no device to be had.
     #[cfg(target_arch = "wasm32")]
     pub fn poll(&mut self) -> Option<String> {
+        if let Some(arrived) = self.connecting.as_ref().and_then(|slot| slot.borrow_mut().take()) {
+            self.connecting = None;
+            let mut context = match arrived {
+                Ok(context) => context,
+                Err(message) => return Some(message),
+            };
+            let top = self.skipped_css();
+            context.canvas_globals.write(&context.queue, self.canvas_css, &self.fade, top, self.canvas_css.1 - top);
+            if self.profiling && context.timestamps {
+                context.timer = Some(Timer::new(&context.device));
+            }
+            self.context = Some(context);
+        }
+        // One that just arrived can have been lost since, while its pipelines were compiled.
         if let Some(fault) = self.context.as_ref().and_then(|c| c.owner.fault.get()) {
             self.context = None;
             self.reset_wanted = true;
@@ -1681,20 +1385,7 @@ impl Gpu {
             }
             self.connect();
         }
-        let arrived = self.connecting.as_ref().and_then(|slot| slot.borrow_mut().take())?;
-        self.connecting = None;
-        match arrived {
-            Ok(mut context) => {
-                let top = self.skipped_css();
-                context.canvas_globals.write(&context.queue, self.canvas_css, &self.fade, top, self.canvas_css.1 - top);
-                if self.profiling && context.timestamps {
-                    context.timer = Some(Timer::new(&context.device));
-                }
-                self.context = Some(context);
-                None
-            }
-            Err(message) => Some(message),
-        }
+        None
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1994,24 +1685,16 @@ impl Gpu {
 
     #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
     pub fn set_video_transforms(&mut self, transforms: &str) {
-        let Some(c) = self.context.as_mut() else { return };
-        if !c.ink.update(transforms) {
-            return;
+        let mut wanted = self.wanted.borrow_mut();
+        if wanted.ink != transforms {
+            wanted.ink = transforms.to_owned();
         }
-        c.commands = commands::Targets::default();
-        c.bindings = Bindings::default();
-        c.blur_cache = BlurCache::default();
-        if c.glow.is_some() {
-            c.glow = Some(glow::pipeline(&c.device, c.ink.glow()));
-        }
-        [c.quad_to_canvas, c.text_to_canvas, c.quad_to_atlas] =
-            quad_pipelines(&c.ink, &c.device, &c.quad_layout, c.sdr_format, c.atlas_format, c.affine);
-        self.changed = true;
     }
 
     pub fn set_affine(&mut self, affine: bool) {
-        self.affine = affine;
+        self.wanted.borrow_mut().affine = affine;
     }
+
     /// Return true if the caller must release resident lines. Rebuild them
     /// in the new format before drawing, including on a theme-only change.
     pub fn set_sampled_masks(&mut self, sampled: bool) -> bool {
@@ -2021,6 +1704,25 @@ impl Gpu {
         self.sampled_masks = sampled;
         self.reset_pages();
         true
+    }
+
+    /// Sees to it that the pipelines are the ones the theme needs, before a frame is drawn with it.
+    /// Only a theme that changes on screen finds others here, and they are made at once: by now the
+    /// page has changed with it, and has to be drawn in this frame.
+    fn prepare(&mut self) {
+        let Some(context) = self.context.as_mut() else { return };
+        let wanted = self.wanted.borrow();
+        if context.pipelines.variant == *wanted {
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
+        let pipelines = context.parts.change(&wanted, &context.pipelines);
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "webgl"))))]
+        let pipelines = context.parts.make(&wanted, Some(&context.pipelines), &Default::default());
+        context.pipelines = pipelines;
+        context.bindings = Bindings::default();
+        context.blur_cache = BlurCache::default();
+        self.changed = true;
     }
 
     pub fn reset_pages(&mut self) {
@@ -2091,27 +1793,12 @@ impl Gpu {
         atlas_used: (u32, u32),
         compact: bool,
     ) {
+        self.prepare();
         #[cfg(target_arch = "wasm32")]
         self.fit_stage(canvas);
         let size = (self.canvas_px.0, self.canvas_px.1 - self.skip);
         let changed = self.changed;
         let Some(context) = self.context.as_mut() else { return };
-        if self.affine != context.affine {
-            [context.quad_to_canvas, context.text_to_canvas, context.quad_to_atlas] = quad_pipelines(
-                &context.ink,
-                &context.device,
-                &context.quad_layout,
-                context.sdr_format,
-                context.atlas_format,
-                self.affine,
-            );
-            context.affine = self.affine;
-            #[cfg(all(target_arch = "wasm32", not(feature = "webgl")))]
-            {
-                context.commands = commands::Targets::default();
-                context.bindings.commands = commands::Targets::default();
-            }
-        }
         #[cfg(target_arch = "wasm32")]
         let kept = std::mem::take(&mut context.kept);
         let has_jobs = !jobs.is_empty() && !regions.is_empty() && context.pages.is_some();
@@ -2120,7 +1807,7 @@ impl Gpu {
         let video_edge = self.fade.edge_color[0] < 0.;
         let dynamic = |q: &Quad| q.lit[0] < 0. || q.unlit[0] < 0. || (video_edge && q.wave[1] > 0.);
         let tiled = has_jobs
-            && context.glow.is_some()
+            && context.pipelines.glow.is_some()
             && atlas_used.0 <= glow::SIZE.width
             && atlas_used.1 <= glow::SIZE.height
             && glow::fits(regions, jobs, 0..regions.len());
@@ -2245,7 +1932,7 @@ impl Gpu {
         // Which regions are dirty depends on the last frame, and the render
         // passes round differently. Offscreen, a frame has to be the same in
         // any order. The native tests still compare both.
-        let copying = cfg!(any(target_arch = "wasm32", test)) && context.glow.is_some();
+        let copying = cfg!(any(target_arch = "wasm32", test)) && context.pipelines.glow.is_some();
         let tiles = (blurring && (tiled || copying && glow::fits(regions, jobs, dirty.iter().copied()))).then(|| {
             context.glow_target.get_or_insert_with(|| glow::target(&context.device));
             glow::pack(&mut upload, jobs, regions, dirty, self.fade.hdr, place)
@@ -2333,11 +2020,13 @@ impl Gpu {
             let Context {
                 atlas,
                 bindings,
-                quad_to_atlas,
-                quad_to_canvas,
-                text_to_canvas,
-                blur,
-                clear_blur,
+                pipelines:
+                    Pipelines {
+                        quads: [quad_to_canvas, text_to_canvas, quad_to_atlas],
+                        blurs: [blur, clear_blur],
+                        glow,
+                        ..
+                    },
                 instances,
                 timer,
                 pages,
@@ -2362,7 +2051,7 @@ impl Gpu {
                 });
                 let mut pass =
                     encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
-                pass.set_pipeline(context.glow.as_ref().unwrap());
+                pass.set_pipeline(&glow.as_ref().unwrap()[0]);
                 pass.set_bind_group(0, &bindings.glow.as_ref().unwrap().1, &[]);
                 pass.dispatch_workgroups(count, 1, 1);
                 drop(pass);
@@ -2501,7 +2190,7 @@ impl Gpu {
             .await
             .map_err(|e| e.to_string())?;
         let mut gpu = Self::new()?;
-        gpu.context = Some(Context::new(Connected { instance, adapter, device, queue })?);
+        gpu.context = Some(Context::new(Connected { instance, adapter, device, queue }, &gpu.wanted).await?);
         Ok(gpu)
     }
     pub fn set_hdr(&mut self, requested: bool) -> Result<(), String> {

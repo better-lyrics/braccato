@@ -79,7 +79,7 @@ runReport(`
       report["a theme with upright letters keeps the plain stage"] = plain.counted > 0 && !plain.stages.has("vs_affine");
       for (const theme of ["turned", "skewed", "glowing"]) {
         const batch = await draw(theme, false), regular = await draw(theme, true);
-        report["the command batch draws letters " + theme] = batch.counted > 0 && differ(batch, plain);
+        report["the command batch draws letters " + theme] = batch.counted > 0 && batch.stages.has("vs_affine") && differ(batch, plain);
         report["letters " + theme + " match the regular encoder"] = !differ(batch, regular);
         if (theme === "glowing") report["their glow goes through the blur atlas"] = batch.atlas && regular.atlas;
       }

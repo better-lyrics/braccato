@@ -70,6 +70,7 @@ runCheck(async check => {
     for (const line of fallbackView.lines) {
       core.injectRomanization(document, line.lyricElement, line, "fallback", [song[0].parts[0]]);
     }
+    for (let i = 0; i < 300 && !fallbackView.renderer.stats().drawnFrames; i++) await frame();
     for (let i = 0; i < 60 && fallbackView.lines[30].parts.length < 3; i++) await frame();
     const fallback = fallbackView.lines.every(line => line.parts.length === 3);
     fallbackView.destroy();
@@ -88,6 +89,8 @@ runCheck(async check => {
       for (let i = 0; i < count; i++) await new Promise(resolve => requestAnimationFrame(resolve));
     };
     start({ playing: false, lines: 200, at: 160 });
+    // Lines are laid out ahead only once the renderer can draw.
+    for (let i = 0; i < 300 && !pending; i++) await frames(1);
     await frames(30);
     const waited = !!pending;
     // Every look at the clock finds it later: time enough to lay a line out, but not to draw it.

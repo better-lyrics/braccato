@@ -32,6 +32,10 @@ runReport(`
     });
     const make = () => core.createLyricsRenderer({ document, window, mount });
     const song = [{ words: "office", startTimeMs: 0, durationMs: 3000 }];
+    // How many frames a new device takes until it draws is up to the graphics driver.
+    const drawn = async renderer => {
+      for (let i = 0; i < 300 && !renderer.stats().drawnFrames; i++) await wait(1);
+    };
     const bare = new Renderer(mount);
     bare.setLyrics(song, {});
     bare.setTime(1, false);
@@ -45,7 +49,7 @@ runReport(`
     await new Promise(resolve => setTimeout(resolve, 450));
     checks.waiting = bare.fontCount === 0 && !bare.stats().drawnFrames && visible();
     bare.setFonts([window.fixtureFont]);
-    await wait(8);
+    await drawn(bare);
     checks.started = bare.fontCount === 1 && bare.stats().drawnFrames > 0;
     bare.setLayout("stage");
     bare.setFonts([]);
@@ -80,6 +84,7 @@ runReport(`
     checks.lazy = !requests.length;
     view.setLyrics(song);
     view.tick(1, { isPlaying: false });
+    await drawn(view.renderer);
     await wait(8);
     checks.subsets = requests.join() === cdn + "/slow" && !remote() && ink();
     view.setTheme(face("other", "", cdn + ".invalid") + family);
@@ -115,8 +120,9 @@ runReport(`
     });
     const changing = make();
     changing.setLyrics(song);
-    await wait(10);
     const player = changing.renderer;
+    await drawn(player);
+    await wait(10);
     const fallback = () => player.container.hasAttribute("data-waiting-for-fonts");
     const before = player.stats().drawnFrames;
     changing.setLyrics([{...song[0], words: "second"}]);

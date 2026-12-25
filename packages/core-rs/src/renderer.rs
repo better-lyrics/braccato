@@ -1307,6 +1307,7 @@ impl View {
         self.media_paint.bind(&self.program, &mut self.theme);
         #[cfg(not(feature = "webgl"))]
         self.gpu.set_video_transforms(&self.media_paint.transforms);
+        self.gpu.set_affine(self.theme.animations.affine());
         self.settings = self.theme.settings.clone();
         // A later swatch can exceed reference white even if the current
         // cover fallback is dark. Keep the output format stable across cuts.
@@ -1752,7 +1753,6 @@ impl View {
             return;
         };
         let sampled_masks = layout::native::sampled_masks(song, &self.theme);
-        self.gpu.set_affine(self.theme.animations.affine());
         let mut cursor = 0.;
         for (shell, line) in dom_
             .lines
@@ -2105,10 +2105,6 @@ impl View {
         }
         if !self.gpu.is_ready() {
             return Wake::Idle;
-        }
-        #[cfg(not(feature = "webgl"))]
-        if !ready {
-            self.gpu.set_video_transforms(&self.media_paint.transforms);
         }
         if let Some(enabled) = self.gpu.palette_change().or_else(|| (!ready).then_some(false)) {
             if let Some(changed) = self.media_paint.gpu_frame(enabled, &mut self.theme) {

@@ -33,6 +33,7 @@ runReport(`
       return { red, blue, alpha, data };
     };
     view.setLyrics([{ words:"", isInstrumental:true, startTimeMs:100, durationMs:8000 }], {});
+    for (let i = 0; i < 300 && !view.stats().drawnFrames; i++) await wait();
     const early = await frame(2);
     const late = await frame(6);
     const back = await frame(2);

@@ -103,7 +103,7 @@ with Rust installed, check that the notice did not appear.
 - The demo's compare page imports core-rs's `pkg/` by path, and nothing rebuilds it: run
   `pnpm -C packages/core-rs build` (or `build:profiling`, for named CPU profiles) after a Rust edit.
 - The shaders live in `src/shaders/*.wgsl`. The build script validates them with naga, which
-  must stay a build dependency. Check bindings against the pipelines in `src/gpu/webgpu.rs`.
+  must stay a build dependency. Check bindings against the pipelines in `src/gpu/webgpu/pipelines.rs`.
 - Rust doc comments are copied into the generated JavaScript as block comments, so one containing
   `*/` breaks the glue file. Write theme settings as `blyrics-key = value;` in docs.
 - Performance is measured with `pnpm bench` (`tooling/bench.ts`, options in its header): save a

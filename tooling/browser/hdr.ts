@@ -11,8 +11,9 @@ runReport(`
     const pipeline = GPURenderPassEncoder.prototype.setPipeline;
     let text = 0, panels = 0;
     GPURenderPassEncoder.prototype.setPipeline = function(next) {
-      if (next.label === "batched panels") panels++;
-      if (next.label === "batched text") text++;
+      const label = new Error().stack.includes("commands.js") ? next.label : "";
+      if (label === "quads into the atlas: fs_panels") panels++;
+      if (label === "quads into the atlas: fs_hdr_text") text++;
       return pipeline.call(this, next);
     };
     let device, canvas, ignore = false;
@@ -42,6 +43,15 @@ runReport(`
       await wait();
       view.snapshot();
     };
+    // The shader made for one kind of quad joins in once it is compiled.
+    const uses = async (count, time) => {
+      for (let i = 0; i < 120 && !count(); i++) {
+        await wait();
+        view.setTime(time + i / 1000, false);
+        view.snapshot();
+      }
+      return count() > 0;
+    };
     const sdr = () => !view.stats().hdr && canvas.getConfiguration().format === navigator.gpu.getPreferredCanvasFormat();
     const results = {};
     try {
@@ -53,9 +63,7 @@ runReport(`
       results["SDR display keeps the preferred format"] = sdr();
       text = 0;
       await display(true);
-      view.setTime(2.6, false);
-      view.snapshot();
-      results["HDR playback uses the text batch"] = text > 0;
+      results["HDR playback uses the text batch"] = await uses(() => text, 2.6);
       results["HDR display uses extended tone mapping"] = view.stats().hdr &&
         canvas.getConfiguration().toneMapping?.mode === "extended";
       // On some GPUs, white and full opacity round down one rgba16float step.
@@ -166,10 +174,7 @@ runReport(`
       results["HDR reselects nested display rules"] = view.stats().hdr && view.fontWeight !== "333";
       panels = 0;
       theme(2, true);
-      view.snapshot();
-      view.setTime(2.7, false);
-      view.snapshot();
-      results["HDR backgrounds use the panel batch"] = panels > 0 && view.stats().hdr;
+      results["HDR backgrounds use the panel batch"] = await uses(() => panels, 2.7) && view.stats().hdr;
       theme(1);
       view.snapshot();
       results["neutral theme opts out"] = sdr();

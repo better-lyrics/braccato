@@ -105,7 +105,7 @@ runReport(`
     base.style.outline = "2px solid blue";
     let rejected = false;
     pass.setPipeline = function(next) {
-      if (!rejected && pending.size > 1 && next.label.startsWith("batched ")) {
+      if (!rejected && pending.size > 1 && new Error().stack.includes("commands.js")) {
         rejected = true;
         throw new Error("reject a batch for several canvases");
       }

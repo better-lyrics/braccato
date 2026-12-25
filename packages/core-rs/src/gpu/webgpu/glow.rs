@@ -99,7 +99,7 @@ impl Gpu {
     /// Whether every job of the frame can use the coarser grid of compact glows.
     pub(crate) fn compact_glows<'a>(&self, mut jobs: impl Iterator<Item = &'a [Quad]>) -> bool {
         let mut count = 0;
-        self.context.as_ref().is_some_and(|c| c.glow.is_some())
+        self.context.as_ref().is_some_and(|c| c.pipelines.glow.is_some())
             && jobs.all(|job| {
                 count += 1;
                 count <= MAX_JOBS && monochrome(job) && job.iter().all(|q| q.lit == job[0].lit)
@@ -113,21 +113,17 @@ pub(super) const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/glow.wgs
 
 /// The shader for frames with only compact glows. The options they don't use
 /// cost the UHD 630 time even when no tile takes them.
-#[cfg(any(all(target_arch = "wasm32", not(feature = "webgl")), test))]
+#[cfg(not(feature = "webgl"))]
 pub(super) fn plain(shader: &str) -> String {
     shader.replacen("const MAX_HALO = 9u;", "const MAX_HALO = 6u;", 1)
 }
 
 #[cfg(not(feature = "webgl"))]
-pub(super) fn pipeline(device: &wgpu::Device, shader: &str) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("glow"),
-        source: wgpu::ShaderSource::Wgsl(shader.into()),
-    });
+pub(super) fn pipeline(device: &wgpu::Device, label: &str, module: &wgpu::ShaderModule) -> wgpu::ComputePipeline {
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("glow"),
+        label: Some(label),
         layout: None,
-        module: &module,
+        module,
         entry_point: Some("cs_main"),
         compilation_options: Default::default(),
         cache: None,
@@ -145,7 +141,7 @@ impl Context {
         let group = Self::bind_group(
             &self.device,
             "glow",
-            &self.glow.as_ref().unwrap().get_bind_group_layout(0),
+            &self.pipelines.glow.as_ref().unwrap()[0].get_bind_group_layout(0),
             [
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &stream.buffer,
@@ -333,7 +329,7 @@ mod tests {
     #[ignore = "requires a native wgpu adapter"]
     fn tiled_glows_match_separable_passes_across_tile_edges_and_partial_updates() {
         let mut gpu = pollster::block_on(Gpu::offscreen()).unwrap();
-        if gpu.context.as_ref().unwrap().glow.is_none() {
+        if gpu.context.as_ref().unwrap().pipelines.glow.is_none() {
             return;
         }
         gpu.resize(110., 43., 1.);
@@ -366,7 +362,7 @@ mod tests {
                 let context = gpu.context.as_mut().unwrap();
                 let mut compute = None;
                 if reference {
-                    compute = context.glow.take();
+                    compute = context.pipelines.glow.take();
                     context.blur_cache = BlurCache::default();
                     gpu.changed = true;
                 }
@@ -376,7 +372,7 @@ mod tests {
                 let context = gpu.context.as_mut().unwrap();
                 let dirty = context.blur_cache.dirty.clone();
                 if reference {
-                    context.glow = compute;
+                    context.pipelines.glow = compute;
                     context.blur_cache = BlurCache::default();
                 }
                 (pixels, dirty)
