@@ -119,6 +119,9 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
 - Decorations are hung on a line with this module's `inject*`, not written into the element, and
   are applied together on the next frame, sliding the lines they move.
 - `setTheme` always returns false: the renderer keeps the lyrics and rebuilds them itself.
+- `covers(area)` says whether lyrics may show in an area of the window, given like a `DOMRect`. It is
+  for things a host keeps over the lyrics, like a panel with a `backdrop-filter`, which it can drop
+  while there is nothing to blur.
 - Lyrics given with the `songKey` of the song on screen are swapped in: lines the two share keep their
   elements, state and decorations, a changed line is rebuilt in its old element, the line in view
   holds still and the others slide. A line keeps what was hung on it only while it is the same lyric:

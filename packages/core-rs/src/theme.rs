@@ -325,6 +325,17 @@ pub(crate) fn plate_origin(v: &str) -> Option<f32> {
 }
 
 impl Theme {
+    /// The most a line may be blurred as a whole at any distance: a standard deviation, CSS pixels.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn most_line_blur(&self) -> f32 {
+        let Effect { before, after } = &self.line_effects.blur;
+        [self.line_blur_browsing, self.lead_blur, self.line_hover.blur_px]
+            .into_iter()
+            .flatten()
+            .chain([before.most(), after.most()])
+            .fold(0., f32::max)
+    }
+
     pub(crate) fn lead_in(&self, mut look: LineLook, until: f32, prepared: bool) -> LineLook {
         if prepared {
             look.opacity = self.lead_opacity.unwrap_or(look.opacity);
@@ -600,6 +611,16 @@ impl LineDistance {
 }
 
 impl EffectList {
+    /// Its largest value, without end where a formula decides.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn most(&self) -> f32 {
+        if self.program.is_some() {
+            f32::INFINITY
+        } else {
+            self.values.iter().copied().fold(0., f32::max)
+        }
+    }
+
     /// How many steps from being sung `distance` is, by this list's step: negative before.
     fn steps(&self, distance: LineDistance) -> f32 {
         match self.step {
@@ -1295,6 +1316,13 @@ mod tests {
         assert_eq!(p.cluster(0.5, 1., 0., 0.5), 1.);
         assert_eq!(p.cluster(0.5, 1., 0.5, 0.5), 0.);
         assert!(p.cluster(1., 1., 0., 0.5) < p.cluster(1., 1., 0.5, 0.5));
+    }
+
+    #[test]
+    fn the_most_a_list_reaches_counts_wherever_it_stands() {
+        let list = |values: &[f32]| EffectList { values: values.to_vec(), ..Default::default() };
+        assert_eq!(list(&[]).most(), 0.);
+        assert_eq!(list(&[0., 8., 2.]).most(), 8.);
     }
 
     #[test]

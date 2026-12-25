@@ -7,7 +7,7 @@
 use crate::clock::Clock;
 use crate::dom::{self, element, set_style};
 use crate::easing::Easing;
-use crate::gpu::{Gpu, LineTexture};
+use crate::gpu::{Gpu, LineTexture, Quad};
 use crate::hold::{self, Hold, Wake, PREPARE_S};
 use crate::layout::{self, LayoutDom, LineDom, LineGeometry, LineLayout, Measured, Owner};
 use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
@@ -1485,6 +1485,52 @@ impl View {
             let top = layout.top + state.glide_offset(now_ms);
             (top..top + layout.height).contains(&y) && (layout.left..layout.left + layout.width).contains(&x)
         })
+    }
+
+    /// Whether lyrics may show in this area of the window, now or before a running glide ends. Also
+    /// says so where that is not known: around a line that is not at rest, and below the last one.
+    pub fn covers(&self, left: f32, top: f32, right: f32, bottom: f32) -> bool {
+        let Some(measured) = &self.measured else { return true };
+        if self.stage || !self.theme.typography.backdrop.is_empty() {
+            return true;
+        }
+        let origin = self.container.get_bounding_client_rect();
+        let (x, y) = (origin.left() as f32 - self.bleed_left, origin.top() as f32);
+        let now = self.now.ms();
+        // How far things are drawn above and below their places until a glide ends. Its easing may
+        // take them past its end.
+        let reach = |curves: &[Curve]| {
+            curves.iter().filter(|curve| !curve.done(now)).fold((0f32, 0f32), |(up, down), curve| {
+                let (glide, past) = (curve.value(now), curve.from / -4.);
+                (up + glide.min(past).min(0.), down + glide.max(past).max(0.))
+            })
+        };
+        let blur = 3. * self.theme.most_line_blur();
+        let mut end = reach(&self.credits_curves).0;
+        for (index, (line, state)) in measured.lines.iter().zip(&self.lines).enumerate() {
+            let (up, down) = reach(&state.curves);
+            let crosses = |a: f32, b: f32| y + line.top + up + a < bottom && y + line.top + down + b > top;
+            let shows = |quad: &Quad, spread: f32| {
+                let [qx, qy, w, h] = quad.rect;
+                x + qx - spread < right && x + qx + w + spread > left && crosses(qy - spread, qy + h + spread)
+            };
+            let at_rest = |key: &PaintKey| key.epoch == self.paint_epoch && !key.live;
+            let covered = if state.painted_for.as_ref().is_some_and(at_rest) && self.keyboard_focus != Some(index) {
+                let (under, quads, blurs) = state.painted.layers();
+                quads.iter().chain(under).any(|quad| shows(quad, blur))
+                    || blurs.iter().any(|glow| glow.quads.iter().any(|quad| shows(quad, blur + 3. * glow.sigma)))
+            } else {
+                crosses(-blur, line.height + blur)
+            };
+            if covered {
+                return true;
+            }
+            // Without credits, what follows the lines glides with the last one.
+            if index + 1 == measured.lines.len() {
+                end = y + line.top + line.height + end.min(up);
+            }
+        }
+        end < bottom
     }
 
     /// The line a click meant: the one drawn where it landed, or its element's when it has no

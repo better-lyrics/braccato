@@ -921,6 +921,11 @@ impl Renderer {
         self.shared.request_frame();
     }
 
+    /// Whether lyrics may show in this area of the window, now or before a running scroll ends.
+    pub fn covers(&self, left: f32, top: f32, right: f32, bottom: f32) -> bool {
+        self.shared.view.borrow().covers(left, top, right, bottom)
+    }
+
     /// The canvas the view draws on.
     #[wasm_bindgen(getter)]
     pub fn canvas(&self) -> HtmlCanvasElement {

@@ -597,6 +597,9 @@ export function createLyricsRenderer(rendererOptions) {
 		resumeAutoscroll() {
 			if (!destroyed) rust?.resumeAutoscroll();
 		},
+		covers({ left, top, right, bottom }) {
+			return !rust || !attached || rust.covers(left, top, right, bottom);
+		},
 		clearOnScreenLyrics() {
 			if (destroyed || !rust || !attached) return false;
 			automatic?.stop();

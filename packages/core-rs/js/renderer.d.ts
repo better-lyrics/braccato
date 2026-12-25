@@ -179,6 +179,11 @@ export interface LyricsRenderer {
 	noteUserScroll(): void;
 	noteVisibilityChange(): void;
 	resumeAutoscroll(): void;
+	/**
+	 * Whether lyrics may show in `area` of the window, now or before a running scroll ends. Also true
+	 * where that is not known yet.
+	 */
+	covers(area: { left: number; top: number; right: number; bottom: number }): boolean;
 	clearOnScreenLyrics(): boolean;
 	scheduleLyricPositionUpdate(isTicking: () => boolean, retick: () => void): void;
 	retickFromPlaybackClock(
