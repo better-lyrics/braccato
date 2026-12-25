@@ -331,7 +331,7 @@ export async function runCheck(body: (check: Check) => Promise<void>): Promise<v
       const font = new URL("../../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url);
       return response.writeHead(200).end(await readFile(font));
     }
-    const file = /^\/(js|pkg)\//.test(path) ? await readFile(join(root, path)).catch(() => null) : null;
+    const file = /^\/(js|pkg|dist)\//.test(path) ? await readFile(join(root, path)).catch(() => null) : null;
     if (!file) return response.writeHead(404).end();
     response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "text/plain" }).end(file);
   });

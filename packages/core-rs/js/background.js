@@ -422,6 +422,8 @@ function start(
 		position = -1;
 		dirty = true;
 		haveMap = false;
+		// Without a map to fade from, the cover needs its full weight again.
+		faded = 0;
 		schedule();
 	}
 	function visibility() {
