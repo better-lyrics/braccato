@@ -667,7 +667,8 @@ function start(
 					[PARAMS]: { buffer: uniforms },
 					[FRAME]: external,
 					[RAW]: raw.view,
-					...(capture ? { [SAMPLER]: sampler, [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
+					[SAMPLER]: sampler,
+					...(capture ? { [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
 				});
 			}
 			if (capture && video) {
@@ -728,7 +729,7 @@ function start(
 			// A picture stays for a whole period, so paint the moment in the middle of it.
 			const ahead = animate && dt ? (Math.max(period - dt, 0) * config.speed) / 2000 : 0;
 			// Little blur or a short memory would show single samples as flicker.
-			const whole = config.passes < 4 || response > 0.5;
+			const whole = config.passes < 8 || response > 0.2;
 			data.set([
 				clock + ahead,
 				config.warp,
@@ -753,7 +754,7 @@ function start(
 				1 / gridHeight,
 				video && published ? config.stability : 0,
 				Number(video && published && config.sceneCut),
-				video ? (palette && !(capture && whole) ? 0 : 0.5) : -1,
+				video ? (palette ? 4 : 1) : -1,
 				config.brightness,
 				Number(whole),
 				(turn % 2 ? -0.25 : 0.25) / options.width,

@@ -6,7 +6,7 @@ struct Params {
     grid: vec4f,   // width, sample count, percentile index, inverse width
     map: vec4f,    // inverse map size, inverse canvas size
     timing: vec4f, // now, dim transition, strength, palette blend (-1 skips palette)
-    palette: vec4f, // inverse grid height, stability, cut detection, place in a texel (-1 off)
+    palette: vec4f, // inverse grid height, stability, cut detection, places in a video's texel to analyze (-1 for a cover)
     brightness: f32, // fixed linear gain, independent of automatic dimming
     whole: f32, // whether a map texel takes all four of its places
     corner: vec2f, // from the middle of a map texel to the place this frame samples
@@ -42,8 +42,22 @@ fn spatial(uv: vec2f) -> vec3f {
     let e = vec2f(d.x,-d.y);
     return 0.25*(videoAt(uv+d)+videoAt(uv-d)+videoAt(uv+e)+videoAt(uv-e));
 }
-// The frame before it is blended with history, for its analysis.
+// The map texel under the middle of a cell of the analysis grid, or right after it on an edge.
+fn texelIn(cell: vec2f) -> vec2f {
+    return floor((cell+.5)*vec2f(params.grid.w,params.palette.x)/params.map.xy+.001);
+}
+// The frame before it is blended with history, where its analysis will look. Only a fixed
+// place gives still detail the same colors in every frame.
 @group(0) @binding(9) var raw: texture_storage_2d<rgba16float, write>;
+fn keep(id: vec2u,uv: vec2f) {
+    if params.timing.z < 0. && params.timing.w < 0. { return; }
+    let grid = vec2f(params.grid.w,params.palette.x);
+    let cell = floor(uv/grid);
+    if any(vec2u(texelIn(cell)) != id) { return; }
+    var c: vec3f;
+    if params.palette.w > 1. { c = spatial(uv); } else { c = videoAt((cell+.5)*grid); }
+    textureStore(raw,id,vec4f(c,1.));
+}
 // Nearly every sample of a large frame misses the cache. While history averages over
 // many frames and the blur hides the rest, one place will do, all four of them in turn.
 @compute @workgroup_size(8,8) fn video(@builtin(global_invocation_id) id: vec3u) {
@@ -51,13 +65,13 @@ fn spatial(uv: vec2f) -> vec3f {
     if any(uv > vec2f(1.)) { return; }
     var c: vec3f;
     if params.whole == 1. { c = spatial(uv); } else { c = pixelAt(uv+params.corner); }
-    textureStore(raw,id.xy,vec4f(c,1.));
     blend(id.xy,c);
+    keep(id.xy,uv);
 }
 // Only for the analysis.
 @compute @workgroup_size(8,8) fn pick(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
-    if all(uv < vec2f(1.)) { textureStore(raw,id.xy,vec4f(pixelAt(uv+params.corner),1.)); }
+    if all(uv < vec2f(1.)) { keep(id.xy,uv); }
 }
 @compute @workgroup_size(8,8) fn artwork(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
@@ -233,19 +247,13 @@ fn reduce(lane:u32) {
         }
     }
 }
-fn gridUV(i: u32) -> vec2f {
-    let w = u32(params.grid.x);
-    return (vec2f(f32(i%w),f32(i/w)) + .5)*vec2f(params.grid.w,params.palette.x);
-}
 @compute @workgroup_size(256)
 fn analyze(@builtin(local_invocation_index) lane:u32) {
+    let w = u32(params.grid.x);
     for (var i = lane; i < u32(params.grid.y); i += 256u) {
-        var uv = gridUV(i);
-        // 0.5 is the nearest texel. 0 averages the four around the nearest corner: with
-        // one sample in each, fine detail would otherwise look brighter than it is.
-        if params.palette.w >= 0. {
-            uv = (floor(uv/params.map.xy+0.5-params.palette.w)+params.palette.w)*params.map.xy;
-        }
+        let cell = vec2f(f32(i%w),f32(i/w));
+        var uv = (cell+.5)*vec2f(params.grid.w,params.palette.x);
+        if params.palette.w >= 0. { uv = (texelIn(cell)+.5)*params.map.xy; }
         addPixel(encode(sampleAt(uv)));
     }
     reduce(lane);
