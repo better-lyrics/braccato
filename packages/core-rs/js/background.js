@@ -269,6 +269,7 @@ function start(
 	function configureBlur(passes) {
 		if (blurred?.passes === passes) return;
 		blurred?.release();
+		pendingPresentation = drawing && haveMap;
 		const { cells, size, data } = blurKernel(passes);
 		const kernel = device.createBuffer({
 			size: data.byteLength,
@@ -601,8 +602,8 @@ function start(
 				return;
 			}
 			const timed = (present || capture) && timer && timer.result.mapState === "unmapped";
-			const stamp = (i) =>
-				timed ? { querySet: timer.querySet, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1 } : undefined;
+			const stamp = (first, last) =>
+				timed ? { querySet: timer.querySet, beginningOfPassWriteIndex: first, endOfPassWriteIndex: last } : undefined;
 			let response = 1;
 			let frame;
 			const importing = video && (capture || publish);
@@ -642,13 +643,14 @@ function start(
 				encoder.clearBuffer(analysis);
 				resetLight = false;
 			}
+			let p;
+			const run = (pipe, group, x = 1, y = 1) => {
+				p.setPipeline(pipe.p);
+				p.setBindGroup(0, group);
+				p.dispatchWorkgroups(Math.ceil(x), Math.ceil(y));
+			};
 			if (capture || publish) {
-				const p = encoder.beginComputePass({ timestampWrites: capture ? stamp(0) : undefined });
-				const run = (pipe, group, x = 1, y = 1) => {
-					p.setPipeline(pipe.p);
-					p.setBindGroup(0, group);
-					p.dispatchWorkgroups(Math.ceil(x), Math.ceil(y));
-				};
+				p = encoder.beginComputePass({ timestampWrites: capture ? stamp(0, 1) : undefined });
 				const pipe = !video ? artCapture : capture ? videoCapture : videoPick;
 				run(pipe, video ? frame : artGroups[index], options.width / 8, options.height / 8);
 				if (capture) {
@@ -657,9 +659,6 @@ function start(
 					imported = now;
 					pendingPresentation = drawing;
 				}
-				if (capture && drawing)
-					for (const { pipe, groups, width, height } of blurred.steps)
-						run(pipe, groups[index % groups.length], width / 8, height / 8);
 				// Analyze a video's own frame, never the smoothed map.
 				if (dim || publish) {
 					run(analyze, video ? rawGroup : mapGroups[index]);
@@ -714,13 +713,20 @@ function start(
 			if (importing) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
 			if (present) {
-				pendingPresentation = false;
+				// Blur a new map here and not where it was taken in, for two refreshes with less to do each.
+				if (pendingPresentation) {
+					p = encoder.beginComputePass({ timestampWrites: stamp(2) });
+					for (const { pipe, groups, width, height } of blurred.steps)
+						run(pipe, groups[index % groups.length], width / 8, height / 8);
+					p.end();
+				}
 				if (now >= dimUntil) dimUntil = 0;
 				const view = ctx.getCurrentTexture().createView();
-				const p = encoder.beginRenderPass({
+				p = encoder.beginRenderPass({
 					colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }],
-					timestampWrites: stamp(2),
+					timestampWrites: stamp(pendingPresentation ? undefined : 2, 3),
 				});
+				pendingPresentation = false;
 				p.setPipeline(output.p);
 				p.setBindGroup(0, outputGroup);
 				p.draw(2 * (WARP_GRID + 1), WARP_GRID);
