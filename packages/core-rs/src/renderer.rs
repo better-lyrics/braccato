@@ -156,12 +156,28 @@ struct Row {
 struct Pass {
     /// Something moves by the wall clock.
     moving: bool,
+    /// So do the lines that were just sung as they leave, until the first of them is done.
+    leaving_until_ms: f64,
     /// Autoscroll moved this frame.
     committed: bool,
     /// Every line in view could be drawn.
     complete: bool,
     lines: Range<usize>,
     last_line_offset: f32,
+}
+
+impl Pass {
+    /// One over `lines` that has found nothing yet.
+    fn over(lines: Range<usize>) -> Self {
+        Self {
+            moving: false,
+            leaving_until_ms: f64::INFINITY,
+            committed: false,
+            complete: true,
+            lines,
+            last_line_offset: 0.,
+        }
+    }
 }
 
 /// What a line carries from frame to frame.
@@ -2247,9 +2263,9 @@ impl View {
         self.windows.paint = window;
         let (hold, moving) = held.map_or_else(
             || {
-                let (scene, moving, committed) = self.update(song, &tick);
+                let (scene, pass) = self.update(song, &tick);
                 self.profile.lap(profile::Phase::Update);
-                self.redraw(song, &tick, scene, moving, committed)
+                self.redraw(song, &tick, scene, pass)
             },
             |hold| (Some(hold), false),
         );
@@ -2335,9 +2351,8 @@ impl View {
     }
 
     /// Moves everything but the lines' own animations on: which lines are sung, the scroll position,
-    /// the focus and the stage. Returns what to draw the lines by, whether something moves by the
-    /// wall clock, and whether autoscroll moved this frame, which has the glide's start to draw.
-    fn update(&mut self, song: &Song, tick: &Tick) -> (Scene, bool, bool) {
+    /// the focus and the stage. Returns what to draw the lines by, and what of it moves.
+    fn update(&mut self, song: &Song, tick: &Tick) -> (Scene, Pass) {
         let &Tick { now_ms, lyric, scroll_time, playing, jumped, moment, .. } = tick;
         let animating = self.animates(song);
 
@@ -2345,6 +2360,7 @@ impl View {
         let prepare = if playing { PREPARE_S } else { 0.0 };
 
         let mut moving = moment.empty_elapsed.is_some_and(|t| t < self.theme.animations.empty.empty_duration());
+        let mut leaving_until_ms = f64::INFINITY;
         let mut reached_new = false;
         let phases =
             self.windows.phase_lines(song, &self.lines, lyric.min(scroll_time), (lyric + prepare).max(scroll_time));
@@ -2359,25 +2375,21 @@ impl View {
             }
             let in_window = animating && lyric + prepare >= line.start_s && lyric < end;
             let stale = lyric > end + self.theme.fade_out_s + 0.05 && lyric >= line.start_s;
+            let exit_ms = || {
+                let theme = self.theme.numeric.for_line(&self.theme, line, moment);
+                paint::line_exit_ms(theme.as_deref().unwrap_or(&self.theme), line)
+            };
             let state = &mut self.lines[index];
             let previous = state.phase;
             state.phase = match previous {
                 _ if in_window => Phase::Live,
                 Phase::Live if stale && jumped => Phase::Idle,
                 Phase::Live => Phase::Exiting { since_ms: now_ms, lyric_s: lyric },
-                Phase::Exiting { since_ms, .. }
-                    if now_ms - since_ms
-                        >= paint::line_exit_ms(
-                            self.theme.numeric.for_line(&self.theme, line, moment).as_deref().unwrap_or(&self.theme),
-                            line,
-                        ) =>
-                {
-                    Phase::Idle
-                }
+                Phase::Exiting { since_ms, .. } if now_ms - since_ms >= exit_ms() => Phase::Idle,
                 other => other,
             };
-            if matches!(state.phase, Phase::Exiting { .. }) {
-                moving = true;
+            if let Phase::Exiting { since_ms, .. } = state.phase {
+                leaving_until_ms = leaving_until_ms.min(since_ms + exit_ms());
             } else if previous != Phase::Idle && state.phase == Phase::Idle {
                 // Drop finished exits, including those left far behind by a seek.
                 self.windows.phases = None;
@@ -2594,7 +2606,7 @@ impl View {
             focus: focus.at(now_ms),
             effects: effects_on.then(|| if preplay { 1. } else { self.effect_strength(now_ms) }),
         };
-        (scene, moving, committed)
+        (scene, Pass { moving, leaving_until_ms, committed, ..Pass::over(self.lines.len()..0) })
     }
 
     fn credits_theme(&self, song: &Song, moment: Moment) -> Option<Box<Theme>> {
@@ -2604,14 +2616,7 @@ impl View {
 
     /// Draws every line in view, and returns until when it can be left to `follow` or alone, and
     /// whether something moves by the wall clock.
-    fn redraw(
-        &mut self,
-        song: &Song,
-        tick: &Tick,
-        scene: Scene,
-        moving: bool,
-        committed: bool,
-    ) -> (Option<Hold>, bool) {
+    fn redraw(&mut self, song: &Song, tick: &Tick, scene: Scene, mut pass: Pass) -> (Option<Hold>, bool) {
         // Retarget both hover transitions in the same pass if the
         // previous and new hit are still inside its line range.
         let visit = self.windows.paint.take().filter(|w| {
@@ -2643,7 +2648,6 @@ impl View {
         }
         let before = self.compositor.quads.len();
         self.ink_queue.clear();
-        let mut pass = Pass { moving, committed, complete: true, lines: self.lines.len()..0, last_line_offset: 0. };
         let mut until = f32::INFINITY;
         for index in visit {
             let end = self.compositor.quads.len();
@@ -2667,7 +2671,7 @@ impl View {
         self.stats.resident = self.lines[lines.clone()].iter().filter(|l| l.texture.is_some()).count();
         let hold = self.hold(song, tick, &scene, &pass, until, rows.iter().any(|row| row.moving));
         self.windows.paint = Some(PaintWindow { scene, lines, rows, before, hold });
-        (hold, pass.moving)
+        (hold, pass.moving || pass.leaving_until_ms < f64::INFINITY)
     }
 
     /// Draws just the lines the song moves over the last frame, and returns what is left of `hold`, or
@@ -2675,8 +2679,7 @@ impl View {
     fn follow(&mut self, song: &Song, tick: &Tick, window: &mut PaintWindow, hold: Hold) -> Option<Hold> {
         self.profile.lap(profile::Phase::Update);
         self.compositor.restart();
-        let mut pass =
-            Pass { moving: false, committed: false, complete: true, lines: window.lines.clone(), last_line_offset: 0. };
+        let mut pass = Pass::over(window.lines.clone());
         // Only a sung line's formulas can follow this while the theme has no effects by distance.
         window.scene.focus = self.focus.unwrap_or_default().at(tick.now_ms);
         let mut until = hold.until;
@@ -2750,7 +2753,8 @@ impl View {
         if self.stage {
             until = until.min(self.windows.stage_time.end);
         }
-        let until_ms = if self.user_paused_until > 0. { self.user_paused_until } else { f64::INFINITY };
+        let paused_ms = if self.user_paused_until > 0. { self.user_paused_until } else { f64::INFINITY };
+        let until_ms = pass.leaving_until_ms.min(paused_ms);
         Some(Hold { rate: tick.rate, from: tick.lyric, until, until_ms, moving })
     }
 

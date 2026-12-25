@@ -37,7 +37,7 @@ pub struct Hold {
     /// Lyric seconds.
     pub from: f32,
     pub until: f32,
-    /// When a reader's scroll stops holding autoscroll back.
+    /// When a reader's scroll stops holding autoscroll back, or a line is done leaving.
     pub until_ms: f64,
     /// Whether any line does move.
     pub moving: bool,
