@@ -28,6 +28,10 @@ fn sampleAt(uv:vec2f) -> vec3f {
 fn videoAt(uv:vec2f) -> vec3f {
     return decode(textureSampleBaseClampToEdge(frame,linearSampler,uv).rgb);
 }
+// One pixel, unfiltered. Filtering often needs a second cache line.
+fn pixelAt(uv:vec2f) -> vec3f {
+    return decode(textureLoad(frame,vec2u(uv*vec2f(textureDimensions(frame)))).rgb);
+}
 fn blend(at:vec2u,c:vec3f) {
     let old = textureLoad(history,at,0).rgb;
     textureStore(into,at,vec4f(mix(old,c,params.light.x),1.));
@@ -46,14 +50,14 @@ fn spatial(uv: vec2f) -> vec3f {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
     if any(uv > vec2f(1.)) { return; }
     var c: vec3f;
-    if params.whole == 1. { c = spatial(uv); } else { c = videoAt(uv+params.corner); }
+    if params.whole == 1. { c = spatial(uv); } else { c = pixelAt(uv+params.corner); }
     textureStore(raw,id.xy,vec4f(c,1.));
     blend(id.xy,c);
 }
 // Only for the analysis.
 @compute @workgroup_size(8,8) fn pick(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;
-    if all(uv < vec2f(1.)) { textureStore(raw,id.xy,vec4f(videoAt(uv+params.corner),1.)); }
+    if all(uv < vec2f(1.)) { textureStore(raw,id.xy,vec4f(pixelAt(uv+params.corner),1.)); }
 }
 @compute @workgroup_size(8,8) fn artwork(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy)+.5)*params.map.xy;

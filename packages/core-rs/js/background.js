@@ -656,11 +656,10 @@ function start(
 				dirty = false;
 				if (!capture) videoPick ??= compute("pick");
 				frame = bind(capture ? videoCapture : videoPick, {
-					[SAMPLER]: sampler,
 					[PARAMS]: { buffer: uniforms },
 					[FRAME]: external,
 					[RAW]: raw.view,
-					...(capture ? { [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
+					...(capture ? { [SAMPLER]: sampler, [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
 				});
 			}
 			if (capture && video) {
