@@ -2928,8 +2928,8 @@ impl View {
             pass.keep(index);
         }
         if distant {
+            // A layout still to be drawn stays: a line is only measured once.
             state.previous = None;
-            state.pending_ink = None;
             state.painted = Default::default();
             state.painted_for = None;
             if let Some(texture) = state.texture.take() {
