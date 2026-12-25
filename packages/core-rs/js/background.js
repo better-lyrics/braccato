@@ -1,6 +1,6 @@
 // Optional browser side of a BackgroundSurface. The build embeds the validated
 // WGSL here, outside the lyrics bundle. Palette and brightness stay on the device.
-const WARP_GRID = 28;
+const WARP_GRID = 40;
 // Its bindings. A pipeline has only those that its entry point uses.
 const SAMPLER = 0;
 const SOURCE = 1;
@@ -12,6 +12,7 @@ const LIGHTING = 6;
 const KERNEL = 7;
 const INTO = 8;
 const RAW = 9;
+const SHIFTS = 10;
 const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
@@ -238,6 +239,9 @@ function start(
 		if (!maps.length) maps.push(texture(options.width, options.height), texture(options.width, options.height));
 	}
 	if (render) allocateMaps();
+	const shifts = render && texture(WARP_GRID, WARP_GRID);
+	const warp = render && compute("displace");
+	const warpGroup = render && bind(warp, { [PARAMS]: { buffer: uniforms }, [INTO]: shifts.view });
 	const analysis = device.createBuffer({
 		label: "Palette and dimming",
 		// Three swatches, dimming state, two held accents and scene statistics.
@@ -309,6 +313,7 @@ function start(
 			[SOURCE]: blurred.picture.view,
 			[PARAMS]: { buffer: uniforms },
 			[LIGHTING]: { buffer: analysis },
+			[SHIFTS]: shifts.view,
 		});
 	}
 	let extended = false;
@@ -364,8 +369,7 @@ function start(
 		const p = device.createRenderPipeline({
 			label: "background output",
 			layout: "auto",
-			vertex: { module, entryPoint: "warp", constants: { grid: WARP_GRID } },
-			primitive: { topology: "triangle-strip" },
+			vertex: { module, entryPoint: "cover" },
 			fragment: { module, entryPoint: "output", targets: [{ format }] },
 		});
 		output = { p, layout: p.getBindGroupLayout(0) };
@@ -713,23 +717,23 @@ function start(
 			if (importing) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
 			if (present) {
+				p = encoder.beginComputePass({ timestampWrites: stamp(2) });
+				run(warp, warpGroup, WARP_GRID / 8, WARP_GRID / 8);
 				// Blur a new map here and not where it was taken in, for two refreshes with less to do each.
-				if (pendingPresentation) {
-					p = encoder.beginComputePass({ timestampWrites: stamp(2) });
+				if (pendingPresentation)
 					for (const { pipe, groups, width, height } of blurred.steps)
 						run(pipe, groups[index % groups.length], width / 8, height / 8);
-					p.end();
-				}
+				p.end();
+				pendingPresentation = false;
 				if (now >= dimUntil) dimUntil = 0;
 				const view = ctx.getCurrentTexture().createView();
 				p = encoder.beginRenderPass({
 					colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }],
-					timestampWrites: stamp(pendingPresentation ? undefined : 2, 3),
+					timestampWrites: stamp(undefined, 3),
 				});
-				pendingPresentation = false;
 				p.setPipeline(output.p);
 				p.setBindGroup(0, outputGroup);
-				p.draw(2 * (WARP_GRID + 1), WARP_GRID);
+				p.draw(3);
 				p.end();
 				// Keep fractional periods across refresh ticks, discarding missed frames.
 				nextDraw = (now - nextDraw >= period ? now : nextDraw) + period;

@@ -305,26 +305,29 @@ fn noise(v:vec2f)->f32 {
     let weights = (m*m)*(m*m)*(1.79284291400159-0.85373472095314*(u*u+h*h));
     return 130.*dot(weights,u*vec3f(a.x,b.x,d.x)+h*vec3f(a.y,b.y,d.y));
 }
-// The two noise octaves span less than one cell across the canvas.
-// Interpolate just their displacement on a grid. Its falloff, sampling, grain
-// and the brightness transform still run at every output pixel. Against noise at
-// every pixel, 28 cells are as close as 40 were with an interpolated falloff.
-struct Warp {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) shift: vec2f,
-    // The same for every pixel: automatic dimming, and the fixed brightness as a
-    // factor on encoded color.
-    @location(2) @interpolate(flat) light: vec2f,
-}
-override grid: u32 = 28u;
-@vertex fn warp(@builtin(vertex_index) id: u32, @builtin(instance_index) row: u32) -> Warp {
-    let uv = vec2f(f32(id >> 1u), f32(row + (id & 1u))) / f32(grid);
+fn displacement(uv:vec2f) -> vec2f {
     let t = params.motion.x*0.05;
     let large = vec2f(noise(uv*0.35+vec2f(t,t*0.7)),noise(uv*0.35+vec2f(-t*0.8,t*0.5)+50.));
     let small = vec2f(noise(uv*0.9+vec2f(t*1.2,-t)+vec2f(100,0)),noise(uv*0.9+vec2f(-t,t*1.1)+vec2f(0,100)));
-    let light = vec2f(gainAt(lighting.dim),pow(params.brightness,1./2.4));
-    return Warp(vec4f(uv*2.-1.,0.,1.),uv,mix(large,small,0.35)*params.motion.y,light);
+    return mix(large,small,0.35)*params.motion.y;
+}
+// The two noise octaves span less than one cell across the canvas, so work the
+// displacement out at this many places a side and interpolate. Falloff, sampling, grain
+// and the brightness transform still run at every pixel.
+@compute @workgroup_size(8,8) fn displace(@builtin(global_invocation_id) id: vec3u) {
+    textureStore(into,id.xy,vec4f(displacement(vec2f(id.xy)/(vec2f(textureDimensions(into))-1.)),0.,1.));
+}
+@group(0) @binding(10) var shifts: texture_2d<f32>;
+struct Canvas {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    // The same for every pixel: automatic dimming, and the fixed brightness as a
+    // factor on encoded color.
+    @location(1) @interpolate(flat) light: vec2f,
+}
+@vertex fn cover(@builtin(vertex_index) id: u32) -> Canvas {
+    let uv = vec2f(f32((id << 1u) & 2u),f32(id & 2u));
+    return Canvas(vec4f(uv*2.-1.,0.,1.),uv,vec2f(gainAt(lighting.dim),pow(params.brightness,1./2.4)));
 }
 // encode(decode(c) * linear) without a power for each channel. Above its toe sRGB
 // is a power of 2.4 of c + 0.055, so scaling light only scales that sum. `encoded`
@@ -335,10 +338,12 @@ fn scaleLight(c:vec3f,linear:f32,encoded:f32) -> vec3f {
     let curve = (c+0.055)*encoded-0.055;
     return select(max(toe,curve),min(toe,curve),linear>1.);
 }
-@fragment fn output(v:Warp) -> @location(0) vec4f {
+@fragment fn output(v:Canvas) -> @location(0) vec4f {
     let uv = v.uv;
     let center = uv-0.5;
-    let warped = uv+v.shift*(1.-smoothstep(0.,0.7,length(center)));
+    let places = vec2f(textureDimensions(shifts));
+    let shift = textureSampleLevel(shifts,linearSampler,(uv*(places-1.)+0.5)/places,0.).xy;
+    let warped = uv+shift*(1.-smoothstep(0.,0.7,length(center)));
     let c = sampleAt(vec2f(warped.x,1.-warped.y))*(1.-dot(center,center)*0.3);
     let gray = dot(c,vec3f(0.299,0.587,0.114));
     let p = fract(vec3f(floor(uv/params.map.zw),floor(params.motion.x*60.))*0.1031);
