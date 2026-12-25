@@ -88,11 +88,12 @@ impl Strip {
         let css_rows = |rows: u32| if rows == 0 { 0. } else { crate::scroll::device_px(rows as f32, dpr) };
         let (tall, above, below) = (css_rows(config.height), css_rows(area.top), css_rows(config.height - area.bottom));
         config.height = area.bottom - area.top;
+        // A canvas that is put in anew has nothing to ease from, so a page's transition does not move it.
+        self.detach();
         self.canvas.style().set_css_text(&source.style().css_text());
         // The theme may paint artwork directly on the canvas (Sunset FM).
         // Draw that background exactly once, behind the strips.
-        // Moves must not be animated either.
-        for property in ["background", "box-shadow", "backdrop-filter", "outline", "transition"] {
+        for property in ["background", "box-shadow", "backdrop-filter", "outline"] {
             self.canvas.style().set_property_with_priority(property, "none", "important").ok()?;
         }
         set_style(&self.canvas, "box-sizing", "border-box");
@@ -239,9 +240,16 @@ fn can_split(style: &web_sys::CssStyleDeclaration) -> bool {
         .all(|key| style.get_property_value(key).is_ok_and(|s| s == "none"))
         && style.get_property_value("opacity").is_ok_and(|s| s == "1")
         && style.get_property_value("mix-blend-mode").is_ok_and(|s| s == "normal")
-        // The strips' own boxes must not be animated, so they would jump to what the page fades to.
-        && style.get_property_value("transition-duration").is_ok_and(|s| s.split(", ").all(|time| time == "0s"))
         && can_inset(style)
+}
+
+/// A canvas put in now would not join a fade that has begun.
+fn still(source: &HtmlCanvasElement) -> bool {
+    use wasm_bindgen::JsCast;
+    js_sys::Reflect::get(source, &"getAnimations".into())
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok()?.call0(source).ok())
+        .is_none_or(|list| js_sys::Array::from(&list).length() == 0)
 }
 
 impl Context {
@@ -336,7 +344,10 @@ impl Context {
         self.window = Some(match step {
             Step::Whole => return None,
             Step::Place(area) => {
-                if !one_to_one(view.source, height) || (fresh && !can_split(&crate::dom::computed(view.source))) {
+                if !one_to_one(view.source, height)
+                    || !still(view.source)
+                    || (fresh && !can_split(&crate::dom::computed(view.source)))
+                {
                     return None;
                 }
                 if self.strips.is_empty() {
@@ -375,6 +386,9 @@ impl Context {
                 let strip = self.strips.first_mut()?;
                 if strip.columns.is_some_and(|c| !c.fits(matched.middle(canvas)) && !c.fits(hidden.middle(canvas))) {
                     // A duet can introduce text on the opposite side.
+                    if !still(view.source) {
+                        return None;
+                    }
                     let to = columns(hidden);
                     strip.place((&self.device, &self.queue), self.config.clone(), view, view.source, area, to)?;
                 }
