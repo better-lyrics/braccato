@@ -1,4 +1,4 @@
-// A busy tab, a second update and a song change while old work is pending.
+// A busy tab, a second update, a song change and a seek while old work is pending.
 // pnpm exec tsx tooling/browser/idle-layout.ts
 import { runCheck } from "./harness";
 
@@ -70,6 +70,7 @@ runCheck(async check => {
     for (const line of fallbackView.lines) {
       core.injectRomanization(document, line.lyricElement, line, "fallback", [song[0].parts[0]]);
     }
+    for (let i = 0; i < 300 && !fallbackView.renderer.stats().drawnFrames; i++) await frame();
     for (let i = 0; i < 60 && fallbackView.lines[30].parts.length < 3; i++) await frame();
     const fallback = fallbackView.lines.every(line => line.parts.length === 3);
     fallbackView.destroy();
@@ -80,4 +81,50 @@ runCheck(async check => {
   check.expect("old work cannot reach another song", result.switched);
   check.expect("destroy cancels outstanding work", result.cancelled);
   check.expect("work also completes without requestIdleCallback", result.fallback);
+  const drawn = await check.evaluate<{ waited: boolean; lines: number; blank: number[] }>(`(async () => {
+    let pending;
+    window.requestIdleCallback = callback => { pending = callback; return 1 };
+    window.cancelIdleCallback = () => { pending = undefined };
+    const frames = async count => {
+      for (let i = 0; i < count; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    };
+    start({ playing: false, lines: 200, at: 160 });
+    // Lines are laid out ahead only once the renderer can draw.
+    for (let i = 0; i < 300 && !pending; i++) await frames(1);
+    await frames(30);
+    const waited = !!pending;
+    // Every look at the clock finds it later: time enough to lay a line out, but not to draw it.
+    const clock = performance.now;
+    let late = 0;
+    performance.now = () => clock() + (late += 0.6);
+    pending?.({ timeRemaining: () => 10, didTimeout: false });
+    performance.now = clock;
+    seek(100);
+    await frames(10);
+    seek(-100);
+    await frames(10);
+    const seen = new Set(), inked = new Set();
+    for (const by of [0, -500, -500, 1500, 500]) {
+      scrollByReader(by);
+      // Until the blur of the lines around it no longer reaches into a blank one.
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const canvas = snapshot();
+      const { data, width, height } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+      const { top } = document.querySelector("canvas").getBoundingClientRect();
+      for (const line of document.querySelectorAll(".blyrics--line")) {
+        const box = line.getBoundingClientRect();
+        const [from, to] = [box.top - top, box.bottom - top].map(y => Math.round(y * devicePixelRatio) * width * 4);
+        if (box.height === 0 || from < 0 || to > data.length || box.top < 0 || box.bottom > 700) continue;
+        const index = Number(line.dataset.lineNumber);
+        seen.add(index);
+        for (let i = from + 3; i < to; i += 4) if (data[i] > 20) { inked.add(index); break }
+      }
+    }
+    return { waited, lines: seen.size, blank: [...seen].filter(index => !inked.has(index)) };
+  })()`);
+  check.expect(
+    "a line laid out ahead of a seek is drawn when it comes back",
+    drawn.waited && drawn.lines > 15 && drawn.blank.length === 0,
+    `${drawn.lines} lines, blank: ${drawn.blank}`
+  );
 });

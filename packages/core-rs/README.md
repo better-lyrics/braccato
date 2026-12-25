@@ -18,13 +18,13 @@ A browser view can use `var(--blyrics-video-primary, white)` in the program's ac
 
 For WebGPU, pass `{ palette: true }` to `createBackground(load.acquireBackground, canvas, options)`. Add `render: false` for a palette without a visible background. Use one producer per shared device. Pass a video or cover to `setSource` and call `destroy()` on disposal. The producer shares three colors and 90th-percentile brightness with all lyric surfaces on the device. Sampling, temporal blending and auto-dimming stay on the GPU. Queue notifications only signal redraws.
 
-Artwork and video default to full opacity and 50% linear brightness before auto-dimming. Use `overrides` to apply numeric and boolean theme settings after a preset. Set `videoFrameRate` and `mediaFrameRate` independently (zero follows decoded frames). `videoColorResponse`, `mediaColorResponse` and `videoBrightnessTransition` are in milliseconds. Zero disables the corresponding blend. Lyric colors default to a 100 ms time constant in OKLab. Set `mediaColorStability` (0–100, default 15) to favor the previous accent when scores are close. Set both lyric controls to zero for immediate selection. `mediaSceneCut` defaults to true and resets the blend and stability on large changes. When captures coincide, the palette samples a 64×36 grid from the spatially filtered video before background smoothing. Otherwise it samples the video directly. An explicit `videoBrightnessSampleSize` selects a square grid. The theme compiler emits these keys with a `blyrics-shader-` prefix and string values. Hosts decide whether to enable the background and HDR.
+Artwork and video default to full opacity and 50% linear brightness before auto-dimming. Use `overrides` to apply numeric and boolean theme settings after a preset. The background is painted 30 times a second, or on every refresh with fewer than 8 rounds of blur or a speed above 1. Set `backgroundFrameRate` for another rate (zero follows the display). It also takes in the cover no more often than that. Set `videoFrameRate` and `mediaFrameRate` independently for fewer frames in the background or the palette (zero sets no limit of their own). While the background moves, the palette follows on the refreshes between two paints. `videoColorResponse`, `mediaColorResponse` and `videoBrightnessTransition` are in milliseconds. Zero disables the corresponding blend. Lyric colors default to a 100 ms time constant in OKLab. Set `mediaColorStability` (0–100, default 15) to favor the previous accent when scores are close. Set both lyric controls to zero for immediate selection. `mediaSceneCut` defaults to true and resets the blend and stability on large changes. The palette reads a 64×36 grid of the same video samples as the background, before they are smoothed over time. An explicit `videoBrightnessSampleSize` selects a square grid. The theme compiler emits these keys with a `blyrics-shader-` prefix and string values. Hosts decide whether to enable the background and HDR.
 
 Views without a shared WebGPU device use the theme fallback. Hosts can supply album colors for those views. Video pixels, swatches and brightness are never sent through the JavaScript or Wasm theme APIs.
 
 A host may serve `dist/background.js` as a separate browser module. After loading core, call `await createBackground(load.acquireBackground, canvas, options)` from that module, then `setSource(imageOrVideo)`. Call `destroy()` when the background unmounts. Each WebGPU surface owns its attachments and shares the compatible device in that Wasm instance. Separate browser worlds and WebGL contexts can share album colors through the host.
 
-The two surfaces normally schedule independently. For profiling, pass `batch: true` to `createBackground` to let the common WebGPU lyric pass submit a ready background command buffer alongside its own. Either surface can continue presenting on its own. A hidden document cancels frame and idle callbacks until it is visible again. Visibility follows each renderer’s own document, so a Picture-in-Picture window can keep playing. The background limits queued work to four unconfirmed presentations and waits for a completion before drawing again when full.
+The two surfaces normally schedule independently. For profiling, pass `batch: true` to `createBackground` to let the common WebGPU lyric pass submit a ready background command buffer alongside its own. Either surface can continue presenting on its own. A hidden document cancels frame and idle callbacks until it is visible again. Visibility follows each renderer’s own document, so a Picture-in-Picture window can keep playing. Where it can, it takes in a cover frame on a refresh that doesn’t paint, so that no refresh has all of the work. The background limits queued work to four unconfirmed submissions and waits for a completion before drawing again when full.
 
 ## Render a PNG without a browser
 
@@ -119,6 +119,9 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
 - Decorations are hung on a line with this module's `inject*`, not written into the element, and
   are applied together on the next frame, sliding the lines they move.
 - `setTheme` always returns false: the renderer keeps the lyrics and rebuilds them itself.
+- `covers(area)` says whether lyrics may show in an area of the window, given like a `DOMRect`. It is
+  for things a host keeps over the lyrics, like a panel with a `backdrop-filter`, which it can drop
+  while there is nothing to blur.
 - Lyrics given with the `songKey` of the song on screen are swapped in: lines the two share keep their
   elements, state and decorations, a changed line is rebuilt in its old element, the line in view
   holds still and the others slide. A line keeps what was hung on it only while it is the same lyric:
@@ -458,8 +461,9 @@ the same placement, source masks, local quads and kernel. An instanced clear let
 share the atlas with those cached results. A frame with unchanged instances, textures and viewport
 skips the draw.
 
-During a run of small changes in an SDR web view, a second, shorter canvas can cover
-the rows that move. A glide that leaves those rows returns to the full surface.
+During a run of small changes in a scrolling web view, the rows that move get a shorter
+canvas of their own, and two more keep the lyrics above and below them. The full canvas
+then only shows what the page paints on it, such as a background. A glide returns to it.
 Stage views can omit transparent space above the lyrics. Both keep the original CSS
 box and the full viewport coordinates for fades and hit testing. Use `snapshot()` for
 a copy of the full image. Accessing the live `canvas` restores a single full-size
@@ -480,7 +484,8 @@ generates the smaller texture levels on demand for blur jobs.
 | `src/clock.rs` | Smoothing the media clock between reports |
 | `src/shaders/*.wgsl` | The page, quad and blur shaders, in WGSL |
 | `build.rs` | Validates the WGSL with naga |
-| `src/gpu.rs`, `src/gpu/webgpu.rs` | wgpu pipelines, instance buffers, the line pages and their allocator, the blur atlas |
+| `src/gpu.rs`, `src/gpu/webgpu.rs` | Instance buffers, the line pages and their allocator, the blur atlas |
+| `src/gpu/webgpu/pipelines.rs`, `js/pipelines.js` | The pipelines, and compiling them without holding up a frame |
 | `src/renderer.rs` | The view: state, a frame, events |
 | `src/profile.rs` | Per-frame timings by phase, for `takeProfile()` and `pnpm bench` |
 | `src/lib.rs` | The `Renderer` exported to JavaScript, and its event wiring |

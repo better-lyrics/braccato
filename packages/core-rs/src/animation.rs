@@ -547,10 +547,16 @@ impl Timing {
         Some(progress)
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn held(self, elapsed_ms: f32, sung: bool) -> bool {
-        self.enabled == 0 || self.progress(elapsed_ms) == Some(u8::from(sung) as f32)
+    /// The seconds after its part starts that it moves over.
+    pub(crate) fn span(self) -> Option<(f32, f32)> {
+        (self.enabled != 0).then(|| ordered(self.start, self.duration))
     }
+}
+
+/// Milliseconds from a start over a length, which a formula can make negative, as seconds in order.
+fn ordered(start: f32, length: f32) -> (f32, f32) {
+    let end = start + length;
+    (start.min(end) * 0.001, start.max(end) * 0.001)
 }
 
 pub(crate) struct Schedule<'a> {
@@ -655,10 +661,43 @@ impl Clips {
         })
     }
 
-    pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
-        if self.1.is_some() {
-            return None;
+    /// The seconds the clips move over, from the start of what they are on, which lasts `duration`. Outside
+    /// them they hold still. `None` where one can follow something other than that clock.
+    pub(crate) fn span(&self, inputs: &Inputs, duration: f32, index: usize) -> Option<(f32, f32)> {
+        let mut span = (f32::INFINITY, f32::NEG_INFINITY);
+        for binding in &self.0 {
+            let (from, until) = match binding {
+                Binding::Formula(_) => (0., duration),
+                Binding::Keyframes(clip) => {
+                    if clip.timing.iter().chain([&clip.condition]).flatten().any(|p| !p.fixed()) {
+                        return None;
+                    }
+                    if let Some(timeline) = &clip.timeline {
+                        if clip.formulas.iter().any(|track| !track.values.iter().all(Program::fixed)) {
+                            return None;
+                        }
+                        let (start, span) = timeline.window()?.resolve(inputs)?;
+                        ordered(start, span)
+                    } else if clip.channel.is_some() {
+                        (0., duration)
+                    } else {
+                        let (delay, once) = clip.interval(inputs, duration, index);
+                        (delay, delay + once * clip.repeat as f32)
+                    }
+                }
+            };
+            span = (span.0.min(from), span.1.max(until));
         }
+        span.1 += self.handover_s();
+        Some(span)
+    }
+
+    /// How much longer than its span an animation can last, in seconds, for being handed over at its end.
+    pub(crate) fn handover_s(&self) -> f32 {
+        self.1.as_ref().map_or(0., |plan| crate::paint::handover_s(plan.duration()))
+    }
+
+    pub(crate) fn schedule(&self) -> Option<Schedule<'_>> {
         let Binding::Keyframes(first) = self.0.first()? else {
             return None;
         };
@@ -726,6 +765,17 @@ impl Clips {
         self.0.iter().any(Binding::uses_cues)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn timed(&self) -> bool {
+        self.0.iter().any(|binding| match binding {
+            Binding::Formula(program) => program.timed(),
+            Binding::Keyframes(clip) => {
+                let clocks = clip.timing.iter().chain([&clip.condition, &clip.timeline]).flatten();
+                clocks.chain(clip.formulas.iter().flat_map(|track| &track.values)).any(Program::timed)
+            }
+        })
+    }
+
     pub fn animates_weight(&self) -> bool {
         self.0.iter().any(|binding| match binding {
             Binding::Keyframes(clip) => {
@@ -767,6 +817,17 @@ pub struct Animations {
 }
 
 impl Animations {
+    /// Whether how far a line is from the ones being sung poses it.
+    pub(crate) fn follow_distance(&self) -> bool {
+        !(self.focus.is_empty() && self.before.is_empty() && self.after.is_empty())
+    }
+
+    /// Whether those poses follow the song's clock too.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn timed(&self) -> bool {
+        [&self.focus, &self.before, &self.after].into_iter().any(Clips::timed)
+    }
+
     pub(crate) fn affine(&self) -> bool {
         self.paint
             && self
@@ -1098,18 +1159,15 @@ mod tests {
     }
 
     #[test]
-    fn held_letters_follow_clamped_progress_including_steps_and_delays() {
+    fn a_letter_holds_still_outside_its_span_including_steps_and_delays() {
         let delay = Timing { start: -200., duration: 400., enabled: 1, highlight: false };
-        assert!(delay.held(-201., false));
-        assert!(!delay.held(-199., false));
-        assert!(!delay.held(199., true));
-        assert!(delay.held(200., true));
-        assert!(!delay.held(f32::MAX, true));
+        assert_eq!(delay.span(), Some((-0.2, 0.2)));
+        assert_eq!((delay.progress(-200.), delay.progress(200.)), (Some(0.), Some(1.)));
+        assert_eq!(Timing { duration: -400., ..delay }.span(), Some((-0.6, -0.2)));
         let step = Timing { duration: 0., ..delay };
-        assert!(step.held(-201., false));
-        assert!(!step.held(-200., false));
-        assert!(step.held(-200., true));
-        assert!(Timing { enabled: 0, ..delay }.held(0., false));
+        assert_eq!(step.span(), Some((-0.2, -0.2)));
+        assert_eq!((step.progress(-200.1), step.progress(-200.)), (Some(0.), Some(1.)));
+        assert_eq!(Timing { enabled: 0, ..delay }.span(), None);
     }
 
     #[test]
@@ -1153,6 +1211,10 @@ mod tests {
             let clips =
                 Clips(vec![Binding::Keyframes(Box::new(first.clone())), Binding::Keyframes(Box::new(second))], None);
             let schedule = clips.schedule().unwrap();
+            let mut layered = clips.clone();
+            layered.plan("opacity+scale transform+font-weight", "70ms");
+            let histories = [History::default(), History::default()];
+            let mut now = 0.;
             for length in [0., 500., 501.] {
                 let mut inputs = Inputs { part_ms: length, word_ms: 900., ..Default::default() };
                 inputs.letter.start = 25.;
@@ -1165,15 +1227,20 @@ mod tests {
                     } else {
                         ((ms - 25.) / inputs.letter.duration).clamp(0., 1.)
                     };
-                    let expected = clips.sample(Clock {
+                    let clock = Clock {
                         inputs,
                         weight: 420.,
                         index: 0,
                         duration: length / 1000.,
                         elapsed: ms / 1000.,
                         expression: None,
-                    });
+                    };
+                    let expected = clips.sample(clock);
                     assert_eq!(clips.sample_prepared(timing, ms, 420., 0.), expected, "{code} at {ms} / {length}");
+                    now += 30.;
+                    let expected = layered.resolve(clock, &histories[0], (3, 0, 0), now, Pose::REST);
+                    let pose = layered.resolve_prepared(timing, ms, 420., &histories[1], (3, 0, 0), now);
+                    assert_eq!(pose, Some(expected), "{code} at {ms} / {length}, in layers");
                 }
             }
         }

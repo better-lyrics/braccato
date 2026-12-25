@@ -1,22 +1,12 @@
 //! One browser call for common playback frames. wgpu exposes the WebGPU
-//! device, textures and buffers, but not the pipeline or bind group handles.
-//! Create those once from the same shaders and keep their lifetimes with the
+//! device, textures and buffers, but not the bind group handles. Create those
+//! once for the shared pipelines and keep their lifetimes with the
 //! corresponding wgpu objects.
 use super::*;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(raw_module = "../js/commands.js")]
 extern "C" {
-    #[wasm_bindgen(catch, js_name = textPipelines)]
-    fn programs(
-        device: &JsValue,
-        format: &str,
-        text: &str,
-        stride: u32,
-        memory: &JsValue,
-        kind: &str,
-        palette: &JsValue,
-    ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = textBindings)]
     fn text_bindings(program: &JsValue, pages: &JsValue, atlas: &JsValue, buffer: &JsValue)
         -> Result<JsValue, JsValue>;
@@ -26,18 +16,25 @@ extern "C" {
         pages: &JsValue,
         atlas: &JsValue,
         buffer: &JsValue,
-        shader: &str,
+        plain: bool,
         size: u32,
+        result: &JsValue,
+        from: &JsValue,
+        to: Option<&JsValue>,
     ) -> Result<JsValue, JsValue>;
+    // The lists are copies: recording a background first can grow the Wasm memory, which ends views of it.
     #[wasm_bindgen(catch, js_name = submitBatch)]
     fn submit_frame(
         groups: &JsValue,
+        kind: u32,
+        hdr: bool,
         texture: &JsValue,
         globals: &JsValue,
-        extra: Option<&js_sys::Array>,
+        rest: Option<&js_sys::Array>,
         pointer: u32,
         length: u32,
         tiles: u32,
+        copies: Option<Vec<u32>>,
         count: u32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = maskBindings)]
@@ -52,26 +49,25 @@ extern "C" {
         empty: &JsValue,
         layers: &js_sys::Array,
         texture: &JsValue,
-        pages_code: &str,
-        glyphs: &str,
-        blur: &str,
-        region: u32,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = submitMasks)]
     fn submit_masks(
         groups: &JsValue,
+        kind: u32,
+        hdr: bool,
         texture: &JsValue,
         globals: &JsValue,
-        extra: Option<&js_sys::Array>,
+        rest: Option<&js_sys::Array>,
         pointer: u32,
         length: u32,
         edges_ptr: u32,
         edges_length: u32,
         offset: u32,
-        ranges: &[u32],
+        ranges: Vec<u32>,
         line_count: u32,
         glow: Option<&JsValue>,
         tiles: u32,
+        copies: Option<Vec<u32>>,
         count: u32,
         sources: u32,
         dirty: u32,
@@ -79,32 +75,26 @@ extern "C" {
     ) -> Result<(), JsValue>;
 }
 
-// Auto layouts belong to their pipelines. Keep a target's pipelines and
-// bindings together when a panel, coloured glyph or HDR mode comes and goes.
-#[derive(Default)]
-pub(super) struct Targets<T> {
-    // One of each per surface format, SDR then HDR.
-    text: [T; 2],
-    panels: [T; 2],
-    quads: [T; 2],
-}
-
-#[derive(Default)]
-pub(super) enum Commands {
-    #[default]
-    New,
-    Ready(JsValue),
-    Disabled,
+/// The most complex quad picks the shader for the whole pass.
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    /// Text with a lit edge.
+    Trails,
+    /// Text over boxes.
+    Panels,
+    Quads,
 }
 
 // Buffers only grow. Pages and atlas replacements reset all three fields.
 #[derive(Default)]
 pub(super) struct Groups {
     capacity: u64,
-    // A cached blur can switch between the compact and regular atlases
-    // without replacing either texture.
-    text: Option<(bool, JsValue)>,
-    glow: Option<JsValue>,
+    // The canvas reads the blur atlas or, second, the glows' own texture. It
+    // can switch between them without replacing either.
+    text: [Option<JsValue>; 2],
+    // To copy, to show, and to show with the plain shader.
+    glow: [Option<JsValue>; 3],
     masks: Option<(u64, JsValue)>,
 }
 
@@ -112,6 +102,10 @@ pub(super) struct Draw<'a> {
     pub canvas: &'a [Quad],
     pub upload: &'a [u8],
     pub tiles: Option<u32>,
+    /// Whether `glow::plain` can draw them.
+    pub plain: bool,
+    /// From `glow::copies`, if the canvas reads the glows from the blur atlas.
+    pub copies: Option<&'a [[u32; 6]]>,
     pub sources: u32,
     /// Number of blur regions to rebuild. Zero draws from resident textures.
     pub dirty: u32,
@@ -153,48 +147,41 @@ fn pack_ranges<'a>(ranges: &'a mut Ranges, lines: &[MaskLine], mips: &[LineMips]
 
 impl Context {
     pub(super) fn submit_batch(&mut self, frame: &presentation::Surfaces, draw: Draw<'_>) -> bool {
-        let (texture, globals) = if let Some((index, texture)) = frame.bands.first() {
-            (texture, &self.bands[*index].globals)
-        } else if let Some(texture) = &frame.base {
-            (texture, &self.canvas_globals)
-        } else {
-            return false;
+        let (texture, globals) = match (&frame.strips[0], &frame.base) {
+            (Some(texture), _) => (texture, &self.strips[0].globals),
+            (None, Some(texture)) => (texture, &self.canvas_globals),
+            _ => return false,
         };
         let Some(pages) = &self.pages else { return false };
         let stream = &self.instances;
-        if self.timer.is_some() || draw.upload.len() as u64 > stream.capacity || draw.canvas.is_empty() {
+        if self.unbatched
+            || self.timer.is_some()
+            || draw.upload.len() as u64 > stream.capacity
+            || draw.canvas.is_empty()
+        {
             return false;
         }
         let [atlas, scratch] = Self::atlas_views(&self.atlas, &self.empty);
-        let commands = &mut self.commands;
-        let targets = &mut self.bindings.commands;
         let hdr = self.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgb;
-        let index = usize::from(hdr);
-        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur() || (!hdr && q.wave[1] != 0.));
-        let (programs_for_target, groups, kind) = match other.next() {
-            None => (&mut commands.text[index], &mut targets.text[index], "text"),
-            Some(q) if q.wave[2] == Quad::BOX && other.all(|q| q.wave[2] == Quad::BOX) => {
-                (&mut commands.panels[index], &mut targets.panels[index], "panels")
-            }
-            _ => (&mut commands.quads[index], &mut targets.quads[index], "quads"),
-        };
-        if matches!(programs_for_target, Commands::Disabled) {
-            return false;
-        }
+        let mut other = draw.canvas.iter().filter(|q| !q.text_or_blur());
+        let kind = match other.next() {
+            None if draw.canvas.iter().any(|q| q.wave[1] != 0.) => Kind::Trails,
+            None => Kind::Text,
+            Some(q) if q.wave[2] == Quad::BOX && other.all(|q| q.wave[2] == Quad::BOX) => Kind::Panels,
+            _ => Kind::Quads,
+        } as u32;
+        let groups = &mut self.bindings.commands;
 
         let need_mips = pages.mips.iter().any(|line| line.ready < line.wanted);
         let mut ranges = [[0; 3]; 3 * MAX_LINES];
-        let masks = if self.lines.is_empty() && !need_mips && (draw.dirty == 0 || self.tiled) {
+        let masks = if self.lines.is_empty() && !need_mips && (draw.dirty == 0 || draw.tiles.is_some()) {
             None
         } else {
             let Some((edges, _)) = &self.glyph_data else {
                 return false;
             };
             let records: &[u8] = as_bytes(&self.geometry.pending);
-            if pages.pipelines.format != wgpu::TextureFormat::R8Unorm
-                || self.atlas_format != wgpu::TextureFormat::Rgba16Float
-                || self.geometry.offset() + records.len() as u64 > edges.size()
-            {
+            if records.len() as u64 > edges.size() {
                 return false;
             }
             let mips = if need_mips { &pages.mips[..] } else { &[] };
@@ -203,58 +190,42 @@ impl Context {
         };
 
         let mut encode = || {
-            if matches!(programs_for_target, Commands::New) {
-                let format = match self.config.format {
-                    wgpu::TextureFormat::Rgba16Float => "rgba16float",
-                    wgpu::TextureFormat::Rgba8Unorm => "rgba8unorm",
-                    wgpu::TextureFormat::Bgra8Unorm => "bgra8unorm",
-                    _ => return None,
-                };
-                *programs_for_target = Commands::Ready(
-                    programs(
-                        self.device.as_webgpu()?.as_ref(),
-                        format,
-                        self.ink.quad(),
-                        QUAD_BYTES as u32,
-                        &wasm_bindgen::memory(),
-                        kind,
-                        self.palette.as_webgpu()?.as_ref(),
-                    )
-                    .ok()?,
-                );
-            }
-            let Commands::Ready(program) = &*programs_for_target else { return None };
+            let program = &self.pipelines.programs;
             if groups.capacity != stream.capacity {
                 *groups = Groups { capacity: stream.capacity, ..Groups::default() };
             }
             let texture = texture.texture.as_webgpu()?;
             let globals = globals.buffer.as_webgpu()?;
-            // Keep the common single-target call allocation-free. The remaining
-            // surfaces use the same upload and one shared command encoder.
-            let extra = if frame.bands.len() > 1 || (frame.base.is_some() && !frame.bands.is_empty()) {
-                let targets = js_sys::Array::new();
-                for (index, band) in frame.bands.iter().skip(1) {
-                    targets.push(band.texture.as_webgpu()?.as_ref());
-                    targets.push(self.bands[*index].globals.buffer.as_webgpu()?.as_ref());
+            // Keep the common single-target call allocation-free. Where the strip moves,
+            // the rows above and below it use the same upload and command encoder.
+            let mut rest = None;
+            for (texture, strip) in frame.strips.iter().zip(&self.strips).skip(1) {
+                if let Some(texture) = texture {
+                    let targets = rest.get_or_insert_with(js_sys::Array::new);
+                    targets.push(texture.texture.as_webgpu()?.as_ref());
+                    targets.push(strip.globals.buffer.as_webgpu()?.as_ref());
                 }
-                if let Some(base) = &frame.base {
-                    targets.push(base.texture.as_webgpu()?.as_ref());
-                    targets.push(&JsValue::NULL);
-                }
-                Some(targets)
-            } else {
-                None
-            };
+            }
             let count = draw.canvas.len() as u32;
-            if self.tiled && (masks.is_some() || draw.dirty != 0) && groups.glow.is_none() {
-                groups.glow = Some(
+            let shown = usize::from(self.tiled);
+            let atlas_view = if self.tiled { &self.glow_target.as_ref()?.view } else { atlas };
+            // With new masks, a frame reads the glows from here even if none changed.
+            let glowing = draw.tiles.is_some() || (self.tiled && masks.is_some());
+            let glow = &mut groups.glow[shown + usize::from(draw.plain)];
+            if glowing && glow.is_none() {
+                let target = self.glow_target.as_ref()?;
+                let copied = if self.tiled { None } else { Some(self.atlas.as_ref()?.textures[0].as_webgpu()?) };
+                *glow = Some(
                     glow_bindings(
                         program,
                         pages.view.as_webgpu()?.as_ref(),
-                        self.glow_view.as_ref()?.as_webgpu()?.as_ref(),
+                        atlas_view.as_webgpu()?.as_ref(),
                         stream.buffer.as_webgpu()?.as_ref(),
-                        self.ink.glow(),
+                        draw.plain,
                         glow::MAX_BYTES as u32,
+                        target.view.as_webgpu()?.as_ref(),
+                        target.texture.as_webgpu()?.as_ref(),
+                        copied.map(|texture| texture.as_ref()),
                     )
                     .ok()?,
                 );
@@ -281,28 +252,27 @@ impl Context {
                         self.empty.as_webgpu()?.as_ref(),
                         &layers,
                         pages.texture.as_webgpu()?.as_ref(),
-                        PAGES_SHADER,
-                        GLYPH_SHADER,
-                        BLUR_SHADER,
-                        REGION_BYTES as u32,
                     )
                     .ok()?;
                     groups.masks = Some((edges.size(), group));
                 }
                 submit_masks(
                     &groups.masks.as_ref()?.1,
+                    kind,
+                    hdr,
                     texture.as_ref(),
                     globals.as_ref(),
-                    extra.as_ref(),
+                    rest.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     records.as_ptr() as u32,
                     records.len() as u32,
-                    self.geometry.offset() as u32,
-                    ranges,
+                    0,
+                    ranges.to_vec(),
                     self.lines.len() as u32,
-                    if self.tiled { groups.glow.as_ref() } else { None },
+                    if glowing { glow.as_ref() } else { None },
                     draw.tiles.unwrap_or(0),
+                    draw.copies.map(|c| c.as_flattened().to_vec()),
                     count,
                     draw.sources,
                     draw.dirty,
@@ -311,30 +281,32 @@ impl Context {
                 .ok()
             } else {
                 let (bindings, tiles) = if draw.dirty == 0 {
-                    if groups.text.as_ref().is_none_or(|(kind, _)| *kind != self.tiled) {
-                        groups.text = Some((
-                            self.tiled,
+                    if groups.text[shown].is_none() {
+                        groups.text[shown] = Some(
                             text_bindings(
                                 program,
                                 pages.view.as_webgpu()?.as_ref(),
-                                (if self.tiled { self.glow_view.as_ref()? } else { atlas }).as_webgpu()?.as_ref(),
+                                atlas_view.as_webgpu()?.as_ref(),
                                 stream.buffer.as_webgpu()?.as_ref(),
                             )
                             .ok()?,
-                        ));
+                        );
                     }
-                    (&groups.text.as_ref()?.1, 0)
+                    (groups.text[shown].as_ref()?, 0)
                 } else {
-                    (groups.glow.as_ref()?, draw.tiles?)
+                    (glow.as_ref()?, draw.tiles?)
                 };
                 submit_frame(
                     bindings,
+                    kind,
+                    hdr,
                     texture.as_ref(),
                     globals.as_ref(),
-                    extra.as_ref(),
+                    rest.as_ref(),
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     tiles,
+                    draw.copies.map(|c| c.as_flattened().to_vec()),
                     count,
                 )
                 .ok()
@@ -343,8 +315,8 @@ impl Context {
         if encode().is_none() {
             // No commands were submitted. Retry this frame on the regular
             // encoder and keep using it until a new device is created.
-            *programs_for_target = Commands::Disabled;
-            *groups = Groups::default();
+            self.unbatched = true;
+            self.bindings.commands = Groups::default();
             return false;
         }
         if need_mips {
@@ -353,7 +325,7 @@ impl Context {
             }
         }
         if !self.lines.is_empty() {
-            self.geometry.submitted();
+            self.geometry.clear();
             self.lines.clear();
         }
         true

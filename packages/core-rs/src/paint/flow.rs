@@ -35,6 +35,27 @@ impl Cell {
     }
 }
 
+impl Cell {
+    /// Its part, and the lyric seconds its pulse moves the row over.
+    pub(super) fn pulse_span(&self, line: &Line, theme: &Theme) -> (usize, (f32, f32)) {
+        let part = &line.parts[self.part];
+        let mut end = self.pulse_end(line, theme);
+        if let Some((start, _)) = self.window {
+            let start = part.start_s + start * 0.001;
+            return (self.part, (start.min(end), start.max(end)));
+        }
+        let group = &line.groups[part.group];
+        let (first, last) = (&line.parts[group.parts[0]], &line.parts[*group.parts.last().unwrap()]);
+        let pulse = self.prepared.unwrap_or(theme.pulse);
+        if pulse.letter && group.joining {
+            // It can still be rising when a short word is over.
+            let peak = first.start_s + (last.end_s() - first.start_s) * pulse.start + pulse.attack_s;
+            end = end.max(peak + pulse.hold_s + pulse.settle_s);
+        }
+        (self.part, (first.start_s.min(part.start_s), end))
+    }
+}
+
 pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell> {
     let mut cells = Vec::new();
     let dynamic = &theme.numeric.pulse;
@@ -98,17 +119,21 @@ pub(super) fn sample(
     frame: &Frame<'_>,
     layout: &LineLayout,
     letters: &mut Vec<Pose>,
+    changes: &mut Vec<Change>,
     advance: Option<crate::animation::AdvanceTrack<'_>>,
-) -> Vec<Change> {
+    stale: Option<&[bool]>,
+) {
     let (line, theme, phase, moment) = (frame.line, frame.theme, frame.phase, frame.moment);
     let reflow =
         frame.line_pose.width != 0. || frame.line_pose.spacing != [0.; 2] || frame.live && theme.animations.reflows();
-    if reflow && frame.live && advance.is_none() && !theme.animations.letter.is_empty() {
-        letters.resize(layout.flow.len(), Pose::REST);
-    }
+    let count = layout.flow.len();
+    let posed = frame.live && advance.is_none() && !theme.animations.letter.is_empty();
+    let stale = stale.filter(|_| changes.len() == count && letters.len() == if posed { count } else { 0 });
+    letters.resize(if posed { count } else { 0 }, Pose::REST);
     let dynamic = &theme.numeric.pulse;
     if !frame.live && !reflow && phase == Phase::Idle {
-        return Vec::new();
+        changes.clear();
+        return;
     }
     let fade = if phase != Phase::Live && dynamic.timeline.as_ref().is_some_and(|p| p.window().is_none()) {
         match phase {
@@ -119,14 +144,18 @@ pub(super) fn sample(
         f32::from(frame.live)
     };
     let time = moment.lyric;
-    let mut changes = vec![Change::default(); layout.flow.len()];
+    changes.resize(count, Change::default());
     let live = dynamic.live();
     let has_pulse = theme.pulse.weight != 0. || theme.pulse.width != 0. || !dynamic.fields.is_empty();
     for row in layout.flow.chunk_by(|a, b| a.row == b.row && (a.y - b.y).abs() < 0.5) {
         for cell in row {
             let part = &line.parts[cell.part];
             let group = &line.groups[part.group];
+            if stale.is_some_and(|stale| !stale[cell.part]) {
+                continue;
+            }
             let change = &mut changes[cell.draw];
+            *change = Change::default();
             let elapsed = time - part.start_s;
             if has_pulse {
                 let mut pulse = cell.prepared.unwrap_or(theme.pulse);
@@ -175,13 +204,13 @@ pub(super) fn sample(
                     spacing[0] += pose.spacing[0];
                     spacing[1] += pose.spacing[1];
                 };
-                if let Some((part, word, _)) = frame.poses.get(cell.part) {
+                if let Some((part, word, _)) = frame.poses.parts.get(cell.part) {
                     apply(word);
                     apply(part);
                 }
                 if let Some(letter) = letters.get_mut(cell.draw) {
                     let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-                    *letter = frame.letter(cell.part, &slot.glyph, style, rect, layout);
+                    *letter = frame.letter(cell.part, &slot.glyph, style, rect, layout).unwrap_or(Pose::REST);
                     apply(letter);
                 } else if let (Some(track), Some(i)) = (&advance, slot.glyph.letter) {
                     if let Some(timing) = layout.timings.get(style.timing_base + i as usize) {
@@ -192,11 +221,16 @@ pub(super) fn sample(
                 }
                 change.extra = (change.extra + width).clamp(-0.95, 8.);
                 change.spacing = (spacing[0] + spacing[1] * style.em).clamp(-style.em, style.em * 8.);
+            } else if let Some(letter) = letters.get_mut(cell.draw) {
+                let slot = &layout.slots[cell.slot];
+                let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
+                let own = || frame.letter(cell.part, &slot.glyph, &layout.parts[cell.part], rect, layout);
+                // Joined letters stay together, whatever was drawn here before.
+                *letter = if reflow { None } else { own() }.unwrap_or(Pose::REST);
             }
         }
-        place(row, &mut changes, layout.geometry.width, layout.geometry.origin_x);
+        place(row, changes, layout.geometry.width, layout.geometry.origin_x);
     }
-    changes
 }
 
 // Move each cell by the extra advances before it. Only a full row needs
@@ -372,7 +406,7 @@ mod tests {
                     empty_elapsed: None,
                 };
                 let frame = Frame::new(line, &layout, phase, moment, &theme);
-                frame.changes.first().map_or((0., 0.), |c| (c.share, c.extra))
+                frame.poses.changes.first().map_or((0., 0.), |c| (c.share, c.extra))
             };
             let exit = Phase::Exiting { lyric_s: 1.05, since_ms: 1000. };
             assert_eq!(sample(exit, 1.05, 1000.), sample(Phase::Live, 1.05, 1000.));
@@ -384,6 +418,41 @@ mod tests {
             assert_eq!(mid, sample(Phase::Idle, 1.6, 11000.));
             assert!(sample(Phase::Idle, 1.9, 12000.).0 < mid.0);
         }
+    }
+
+    #[test]
+    fn joined_letters_take_no_pose_from_the_words_before_them() {
+        use crate::layout::native::Typesetter;
+        use crate::model::{Lyric, LyricPart};
+        use crate::paint::{Moment, Poses};
+        let source = crate::program::ThemeProgram::from_stylesheet(
+            "@keyframes widen { from { width: 0.1; opacity: 0 } to { width: 0; opacity: 1 } }
+            :root { --blyrics-letter-animation: widen 700ms; }",
+        );
+        let theme = source.theme(10.);
+        let words = "\u{645}\u{631}\u{62d}\u{628}\u{627}".to_string();
+        let part = LyricPart { words: words.clone(), duration_ms: 1000., ..Default::default() };
+        let lyric = Lyric { words, duration_ms: 1000., parts: Some(vec![part]), ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let line = &song.lines[0];
+        assert!(line.groups[0].joining);
+        let mut engine = Typesetter::bundled();
+        engine.measure(640., false, &song, &theme).unwrap();
+        let layout = engine.take_line(0, line, &theme).unwrap();
+        let moment = Moment {
+            lyric: 0.2,
+            now_ms: 0.,
+            frame: Default::default(),
+            sync: song.sync,
+            distance: 0.,
+            ring_motion: 0.,
+            empty_elapsed: None,
+        };
+        let old = Pose { alpha: 0.2, ..Pose::REST };
+        let last = Poses { letters: vec![old; layout.flow.len()], ..Default::default() };
+        let frame = Frame::after(last, None, line, &layout, Phase::Live, moment, &theme);
+        assert!(!frame.poses.letters.is_empty());
+        assert!(frame.poses.letters.iter().all(|letter| *letter == Pose::REST));
     }
 
     #[test]

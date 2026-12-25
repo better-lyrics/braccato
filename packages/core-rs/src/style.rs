@@ -82,7 +82,11 @@ pub const CSS: &str = r#"
     padding:0 !important;
     pointer-events:none;
 }
-.brs-host > canvas.brs-canvas:has(+ .brs-replaces-base),
+/* The strips show the lyrics, and Chrome would blend them over the same image. Only its bitmap
+   goes: a theme can paint artwork on this canvas. */
+.brs-host > canvas.brs-canvas:has(+ .brs-strip) {
+    content-visibility:hidden !important;
+}
 .brs-host > canvas.brs-canvas:has(~ [data-fonts-pending]) {
     visibility:hidden !important;
 }

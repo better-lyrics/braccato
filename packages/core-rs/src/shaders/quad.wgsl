@@ -210,8 +210,8 @@ fn fs_text(in: TextVaryings) -> @location(0) vec4<f32> {
     return mix(in.unlit, in.lit, clamp(in.uv_ramp.z, 0.0, 1.0)) * coverage * fade(in.fade);
 }
 
-// HDR also accepts a plain mask or finished blur, but interpolate in
-// texel space to keep the float output identical to the full shader.
+// HDR and trails also accept a plain mask or finished blur, but interpolate in
+// texel space to keep the output identical to the full shader.
 fn plain_text(in: Varyings) -> vec4<f32> {
     if in.wave.z == 3.0 {
         return blurred(in);
@@ -293,38 +293,6 @@ fn ring(in: Varyings) -> vec4<f32> {
     }
     let arc = clamp(0.5 + (in.wave.w - sqrt(dist2)) / aa, 0.0, 1.0) * min(1.0, in.ramp.x * 200.0);
     return in.lit * arc + in.unlit * track * (1.0 - arc * in.lit.a);
-}
-
-// Linear filtering at a 2 x 2 block's centre averages its four base texels.
-// For a 4 x 4 block, average four such samples. Only SDR text masks take this
-// path, which skips rounding to eight bits at the intermediate mip levels.
-fn block_mask(uv: vec2<f32>, layer: i32, inv: vec2<f32>, width: f32) -> f32 {
-    if width == 2.0 {
-        return textureSampleLevel(line_pages, line_sampler, uv, layer, 0.0).r;
-    }
-    let diagonal = vec2<f32>(inv.x, -inv.y);
-    return 0.25 * (
-        textureSampleLevel(line_pages, line_sampler, uv - inv, layer, 0.0).r +
-        textureSampleLevel(line_pages, line_sampler, uv + diagonal, layer, 0.0).r +
-        textureSampleLevel(line_pages, line_sampler, uv - diagonal, layer, 0.0).r +
-        textureSampleLevel(line_pages, line_sampler, uv + inv, layer, 0.0).r
-    );
-}
-
-// Interpolate the four adjacent blocks on the same grid as a mip lookup.
-fn filtered_mask(texel: vec2<f32>, layer: i32, size: vec2<f32>, width: f32) -> f32 {
-    let inv = 1.0 / size;
-    // Clamp on the mip grid so the page edge repeats a whole block.
-    let at = clamp(texel / width - 0.5, vec2<f32>(0.0), size / width - 1.0);
-    let uv = (floor(at) + 0.5) * width * inv;
-    let dx = vec2<f32>(width * inv.x, 0.0);
-    let dy = vec2<f32>(0.0, width * inv.y);
-    let a = block_mask(uv, layer, inv, width);
-    let b = block_mask(uv + dx, layer, inv, width);
-    let c = block_mask(uv + dy, layer, inv, width);
-    let d = block_mask(uv + dx + dy, layer, inv, width);
-    let f = fract(at);
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 fn shade(in: Varyings) -> vec4<f32> {

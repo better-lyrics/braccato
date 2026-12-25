@@ -1,4 +1,4 @@
-# The WebAssembly glyph rasterizer calculates four edge spans at once.
+# Glyph outlines are scaled and flattened four values at a time.
 # Use standard SIMD so Chrome 91, Firefox 89 and Safari 16.4 can run the same build.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]

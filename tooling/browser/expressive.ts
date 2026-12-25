@@ -16,7 +16,7 @@ runReport(`
       return sum;
     };
     renderer.setLyrics(lyrics(text), {});
-    await wait(6);
+    for (let i = 0; i < 120 && !renderer.stats().drawnFrames; i++) await wait();
     const plain = await frame(1);
     renderer.setTheme(".blyrics-container { --blyrics-syllable-animation: dim; } @keyframes dim { from, to { opacity: 0.3; } }");
     const dim = await frame(1);

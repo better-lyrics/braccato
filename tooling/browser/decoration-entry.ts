@@ -44,6 +44,9 @@ runCheck(async check => {
       return { added, replaced, removed };
     };
     core.injectTranslation(document, line.lyricElement, "Une ligne en rouge", "fr");
+    window.firstPicture = async () => {
+      for (let i = 0; i < 300 && !view.renderer.stats().drawnFrames; i++) await new Promise(requestAnimationFrame);
+    };
     window.addRomanization = () => {
       freeze();
       core.injectRomanization(document, line.lyricElement, line, "Ao no uta");
@@ -53,6 +56,8 @@ runCheck(async check => {
       core.removeTranslation(line.lyricElement);
     };
   })()`);
+  // The first picture takes as long as the graphics driver does, and the translation fades in with it.
+  await check.evaluate("firstPicture()");
   await sleep(800);
   await check.evaluate("addRomanization()");
   await sleep(200);

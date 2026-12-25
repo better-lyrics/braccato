@@ -27,7 +27,7 @@ runCheck(async check => {
     };
     renderer.setLyrics([{ startTimeMs: 0, durationMs: 3000, words: "Warm up" }], {});
     renderer.setTime(1, false);
-    for (let i = 0; i < 10; i++) await frame();
+    for (let i = 0; i < 300 && !renderer.stats().drawnFrames; i++) await frame();
     const samples = [];
     for (let run = 0; run < 3; run++) {
       mount.style.width = "100%";

@@ -52,6 +52,17 @@ window.thaw = () => {
   if (frozenAt !== null) { lost += realNow() - frozenAt; frozenAt = null }
   for (const callback of waiting) callback(now());
 };
+// Invalid commands only leave a frame out, so keep what the browser says about them. An event that a
+// check makes up is not trusted.
+window.gpuErrors = [];
+if (window.GPUAdapter) {
+  const request = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = async function(options) {
+    const device = await request.call(this, options);
+    device.addEventListener("uncapturederror", event => event.isTrusted && gpuErrors.push(event.error.message));
+    return device;
+  };
+}
 </script>
 <script type="module">
 import * as core from "/js/renderer.js";
@@ -331,7 +342,7 @@ export async function runCheck(body: (check: Check) => Promise<void>): Promise<v
       const font = new URL("../../packages/core-rs/fonts/noto-sans-latin-wght-normal.woff2", import.meta.url);
       return response.writeHead(200).end(await readFile(font));
     }
-    const file = /^\/(js|pkg)\//.test(path) ? await readFile(join(root, path)).catch(() => null) : null;
+    const file = /^\/(js|pkg|dist)\//.test(path) ? await readFile(join(root, path)).catch(() => null) : null;
     if (!file) return response.writeHead(404).end();
     response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "text/plain" }).end(file);
   });
@@ -370,6 +381,8 @@ export async function runCheck(body: (check: Check) => Promise<void>): Promise<v
     }
     if (!ready) throw new Error("the check's page did not load");
     await body(check);
+    const errors = await check.evaluate<string[]>("gpuErrors");
+    check.expect("the browser accepts all WebGPU commands", !errors.length, errors[0]);
     console.log(`failed: ${check.failed}`);
     if (check.failed > 0) process.exitCode = 1;
   } finally {

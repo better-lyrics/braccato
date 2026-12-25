@@ -1,9 +1,92 @@
 // Optional browser side of a BackgroundSurface. The build embeds the validated
 // WGSL here, outside the lyrics bundle. Palette and brightness stay on the device.
 const WARP_GRID = 40;
+// Its bindings. A pipeline has only those that its entry point uses.
+const SAMPLER = 0;
+const SOURCE = 1;
+const PARAMS = 2;
+const HISTORY = 3;
+const FRAME = 4;
+const RESULT = 5;
+const LIGHTING = 6;
+const KERNEL = 7;
+const INTO = 8;
+const RAW = 9;
+const SHIFTS = 10;
+const KEPT = 11;
+// Enough for a loop of 28 s at 24 frames a second and the default size.
+const KEPT_BYTES = 64 << 20;
+const LONGEST_LOOP_S = 60;
 const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
+
+// All of Kawarp's blur passes as one matrix for each axis. Pass i samples halfway
+// between the texels i and i + 1 to either side of 128, where the edges repeat. The
+// more passes, the smoother the picture, and the fewer texels carry it.
+function blurKernel(passes) {
+	const n = 128;
+	const cells = passes < 5 ? n : passes < 8 ? 64 : 32;
+	const size = passes < 8 ? n : 64;
+	let weights = [];
+	for (let r = 0; r < n; r++) {
+		let row = new Float32Array(n);
+		row[r] = 1;
+		for (let pass = passes - 1; pass >= 0; pass--) {
+			const next = new Float32Array(n);
+			for (let k = 0; k < n; k++) {
+				const w = row[k] / 4;
+				next[Math.max(k - pass - 1, 0)] += w;
+				next[Math.max(k - pass, 0)] += w;
+				next[Math.min(k + pass, n - 1)] += w;
+				next[Math.min(k + pass + 1, n - 1)] += w;
+			}
+			row = next;
+		}
+		weights.push(row);
+	}
+	if (size < n) {
+		// Spread fewer outputs from the first row to the last. Straight lines between them
+		// stay inside every curve, so move each one a little outward for half the error.
+		const spread = Array.from({ length: size }, (_, r) => {
+			const at = (r * (n - 1)) / (size - 1);
+			const i = Math.min(Math.floor(at), n - 2);
+			return weights[i].map((w, c) => w + (weights[i + 1][c] - w) * (at - i));
+		});
+		weights = spread.map((row, r) => {
+			const before = spread[Math.max(r - 1, 0)];
+			const after = spread[Math.min(r + 1, size - 1)];
+			return row.map((w, c) => w - (before[c] - 2 * w + after[c]) / 16);
+		});
+	}
+	const share = new Float32Array(n);
+	const rows = weights.map((row) => {
+		const sums = new Float32Array(cells);
+		row.forEach((w, c) => {
+			share[c] += w;
+			sums[Math.floor((c * cells) / n)] += w;
+		});
+		return sums;
+	});
+	// Edge samples count more than others in the same cell.
+	const step = n / cells;
+	for (let c = 0; c < n; c += step) {
+		const cell = share.subarray(c, c + step);
+		const total = cell.reduce((sum, w) => sum + w);
+		cell.forEach((w, i) => {
+			cell[i] = w / total;
+		});
+	}
+	const used = (w) => Math.abs(w) > 1e-5;
+	const spans = rows.map((row) => [row.findIndex(used), row.findLastIndex(used) + 1]);
+	const taps = Math.max(...spans.map(([first, end]) => end - first));
+	const data = [cells, taps, ...share];
+	rows.forEach((row, r) => {
+		const first = Math.min(spans[r][0], cells - taps);
+		data.push(first, ...row.subarray(first, first + taps));
+	});
+	return { cells, size, data: new Float32Array(data) };
+}
 
 // Accept flat settings and versioned presets. Never copy arbitrary
 // fields onto a GPU descriptor or apply an imported preset to user storage.
@@ -18,13 +101,15 @@ export function backgroundSettings(input, video, overrides = {}) {
 	const config = { ...preset, ...overrides };
 	const number = (key, fallback, min, max) => (Number.isFinite(config[key]) ? clamp(config[key], min, max) : fallback);
 	const mode = (key, fallback, min, max) => number((video ? "video" : "kawarp") + key, fallback, min, max);
+	const passes = Math.floor(mode("BlurPasses", 8, 0, 40));
+	const speed = mode("AnimationSpeed", 1, 0, 4);
 	return {
 		enabled: config.enabled !== false && (!video || config.videoEnabled !== false),
 		brightness: mode("Brightness", number("backgroundBrightness", 0.5, 0, 1), 0, 1),
 		opacity: mode("Opacity", 1, 0, 1),
 		warp: mode("WarpIntensity", 1, 0, 1),
-		passes: Math.floor(mode("BlurPasses", 8, 0, 40)),
-		speed: mode("AnimationSpeed", 1, 0, 4),
+		passes,
+		speed,
 		saturation: mode("Saturation", 1.5, 0, 3),
 		dither: mode("Dithering", 0.008, 0, 0.1),
 		hdrDither: number("videoHdrDitheringScale", 1, 0, 2),
@@ -36,7 +121,10 @@ export function backgroundSettings(input, video, overrides = {}) {
 		grid: video ? Math.round(number("videoBrightnessSampleSize", 32, 8, 64)) : 32,
 		width: Math.round(number("videoSampleWidth", 208, 32, 512)),
 		height: Math.round(number("videoSampleHeight", 117, 32, 512)),
-		drawRate: number("backgroundFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
+		// The motion is slow and heavily blurred: at the defaults it moves a color by about
+		// 4/255 at most from one 60 Hz refresh to the next. Sharper or faster motion would
+		// show the steps. 0 paints on every refresh.
+		drawRate: number("backgroundFrameRate", passes >= 8 && speed <= 1 ? 30 : 0, 0, Number.MAX_SAFE_INTEGER),
 		rate: number("videoFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
 		response: number("videoColorResponse", 250, 0, 2000),
 		mediaRate: number("mediaFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
@@ -55,6 +143,53 @@ function watchLoss(device, callback) {
 	device.lost.then(() => weak.deref()?.(new Error("Background device lost")));
 }
 
+// Compiles pipelines away from the GPU process's main thread, where the plain calls would hold up
+// every canvas and the page.
+function compiler(device) {
+	device.pushErrorScope("validation");
+	const module = device.createShaderModule({ label: "Braccato background", code: shader });
+	// Its pipelines only tell that something is wrong with it, not what.
+	const refused = device.popErrorScope().catch(() => null);
+	const outputs = new Map();
+	const describe = (p) => ({ p, layout: p.getBindGroupLayout(0) });
+	return {
+		refused,
+		// One for each entry point, by its name.
+		async compute(entryPoints) {
+			const pipes = {};
+			await Promise.all(
+				entryPoints.map(async (entryPoint) => {
+					const label = `Braccato ${entryPoint}`;
+					pipes[entryPoint] = describe(
+						await device.createComputePipelineAsync({ label, layout: "auto", compute: { module, entryPoint } }),
+					);
+				}),
+			);
+			return pipes;
+		},
+		// The one that paints a canvas of this format. It has a `p` once it is `ready`.
+		output(format) {
+			let output = outputs.get(format);
+			if (!output) {
+				output = {};
+				output.ready = device
+					.createRenderPipelineAsync({
+						label: "background output",
+						layout: "auto",
+						vertex: { module, entryPoint: "cover" },
+						fragment: { module, entryPoint: "output", targets: [{ format }] },
+					})
+					.then((p) => Object.assign(output, describe(p)));
+				outputs.set(format, output);
+			}
+			return output;
+		},
+	};
+}
+
+// The format that the canvas will most likely get.
+const canvasFormat = (win, hdr) => (hdr ? "rgba16float" : win.navigator.gpu.getPreferredCanvasFormat());
+
 export async function createBackground(
 	acquire,
 	canvas,
@@ -70,16 +205,34 @@ export async function createBackground(
 		fullMap = false,
 	} = {},
 ) {
+	// Firefox 162 has WebGPU without video frames, and refuses the shaders over them.
+	if (!globalThis.GPUDevice?.prototype.importExternalTexture) throw new Error("WebGPU cannot read video here");
 	const surface = await acquire(canvas);
 	const device = surface.device;
 	let background;
 	let validation;
-	device.pushErrorScope("validation");
+	let pipelines;
 	try {
+		pipelines = compiler(device);
+		const win = canvas.ownerDocument.defaultView;
+		const extended = hdr && win.matchMedia("(dynamic-range: high)").matches;
+		const [pipes] = await Promise.all([
+			pipelines.compute([
+				"analyze",
+				"artwork",
+				"store",
+				...(palette ? ["pick"] : []),
+				...(render ? ["video", "tint", "across", "down", "displace"] : []),
+			]),
+			render && pipelines.output(canvasFormat(win, extended)).ready,
+		]);
+		device.pushErrorScope("validation");
 		try {
 			background = start(
 				surface,
 				canvas,
+				pipes,
+				pipelines.output,
 				{ settings, hdr, overrides, palette, render, onError, profile, fullMap },
 				batch ? acquire.joinPresentation : undefined,
 			);
@@ -92,13 +245,16 @@ export async function createBackground(
 	} catch (error) {
 		if (background) background.destroy();
 		else surface.free();
-		throw error;
+		const refused = await pipelines?.refused;
+		throw refused ? new Error(refused.message) : error;
 	}
 }
 
 function start(
 	surface,
 	canvas,
+	pipes,
+	outputFor,
 	{ settings, hdr, overrides, palette, render, onError, profile, fullMap },
 	joinPresentation,
 ) {
@@ -107,10 +263,9 @@ function start(
 	const win = canvas.ownerDocument.defaultView;
 	const high = win.matchMedia("(dynamic-range: high)");
 	const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
-	const module = device.createShaderModule({ label: "Braccato background", code: shader });
 	const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-	const uniforms = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-	const data = new Float32Array(28);
+	const uniforms = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+	const data = new Float32Array(32);
 	const metrics = {
 		imports: 0,
 		importMs: 0,
@@ -120,56 +275,36 @@ function start(
 		throttled: 0,
 		analyses: 0,
 		palettes: 0,
-		mapAnalyses: 0,
 		gpuMs: 0,
 		ingestMs: 0,
 		outputMs: 0,
 		timings: 0,
 		textureBytes: 0,
 	};
-	const pipeline = (entryPoint, format = "rgba16float") => {
-		const p = device.createRenderPipeline({
-			label: `background ${entryPoint}`,
-			layout: "auto",
-			vertex:
-				entryPoint === "output"
-					? { module, entryPoint: "warp", constants: { grid: WARP_GRID } }
-					: { module, entryPoint: "vertex" },
-			primitive: { topology: entryPoint === "output" ? "triangle-strip" : "triangle-list" },
-			fragment: { module, entryPoint, targets: entryPoint === "videoShared" ? [{ format }, { format }] : [{ format }] },
-		});
-		return { p, layout: p.getBindGroupLayout(0) };
-	};
-	// Keep an unblended map only when both consumers are present. The two
-	// attachments share one set of video samples and one draw.
 	const options = backgroundSettings(settings, true, overrides);
-	// Without smoothing the capture itself is the raw map. No history
-	// sample, second attachment, or extra texture is needed.
-	const shareVideo = render && palette && options.response > 0;
-	const videoPipe = render && pipeline(!options.response ? "direct" : shareVideo ? "videoShared" : "video");
-	let artPipe;
-	const tintPipe = render && pipeline("tint");
-	const blurPipe = render && pipeline("blur");
-	const compute = (entryPoint) =>
-		device.createComputePipeline({
-			label: `Braccato ${entryPoint}`,
-			layout: "auto",
-			compute: { module, entryPoint },
+	const bind = (pipe, resources) =>
+		device.createBindGroup({
+			layout: pipe.layout,
+			entries: Object.entries(resources).map(([binding, resource]) => ({ binding: Number(binding), resource })),
 		});
-	const videoAnalysis = compute("analyzeVideo");
-	const mapAnalysis = compute("analyzeMap");
+	// A video frame goes into the map, or only to its analysis.
+	const { video: videoCapture, pick: videoPick, analyze, store, artwork: artCapture, displace: warp } = pipes;
+	const blurPipes = [pipes.tint, pipes.across, pipes.down];
 	const views = new Set();
-	function texture(width, height, format = "rgba16float", extra = 0) {
+	function texture(width, height, format = "rgba16float", usage = GPUTextureUsage.STORAGE_BINDING, viewFormats = []) {
 		const tex = device.createTexture({
 			size: [width, height],
 			format,
-			usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | extra,
+			usage: GPUTextureUsage.TEXTURE_BINDING | usage,
+			viewFormats,
 		});
 		const bytes = width * height * (format === "rgba16float" ? 8 : 4);
 		metrics.textureBytes += bytes;
 		const result = {
 			view: tex.createView(),
 			tex,
+			width,
+			height,
 			release() {
 				tex.destroy();
 				views.delete(result);
@@ -180,19 +315,71 @@ function start(
 		return result;
 	}
 
-	const raw = shareVideo ? texture(options.width, options.height) : null;
 	const maps = [];
 	function allocateMaps() {
 		if (!maps.length) maps.push(texture(options.width, options.height), texture(options.width, options.height));
 	}
+	/** Takes a whole picture into either map. */
+	function capturesOf(picture) {
+		return maps.map(({ view }, i) =>
+			bind(artCapture, {
+				[SAMPLER]: sampler,
+				[SOURCE]: picture,
+				[PARAMS]: { buffer: uniforms },
+				[HISTORY]: view,
+				[INTO]: maps[1 - i].view,
+			}),
+		);
+	}
 	if (render) allocateMaps();
-	const blurred = render ? [texture(128, 128), texture(128, 128)] : [];
+	const shifts = render && texture(WARP_GRID, WARP_GRID);
+	const warpGroup = render && bind(warp, { [PARAMS]: { buffer: uniforms }, [INTO]: shifts.view });
 	const analysis = device.createBuffer({
 		label: "Palette and dimming",
 		// Three swatches, dimming state, two held accents and scene statistics.
 		size: 224,
 		usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
 	});
+	const analysisGroup = ({ view }) =>
+		bind(analyze, {
+			[SAMPLER]: sampler,
+			[SOURCE]: view,
+			[PARAMS]: { buffer: uniforms },
+			[RESULT]: { buffer: analysis },
+		});
+	const raw = texture(options.width, options.height);
+	const rawGroup = analysisGroup(raw);
+	// An animated cover is a short loop. Bringing in its frames costs more than all the rest here,
+	// as Chrome copies them whole on some systems, so only the first time around does that. Then
+	// their maps are kept, until another loop comes: the next song on an album has the same cover.
+	const loop = new Map();
+	let loopSrc;
+	const kept = () => (loopSrc === source.currentSrc ? loop.get(moment) : undefined);
+	/** Stores the map of the frame just taken in, and returns the time it is under. */
+	function keep(run) {
+		const bytes = 4 * raw.width * raw.height;
+		if (moment === undefined || !source.loop || !(source.duration < LONGEST_LOOP_S)) return;
+		if (loopSrc !== source.currentSrc) {
+			for (const time of loop.keys()) drop(time);
+			loopSrc = source.currentSrc;
+		}
+		if ((loop.size + 1) * bytes > KEPT_BYTES) return;
+		const map = texture(raw.width, raw.height, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING, ["rgba8unorm-srgb"]);
+		run(store, bind(store, { [SOURCE]: raw.view, [KEPT]: map.view }), raw.width / 8, raw.height / 8);
+		loop.set(moment, { map, captures: render && capturesOf(map.view) });
+		return moment;
+	}
+	function drop(time) {
+		loop.get(time)?.map.release();
+		loop.delete(time);
+	}
+	/** Its texture undoes the encoding for the analysis. */
+	function analysisOf(entry) {
+		entry.analysis ??= analysisGroup({
+			view: entry.map.tex.createView({ format: "rgba8unorm-srgb", usage: GPUTextureUsage.TEXTURE_BINDING }),
+		});
+		return entry.analysis;
+	}
 	const shared = surface.palette;
 	const timer =
 		profile && device.features.has("timestamp-query")
@@ -202,20 +389,58 @@ function start(
 					result: device.createBuffer({ size: 32, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
 				}
 			: null;
-	function bind(pipe, src, old, external) {
-		const entries = [{ binding: 0, resource: sampler }];
-		if (src) entries.push({ binding: 1, resource: src.view });
-		if (pipe !== blurPipe && pipe !== tintPipe) entries.push({ binding: 2, resource: { buffer: uniforms } });
-		if (old) entries.push({ binding: 3, resource: old.view });
-		if (external) entries.push({ binding: 4, resource: external });
-		if (pipe === output) entries.push({ binding: 6, resource: { buffer: analysis } });
-		return device.createBindGroup({ layout: pipe.layout, entries });
-	}
 	let output;
-	const tintGroups = render ? maps.map((m) => bind(tintPipe, m)) : [];
-
-	const blurGroups = blurred.map((m) => bind(blurPipe, m));
-	let outputGroups;
+	let outputGroup;
+	// The textures and bindings of the blur. Only another number of passes replaces them.
+	let blurred;
+	function configureBlur(passes) {
+		if (blurred?.passes === passes) return;
+		blurred?.release();
+		pendingPresentation = drawing && haveMap;
+		const { cells, size, data } = blurKernel(passes);
+		const kernel = device.createBuffer({
+			size: data.byteLength,
+			usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+		});
+		device.queue.writeBuffer(kernel, 0, data);
+		const textures = [texture(cells, cells), texture(size, cells), texture(size, size)];
+		const steps = [maps, [textures[0]], [textures[1]]].map((sources, i) => ({
+			pipe: blurPipes[i],
+			groups: sources.map(({ view }) =>
+				bind(blurPipes[i], {
+					...(i ? {} : { [SAMPLER]: sampler }),
+					[SOURCE]: view,
+					[KERNEL]: { buffer: kernel },
+					[INTO]: textures[i].view,
+				}),
+			),
+			width: textures[i].width,
+			height: textures[i].height,
+		}));
+		blurred = {
+			passes,
+			kernel,
+			steps,
+			picture: textures[2],
+			// From a place in the blur's 128 rows to one between the first and the last output.
+			scale: (128 * (size - 1)) / (127 * size),
+			release() {
+				kernel.destroy();
+				for (const t of textures) t.release();
+			},
+		};
+		bindOutput();
+	}
+	function bindOutput() {
+		if (!output?.p || !blurred) return;
+		outputGroup = bind(output, {
+			[SAMPLER]: sampler,
+			[SOURCE]: blurred.picture.view,
+			[PARAMS]: { buffer: uniforms },
+			[LIGHTING]: { buffer: analysis },
+			[SHIFTS]: shifts.view,
+		});
+	}
 	let extended = false;
 	let size = "";
 	let source;
@@ -223,6 +448,7 @@ function start(
 	const paused = () => playback && (playback.paused || playback.ended);
 	let art;
 	let artGroups;
+	let mapGroups;
 	let video = false;
 	let config = options;
 	let frameId;
@@ -236,8 +462,14 @@ function start(
 	let generation = 0;
 	let last = -1;
 	let nextDraw = 0;
+	let nextCapture = 0;
 	let pendingPresentation = false;
 	let imported = Number.NEGATIVE_INFINITY;
+	let turn = 0;
+	// The last repaint left a cover frame for the next refresh.
+	let waited = false;
+	// A frame came too early for the map, and no other one came since.
+	let late = false;
 	let lastDim = Number.NEGATIVE_INFINITY;
 	let lastPalette = Number.NEGATIVE_INFINITY;
 	let published = false;
@@ -245,27 +477,41 @@ function start(
 	let resetLight = true;
 	let dimUntil = 0;
 	let position = -1;
+	// The time of the video's current frame within it, once known.
+	let moment;
 	let clock = 0;
 	let fadeStart = 0;
 	let faded = 1;
 	function resetAnalysis() {
-		nextDraw = 0;
+		nextDraw = nextCapture = 0;
 		pendingPresentation = false;
 		if (published) surface.publishPalette(false);
 		published = false;
+		late = false;
 		resetLight = true;
 		dimUntil = 0;
 		lastDim = lastPalette = Number.NEGATIVE_INFINITY;
 	}
-	function configure() {
+	function whenReady({ ready }, then) {
+		ready
+			.then(() => {
+				if (disposed) return;
+				bindOutput();
+				then();
+			})
+			.catch(fail);
+	}
+	const wanted = () => !!hdr && high.matches;
+	function configure(range = wanted()) {
 		// Reconfiguring clears the canvas, even if playback is paused.
 		pendingPresentation = drawing && haveMap;
 		nextDraw = 0;
-		extended = surface.configure(!!hdr && high.matches);
+		extended = surface.configure(range);
 		const format = ctx.getConfiguration()?.format;
 		if (!format) throw Error("Missing background canvas configuration");
-		output = pipeline("output", format);
-		outputGroups = blurred.map((m) => bind(output, m));
+		output = outputFor(format);
+		if (!output.p) whenReady(output, schedule);
+		bindOutput();
 		size = `${canvas.width}x${canvas.height}`;
 		canvas.dataset.range = extended ? "hdr" : "sdr";
 	}
@@ -278,12 +524,16 @@ function start(
 	}
 	if (render) {
 		setOpacity(0);
+		// Tells the browser that nothing shows through the canvas, as its own alpha doesn't.
+		canvas.style.backgroundColor = "#000";
+		configureBlur(options.passes);
 		configure();
 	}
 	function stopFrame() {
 		if (frameId !== undefined) win.cancelAnimationFrame(frameId);
 		if (videoId !== undefined) source?.cancelVideoFrameCallback(videoId);
-		frameId = videoId = undefined;
+		// Whoever stops watching no longer knows which frame the video is on.
+		frameId = videoId = moment = undefined;
 	}
 	function schedule() {
 		if (disposed || !source || blocked || canvas.ownerDocument.hidden) return;
@@ -294,8 +544,10 @@ function start(
 	function watchVideo() {
 		if (disposed || canvas.ownerDocument.hidden) return;
 		if (video && !paused() && videoId === undefined && source.requestVideoFrameCallback) {
-			videoId = source.requestVideoFrameCallback(() => {
+			videoId = source.requestVideoFrameCallback((_, { mediaTime }) => {
 				videoId = undefined;
+				// Nothing watches while the GPU is behind, so the video can be further by the next draw.
+				moment = blocked ? undefined : mediaTime;
 				dirty = true;
 				schedule();
 			});
@@ -311,9 +563,16 @@ function start(
 		imported = Number.NEGATIVE_INFINITY;
 		resetAnalysis();
 		position = -1;
+		moment = undefined;
 		dirty = true;
 		haveMap = false;
+		// Without a map to fade from, the cover needs its full weight again.
+		faded = 0;
 		schedule();
+	}
+	// What the browser refuses takes the whole submission along, the lyrics' commands or these.
+	function refused({ error }) {
+		if (source && error instanceof GPUValidationError) invalidate();
 	}
 	function visibility() {
 		stopFrame();
@@ -324,19 +583,18 @@ function start(
 	}
 	function display() {
 		if (!render) return;
-		try {
+		// Keep the picture until the next one can follow it at once.
+		whenReady(outputFor(canvasFormat(win, wanted())), () => {
 			configure();
 			schedule();
-		} catch (error) {
-			fail(error);
-		}
+		});
 	}
 	function playbackChanged() {
 		last = -1;
 		nextDraw = 0;
 		if (paused()) {
 			stopFrame();
-			if (!dirty && !pendingPresentation && !dimUntil) return;
+			if (!dirty && !late && !pendingPresentation && !dimUntil) return;
 		}
 		schedule();
 	}
@@ -377,6 +635,7 @@ function start(
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
 		resetAnalysis();
+		if (drawing) configureBlur(config.passes);
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
 		if (!source || (!drawing && !palette)) {
 			source = null;
@@ -396,76 +655,28 @@ function start(
 		} else {
 			const width = source.naturalWidth || source.width;
 			const height = source.naturalHeight || source.height;
-			art = texture(width, height, "rgba8unorm", GPUTextureUsage.COPY_DST);
+			art = texture(width, height, "rgba8unorm", GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT);
 			device.queue.copyExternalImageToTexture({ source, flipY: true }, { texture: art.tex, colorSpace: "srgb" }, [
 				width,
 				height,
 			]);
 			allocateMaps();
-			artPipe ??= pipeline("artwork");
-			artGroups = maps.map((m) => bind(artPipe, art, m));
+			artGroups = capturesOf(art.view);
+			mapGroups ??= maps.map(analysisGroup);
 			fadeStart = win.performance.now();
 			faded = 0;
 		}
 		schedule();
 	}
-	function pass(encoder, pipe, group, view, offset, timestampWrites) {
-		const attachments = [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }];
-		if (raw && pipe === videoPipe) attachments.push({ ...attachments[0], view: raw.view });
-		const p = encoder.beginRenderPass({
-			colorAttachments: attachments,
-			timestampWrites,
-		});
-		p.setPipeline(pipe.p);
-		p.setBindGroup(0, group);
-		if (pipe === output) p.draw(2 * (WARP_GRID + 1), WARP_GRID);
-		else p.draw(3, 1, 0, offset);
-		p.end();
-	}
-	function analysisGroup(pipe, input) {
-		return device.createBindGroup({
-			layout: pipe.getBindGroupLayout(0),
-			entries: [
-				{ binding: 0, resource: sampler },
-				input,
-				{ binding: 2, resource: { buffer: uniforms } },
-				{ binding: 5, resource: { buffer: analysis } },
-			],
-		});
-	}
-	const analysisGroups = new Map();
-	function analyze(encoder, external, publish) {
-		const pipe = external ? videoAnalysis : mapAnalysis;
-		let group;
-		if (external) {
-			group = analysisGroup(pipe, { binding: 4, resource: external });
-		} else {
-			const resource = (video && raw ? raw : maps[index]).view;
-			group = analysisGroups.get(resource);
-			if (!group) {
-				group = analysisGroup(pipe, { binding: 1, resource });
-				analysisGroups.set(resource, group);
-			}
-		}
-		const pass = encoder.beginComputePass();
-		pass.setPipeline(pipe);
-		pass.setBindGroup(0, group);
-		pass.dispatchWorkgroups(1);
-		pass.end();
-		metrics.analyses++;
-		if (!external) metrics.mapAnalyses++;
-		if (publish) {
-			encoder.copyBufferToBuffer(analysis, 0, shared, 0, 48);
-			metrics.palettes++;
-		}
-	}
-
-	async function record() {
+	// The queries of a pass that this submission didn't run hold an earlier time.
+	async function record(capture, present) {
 		await timer.result.mapAsync(GPUMapMode.READ);
 		const t = new BigUint64Array(timer.result.getMappedRange());
-		metrics.ingestMs += Number(t[1] - t[0]) / 1e6;
-		metrics.outputMs += Number(t[3] - t[2]) / 1e6;
-		metrics.gpuMs += Number(t[3] - t[0]) / 1e6;
+		const ingest = capture ? Number(t[1] - t[0]) / 1e6 : 0;
+		const output = present ? Number(t[3] - t[2]) / 1e6 : 0;
+		metrics.ingestMs += ingest;
+		metrics.outputMs += output;
+		metrics.gpuMs += ingest + output;
 		metrics.timings++;
 		timer.result.unmap();
 	}
@@ -482,9 +693,7 @@ function start(
 			queueMicrotask(schedule);
 			return;
 		}
-		// Still artwork needs no external texture. Keep video imports in
-		// their own command buffer, submitted alongside the lyrics.
-		return draw(now, true, video ? undefined : encoder);
+		return draw(now, true, encoder);
 	}
 	function draw(now, joined = false, sharedEncoder = null) {
 		frameId = undefined;
@@ -495,7 +704,10 @@ function start(
 		}
 		try {
 			if (surface.lost) throw Error("Background device lost");
-			if (render && size !== `${canvas.width}x${canvas.height}`) configure();
+			if (render && size !== `${canvas.width}x${canvas.height}`) {
+				// While the display changes, the output for its new range may still be on its way.
+				configure(outputFor(canvasFormat(win, wanted())).p ? wanted() : extended);
+			}
 			if (video && (source.readyState < 2 || source.seeking || !source.videoWidth)) return;
 			const dt = last < 0 ? 0 : clamp(now - last, 0, 100);
 			last = now;
@@ -507,20 +719,34 @@ function start(
 			// can still sample a new video frame between presentations.
 			const period = config.drawRate ? 1000 / config.drawRate : 0;
 			const due = !period || still || !haveMap || now + 0.5 >= nextDraw;
+			const motion = animate && config.speed && (config.warp || config.dither);
+			// With refreshes to spare, take in the cover on one that doesn't paint. After a
+			// repaint that is the next one, unless the canvas changes on every refresh.
+			const wait = !waited && due && haveMap && motion && dt > 0 && period > 1.5 * dt;
+			waited = wait && dirty;
+			const fresh = dirty && !wait;
 			const elapsed = now - imported;
 			// Capture alongside palette analysis, even between display ticks.
 			// Keep the filtered map until presentation instead of importing twice.
-			const capturePeriod = Math.max(period, config.rate ? 1000 / config.rate : 0);
-			const capture = dirty && (video ? drawing && elapsed >= capturePeriod - 1 : drawing ? due : palette);
+			const capturePeriod = Math.max(period, video && config.rate ? 1000 / config.rate : 0);
+			// Newer frames replace one that came too early. If none do, the video stays on it.
+			const overdue = late && !dirty && elapsed >= 2 * capturePeriod;
+			// A frame almost a refresh early is on time: the next chance may be much too late.
+			const ready = now + Math.max(0.5, 0.9 * dt) >= nextCapture;
+			const capture = (fresh || overdue) && (drawing ? ready : palette && !video);
 			const age = now - lastPalette;
-			const publish = palette && dirty && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
-			if (video) dirty = false;
-			const motion = animate && config.speed && (config.warp || config.dither);
-			const present = drawing && due && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
+			const publish = palette && fresh && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
+			if (video && (fresh || overdue)) {
+				late = drawing && !capture;
+				dirty = false;
+			}
+			const present =
+				drawing && due && output.p && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
 			function continueAnimation() {
 				watchVideo();
 				if (
 					dirty ||
+					late ||
 					pendingPresentation ||
 					motion ||
 					dimUntil ||
@@ -529,51 +755,48 @@ function start(
 					schedule();
 			}
 			if (!capture && !present && !publish) {
-				continueAnimation();
+				// Stay behind the lyrics, which ask for their next frame once this returns.
+				if (joined) queueMicrotask(continueAnimation);
+				else continueAnimation();
 				return;
 			}
-			const timed = present && capture && timer && timer.result.mapState === "unmapped";
-			const stamp = (i) =>
-				timed ? { querySet: timer.querySet, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1 } : undefined;
-			const encoder = sharedEncoder ?? device.createCommandEncoder();
+			const timed = (present || capture) && timer && timer.result.mapState === "unmapped";
+			const stamp = (first, last) =>
+				timed ? { querySet: timer.querySet, beginningOfPassWriteIndex: first, endOfPassWriteIndex: last } : undefined;
 			let response = 1;
-			let external;
-			if (video && (capture || publish)) {
+			let frame;
+			let added;
+			const taking = video && (capture || publish);
+			const again = taking ? kept() : undefined;
+			const importing = taking && !again;
+			// Keep video imports in their own command buffer, submitted alongside the lyrics.
+			const own = importing || !sharedEncoder;
+			const encoder = own ? device.createCommandEncoder() : sharedEncoder;
+			if (importing) {
 				const start = performance.now();
-				external = device.importExternalTexture({ source, colorSpace: "srgb" });
+				const external = device.importExternalTexture({ source, colorSpace: "srgb" });
 				metrics.importMs += performance.now() - start;
 				metrics.imports++;
+				frame = bind(capture ? videoCapture : videoPick, {
+					[SAMPLER]: sampler,
+					[PARAMS]: { buffer: uniforms },
+					[FRAME]: external,
+					[RAW]: raw.view,
+					...(capture ? { [HISTORY]: maps[index].view, [INTO]: maps[1 - index].view } : {}),
+				});
+			}
+			if (taking) {
 				position = source.currentTime;
 				dirty = false;
 			}
-			if (capture) {
-				pendingPresentation = drawing;
-				if (video) {
-					response = haveMap && config.response ? 1 - Math.exp(-elapsed / config.response) : 1;
-					pass(
-						encoder,
-						videoPipe,
-						bind(videoPipe, null, config.response ? maps[index] : null, external),
-						maps[1 - index].view,
-						0,
-						stamp(0),
-					);
-				} else {
-					const next =
-						drawing && haveMap && config.transition && !still ? cosine((now - fadeStart) / config.transition) : 1;
-					response = (next - faded) / Math.max(1 - faded, 1e-8);
-					faded = next;
-					dirty = faded < 1;
-					pass(encoder, artPipe, artGroups[index], maps[1 - index].view, 0, stamp(0));
-				}
-				index = 1 - index;
-				haveMap = true;
-				imported = now;
-				if (drawing) {
-					pass(encoder, tintPipe, tintGroups[index], blurred[0].view);
-					for (let i = 0; i < config.passes; i++)
-						pass(encoder, blurPipe, blurGroups[i % 2], blurred[1 - (i % 2)].view, i);
-				}
+			if (capture && video) {
+				response = haveMap && config.response ? 1 - Math.exp(-elapsed / config.response) : 1;
+			} else if (capture) {
+				const next =
+					drawing && haveMap && config.transition && !still ? cosine((now - fadeStart) / config.transition) : 1;
+				response = (next - faded) / Math.max(1 - faded, 1e-8);
+				faded = next;
+				dirty = faded < 1;
 			}
 			const dim =
 				drawing && capture && config.strength > 0 && (now - lastDim >= config.interval - 1 || (!video && !dirty));
@@ -583,9 +806,39 @@ function start(
 				encoder.clearBuffer(analysis);
 				resetLight = false;
 			}
-			// A palette update may arrive between capped background captures.
-			// Sample this frame directly then, never a stale or smoothed map.
-			if (dim || publish) analyze(encoder, palette && capture ? null : external, publish);
+			// Little blur or a short memory would show single samples as flicker, and so would a loop.
+			const whole = (video && source.loop) || config.passes < 8 || response > 0.2;
+			let p;
+			const run = (pipe, group, x = 1, y = 1) => {
+				p.setPipeline(pipe.p);
+				p.setBindGroup(0, group);
+				p.dispatchWorkgroups(Math.ceil(x), Math.ceil(y));
+			};
+			if (capture || publish) {
+				p = encoder.beginComputePass({ timestampWrites: capture ? stamp(0, 1) : undefined });
+				const [width, height] = [options.width / 8, options.height / 8];
+				if (importing) {
+					run(capture ? videoCapture : videoPick, frame, width, height);
+					added = keep(run);
+				} else if (capture) run(artCapture, (again?.captures ?? artGroups)[index], width, height);
+				if (capture) {
+					index = 1 - index;
+					haveMap = true;
+					imported = now;
+					nextCapture = Math.max(nextCapture + capturePeriod, now);
+					pendingPresentation = drawing;
+				}
+				// Analyze a video's own frame, never the smoothed map.
+				if (dim || publish) {
+					run(analyze, again ? analysisOf(again) : video ? rawGroup : mapGroups[index]);
+					metrics.analyses++;
+				}
+				p.end();
+			}
+			if (publish) {
+				encoder.copyBufferToBuffer(analysis, 0, shared, 0, 48);
+				metrics.palettes++;
+			}
 			if (dim) {
 				lastDim = now;
 				dimUntil = duration ? now + duration : 0;
@@ -596,8 +849,10 @@ function start(
 			const gridWidth = wide ? (fullMap ? options.width : 64) : config.grid;
 			const gridHeight = wide ? (fullMap ? options.height : 36) : config.grid;
 			const samples = gridWidth * gridHeight;
+			// A picture stays for a whole period, so paint the moment in the middle of it.
+			const ahead = animate && dt ? (Math.max(period - dt, 0) * config.speed) / 2000 : 0;
 			data.set([
-				clock,
+				clock + ahead,
 				config.warp,
 				config.saturation,
 				config.dither * (extended ? config.hdrDither : 1),
@@ -620,14 +875,38 @@ function start(
 				1 / gridHeight,
 				video && published ? config.stability : 0,
 				Number(video && published && config.sceneCut),
-				Number(video && palette),
+				video ? (palette ? 4 : 1) + (source.loop ? 4 : 0) : -1,
 				config.brightness,
+				Number(whole),
+				(turn % 2 ? -0.25 : 0.25) / options.width,
+				(turn % 3 ? -0.25 : 0.25) / options.height,
+				blurred?.scale ?? 1,
+				0.5 * (1 - (blurred?.scale ?? 1)),
+				(WARP_GRID - 1) / WARP_GRID,
+				0.5 / WARP_GRID,
 			]);
+			// An import for the palette alone must not skip a place for the map.
+			if (importing && (capture || !drawing)) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
 			if (present) {
+				p = encoder.beginComputePass({ timestampWrites: stamp(2) });
+				run(warp, warpGroup, WARP_GRID / 8, WARP_GRID / 8);
+				// Blur a new map here and not where it was taken in, for two refreshes with less to do each.
+				if (pendingPresentation)
+					for (const { pipe, groups, width, height } of blurred.steps)
+						run(pipe, groups[index % groups.length], width / 8, height / 8);
+				p.end();
 				pendingPresentation = false;
 				if (now >= dimUntil) dimUntil = 0;
-				pass(encoder, output, outputGroups[config.passes % 2], ctx.getCurrentTexture().createView(), 0, stamp(2));
+				const view = ctx.getCurrentTexture().createView();
+				p = encoder.beginRenderPass({
+					colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }],
+					timestampWrites: stamp(undefined, 3),
+				});
+				p.setPipeline(output.p);
+				p.setBindGroup(0, outputGroup);
+				p.draw(3);
+				p.end();
 				// Keep fractional periods across refresh ticks, discarding missed frames.
 				nextDraw = (now - nextDraw >= period ? now : nextDraw) + period;
 			}
@@ -635,7 +914,7 @@ function start(
 				encoder.resolveQuerySet(timer.querySet, 0, 4, timer.resolve, 0);
 				encoder.copyBufferToBuffer(timer.resolve, 0, timer.result, 0, 32);
 			}
-			const buffer = sharedEncoder ? undefined : encoder.finish();
+			const buffer = own ? encoder.finish() : undefined;
 			const batch = joined ? { buffer, submitted: false } : null;
 			if (!batch) device.queue.submit([buffer]);
 			const token = generation;
@@ -644,6 +923,7 @@ function start(
 				// A rejected lyric pass falls back to a separate encoder. Its
 				// discarded background must be recaptured before publication.
 				if (batch && !batch.submitted) {
+					drop(added);
 					if (generation === token) invalidate();
 					return;
 				}
@@ -665,7 +945,7 @@ function start(
 					published = true;
 					surface.publishPalette(true);
 				}
-				if (timed) record().catch(fail);
+				if (timed) record(capture, present).catch(fail);
 				if (generation !== token || !source) return;
 				if (present && config.opacity !== visibleOpacity) setOpacity(config.opacity);
 				continueAnimation();
@@ -683,10 +963,12 @@ function start(
 		disposed = true;
 		leave?.();
 		detach();
+		device.removeEventListener("uncapturederror", refused);
 		high.removeEventListener("change", display);
 		reduced.removeEventListener("change", visibility);
 		canvas.ownerDocument.removeEventListener("visibilitychange", visibility);
 		for (const view of views) view.release();
+		blurred?.kernel.destroy();
 		uniforms.destroy();
 		resetAnalysis();
 		analysis.destroy();
@@ -701,6 +983,7 @@ function start(
 	}
 	const leave = joinPresentation?.(device, prepare);
 	watchLoss(device, fail);
+	device.addEventListener("uncapturederror", refused, { once: true });
 	high.addEventListener("change", display);
 	reduced.addEventListener("change", visibility);
 	canvas.ownerDocument.addEventListener("visibilitychange", visibility);

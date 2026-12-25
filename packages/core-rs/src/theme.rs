@@ -87,7 +87,7 @@ impl CommentSettings {
             "blyrics-line-synced-animation-delay" => self.line_synced_delay_ms = time(value).unwrap_or(50.0) as f32,
             "blyrics-hide-credits" => self.hide_credits = flag,
             "blyrics-swipe-lead-ratio" => self.swipe_lead_ratio = float(0.1),
-            "blyrics-swipe-duration-ratio" => self.swipe_duration_ratio = float(1.6),
+            "blyrics-swipe-duration-ratio" => self.swipe_duration_ratio = float(1.6).max(0.),
             "blyrics-passive-scroll-enabled" => self.passive_scroll_enabled = flag,
             "blyrics-passive-scroll-seconds-per-line" => self.passive_seconds_per_line = duration(3.5),
             "blyrics-passive-scroll-bottom-pause-s" => self.passive_bottom_pause_s = duration(1.5),
@@ -325,6 +325,17 @@ pub(crate) fn plate_origin(v: &str) -> Option<f32> {
 }
 
 impl Theme {
+    /// The most a line may be blurred as a whole at any distance: a standard deviation, CSS pixels.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn most_line_blur(&self) -> f32 {
+        let Effect { before, after } = &self.line_effects.blur;
+        [self.line_blur_browsing, self.lead_blur, self.line_hover.blur_px]
+            .into_iter()
+            .flatten()
+            .chain([before.most(), after.most()])
+            .fold(0., f32::max)
+    }
+
     pub(crate) fn lead_in(&self, mut look: LineLook, until: f32, prepared: bool) -> LineLook {
         if prepared {
             look.opacity = self.lead_opacity.unwrap_or(look.opacity);
@@ -600,6 +611,16 @@ impl LineDistance {
 }
 
 impl EffectList {
+    /// Its largest value, without end where a formula decides.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn most(&self) -> f32 {
+        if self.program.is_some() {
+            f32::INFINITY
+        } else {
+            self.values.iter().copied().fold(0., f32::max)
+        }
+    }
+
     /// How many steps from being sung `distance` is, by this list's step: negative before.
     fn steps(&self, distance: LineDistance) -> f32 {
         match self.step {
@@ -712,6 +733,14 @@ impl LineEffects {
                     || matches!(&list.step, Step::Formula(p) if p.code.uses_cues)
             })
         })
+    }
+
+    /// Whether a line's look changes as the song plays, by more than which lines are sung and their cues.
+    pub fn timed(&self) -> bool {
+        self.channels()
+            .into_iter()
+            .flat_map(|effect| [&effect.before, &effect.after])
+            .any(|list| !matches!(list.step, Step::Lines) || list.program.as_ref().is_some_and(Program::timed))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1287,6 +1316,13 @@ mod tests {
         assert_eq!(p.cluster(0.5, 1., 0., 0.5), 1.);
         assert_eq!(p.cluster(0.5, 1., 0.5, 0.5), 0.);
         assert!(p.cluster(1., 1., 0., 0.5) < p.cluster(1., 1., 0.5, 0.5));
+    }
+
+    #[test]
+    fn the_most_a_list_reaches_counts_wherever_it_stands() {
+        let list = |values: &[f32]| EffectList { values: values.to_vec(), ..Default::default() };
+        assert_eq!(list(&[]).most(), 0.);
+        assert_eq!(list(&[0., 8., 2.]).most(), 8.);
     }
 
     #[test]

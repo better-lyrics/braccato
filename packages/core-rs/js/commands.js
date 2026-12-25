@@ -1,6 +1,6 @@
 // Record a common frame in one call from Wasm. Rust selects the work, supplies
-// the shaders and instance buffers, and acquires and presents the surface.
-const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
+// the instance buffers, and acquires and presents the surface.
+import { canvasPipeline } from "./pipelines.js";
 
 // Backgrounds record before glow and text so both see the current palette.
 // Both are recorded and submitted in the same task (external video textures
@@ -11,47 +11,6 @@ export function joinPresentation(device, prepare) {
 	if (backgrounds.has(device)) return;
 	backgrounds.set(device, prepare);
 	return () => backgrounds.delete(device);
-}
-
-function pipeline(device, label, module, format, stride, blend, shader = {}) {
-	const attributes = Array.from({ length: stride / 16 }, (_, index) => ({
-		format: "float32x4",
-		offset: index * 16,
-		shaderLocation: index + 1,
-	}));
-	const buffers = stride ? [{ arrayStride: stride, stepMode: "instance", attributes }] : [];
-	return device.createRenderPipeline({
-		label,
-		layout: "auto",
-		vertex: { module, entryPoint: shader.vertex ?? "vs_main", buffers },
-		fragment: {
-			module,
-			entryPoint: shader.fragment ?? "fs_main",
-			targets: [{ format, blend: blend && { color: blend, alpha: blend } }],
-		},
-		primitive: { topology: shader.topology ?? "triangle-strip" },
-	});
-}
-
-// Pass byte offsets and lengths directly to writeBuffer to avoid making a
-// typed array for each upload. Read memory.buffer at the call site because
-// growing Wasm memory replaces the buffer. Each write copies synchronously.
-export function textPipelines(device, format, source, stride, memory, kind, palette) {
-	const module = device.createShaderModule({ code: source });
-	let text;
-	if (kind === "panels") {
-		text = pipeline(device, "batched panels", module, format, stride, over, { fragment: "fs_panels" });
-	} else if (kind === "quads") {
-		text = pipeline(device, "batched quads", module, format, stride, over);
-	} else if (format === "rgba16float") {
-		text = pipeline(device, "batched text", module, format, stride, over, { fragment: "fs_hdr_text" });
-	} else {
-		text = pipeline(device, "batched text", module, format, stride, over, { vertex: "vs_text", fragment: "fs_text" });
-	}
-	const filter = { magFilter: "linear", minFilter: "linear" };
-	const line = device.createSampler({ ...filter, mipmapFilter: "linear" });
-	const blur = device.createSampler(filter);
-	return { device, module, stride, text, line, blur, memory, palette };
 }
 
 function bind(device, program, ...resources) {
@@ -74,13 +33,13 @@ function draw(pass, program, group, buffer, offset, count) {
 	pass.draw(4, count);
 }
 
-// The base canvas and the moving rows have separate uniforms. Their groups
-// live with the corresponding page bindings, including across band changes.
+// The base canvas and the strips have separate uniforms. Their groups
+// live with the corresponding page bindings, including across strip moves.
 function paintTarget(groups, encoder, texture, globals, offset, count) {
 	const { programs, pages, atlas, buffer, targets } = groups;
 	const { device, text, line, blur } = programs;
 	let target = targets.get(globals);
-	if (globals && !target) {
+	if (!target) {
 		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur, { buffer: programs.palette });
 		targets.set(globals, target);
 	}
@@ -95,17 +54,15 @@ function paintTarget(groups, encoder, texture, globals, offset, count) {
 		programs.needsView = true;
 		pass = begin(encoder, texture.createView());
 	}
-	// Clear the original canvas once when switching to strips. Its CSS
-	// background remains behind the full set of persistent textures.
-	if (target) draw(pass, text, target, buffer, offset, count);
+	draw(pass, text, target, buffer, offset, count);
 	pass.end();
 }
 
-function present(groups, encoder, texture, globals, extra, offset, count, background) {
+function present(groups, encoder, texture, globals, rest, offset, count, background) {
 	paintTarget(groups, encoder, texture, globals, offset, count);
-	if (extra) {
-		for (let i = 0; i < extra.length; i += 2) {
-			paintTarget(groups, encoder, extra[i], extra[i + 1], offset, count);
+	if (rest) {
+		for (let i = 0; i < rest.length; i += 2) {
+			paintTarget(groups, encoder, rest[i], rest[i + 1], offset, count);
 		}
 	}
 	const { device } = groups.programs;
@@ -118,80 +75,53 @@ export function textBindings(programs, pages, atlas, buffer) {
 	return { programs, pages, atlas, buffer, targets: new Map() };
 }
 
-export function glowBindings(programs, pages, atlas, buffer, code, size) {
+// The canvas samples `atlas`. If that isn't where the glows are written, `to`
+// is its texture and submitBatch gets the rectangles to copy there.
+export function glowBindings(programs, pages, atlas, buffer, plain, size, result, from, to) {
 	const { device, line } = programs;
-	programs.glow ??= device.createComputePipeline({
-		label: "batched glow",
-		layout: "auto",
-		compute: { module: device.createShaderModule({ code }), entryPoint: "cs_main" },
-	});
-	const source = bind(device, programs.glow, { buffer, size }, pages, line, atlas, { buffer: programs.palette });
-	return { ...textBindings(programs, pages, atlas, buffer), source };
+	const glow = programs.glow[Number(plain)];
+	const source = bind(device, glow, { buffer, size }, pages, line, result, { buffer: programs.palette });
+	return { ...textBindings(programs, pages, atlas, buffer), glow, source, from, to };
 }
 
-function dispatchGlow(groups, encoder, tiles) {
-	const {
-		programs: { glow },
-		source,
-	} = groups;
+function dispatchGlow(groups, encoder, tiles, copies) {
+	const { glow, source, from, to } = groups;
 	const compute = encoder.beginComputePass();
 	compute.setPipeline(glow);
 	compute.setBindGroup(0, source);
 	compute.dispatchWorkgroups(tiles);
 	compute.end();
+	for (let i = 0; i < copies?.length; i += 6) {
+		encoder.copyTextureToTexture(
+			{ texture: from, origin: [copies[i], copies[i + 1]] },
+			{ texture: to, origin: [copies[i + 2], copies[i + 3]] },
+			[copies[i + 4], copies[i + 5]],
+		);
+	}
 }
 
-export function submitBatch(groups, texture, globals, extra, pointer, length, tiles, count) {
+export function submitBatch(groups, kind, hdr, texture, globals, rest, pointer, length, tiles, copies, count) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
+	programs.text = canvasPipeline(programs, kind, hdr);
+	// Pass byte offsets and lengths directly to writeBuffer to avoid making a
+	// typed array for each upload. Read memory.buffer at the call site because
+	// growing Wasm memory replaces the buffer.
 	// writeBuffer copies the Wasm slice before it returns. The text instances
 	// immediately follow the variable-length list of glow sources.
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
 	const background = backgrounds?.get(device)?.(encoder);
-	if (tiles) dispatchGlow(groups, encoder, tiles);
-	present(groups, encoder, texture, globals, extra, groups.source ? length - count * stride : 0, count, background);
+	if (tiles) dispatchGlow(groups, encoder, tiles, copies);
+	present(groups, encoder, texture, globals, rest, groups.source ? length - count * stride : 0, count, background);
 }
 
-// The single-channel coverage pass uses source alpha to clear stale ink.
-// The other three pipelines use the same half-float atlas as the wgpu path.
-function maskPipelines(programs, glyphCode, blurCode, region) {
-	const { device, module, stride } = programs;
-	const glyphs = device.createShaderModule({ code: glyphCode });
-	const effects = device.createShaderModule({ code: blurCode });
-	const add = { srcFactor: "one", dstFactor: "src-alpha" };
-	const masks = pipeline(device, "glyph masks", glyphs, "r8unorm", 0, add);
-	const compose = pipeline(device, "quads into the atlas", module, "rgba16float", stride, over);
-	const clear = pipeline(device, "clear blur regions", effects, "rgba16float", region, undefined, {
-		fragment: "fs_clear",
-	});
-	const filter = pipeline(device, "blur", effects, "rgba16float", region);
-	return { masks, compose, clear, filter, region };
-}
-
-export function maskBindings(
-	programs,
-	pages,
-	buffer,
-	edges,
-	atlas,
-	scratch,
-	globals,
-	empty,
-	layers,
-	pageTexture,
-	pageCode,
-	glyphCode,
-	blurCode,
-	region,
-) {
-	const { device, line, blur } = programs;
-	programs.effects ??= maskPipelines(programs, glyphCode, blurCode, region);
-	const { masks, compose, clear, filter } = programs.effects;
+export function maskBindings(programs, pages, buffer, edges, atlas, scratch, globals, empty, layers, pageTexture) {
+	const { device, line, blur, compose, filter } = programs;
+	const { masks, reducer } = programs.pages[pageTexture.format];
 	const viewport = { buffer: globals };
 	const coverage = bind(device, masks, { buffer: edges });
 	const jobs = bind(device, compose, viewport, pages, line, empty, blur, { buffer: programs.palette });
-	const wipe = bind(device, clear, viewport);
 	const across = bind(device, filter, viewport, atlas, blur);
 	const down = bind(device, filter, viewport, scratch, blur);
 	return {
@@ -200,12 +130,12 @@ export function maskBindings(
 		scratch,
 		coverage,
 		jobs,
-		wipe,
 		across,
 		down,
 		layers,
 		pageTexture,
-		pageCode,
+		masks,
+		reducer,
 		finer: [],
 	};
 }
@@ -214,18 +144,8 @@ export function maskBindings(
 // level, layer and scissor rectangle. Adjacent draws share one pass.
 function downsample(groups, encoder, ranges, start) {
 	let i = start;
-	const { programs, layers, pageTexture, pageCode, finer } = groups;
+	const { programs, layers, pageTexture, reducer, finer } = groups;
 	const { device } = programs;
-	programs.reducer ??= pipeline(
-		device,
-		"batched line mips",
-		device.createShaderModule({ code: pageCode }),
-		"r8unorm",
-		0,
-		undefined,
-		{ fragment: "fs_downsample", topology: "triangle-list" },
-	);
-	const reducer = programs.reducer;
 	while (i < ranges.length) {
 		const level = ranges[i];
 		const layer = ranges[i + 1];
@@ -252,9 +172,11 @@ function downsample(groups, encoder, ranges, start) {
 
 export function submitMasks(
 	groups,
+	kind,
+	hdr,
 	texture,
 	globals,
-	extra,
+	rest,
 	pointer,
 	length,
 	edgesPtr,
@@ -264,14 +186,15 @@ export function submitMasks(
 	lineCount,
 	glow,
 	tiles,
+	copies,
 	count,
 	sources,
 	dirty,
 	partial,
 ) {
-	const { programs, buffer, edges, atlas, scratch, coverage, jobs, wipe, across, down } = groups;
-	const { device, stride, effects } = programs;
-	const { masks, compose, clear, filter, region } = effects;
+	const { programs, buffer, edges, atlas, scratch, masks, coverage, jobs, across, down } = groups;
+	const { device, stride, region, compose, clear, filter } = programs;
+	programs.text = canvasPipeline(programs, kind, hdr);
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	if (lineCount) device.queue.writeBuffer(edges, offset, programs.memory.buffer, edgesPtr, edgesLength);
 	const encoder = device.createCommandEncoder();
@@ -291,12 +214,12 @@ export function submitMasks(
 
 	if (ranges.length > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
 	if (glow) {
-		if (tiles) dispatchGlow(glow, encoder, tiles);
-		present(glow, encoder, texture, globals, extra, length - count * stride, count, background);
+		if (tiles) dispatchGlow(glow, encoder, tiles, copies);
+		present(glow, encoder, texture, globals, rest, length - count * stride, count, background);
 		return;
 	}
 	if (!dirty) {
-		present(groups, encoder, texture, globals, extra, 0, count, background);
+		present(groups, encoder, texture, globals, rest, 0, count, background);
 		return;
 	}
 	// The upload packs text, blur sources, horizontal and vertical regions
@@ -304,7 +227,7 @@ export function submitMasks(
 	const horizontal = (count + sources) * stride;
 	const vertical = horizontal + dirty * region;
 	const source = begin(encoder, atlas, partial);
-	if (partial) draw(source, clear, wipe, buffer, vertical, dirty);
+	if (partial) draw(source, clear, down, buffer, vertical, dirty);
 	draw(source, compose, jobs, buffer, count * stride, sources);
 	source.end();
 	const first = begin(encoder, scratch);
@@ -313,5 +236,5 @@ export function submitMasks(
 	const second = begin(encoder, atlas, partial);
 	draw(second, filter, down, buffer, vertical, dirty);
 	second.end();
-	present(groups, encoder, texture, globals, extra, 0, count, background);
+	present(groups, encoder, texture, globals, rest, 0, count, background);
 }

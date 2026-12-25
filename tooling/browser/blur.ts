@@ -1,5 +1,6 @@
 // A shrinking glow used to move every blurred line below it in the atlas.
 // Count the regions in both passes and check the cached pixels after a seek.
+// A glow this small is drawn by a compute pass and copied beside the lines.
 import { runReport } from "./harness";
 
 runReport(`
@@ -7,6 +8,13 @@ runReport(`
     view.setFonts([window.fixtureFont]);
     const proto = GPURenderPassEncoder.prototype;
     const {setPipeline, draw} = proto;
+    const encoder = GPUCommandEncoder.prototype;
+    const {copyTextureToTexture} = encoder;
+    let copies = 0;
+    encoder.copyTextureToTexture = function(...args) {
+      copies++;
+      return copyTextureToTexture.apply(this, args);
+    };
     const pipelines = new WeakMap();
     const regions = [];
     proto.setPipeline = function(pipeline) {
@@ -34,19 +42,19 @@ runReport(`
       for (let i = 0; i < 120 && !view.stats().drawnFrames; i++) await wait();
       const first = await sample(.2);
       const initial = Math.max(...regions);
-      regions.length = 0;
+      regions.length = copies = 0;
       const changed = await sample(1.5);
       const repeat = await sample(.2);
       return {
         "both the glow and distant lines start blurred": initial > 1,
-        "only the glow needs the two blur passes after each seek":
-          regions.length === 4 && regions.every(n => n === 1),
+        "only the glow is drawn again after each seek": copies === 2 && !regions.length,
         "changing the glow and seeking back restores the same pixels":
           first.some((v,i) => v !== changed[i]) && first.every((v,i) => v === repeat[i]),
       };
     } finally {
       proto.setPipeline = setPipeline;
       proto.draw = draw;
+      encoder.copyTextureToTexture = copyTextureToTexture;
       view.destroy();
       view.free();
     }

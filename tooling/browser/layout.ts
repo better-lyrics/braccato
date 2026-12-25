@@ -55,7 +55,8 @@ const measure = `(async () => {
       worst = Math.max(worst, now - previous);
       previous = now;
       frames++;
-    } while (previous - start < 800 || frames < 3);
+      // The first load waits for the device and its shaders, which takes a software GPU a while.
+    } while (previous - start < 800 || frames < 3 || (firstDraw === undefined && previous - start < 10000));
     if (firstDraw === undefined) throw new Error(name + ": no lyrics drawn");
     if (name === "load" && firstVisible === undefined) throw new Error("Lyrics never entered the viewport");
     results[name] = { sync, maxCPU, ...(maxIdle === undefined ? {} : { maxIdle }),

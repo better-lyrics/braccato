@@ -6,7 +6,7 @@ use crate::{
     gpu::{Gpu, LineTexture},
     layout::{native::Typesetter, LineGeometry, LineLayout, Measured},
     model::SyncType,
-    paint::{self, Frame, Moment, Phase, Placement},
+    paint::{self, Moment, Phase, Placement},
     raster::Rasterizer,
     scroll::{self, Side},
     song::Song,
@@ -19,9 +19,7 @@ use crate::{
 struct Resident {
     texture: Option<LineTexture>,
     idle: Option<Placement>,
-    under: Vec<crate::gpu::Quad>,
-    quads: Vec<crate::gpu::Quad>,
-    blurs: Vec<paint::Blur>,
+    painted: paint::Painted,
 }
 
 struct Scroll {
@@ -438,8 +436,7 @@ impl Renderer {
                 },
                 snap: false,
             };
-            let Resident { texture, idle, under, quads, blurs } =
-                self.resident[i].get_or_insert_with(Box::default).as_mut();
+            let Resident { texture, idle, painted } = self.resident[i].get_or_insert_with(Box::default).as_mut();
             // The first raster determines which slots have a variable weight
             // axis. Give update_exact a chance to use that information first.
             let reusable = resolved.is_none()
@@ -452,12 +449,13 @@ impl Renderer {
                 && texture.is_some();
             if reusable && *idle == Some(placement) {
                 if let Some(tex) = texture.as_ref() {
-                    self.compositor.line(tex.upload, y, look.blur, 1., (under, quads, blurs));
+                    let end = self.compositor.quads.len();
+                    self.compositor.line(end..end, true, tex.upload, y, look.blur, 1., painted.layers());
                     continue;
                 }
             }
             *idle = None;
-            let pose = (!credits).then(|| Frame::new(line, layout, phase, moment, theme));
+            let pose = (!credits).then(|| painted.frame(false, line, layout, phase, moment, theme));
             let changed = pose.as_ref().is_some_and(|p| p.update_exact(layout, &placement));
             if texture.is_none() {
                 let pixels = self.raster.draw_line(layout, 1., &self.gpu).ok_or("Could not rasterize line")?;
@@ -470,23 +468,20 @@ impl Renderer {
                 return Ok(());
             }
             let texture = texture.as_ref().ok_or("Could not upload line")?;
-            quads.clear();
-            under.clear();
-            blurs.clear();
             if let Some(pose) = pose {
-                paint::paint_line(quads, under, blurs, layout, placement, pose);
+                painted.paint(layout, placement, pose, false, |quads| texture.place(quads));
             } else {
-                paint::paint_static(quads, layout, layout.static_color, placement, theme.rest_scale, &theme.typography);
-            }
-            texture.place(quads);
-            texture.place(under);
-            for blur in blurs.iter_mut() {
-                texture.place(&mut blur.quads);
+                let (color, typography) = (layout.static_color, &theme.typography);
+                *painted = Default::default();
+                paint::paint_static(&mut painted.quads, layout, color, placement, theme.rest_scale, typography);
+                texture.place(&mut painted.quads);
             }
             *idle = reusable.then_some(placement);
-            self.compositor.line(texture.upload, y, look.blur, 1., (under, quads, blurs));
+            let end = self.compositor.quads.len();
+            let still = *idle == Some(placement);
+            self.compositor.line(end..end, still, texture.upload, y, look.blur, 1., painted.layers());
         }
-        self.compositor.submit(&mut self.gpu, 1.);
+        self.compositor.submit(&mut self.gpu, 1., (0, 0));
         Ok(())
     }
 }
