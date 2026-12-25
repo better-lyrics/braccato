@@ -19,16 +19,15 @@ const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
 
 // All of Kawarp's blur passes as one matrix for each axis. Pass i samples halfway
 // between the texels i and i + 1 to either side of 128, where the edges repeat. The
-// more passes, the smoother the rows, and the fewer texels carry the same picture.
+// more passes, the smoother the picture, and the fewer texels carry it.
 function blurKernel(passes) {
 	const n = 128;
 	const cells = passes < 5 ? n : passes < 8 ? 64 : 32;
 	const size = passes < 8 ? n : 64;
-	const rows = [];
-	const share = new Float32Array(n);
-	for (let r = 0; r < size; r++) {
-		// With half the outputs, each is the average of two rows.
-		let row = new Float32Array(n).fill(size / n, (r * n) / size, ((r + 1) * n) / size);
+	let weights = [];
+	for (let r = 0; r < n; r++) {
+		let row = new Float32Array(n);
+		row[r] = 1;
 		for (let pass = passes - 1; pass >= 0; pass--) {
 			const next = new Float32Array(n);
 			for (let k = 0; k < n; k++) {
@@ -40,13 +39,31 @@ function blurKernel(passes) {
 			}
 			row = next;
 		}
+		weights.push(row);
+	}
+	if (size < n) {
+		// Spread fewer outputs from the first row to the last. Straight lines between them
+		// stay inside every curve, so move each one a little outward for half the error.
+		const spread = Array.from({ length: size }, (_, r) => {
+			const at = (r * (n - 1)) / (size - 1);
+			const i = Math.min(Math.floor(at), n - 2);
+			return weights[i].map((w, c) => w + (weights[i + 1][c] - w) * (at - i));
+		});
+		weights = spread.map((row, r) => {
+			const before = spread[Math.max(r - 1, 0)];
+			const after = spread[Math.min(r + 1, size - 1)];
+			return row.map((w, c) => w - (before[c] - 2 * w + after[c]) / 16);
+		});
+	}
+	const share = new Float32Array(n);
+	const rows = weights.map((row) => {
 		const sums = new Float32Array(cells);
 		row.forEach((w, c) => {
 			share[c] += w;
 			sums[Math.floor((c * cells) / n)] += w;
 		});
-		rows.push(sums);
-	}
+		return sums;
+	});
 	// Edge samples count more than others in the same cell.
 	const step = n / cells;
 	for (let c = 0; c < n; c += step) {
@@ -56,7 +73,7 @@ function blurKernel(passes) {
 			cell[i] = w / total;
 		});
 	}
-	const used = (w) => w > 1e-5;
+	const used = (w) => Math.abs(w) > 1e-5;
 	const spans = rows.map((row) => [row.findIndex(used), row.findLastIndex(used) + 1]);
 	const taps = Math.max(...spans.map(([first, end]) => end - first));
 	const data = [cells, taps, ...share];
@@ -98,8 +115,8 @@ export function backgroundSettings(input, video, overrides = {}) {
 		grid: video ? Math.round(number("videoBrightnessSampleSize", 32, 8, 64)) : 32,
 		width: Math.round(number("videoSampleWidth", 208, 32, 512)),
 		height: Math.round(number("videoSampleHeight", 117, 32, 512)),
-		// The motion is slow and heavily blurred. Painted 30 times a second, no pixel is
-		// ever more than 2/255 from its color at 60. 0 paints on every refresh.
+		// The motion is slow and heavily blurred: at the defaults it moves a color by about
+		// 4/255 at most from one 60 Hz refresh to the next. 0 paints on every refresh.
 		drawRate: number("backgroundFrameRate", 30, 0, Number.MAX_SAFE_INTEGER),
 		rate: number("videoFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
 		response: number("videoColorResponse", 250, 0, 2000),
@@ -173,8 +190,8 @@ function start(
 	const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
 	const module = device.createShaderModule({ label: "Braccato background", code: shader });
 	const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-	const uniforms = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-	const data = new Float32Array(28);
+	const uniforms = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+	const data = new Float32Array(32);
 	const metrics = {
 		imports: 0,
 		importMs: 0,
@@ -299,6 +316,8 @@ function start(
 			kernel,
 			steps,
 			picture: textures[2],
+			// From a place in the blur's 128 rows to one between the first and the last output.
+			scale: (128 * (size - 1)) / (127 * size),
 			release() {
 				kernel.destroy();
 				for (const t of textures) t.release();
@@ -686,8 +705,10 @@ function start(
 			const gridWidth = wide ? (fullMap ? options.width : 64) : config.grid;
 			const gridHeight = wide ? (fullMap ? options.height : 36) : config.grid;
 			const samples = gridWidth * gridHeight;
+			// A picture stays for a whole period, so paint the moment in the middle of it.
+			const ahead = animate && dt ? (Math.max(period - dt, 0) * config.speed) / 2000 : 0;
 			data.set([
-				clock,
+				clock + ahead,
 				config.warp,
 				config.saturation,
 				config.dither * (extended ? config.hdrDither : 1),
@@ -715,6 +736,10 @@ function start(
 				0,
 				(turn % 2 ? -0.25 : 0.25) / options.width,
 				(turn % 3 ? -0.25 : 0.25) / options.height,
+				blurred?.scale ?? 1,
+				0.5 * (1 - (blurred?.scale ?? 1)),
+				(WARP_GRID - 1) / WARP_GRID,
+				0.5 / WARP_GRID,
 			]);
 			if (importing) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
