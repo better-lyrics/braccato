@@ -940,23 +940,22 @@ impl<'a> Frame<'a> {
         frame
     }
 
-    fn letter(&self, index: usize, glyph: &Glyph, style: &PartStyle, group: Rect, layout: &LineLayout) -> Pose {
+    /// The letter's own pose, if anything animates it.
+    fn letter(&self, index: usize, glyph: &Glyph, style: &PartStyle, group: Rect, layout: &LineLayout) -> Option<Pose> {
         if self.advance_only {
-            return Pose::REST;
+            return None;
         }
         let clips = &self.theme.animations.letter;
-        let Some(i) = glyph.letter.filter(|_| self.live && !clips.is_empty()) else {
-            return Pose::REST;
-        };
+        let i = glyph.letter.filter(|_| self.live && !clips.is_empty())?;
         if let Some(timing) = layout.timings.get(style.timing_base + i as usize) {
             let elapsed = (self.moment.lyric - self.line.parts[index].start_s) * 1000.;
-            return clips.sample_prepared(*timing, elapsed, self.weight, self.release);
+            return Some(clips.sample_prepared(*timing, elapsed, self.weight, self.release));
         }
         let mut clock = part_clock(self.line, index, self.theme, self.moment, self.weight);
         clock.inputs.letter =
             letter_inputs(self.part_themes.get(index).unwrap_or(self.theme), &clock.inputs, glyph, style, group);
         clock.index = i as usize;
-        clips.resolve(clock, &layout.history, (3, index, i as usize), self.moment.now_ms, Pose::REST)
+        Some(clips.resolve(clock, &layout.history, (3, index, i as usize), self.moment.now_ms, Pose::REST))
     }
 
     fn pulse(&self, index: usize) -> f32 {
@@ -968,16 +967,16 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn target(&self, index: usize, style: &PartStyle, placement: &Placement, custom: Pose, pulse: f32) -> f32 {
+    /// The poses of the line, the word and the part together, which every letter of part `index` starts
+    /// from, with the weight it has by them.
+    fn joint(&self, index: usize, style: &PartStyle, placement: &Placement) -> Pose {
         let base = style.weight;
         let rest = placement.weight.map_or(base, |(w, s)| base + (w - base) * s);
-        let part = self.poses.parts.get(index).and_then(|(pose, word, _)| pose.weight.or(word.weight));
-        let weight = custom.weight.or(part).or(self.line_pose.weight).unwrap_or(rest);
-        let delta = self.poses.parts.get(index).map_or(0., |(a, b, _)| a.weight_delta + b.weight_delta);
-        let pulse = pulse
-            * custom.pulse_weight
-            * self.poses.parts.get(index).map_or(1., |(a, b, _)| a.pulse_weight * b.pulse_weight);
-        (weight + pulse + self.line_pose.weight_delta + delta + custom.weight_delta).clamp(100., 900.)
+        let own = self.poses.parts.get(index).map(|(pose, word, _)| word.compose(*pose));
+        let pose = own.map_or(self.line_pose, |own| self.line_pose.compose(own));
+        // The line's own does not reach its words' pulses.
+        let pulse_weight = own.map_or(1., |own| own.pulse_weight);
+        Pose { weight: pose.weight.or(Some(rest)), pulse_weight, ..pose }
     }
 
     /// Keep the previous upload across pauses, seeks to the same pose and
@@ -992,6 +991,7 @@ impl<'a> Frame<'a> {
         let mut letters = self.poses.letters.iter();
         let mut dirty = axes;
         let mut i = 0;
+        let mut joint: Option<(usize, Pose, f32)> = None;
         for slot in &layout.slots {
             let Owner::Part(index) = slot.owner else { continue };
             let style = &layout.parts[index];
@@ -1001,16 +1001,20 @@ impl<'a> Frame<'a> {
             if !slot.weighted() {
                 continue;
             }
-            let pulse = change.map_or_else(|| self.pulse(index), |change| change.share);
-            let custom = if let Some(pose) = cached {
-                *pose
+            let (_, pose, pulse) = match &joint {
+                Some(shared) if shared.0 == index => shared,
+                _ => &*joint.insert((index, self.joint(index, style, placement), self.pulse(index))),
+            };
+            let pulse = change.map_or(*pulse, |change| change.share);
+            let custom = if cached.is_some() {
+                cached.copied()
             } else if letter_weight {
                 let group = layout.groups.get(self.line.parts[index].group).copied().unwrap_or(slot.rect);
                 self.letter(index, glyph, style, group, layout)
             } else {
-                Pose::REST
+                None
             };
-            let target = self.target(index, style, placement, custom, pulse);
+            let target = custom.map_or_else(|| target(pose, pulse), |custom| target(&pose.compose(custom), pulse));
             if i == layout.exact_weights.len() {
                 layout.exact_weights.push(style.weight);
             }
@@ -1020,6 +1024,24 @@ impl<'a> Frame<'a> {
         }
         dirty
     }
+}
+
+/// The weight of a letter with `pose` under its word's `pulse`.
+fn target(pose: &Pose, pulse: f32) -> f32 {
+    (pose.weight.unwrap_or(400.) + pulse * pose.pulse_weight + pose.weight_delta).clamp(100., 900.)
+}
+
+/// What the letters of a timed part have in common.
+struct Word {
+    part: usize,
+    affine: Affine,
+    opacity: f32,
+    look: WordLook,
+    unlit: [f32; 4],
+    lit: [f32; 4],
+    glow: [f32; 4],
+    pulse: f32,
+    pose: Pose,
 }
 
 fn shadow_weights(active: f32, hover: f32, has_hover: bool) -> [f32; 2] {
@@ -1179,7 +1201,7 @@ fn draw_line<const EFFECTS: bool>(
         blurs.push(Blur { quads: Vec::new(), sigma, part: None });
     }
     let mut glow_part = None;
-    let mut previous = None;
+    let mut word: Option<Word> = None;
     for (idx, slot) in layout.slots.iter().enumerate() {
         if parts.is_some_and(|parts| !matches!(slot.owner, Owner::Part(index) if parts[index])) {
             continue;
@@ -1201,7 +1223,6 @@ fn draw_line<const EFFECTS: bool>(
                 let group = &line.groups[part.group];
                 let group_rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
                 let bounds = style.bounds.as_ref().unwrap_or(&slot.rect);
-                let (pose, word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
                 let theme = frame.part_themes.get(index).or_else(|| layout.effects.get(index)).unwrap_or(theme);
                 let active_color = if part.background {
                     theme.backing_active.or(theme.backing_color).or(theme.word_active)
@@ -1210,11 +1231,11 @@ fn draw_line<const EFFECTS: bool>(
                 } else {
                     theme.word_active
                 };
-                let (word_affine, opacity, look, unlit, lit, glow_color, pulse) = match previous {
-                    Some((i, result)) if i == index && style.bounds.is_some() && part.group < layout.groups.len() => {
-                        result
-                    }
+                let shared = style.bounds.is_some() && part.group < layout.groups.len();
+                let word = match &word {
+                    Some(word) if word.part == index && shared => word,
                     _ => {
+                        let (pose, of_word, shift) = poses.get(index).copied().unwrap_or((Pose::REST, Pose::REST, 0.));
                         let per_part = theme.wobble_per_syllable && !group.joining;
                         let motion = if per_part { &theme.animations.syllable } else { &theme.animations.word };
                         let (wobble, wobble_centre) = if motion.controls_motion() {
@@ -1234,23 +1255,23 @@ fn draw_line<const EFFECTS: bool>(
                         } else {
                             (line_affine, placement.opacity)
                         };
-                        let word_affine = line_affine
+                        let affine = line_affine
                             .then(Affine { sx: 1., sy: 1., tx: shift, ty: 0. })
-                            .then(Affine::about(centre(&group_rect), word.motion, style.em))
+                            .then(Affine::about(centre(&group_rect), of_word.motion, style.em))
                             .then(Affine::about(centre(bounds), pose.motion, style.em))
                             .then(Affine::about(wobble_centre, wobble, style.em))
                             .then(Affine::about(centre(&group_rect), rest, style.em));
                         let opacity = alpha
-                            * word.alpha
+                            * of_word.alpha
                             * pose.alpha
                             * word_opacity(part, style, phase, moment, theme)
                             * if part.background { theme.typography.backing_opacity } else { 1. };
                         let mut look = word_look(part, phase, moment, theme, style.glow);
-                        if theme.animate_glow && word.envelope < 1. {
+                        if theme.animate_glow && of_word.envelope < 1. {
                             let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-                            look.glow = mix(1., look.glow, word.envelope);
+                            look.glow = mix(1., look.glow, of_word.envelope);
                             look.glow_alpha =
-                                mix(style.glow[3] * look.lit * theme.glow_opacity, look.glow_alpha, word.envelope);
+                                mix(style.glow[3] * look.lit * theme.glow_opacity, look.glow_alpha, of_word.envelope);
                         }
 
                         let pulse = frame.pulse(index);
@@ -1274,28 +1295,23 @@ fn draw_line<const EFFECTS: bool>(
                         let (inactive, active) = (filtered(inactive, &placement), filtered(sung, &placement));
                         let unlit = premultiply(inactive, opacity);
                         let lit = premultiply(mix(inactive, active, look.lit), opacity);
-                        let glow_color = premultiply(
+                        let glow = premultiply(
                             filtered(style.glow, &placement),
                             look.glow_alpha / style.glow[3].max(1e-6) * opacity,
                         );
-                        let result = (word_affine, opacity, look, unlit, lit, glow_color, pulse);
-                        previous = Some((index, result));
-                        result
+                        let pose = frame.joint(index, style, &placement);
+                        &*word.insert(Word { part: index, affine, opacity, look, unlit, lit, glow, pulse, pose })
                     }
                 };
+                let &Word { opacity, mut look, mut unlit, mut lit, glow: mut glow_color, .. } = word;
                 // The glow: one drop shadow of the lit part of the word, which is the word's own
                 // letters, where they are, in the glow colour behind the sweep, blurred.
-                let custom = letters
-                    .next()
-                    .copied()
-                    .unwrap_or_else(|| frame.letter(index, &slot.glyph, style, group_rect, layout));
-                let mut custom = custom;
-                let mut unlit = unlit;
-                let mut lit = lit;
-                let mut glow_color = glow_color;
-                let mut look = look;
+                let mut custom = match letters.next() {
+                    Some(pose) => Some(*pose).filter(|pose| *pose != Pose::REST),
+                    None => frame.letter(index, &slot.glyph, style, group_rect, layout),
+                };
                 if let Some(p) = ink {
-                    custom = custom.compose(row);
+                    let mut own = custom.map_or(row, |custom| custom.compose(row));
                     let base = p.color(Fx::Color);
                     let state = if moment.lyric < line.start_s {
                         Fx::Upcoming
@@ -1328,48 +1344,44 @@ fn draw_line<const EFFECTS: bool>(
                     }
                     glow_color = glow_color.map(|c| c * p.number(Fx::GlowOpacity, 1.).clamp(0., 1.));
                     if let Some(r) = p.get(Fx::Radius) {
-                        custom.glow_radius = Some(theme.glow_radius_px * look.glow + r * (1. - look.glow));
+                        own.glow_radius = Some(theme.glow_radius_px * look.glow + r * (1. - look.glow));
                         look.glow = 1.;
                     }
+                    custom = Some(own);
                 }
+                let own;
+                let pose = match custom {
+                    Some(custom) => {
+                        own = word.pose.compose(custom);
+                        &own
+                    }
+                    None => &word.pose,
+                };
+                let alpha = custom.map_or(1., |custom| custom.alpha);
                 let glowing = slot.halo && look.glow_alpha > 0.0 && look.glow > 0.0;
                 // Cluster slots in one timed span share a blur pass.
-                if glowing && (glow_part != Some(index) || custom.glow_radius.is_some() || custom.radius_delta != 0.) {
-                    glow_part =
-                        if custom.glow_radius.is_some() || custom.radius_delta != 0. { None } else { Some(index) };
+                let own_glow = custom.is_some_and(|c| c.glow_radius.is_some() || c.radius_delta != 0.);
+                if glowing && (glow_part != Some(index) || own_glow) {
+                    glow_part = (!own_glow).then_some(index);
+                    let radius = pose.glow_radius.unwrap_or(theme.glow_radius_px) + pose.radius_delta;
                     blurs.push(Blur {
                         quads: Vec::new(),
                         part: Some(index),
-                        sigma: (custom
-                            .glow_radius
-                            .or(pose.glow_radius)
-                            .or(word.glow_radius)
-                            .or(line_pose.glow_radius)
-                            .unwrap_or(theme.glow_radius_px)
-                            + line_pose.radius_delta
-                            + word.radius_delta
-                            + pose.radius_delta
-                            + custom.radius_delta)
-                            .clamp(0., 128.)
-                            * look.glow
-                            * pose.glow
-                            * word.glow
-                            * line_pose.glow,
+                        sigma: radius.clamp(0., 128.) * look.glow * word.pose.glow,
                     });
                 }
                 let glyph = &slot.glyph;
 
                 let (affine, pulse) = if let Some(change) = changes.next() {
-                    (word_affine.then(change.transform()), change.share)
+                    (word.affine.then(change.transform()), change.share)
                 } else {
-                    (word_affine, pulse)
+                    (word.affine, word.pulse)
                 };
-                let affine = affine.then(Affine::about(centre(&glyph.rect), custom.motion, style.em));
-                let fade_letter =
-                    |color: [f32; 4]| if custom.alpha == 1. { color } else { color.map(|v| v * custom.alpha) };
+                let affine = custom
+                    .map_or(affine, |custom| affine.then(Affine::about(centre(&glyph.rect), custom.motion, style.em)));
+                let fade_letter = |color: [f32; 4]| if alpha == 1. { color } else { color.map(|v| v * alpha) };
                 let (strip, weight) = if slot.weighted() && layout.stages != crate::weights::Stages::Exact {
-                    let target = frame.target(index, style, &placement, custom, pulse);
-                    layout.stages.select(style.weight.clamp(100., 900.), target)
+                    layout.stages.select(style.weight.clamp(100., 900.), target(pose, pulse))
                 } else {
                     (0, 0.)
                 };
@@ -1378,25 +1390,18 @@ fn draw_line<const EFFECTS: bool>(
                 let offset = strip as f32 * slot.placement.weight_stride;
                 uv[1] += offset;
                 uv[3] += offset;
-                let color = |c| {
-                    let saturation = line_pose.saturation * word.saturation * pose.saturation * custom.saturation;
-                    let brightness = line_pose.brightness * word.brightness * pose.brightness * custom.brightness;
-                    let hue = line_pose.hue + word.hue + pose.hue + custom.hue;
-                    let sepia = ink.map_or(0., |p| p.number(Fx::Sepia, 0.).clamp(0., 1.));
-                    if saturation == 1. && brightness == 1. && hue == 0. && sepia == 0. {
-                        return c;
-                    }
-                    filtered(
-                        c,
-                        &Placement { saturate: saturation, brightness, tint: Tint::new(sepia, hue), ..placement },
-                    )
-                };
+                let &Pose { saturation: saturate, brightness, hue, .. } = pose;
+                let sepia = ink.map_or(0., |p| p.number(Fx::Sepia, 0.).clamp(0., 1.));
+                if saturate != 1. || brightness != 1. || hue != 0. || sepia != 0. {
+                    let filters = Placement { saturate, brightness, tint: Tint::new(sepia, hue), ..placement };
+                    (unlit, lit) = (filtered(unlit, &filters), filtered(lit, &filters));
+                }
                 let feather = ink.and_then(|p| p.get(Fx::Feather)).map_or_else(|| theme.swipe_fade(), |f| f.max(0.001));
                 let mut quad = Quad {
                     rect: to_canvas(affine.rect(rect), &placement),
                     uv,
-                    unlit: fade_letter(color(unlit)),
-                    lit: fade_letter(color(lit)),
+                    unlit: fade_letter(unlit),
+                    lit: fade_letter(lit),
                     ramp: sweep_ramp(slot, glyph, look.edge, feather, dpr),
                     wave: [weight, 0.0, Quad::TEXT, 0.0],
                 };
@@ -1436,7 +1441,7 @@ fn draw_line<const EFFECTS: bool>(
                     }
                 }
                 if glowing {
-                    let mut lit = fade_letter(glow_color.map(|c| c * custom.glow));
+                    let mut lit = fade_letter(custom.map_or(glow_color, |custom| glow_color.map(|c| c * custom.glow)));
                     if theme.video_glow {
                         // Reserve a distinct range for brightness-modulated static and video glows.
                         lit[0] = if lit[0] < 0. { lit[0] - 32. * lit[3] } else { -16. * lit[3] - lit[0] };
@@ -1445,7 +1450,7 @@ fn draw_line<const EFFECTS: bool>(
                     blurs.last_mut().unwrap().quads.push(halo);
                 }
                 if let Some(p) = ink.filter(|p| p.get(Fx::ShadowColor).is_some()) {
-                    p.shadow(quad, opacity * custom.alpha, blurs);
+                    p.shadow(quad, opacity * alpha, blurs);
                     glow_part = None;
                 }
                 // Keep the edge off the halo and shadow copies. On a glyph
@@ -1453,7 +1458,7 @@ fn draw_line<const EFFECTS: bool>(
                 if theme.edge_color.is_some() && look.edge < ALL_LIT {
                     quad.wave[1] = trail::parameter(theme, part, look.edge, moment.lyric, feather, glyph);
                 }
-                let blur = (line_pose.blur + word.blur + pose.blur + custom.blur).clamp(0., 128.);
+                let blur = pose.blur.clamp(0., 128.);
                 if blur > 0. {
                     blurs.push(Blur { sigma: blur, quads: vec![quad], part: Some(index) });
                     glow_part = None;

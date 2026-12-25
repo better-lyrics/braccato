@@ -210,7 +210,7 @@ pub(super) fn sample(
                 }
                 if let Some(letter) = letters.get_mut(cell.draw) {
                     let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-                    *letter = frame.letter(cell.part, &slot.glyph, style, rect, layout);
+                    *letter = frame.letter(cell.part, &slot.glyph, style, rect, layout).unwrap_or(Pose::REST);
                     apply(letter);
                 } else if let (Some(track), Some(i)) = (&advance, slot.glyph.letter) {
                     if let Some(timing) = layout.timings.get(style.timing_base + i as usize) {
@@ -224,9 +224,9 @@ pub(super) fn sample(
             } else if let Some(letter) = letters.get_mut(cell.draw) {
                 let slot = &layout.slots[cell.slot];
                 let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-                // Joined letters stay together, whatever was drawn here before.
                 let own = || frame.letter(cell.part, &slot.glyph, &layout.parts[cell.part], rect, layout);
-                *letter = if reflow { Pose::REST } else { own() };
+                // Joined letters stay together, whatever was drawn here before.
+                *letter = if reflow { None } else { own() }.unwrap_or(Pose::REST);
             }
         }
         place(row, changes, layout.geometry.width, layout.geometry.origin_x);
@@ -418,6 +418,41 @@ mod tests {
             assert_eq!(mid, sample(Phase::Idle, 1.6, 11000.));
             assert!(sample(Phase::Idle, 1.9, 12000.).0 < mid.0);
         }
+    }
+
+    #[test]
+    fn joined_letters_take_no_pose_from_the_words_before_them() {
+        use crate::layout::native::Typesetter;
+        use crate::model::{Lyric, LyricPart};
+        use crate::paint::{Moment, Poses};
+        let source = crate::program::ThemeProgram::from_stylesheet(
+            "@keyframes widen { from { width: 0.1; opacity: 0 } to { width: 0; opacity: 1 } }
+            :root { --blyrics-letter-animation: widen 700ms; }",
+        );
+        let theme = source.theme(10.);
+        let words = "\u{645}\u{631}\u{62d}\u{628}\u{627}".to_string();
+        let part = LyricPart { words: words.clone(), duration_ms: 1000., ..Default::default() };
+        let lyric = Lyric { words, duration_ms: 1000., parts: Some(vec![part]), ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let line = &song.lines[0];
+        assert!(line.groups[0].joining);
+        let mut engine = Typesetter::bundled();
+        engine.measure(640., false, &song, &theme).unwrap();
+        let layout = engine.take_line(0, line, &theme).unwrap();
+        let moment = Moment {
+            lyric: 0.2,
+            now_ms: 0.,
+            frame: Default::default(),
+            sync: song.sync,
+            distance: 0.,
+            ring_motion: 0.,
+            empty_elapsed: None,
+        };
+        let old = Pose { alpha: 0.2, ..Pose::REST };
+        let last = Poses { letters: vec![old; layout.flow.len()], ..Default::default() };
+        let frame = Frame::after(last, None, line, &layout, Phase::Live, moment, &theme);
+        assert!(!frame.poses.letters.is_empty());
+        assert!(frame.poses.letters.iter().all(|letter| *letter == Pose::REST));
     }
 
     #[test]
