@@ -32,6 +32,7 @@ extern "C" {
         from: &JsValue,
         to: Option<&JsValue>,
     ) -> Result<JsValue, JsValue>;
+    // The lists are copies: recording a background first can grow the Wasm memory, which ends views of it.
     #[wasm_bindgen(catch, js_name = submitBatch)]
     fn submit_frame(
         groups: &JsValue,
@@ -41,7 +42,6 @@ extern "C" {
         pointer: u32,
         length: u32,
         tiles: u32,
-        // Not a view: recording a background first can grow the Wasm memory.
         copies: Option<Vec<u32>>,
         count: u32,
     ) -> Result<(), JsValue>;
@@ -73,7 +73,7 @@ extern "C" {
         edges_ptr: u32,
         edges_length: u32,
         offset: u32,
-        ranges: &[u32],
+        ranges: Vec<u32>,
         line_count: u32,
         glow: Option<&JsValue>,
         tiles: u32,
@@ -319,7 +319,7 @@ impl Context {
                     records.as_ptr() as u32,
                     records.len() as u32,
                     0,
-                    ranges,
+                    ranges.to_vec(),
                     self.lines.len() as u32,
                     if glowing { glow.as_ref() } else { None },
                     draw.tiles.unwrap_or(0),
