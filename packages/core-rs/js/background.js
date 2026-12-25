@@ -86,7 +86,9 @@ export function backgroundSettings(input, video, overrides = {}) {
 		grid: video ? Math.round(number("videoBrightnessSampleSize", 32, 8, 64)) : 32,
 		width: Math.round(number("videoSampleWidth", 208, 32, 512)),
 		height: Math.round(number("videoSampleHeight", 117, 32, 512)),
-		drawRate: number("backgroundFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
+		// The motion is slow and heavily blurred. Painted 30 times a second, no pixel is
+		// ever more than 2/255 from its color at 60. 0 paints on every refresh.
+		drawRate: number("backgroundFrameRate", 30, 0, Number.MAX_SAFE_INTEGER),
 		rate: number("videoFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
 		response: number("videoColorResponse", 250, 0, 2000),
 		mediaRate: number("mediaFrameRate", 0, 0, Number.MAX_SAFE_INTEGER),
@@ -535,12 +537,15 @@ function start(
 		}
 	}
 
-	async function record() {
+	// The queries of a pass that this submission didn't run hold an earlier time.
+	async function record(capture, present) {
 		await timer.result.mapAsync(GPUMapMode.READ);
 		const t = new BigUint64Array(timer.result.getMappedRange());
-		metrics.ingestMs += Number(t[1] - t[0]) / 1e6;
-		metrics.outputMs += Number(t[3] - t[2]) / 1e6;
-		metrics.gpuMs += Number(t[3] - t[0]) / 1e6;
+		const ingest = capture ? Number(t[1] - t[0]) / 1e6 : 0;
+		const output = present ? Number(t[3] - t[2]) / 1e6 : 0;
+		metrics.ingestMs += ingest;
+		metrics.outputMs += output;
+		metrics.gpuMs += ingest + output;
 		metrics.timings++;
 		timer.result.unmap();
 	}
@@ -557,9 +562,7 @@ function start(
 			queueMicrotask(schedule);
 			return;
 		}
-		// Still artwork needs no external texture. Keep video imports in
-		// their own command buffer, submitted alongside the lyrics.
-		return draw(now, true, video ? undefined : encoder);
+		return draw(now, true, encoder);
 	}
 	function draw(now, joined = false, sharedEncoder = null) {
 		frameId = undefined;
@@ -582,15 +585,19 @@ function start(
 			// can still sample a new video frame between presentations.
 			const period = config.drawRate ? 1000 / config.drawRate : 0;
 			const due = !period || still || !haveMap || now + 0.5 >= nextDraw;
+			const motion = animate && config.speed && (config.warp || config.dither);
+			// With refreshes to spare, take in the cover on one that doesn't paint. A
+			// repaint now makes the next refresh one of those.
+			const wait = due && haveMap && motion && dt > 0 && period > 1.5 * dt;
+			const fresh = dirty && !wait;
 			const elapsed = now - imported;
 			// Capture alongside palette analysis, even between display ticks.
 			// Keep the filtered map until presentation instead of importing twice.
-			const capturePeriod = Math.max(period, config.rate ? 1000 / config.rate : 0);
-			const capture = dirty && (video ? drawing && elapsed >= capturePeriod - 1 : drawing ? due : palette);
+			const capturePeriod = Math.max(period, video && config.rate ? 1000 / config.rate : 0);
+			const capture = fresh && (drawing ? elapsed >= capturePeriod - 1 : palette && !video);
 			const age = now - lastPalette;
-			const publish = palette && dirty && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
-			if (video) dirty = false;
-			const motion = animate && config.speed && (config.warp || config.dither);
+			const publish = palette && fresh && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
+			if (video && fresh) dirty = false;
 			const present = drawing && due && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
 			function continueAnimation() {
 				watchVideo();
@@ -607,13 +614,16 @@ function start(
 				continueAnimation();
 				return;
 			}
-			const timed = present && capture && timer && timer.result.mapState === "unmapped";
+			const timed = (present || capture) && timer && timer.result.mapState === "unmapped";
 			const stamp = (i) =>
 				timed ? { querySet: timer.querySet, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1 } : undefined;
-			const encoder = sharedEncoder ?? device.createCommandEncoder();
 			let response = 1;
 			let external;
-			if (video && (capture || publish)) {
+			const importing = video && (capture || publish);
+			// Keep video imports in their own command buffer, submitted alongside the lyrics.
+			const own = importing || !sharedEncoder;
+			const encoder = own ? device.createCommandEncoder() : sharedEncoder;
+			if (importing) {
 				const start = performance.now();
 				external = device.importExternalTexture({ source, colorSpace: "srgb" });
 				metrics.importMs += performance.now() - start;
@@ -711,7 +721,7 @@ function start(
 				encoder.resolveQuerySet(timer.querySet, 0, 4, timer.resolve, 0);
 				encoder.copyBufferToBuffer(timer.resolve, 0, timer.result, 0, 32);
 			}
-			const buffer = sharedEncoder ? undefined : encoder.finish();
+			const buffer = own ? encoder.finish() : undefined;
 			const batch = joined ? { buffer, submitted: false } : null;
 			if (!batch) device.queue.submit([buffer]);
 			const token = generation;
@@ -741,7 +751,7 @@ function start(
 					published = true;
 					surface.publishPalette(true);
 				}
-				if (timed) record().catch(fail);
+				if (timed) record(capture, present).catch(fail);
 				if (generation !== token || !source) return;
 				if (present && config.opacity !== visibleOpacity) setOpacity(config.opacity);
 				continueAnimation();
