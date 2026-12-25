@@ -1,13 +1,11 @@
 //! Sample variable outlines into RGB triples, or rasterize the requested
 //! weight directly. Shaping, advances and wrapping stay at the base weight.
-pub(crate) mod edges;
+mod outline;
+use super::Batch;
 use crate::layout::native::GlyphSource;
 use crate::layout::{Ink, LineLayout, Rect};
 use crate::weights::Stages;
-use std::{
-    collections::HashMap,
-    rc::{Rc, Weak},
-};
+use std::{collections::HashMap, rc::Rc};
 use swash::{
     proxy::{MetricsProxy, VariationsProxy},
     scale::{image::Image, outline::Outline, ScaleContext},
@@ -26,39 +24,24 @@ struct Key {
     phase: u8,
 }
 
-/// One axis, two sizes. The layout size determines the advance offset.
-/// The clamped device size determines the outline. The position and phase
-/// are applied separately for each occurrence of this glyph.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SampleKey {
-    font: [u64; 2],
-    device_size: u32,
-    layout_size: u32,
-    base: Option<i16>,
-    coord: i16,
-    glyph: u16,
-}
-
-impl SampleKey {
-    // Spread nearby weights of one glyph and different glyphs at one weight.
-    // A collision just replaces an entry. Check the entire key on lookup.
-    fn index(self) -> usize {
-        let pair = (self.glyph as u32) << 16 | self.coord as u16 as u32;
-        (pair.wrapping_mul(0x9e37_79b9) >> (u32::BITS - Samples::COUNT.ilog2())) as usize
-    }
-}
-
 /// A new exact weight needs a fresh outline, but the advance used
 /// to centre it belongs to the original shaped glyph.
 #[derive(Default)]
-struct Advances(Vec<Option<(SampleKey, f32)>>);
+struct Advances(Vec<Option<(AdvanceKey, f32)>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AdvanceKey {
+    font: [u64; 2],
+    size: u32,
+    base: Option<i16>,
+    glyph: u16,
+}
 
 impl Advances {
     const COUNT: usize = 128;
 
-    fn get_or_insert(&mut self, sample: Option<SampleKey>, measure: impl FnOnce() -> f32) -> f32 {
-        let Some(mut key) = sample else { return measure() };
-        key.coord = 0;
+    fn get_or_insert(&mut self, key: Option<AdvanceKey>, measure: impl FnOnce() -> f32) -> f32 {
+        let Some(key) = key else { return measure() };
         if self.0.is_empty() {
             self.0.resize(Self::COUNT, None);
         }
@@ -75,55 +58,21 @@ impl Advances {
 }
 
 #[test]
-fn base_advance_is_shared_only_across_samples_of_the_same_glyph() {
+fn base_advance_is_shared_only_across_weights_of_the_same_glyph() {
     let mut widths = Advances::default();
-    let key = SampleKey { font: [13, 0], device_size: 60, layout_size: 30, base: Some(120), coord: 900, glyph: 4 };
+    let key = AdvanceKey { font: [13, 0], size: 30, base: Some(120), glyph: 4 };
     for other in [
-        SampleKey { base: Some(24), ..key },
-        SampleKey { base: None, ..key },
-        SampleKey { glyph: key.glyph + Advances::COUNT as u16, ..key },
-        SampleKey { font: [13, 1], ..key },
-        SampleKey { layout_size: 40, ..key },
+        AdvanceKey { base: Some(24), ..key },
+        AdvanceKey { base: None, ..key },
+        AdvanceKey { glyph: key.glyph + Advances::COUNT as u16, ..key },
+        AdvanceKey { font: [13, 1], ..key },
+        AdvanceKey { size: 40, ..key },
     ] {
         assert_eq!(widths.get_or_insert(Some(key), || 7.), 7.);
-        assert_eq!(widths.get_or_insert(Some(SampleKey { coord: 500, ..key }), || panic!()), 7.);
+        assert_eq!(widths.get_or_insert(Some(key), || panic!()), 7.);
         assert_eq!(widths.get_or_insert(Some(other), || 8.), 8.);
     }
     assert_eq!(widths.get_or_insert(None, || 5.), 5.);
-}
-
-#[derive(Clone)]
-struct Sample {
-    key: SampleKey,
-    delta: f32,
-    path: Weak<edges::Path>,
-}
-
-/// Repeated exact weights can skip both font metrics and point scaling.
-/// Only allocate the table for animated, single-axis outlines. It must
-/// never keep edge buffers alive past the normal outline cache eviction.
-#[derive(Default)]
-struct Samples(Vec<Option<Sample>>);
-
-impl Samples {
-    const COUNT: usize = 16_384;
-
-    fn get(&self, key: SampleKey, now: u32) -> Option<(f32, Rc<edges::Path>)> {
-        let sample = self.0.get(key.index())?.as_ref()?;
-        if sample.key != key {
-            return None;
-        }
-        let path = sample.path.upgrade()?;
-        path.last_used.set(now);
-        Some((sample.delta, path))
-    }
-
-    fn insert(&mut self, key: SampleKey, delta: f32, path: &Rc<edges::Path>) {
-        if self.0.is_empty() {
-            self.0.resize(Self::COUNT, None);
-        }
-        self.0[key.index()] = Some(Sample { key, delta, path: Rc::downgrade(path) });
-    }
 }
 
 // Keep one face's table offsets between weight updates. The ID includes the
@@ -139,8 +88,9 @@ struct Face {
 
 #[derive(Default)]
 pub struct Masks {
+    stamps: Vec<Stamp>,
+    outlines: outline::Outlines,
     face: Option<Face>,
-    samples: Samples,
     base_advances: Advances,
     scale: ScaleContext,
     outline: Outline,
@@ -149,10 +99,6 @@ pub struct Masks {
     #[cfg(target_arch = "wasm32")]
     system: HashMap<(char, u32, u32, u32), Rc<Image>>,
     bytes: usize,
-    paths: edges::Paths,
-    pen: edges::Pen,
-    templates: edges::variable::Templates,
-    coords: Vec<skrifa::instance::NormalizedCoord>,
 }
 
 impl Masks {
@@ -164,7 +110,6 @@ impl Masks {
     }
 
     fn image(&mut self, font: FontRef<'_>, key: Key) -> &Rc<Image> {
-        self.paths.reserve_images();
         if self.bytes > 8 * 1024 * 1024 || self.cache.len() >= 8192 {
             self.clear_images();
         }
@@ -202,13 +147,14 @@ impl Masks {
         dpr: f32,
         gpu: bool,
         mut patch: Option<&mut Vec<super::MaskEdit>>,
-    ) -> Option<Vec<Stamp>> {
-        let mut stamps = Vec::with_capacity(layout.slots.len());
+    ) -> Option<()> {
+        self.stamps.clear();
+        self.outlines.clear();
         let mut direct = layout.exact_weights.iter();
         // Consecutive clusters normally use the same face. Looking up tables
         // twice per alternate weight costs more than a cached outline.
         let mut face = None;
-        let mut outlines = None;
+        let mut collection = None;
         let mut rest = None;
         let mut normalized = None;
 
@@ -233,7 +179,7 @@ impl Masks {
             let (font, axis, axes, metrics) = match face {
                 Some((prev, info)) if prev == id => info,
                 _ => {
-                    outlines = None;
+                    collection = None;
                     rest = None;
                     normalized = None;
                     let data = shape.font.data.as_ref();
@@ -264,7 +210,7 @@ impl Masks {
             let variable =
                 shape.dynamic_weight && axis.is_some() && matches!(slot.owner, crate::layout::Owner::Part(_));
             slot.placement.has_weight_axis = variable;
-            let start = stamps.len();
+            let start = self.stamps.len();
             let mut bounds: Option<Rect> = None;
             let sampled = variable && layout.stages != Stages::Exact;
             let strips = if sampled { layout.stages.strips() } else { 1 };
@@ -319,9 +265,7 @@ impl Masks {
                     }
                     // Keep each alternate outline centred on its original advance.
                     // In particular, heavy variable glyphs often grow on the right.
-                    let repeat = coord.filter(|_| {
-                        gpu && changed.is_some() && axes == 1 && weight != shape.weight && shape.coords.len() <= 1
-                    });
+                    let repeat = axes == 1 && weight != shape.weight && shape.coords.len() <= 1;
                     let mut advances = None;
                     for &(source, gx, gy) in &shape.glyphs {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -333,19 +277,14 @@ impl Masks {
                             GlyphSource::System(_) => 0,
                         };
                         key.glyph = glyph;
-                        let sample_key = repeat.map(|coord| SampleKey {
-                            font: id,
-                            device_size: key.size,
-                            layout_size: shape.size.to_bits(),
-                            base: shape.coords.first().copied(),
-                            coord,
-                            glyph,
-                        });
-                        let hit = sample_key.and_then(|key| self.samples.get(key, self.paths.clock));
-                        let delta = if let Some((delta, _)) = &hit {
-                            *delta
-                        } else if weight != shape.weight {
-                            let width = self.base_advances.get_or_insert(sample_key, || {
+                        let delta = if weight != shape.weight {
+                            let base = repeat.then(|| AdvanceKey {
+                                font: id,
+                                size: shape.size.to_bits(),
+                                base: shape.coords.first().copied(),
+                                glyph,
+                            });
+                            let width = self.base_advances.get_or_insert(base, || {
                                 let base = match rest {
                                     Some((size, coords, base)) if size == shape.size && coords == &shape.coords => base,
                                     _ => {
@@ -366,17 +305,11 @@ impl Masks {
                         };
                         let gx = gx + delta;
                         // Chromium places advances at subpixel positions. Keep four
-                        // horizontal coverage variants per glyph, sharing every line.
+                        // horizontal coverage variants per glyph.
                         let quarter = ((x + gx) * dpr * 4.).round() as i32;
                         let phase = (quarter & 3) as u8;
-                        let glyph = if let Some((_, path)) = hit {
-                            Glyph::Edges(path, phase)
-                        } else if gpu {
-                            let path = self.path(font, &key, &mut outlines, changed.is_some())?;
-                            if let Some(key) = sample_key {
-                                self.samples.insert(key, delta, &path);
-                            }
-                            Glyph::Edges(path, phase)
+                        let glyph = if gpu {
+                            Glyph::Outline(self.outlines.draw(font, &key, phase, &mut collection, changed.is_some())?)
                         } else {
                             key.phase = phase;
                             let image = match source {
@@ -407,7 +340,7 @@ impl Masks {
                         };
                         let p = match &glyph {
                             Glyph::Mask(img) => img.placement,
-                            Glyph::Edges(path, phase) => path.placement(*phase),
+                            Glyph::Outline(outline) => outline.placement,
                         };
                         if p.width == 0 || p.height == 0 {
                             continue;
@@ -422,27 +355,25 @@ impl Masks {
                         };
                         bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
                         let coverage = if sampled { Coverage::Weight(channel as u8) } else { Coverage::All };
-                        stamps.push(Stamp { index, glyph, left, top, strip, coverage });
+                        self.stamps.push(Stamp { index, glyph, left, top, strip, coverage });
                     }
                 }
             }
             let bounds = bounds.unwrap_or_default();
-            let stamp = match &stamps[start..] {
-                [Stamp { glyph: Glyph::Edges(path, phase), coverage: Coverage::All, .. }] => {
-                    path.stamp | u64::from(*phase)
-                }
+            let stamp = match &self.stamps[start..] {
+                [Stamp { glyph: Glyph::Outline(outline), coverage: Coverage::All, .. }] => outline.stamp,
                 _ => 0,
             };
             let old = std::mem::replace(&mut slot.placement.mask_stamp, stamp);
             let overwrite = patch.is_some() && stamp != 0 && old != 0 && slot.placement.crop == Some(bounds);
             if overwrite {
                 if stamp == old {
-                    stamps.truncate(start);
+                    self.stamps.truncate(start);
                     continue;
                 }
                 // The single new glyph covers exactly the old quad, including
                 // fully transparent pixels. Replace the old mask in that draw.
-                stamps[start].coverage = Coverage::Replace;
+                self.stamps[start].coverage = Coverage::Replace;
             }
             slot.placement.crop = Some(bounds);
             if let Some(edits) = patch.as_deref_mut() {
@@ -469,7 +400,59 @@ impl Masks {
                 edits.push(super::MaskEdit { rect: [x, y, w, h], clear });
             }
         }
-        Some(stamps)
+        Some(())
+    }
+
+    /// The glyphs `prepare` outlined, once their cells are packed. None when
+    /// they take more memory than one submission may.
+    pub(super) fn batch<'a>(&'a self, layout: &'a LineLayout) -> Option<Batch<'a>> {
+        // A texture of the usual 2048 rows holds as much.
+        const LIMIT: usize = 32 * 1024 * 1024;
+        let batch =
+            Batch { layout, stamps: &self.stamps, records: &self.outlines.records, parts: &self.outlines.parts };
+        (!self.stamps.is_empty() && batch.size() * size_of::<[u32; 4]>() <= LIMIT).then_some(batch)
+    }
+
+    pub(super) fn draw(&self, layout: &LineLayout, w: u32, h: u32) -> Option<Vec<u8>> {
+        draw(layout, &self.stamps, w, h)
+    }
+}
+
+/// One glyph of a batch, in the shader's own terms.
+pub(super) struct Instance {
+    pub(super) rect: [u32; 4],
+    /// Where its outline starts among the records of the batch.
+    pub(super) records: u32,
+    /// Its channel, and how to read the outline.
+    pub(super) info: u32,
+}
+
+impl Batch<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.stamps.len()
+    }
+
+    /// How many records its outlines have.
+    pub(super) fn size(&self) -> usize {
+        self.parts.iter().map(|part| part.len()).sum()
+    }
+
+    pub(super) fn glyphs(&self) -> impl Iterator<Item = Instance> + '_ {
+        let (layout, stamps) = (self.layout, self.stamps);
+        stamps.iter().filter_map(move |stamp| {
+            let Glyph::Outline(outline) = &stamp.glyph else { return None };
+            let (x, y) = stamp.position(layout);
+            let channel = match stamp.coverage {
+                Coverage::Weight(index) => index.into(),
+                Coverage::All => 3,
+                Coverage::Replace => 4,
+            };
+            Some(Instance {
+                rect: [x as u32, y as u32, outline.placement.width, outline.placement.height],
+                records: outline.records,
+                info: channel | outline.info,
+            })
+        })
     }
 }
 
@@ -539,7 +522,7 @@ fn system_mask(ch: char, size: f32, advance: f32, weight: f32) -> Option<Rc<Imag
 
 enum Glyph {
     Mask(Rc<Image>),
-    Edges(Rc<edges::Path>, u8),
+    Outline(outline::Outline),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -565,7 +548,7 @@ impl Stamp {
     }
 }
 
-pub fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec<u8>> {
+fn draw(layout: &LineLayout, stamps: &[Stamp], w: u32, h: u32) -> Option<Vec<u8>> {
     let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|n| *n <= 64 * 1024 * 1024)?;
     let mut rgba = vec![0u8; len as usize];
     for stamp in stamps {
@@ -618,5 +601,255 @@ fn outline_masks_match_swash_coverage_and_baseline() {
         let b = reference.placement;
         assert_eq!((a.left, a.top, a.width, a.height), (b.left, b.top, b.width, b.height));
         assert_eq!(actual.data, reference.data);
+    }
+}
+
+/// Two different glyphs, ready to draw.
+#[cfg(test)]
+pub(super) fn test_batch(check: impl FnOnce(&Batch)) {
+    let mut layout = tests::single_glyph(&crate::program::ThemeProgram::default().theme(10.));
+    layout.slots = vec![layout.slots[0].clone(); 2];
+    let Ink::Native(shape, x, _) = &mut layout.slots[1].ink else { unreachable!() };
+    (shape.size, *x) = (shape.size * 1.5, 40.);
+    let mut masks = Masks::default();
+    masks.prepare(&mut layout, 2., true, None).unwrap();
+    check(&masks.batch(&layout).unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn single_glyph(theme: &crate::theme::Theme) -> LineLayout {
+        use crate::layout::native::Typesetter;
+
+        let lyric = crate::model::Lyric { words: "W".into(), duration_ms: 1000., ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let mut fonts = Typesetter::bundled();
+        fonts.measure(640., false, &song, theme).unwrap();
+        fonts.take_line(0, &song.lines[0], theme).unwrap()
+    }
+
+    #[test]
+    fn font_tables_follow_the_blob_and_collection_index() {
+        use crate::layout::Ink;
+        let mut layout = single_glyph(&crate::program::ThemeProgram::default().theme(10.));
+        let Ink::Native(shape, ..) = &layout.slots[0].ink else { unreachable!() };
+        let original = shape.font.clone();
+        let mut other = original.clone();
+        other.data = parley::fontique::Blob::new(std::sync::Arc::new(original.data.as_ref().to_vec()));
+        let mut invalid = other.clone();
+        invalid.index = u32::MAX;
+        let mut masks = Masks::default();
+        let mut sample = |font| {
+            let Ink::Native(shape, ..) = &mut layout.slots[0].ink else { unreachable!() };
+            shape.font = font;
+            masks.prepare(&mut layout, 1., true, None)?;
+            let face = masks.face?;
+            Some((face.key, masks.stamps[0].left, masks.stamps[0].top))
+        };
+        let a = sample(original.clone()).unwrap();
+        assert_eq!(a, sample(original.clone()).unwrap());
+        let b = sample(other).unwrap();
+        assert_ne!(a.0, b.0);
+        assert!(sample(invalid).is_none());
+        let again = sample(original).unwrap();
+        assert_ne!(b.0, again.0);
+        assert_eq!((a.1, a.2), (again.1, again.2));
+    }
+
+    #[test]
+    fn repeated_exact_weights_keep_each_phase_and_base_advance() {
+        use crate::layout::{Ink, Owner};
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        theme.weight_stages = crate::weights::Stages::Exact;
+        theme.pulse.weight = 100.;
+        let mut layout = single_glyph(&theme);
+        let weights = [777.5, 777.5, 777.5, 777.5, 323., 777.5, 777.5, 777.5];
+        layout.slots = vec![layout.slots[0].clone(); weights.len()];
+        for (i, slot) in layout.slots.iter_mut().enumerate() {
+            slot.owner = Owner::Part(0);
+            let Ink::Native(shape, x, _) = &mut slot.ink else { unreachable!() };
+            *x = i as f32 * 48.25;
+            shape.size = if i < 5 { 32. } else { 42. };
+            shape.coords = vec![if i < 6 { 0 } else { 10000 }];
+            slot.placement.cell = (96, 96);
+            slot.placement.has_weight_axis = true;
+        }
+        layout.exact_weights = weights.to_vec();
+        let mut masks = Masks::default();
+        masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap();
+        let patched = shapes(&masks);
+        assert_eq!(patched.len(), weights.len());
+        // Force re-evaluation even when the font coordinate already agrees.
+        // The mask can stay only while both the phase and bounds agree too.
+        for (x, expected) in [(0., 0), (0.25, 1), (1.25, 1), (1.25, 0), (0., 1)] {
+            let slot = &mut layout.slots[0];
+            let Ink::Native(_, left, _) = &mut slot.ink else { unreachable!() };
+            *left = x;
+            slot.placement.mask_weight = f32::NAN;
+            slot.placement.mask_coord = None;
+            let mut edits = Vec::new();
+            masks.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+            assert_eq!((masks.stamps.len(), edits.len()), (expected, expected));
+        }
+        let mut full = Masks::default();
+        full.prepare(&mut layout, 1., true, None).unwrap();
+        assert_eq!(shapes(&full), patched);
+        let phases = patched.iter().fold(0, |phases, shape| phases | 1 << shape.2);
+        assert_eq!(phases, 0b1111);
+        layout.exact_weights[0] += 0.0001;
+        masks.prepare(&mut layout, 1., true, Some(&mut Vec::new())).unwrap();
+        assert!(masks.stamps.is_empty());
+        // A changed outline at the same bounds replaces the old one in place.
+        layout.slots[0].placement.mask_stamp ^= 8;
+        layout.slots[0].placement.mask_weight = f32::NAN;
+        layout.slots[0].placement.mask_coord = None;
+        let mut edits = Vec::new();
+        masks.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+        assert_eq!(masks.stamps.len(), 1);
+        assert_eq!(masks.stamps[0].coverage, Coverage::Replace);
+        assert_eq!(edits.len(), 1);
+        assert!(!edits[0].clear);
+        // A smaller new quad cannot erase the border of a larger old one.
+        let old = &mut layout.slots[0].placement;
+        old.crop.as_mut().unwrap().w += 1.;
+        old.mask_weight = f32::NAN;
+        old.mask_coord = None;
+        edits.clear();
+        masks.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+        assert_eq!(masks.stamps.len(), 1);
+        assert_eq!(masks.stamps[0].coverage, Coverage::All);
+        assert!(edits[0].clear);
+        let Ink::Native(shape, _, _) = &mut layout.slots[0].ink else { unreachable!() };
+        shape.glyphs.push(shape.glyphs[0]);
+        for _ in 0..2 {
+            layout.slots[0].placement.mask_weight = f32::NAN;
+            layout.slots[0].placement.mask_coord = None;
+            let mut edits = Vec::new();
+            masks.prepare(&mut layout, 1., true, Some(&mut edits)).unwrap();
+            assert_eq!(masks.stamps.len(), 2);
+            assert_eq!(edits.len(), 1);
+            assert!(edits[0].clear);
+            assert_eq!(layout.slots[0].placement.mask_stamp, 0);
+        }
+    }
+
+    #[test]
+    fn a_line_holds_each_of_its_outlines_once() {
+        let mut layout = single_glyph(&crate::program::ThemeProgram::default().theme(10.));
+        let mut masks = Masks::default();
+        masks.prepare(&mut layout, 2., true, None).unwrap();
+        let one = masks.batch(&layout).unwrap().size();
+        layout.slots = vec![layout.slots[0].clone(); 3000];
+        masks.prepare(&mut layout, 2., true, None).unwrap();
+        let batch = masks.batch(&layout).unwrap();
+        assert_eq!((batch.len(), batch.size(), masks.outlines.records.len()), (3000, one, one));
+    }
+
+    /// Where each outline goes, its phase and its mask.
+    fn shapes(masks: &Masks) -> Vec<(f32, f32, u64, Vec<u8>)> {
+        let records = masks.outlines.batch();
+        let shape = |stamp: &Stamp| {
+            let Glyph::Outline(outline) = &stamp.glyph else { unreachable!() };
+            (stamp.left, stamp.top, outline.stamp & 3, outline.coverage(&records))
+        };
+        masks.stamps.iter().map(shape).collect()
+    }
+
+    #[test]
+    fn outlines_match_cpu_masks_at_every_phase() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/noto-sans-latin-wght-normal.woff2");
+        let data = crate::layout::native::decode_web_font(&std::fs::read(path).unwrap()).unwrap();
+        let font = FontRef::from_index(&data, 0).unwrap();
+        let axis = font.variations().find_by_tag(swash::tag_from_bytes(b"wght")).unwrap();
+        let mut masks = Masks::default();
+        for (size, weight) in [(27.25f32, 100.), (27.25, 900.), (51.382, 638.7856), (331.7, 250.)] {
+            // The accented letters are composites, which only the scaler draws.
+            for (i, c) in "AgíoW8@&Qß.|–".chars().enumerate() {
+                let coords = smallvec::smallvec![axis.normalize(weight)];
+                let phase = (i % 4) as u8;
+                let mut key =
+                    Key { phase: 0, font: [0, 0], size: size.to_bits(), coords, glyph: font.charmap().map(c) };
+                masks.outlines.clear();
+                let outline = masks.outlines.draw(font, &key, phase, &mut None, false).unwrap();
+                key.phase = phase;
+                let image = masks.image(font, key).clone();
+                let [a, b] = [outline.placement, image.placement].map(|p| (p.left, p.top, p.width, p.height));
+                assert_eq!(a, b, "{c} at {size} {weight}");
+                for (got, want) in outline.coverage(&masks.outlines.batch()).iter().zip(&image.data) {
+                    // Swash flattens curves more coarsely.
+                    assert!(got.abs_diff(*want) <= 24, "{c} at {size} {weight}: {got} for {want}");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn replacements_erase_and_restore_coverage_without_clearing_the_cell() {
+        use crate::gpu::{Gpu, Quad};
+        use crate::raster::{MaskEdit, Pixels};
+        let mut gpu = pollster::block_on(Gpu::offscreen()).unwrap();
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        theme.weight_stages = crate::weights::Stages::Exact;
+        let mut layout = single_glyph(&theme);
+        let Ink::Native(shape, ..) = &mut layout.slots[0].ink else { unreachable!() };
+        let (font, glyph) = (shape.font.clone(), shape.glyphs[0].0);
+        #[allow(irrefutable_let_patterns)]
+        let GlyphSource::Font(glyph) = glyph
+        else {
+            unreachable!()
+        };
+        let font = FontRef::from_index(font.data.as_ref(), font.index as usize).unwrap();
+        let axis = font.variations().find_by_tag(swash::tag_from_bytes(b"wght")).unwrap();
+        let mut masks = Masks::default();
+        let mut outline = |weight: f32| {
+            let coords = smallvec::smallvec![axis.normalize(weight)];
+            let key = Key { phase: 0, font: [0, 0], size: 40f32.to_bits(), coords, glyph };
+            masks.outlines.clear();
+            let outline = masks.outlines.draw(font, &key, 1, &mut None, true).unwrap();
+            (outline, masks.outlines.batch())
+        };
+        let (w, h) = (64, 48);
+        gpu.resize(w as f32, h as f32, 1.);
+        for sampled in [false, true] {
+            gpu.set_sampled_masks(sampled);
+            let stamp = |outline: &outline::Outline, coverage| {
+                [Stamp { index: 0, glyph: Glyph::Outline(outline.clone()), left: 0., top: 0., strip: 0, coverage }]
+            };
+            // Draw over a full cell first, so that nothing starts out clear.
+            let (heavy, records) = outline(900.);
+            layout.slots[0].placement = Default::default();
+            let stamps = stamp(&heavy, Coverage::All);
+            let all = |records: &[_]| [0..records.len() as u32];
+            let batch = Batch { layout: &layout, stamps: &stamps, records: &records, parts: &all(&records) };
+            let mut mask = gpu.upload_line(Pixels::Outlines(batch, w, h)).unwrap();
+            let mut canvas = [Quad {
+                rect: [0., 0., w as f32, h as f32],
+                uv: [0., 0., w as f32, h as f32],
+                unlit: [1.; 4],
+                lit: [1.; 4],
+                wave: [0., 0., Quad::TEXT, 0.],
+                ..Default::default()
+            }];
+            mask.place(&mut canvas);
+            for (weight, clear) in [(100., true), (900., true), (411.5, true), (100., true), (100., false)] {
+                let (next, records) = outline(weight);
+                let stamps = stamp(&next, if clear { Coverage::All } else { Coverage::Replace });
+                let batch = Batch { layout: &layout, stamps: &stamps, records: &records, parts: &all(&records) };
+                assert!(gpu.patch_line(&mut mask, batch, vec![MaskEdit { rect: [0, 0, w, h], clear }]));
+                gpu.draw(&canvas, &[], &[], (0, 0), false);
+                let pixels = gpu.readback().unwrap();
+                let (want, p) = (next.coverage(&records), next.placement);
+                for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let (x, y) = (i % w as usize, i / w as usize);
+                    let inside = x < p.width as usize && y < p.height as usize;
+                    let want = if inside { want[y * p.width as usize + x] } else { 0 };
+                    assert!(pixel[3].abs_diff(want) <= 1, "{weight}: {} for {want} at {x}, {y}", pixel[3]);
+                }
+            }
+        }
     }
 }

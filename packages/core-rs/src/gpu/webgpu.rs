@@ -1295,7 +1295,7 @@ impl Context {
             let line = &self.lines[0];
             let width = 1024;
             let height = self.geometry.pending.len().div_ceil(width);
-            self.geometry.pending.resize(width * height, [0.; 4]);
+            self.geometry.pending.resize(width * height, [0; 4]);
             let size = wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 };
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("glyph records"),
@@ -1324,7 +1324,7 @@ impl Context {
             pass.set_pipeline(&pages.pipelines.glyphs);
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..4, line.instances.clone());
-            self.geometry.reset();
+            self.geometry.clear();
             self.lines.clear();
             return;
         }
@@ -1345,7 +1345,7 @@ impl Context {
             self.glyph_data = Some((buffer, group));
         }
         let (buffer, group) = self.glyph_data.as_ref().unwrap();
-        self.queue.write_buffer(buffer, self.geometry.offset(), bytes);
+        self.queue.write_buffer(buffer, 0, bytes);
 
         let mut i = 0;
         while i < self.lines.len() {
@@ -1363,7 +1363,7 @@ impl Context {
                 i += 1;
             }
         }
-        self.geometry.submitted();
+        self.geometry.clear();
         self.lines.clear();
     }
 
@@ -1379,17 +1379,16 @@ impl Context {
         let edits = if edits.is_empty() { &full[..] } else { &edits };
         if cfg!(feature = "webgl") || !self.geometry.fits(&data, edits.len()) {
             self.flush_records();
-            self.geometry.reset();
         }
         let pages = self.pages.as_ref().unwrap();
-        let instances = self.geometry.append(data, at, (pages.shelves.width, pages.shelves.height), edits);
+        let instances = self.geometry.append(&data, at, (pages.shelves.width, pages.shelves.height), edits);
         self.lines.push(MaskLine { layer, instances });
     }
 
     /// Writes a rasterized line into its space in the pages: clears the space, margin included, as
     /// it may hold a line released earlier. The first blur that needs a smaller level builds it.
     fn place_line(&mut self, source: Pixels, layer: u32, at: (u32, u32), held: (u32, u32)) {
-        if let Pixels::Edges(data, ..) = source {
+        if let Pixels::Outlines(data, ..) = source {
             self.queue_masks(data, layer, at, held, Vec::new());
             return;
         }
@@ -1891,7 +1890,7 @@ impl Gpu {
             }
         };
         let (layer, x, y) = place;
-        if let Pixels::Edges(batch, ..) = &source {
+        if let Pixels::Outlines(batch, ..) = &source {
             self.glyph_instances += batch.len() as u64;
         }
         context.place_line(source, layer, (x, y), held);
@@ -2028,7 +2027,7 @@ impl Gpu {
             context.patches.clear();
             {
                 context.lines.clear();
-                context.geometry.reset();
+                context.geometry.clear();
             }
             context.bindings = Bindings::default();
         }

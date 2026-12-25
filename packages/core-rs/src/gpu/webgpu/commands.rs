@@ -196,7 +196,7 @@ impl Context {
             let records: &[u8] = as_bytes(&self.geometry.pending);
             if pages.pipelines.format != wgpu::TextureFormat::R8Unorm
                 || self.atlas_format != wgpu::TextureFormat::Rgba16Float
-                || self.geometry.offset() + records.len() as u64 > edges.size()
+                || records.len() as u64 > edges.size()
             {
                 return false;
             }
@@ -295,7 +295,7 @@ impl Context {
                     draw.upload.len() as u32,
                     records.as_ptr() as u32,
                     records.len() as u32,
-                    self.geometry.offset() as u32,
+                    0,
                     ranges,
                     self.lines.len() as u32,
                     if self.tiled { groups.glow.as_ref() } else { None },
@@ -350,7 +350,7 @@ impl Context {
             }
         }
         if !self.lines.is_empty() {
-            self.geometry.submitted();
+            self.geometry.clear();
             self.lines.clear();
         }
         true

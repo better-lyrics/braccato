@@ -26,10 +26,10 @@ fn main() {
         } else if shader == "glyphs" {
             let input = if name == "glyphs" {
                 "@group(0) @binding(0) var<storage, read> records: array<vec4<u32>>;
-                 fn load_record(i: u32) -> vec4<u32> { return records[i]; }"
+                 fn load(i: u32) -> vec4<u32> { return records[i]; }"
             } else {
                 "@group(0) @binding(0) var records: texture_2d<u32>;
-                 fn load_record(i: u32) -> vec4<u32> { let width = textureDimensions(records).x;
+                 fn load(i: u32) -> vec4<u32> { let width = textureDimensions(records).x;
                    return textureLoad(records, vec2<u32>(i % width, i / width), 0); }"
             };
             let combined = format!("{input}\n{source}");

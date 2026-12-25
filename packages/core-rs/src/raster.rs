@@ -1,8 +1,9 @@
 //! Rasterize glyph outlines into shared GPU pages, with CPU masks for small symbols.
+mod geometry;
 mod native;
 use crate::layout::{Ink, LineLayout, Rect};
 use crate::weights::Stages;
-pub(crate) use native::edges::{Batch, Geometry};
+pub(crate) use geometry::Geometry;
 const MAX_TEXTURE_WIDTH: f32 = 4096.;
 const GAP: f32 = 2.;
 /// The whole cell is dirty even if a glyph draw replaces all its previous ink.
@@ -11,14 +12,24 @@ pub(crate) struct MaskEdit {
     pub clear: bool,
 }
 
-pub enum Pixels {
-    Rgba(Vec<u8>, u32, u32),
-    Edges(Batch, u32, u32),
+/// A line's glyphs, ready to be placed on a page. Nothing is copied until
+/// the destination is known.
+pub struct Batch<'a> {
+    layout: &'a LineLayout,
+    stamps: &'a [native::Stamp],
+    /// Everything drawn so far, and which parts of it this line needs.
+    records: &'a [[u32; 4]],
+    parts: &'a [std::ops::Range<u32>],
 }
-impl Pixels {
+
+pub enum Pixels<'a> {
+    Rgba(Vec<u8>, u32, u32),
+    Outlines(Batch<'a>, u32, u32),
+}
+impl Pixels<'_> {
     pub fn size(&self) -> (u32, u32) {
         match self {
-            Self::Rgba(_, w, h) | Self::Edges(_, w, h) => (*w, *h),
+            Self::Rgba(_, w, h) | Self::Outlines(_, w, h) => (*w, *h),
         }
     }
 }
@@ -43,13 +54,13 @@ impl Rasterizer {
             return false;
         }
         let mut edits = Vec::new();
-        let Some(stamps) = self.masks.prepare(layout, dpr, true, Some(&mut edits)) else {
+        if self.masks.prepare(layout, dpr, true, Some(&mut edits)).is_none() {
             return false;
-        };
+        }
         if edits.is_empty() {
             return true;
         }
-        let Some(batch) = native::edges::batch(layout, stamps) else {
+        let Some(batch) = self.masks.batch(layout) else {
             return false;
         };
         gpu.patch_line(texture, batch, edits)
@@ -81,35 +92,39 @@ impl Rasterizer {
     }
 
     /// Pack each slot and prepare its pixels or outlines for the selected GPU backend.
-    pub fn draw_line(&mut self, layout: &mut LineLayout, dpr: f32, gpu: &crate::gpu::Gpu) -> Option<Pixels> {
+    pub fn draw_line<'a>(
+        &'a mut self,
+        layout: &'a mut LineLayout,
+        dpr: f32,
+        gpu: &crate::gpu::Gpu,
+    ) -> Option<Pixels<'a>> {
         self.rasterize(layout, dpr, gpu, Packing::Gpu)
     }
 
-    fn rasterize(
-        &mut self,
-        layout: &mut LineLayout,
+    fn rasterize<'a>(
+        &'a mut self,
+        layout: &'a mut LineLayout,
         dpr: f32,
         gpu: &crate::gpu::Gpu,
         packing: Packing,
-    ) -> Option<Pixels> {
+    ) -> Option<Pixels<'a>> {
         let page_width = gpu.packing_width();
         if layout.slots.is_empty() {
             return None;
         }
         let native_only =
             layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Pill { .. }));
-        if let Some(stamps) =
-            (native_only && gpu.is_ready()).then(|| self.masks.prepare(layout, dpr, true, None)).flatten()
-        {
+        if native_only && gpu.is_ready() && self.masks.prepare(layout, dpr, true, None).is_some() {
             let (w, h) = pack(layout, dpr, page_width, packing);
-            if let Some(data) = native::edges::batch(layout, stamps) {
-                return Some(Pixels::Edges(data, w as u32, h as u32));
+            // The borrow checker would hold a returned batch past this block.
+            if self.masks.batch(layout).is_some() {
+                return Some(Pixels::Outlines(self.masks.batch(layout)?, w as u32, h as u32));
             }
         }
-        let masks = self.masks.prepare(layout, dpr, false, None)?;
+        self.masks.prepare(layout, dpr, false, None)?;
         let (width, height) = pack(layout, dpr, page_width, Packing::Cpu);
         let (w, h) = (width as u32, height as u32);
-        let mut pixels = native::draw(layout, &masks, w, h)?;
+        let mut pixels = self.masks.draw(layout, w, h)?;
         for slot in &layout.slots {
             if !matches!(slot.ink, Ink::Note | Ink::Dots { .. }) {
                 continue;

@@ -1,67 +1,66 @@
-fn record(index: u32) -> vec4<f32> {
-    return bitcast<vec4<f32>>(load_record(index));
-}
-
 fn clip_position(uv: vec2<f32>) -> vec2<f32> {
     return uv * vec2(2., -2.) + vec2(-1., 1.);
 }
 
-// Scaled glyph edges in font coordinates. One triangle strip per mask.
+// Glyph outlines, cut into the rows of their masks. One triangle strip per
+// mask. Every record is four words. The first one packs the page's size, and
+// each instance after it is
+//   x | y << 16, width | height << 16, first record of the outline,
+//   channel | bits << 8 | (shift + 3) << 16
+// An outline starts with where the records of each row start and end, counted
+// from its own first one, two rows a record. Those hold two lines each:
+//   left end | right end << 16, height for each pixel in between
+// Ends are in steps from the outline's left edge, 1 << bits of them a pixel. The
+// mask starts `shift` quarters of a pixel to the right of that, so that every
+// horizontal phase shares the records. The height is negative for a line which
+// goes up, and zero after an odd one.
 
 struct Vertex {
     @builtin(position) position: vec4<f32>,
     @location(0) local: vec2<f32>,
-    @location(1) @interpolate(flat) edges: vec2<u32>,
-    @location(2) @interpolate(flat) origin: vec2<f32>,
+    // First record of the outline and the channel.
+    @location(1) @interpolate(flat) source: vec2<u32>,
+    @location(2) @interpolate(flat) step: f32,
 };
 
 @vertex
 fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Vertex {
-    let rect = record(1u + i * 2u);
-    let info = record(2u + i * 2u);
-    let pixel = vec2<f32>(f32(v & 1u), f32(v >> 1u)) * rect.zw;
-    let uv = (rect.xy + pixel) / record(0u).xy;
+    let glyph = load(i);
+    let page = load(0u).x;
+    let pixel = vec2(v & 1u, v >> 1u) * vec2(glyph.y & 0xffffu, glyph.y >> 16u);
+    let uv = vec2<f32>(vec2(glyph.x & 0xffffu, glyph.x >> 16u) + pixel) / vec2<f32>(vec2(page & 0xffffu, page >> 16u));
     var out: Vertex;
     out.position = vec4<f32>(clip_position(uv), 0., 1.);
-    out.local = pixel * vec2(1., -1.);
-    out.edges = vec2<u32>(info.xy);
-    out.origin = info.zw;
+    out.local = vec2<f32>(pixel) + vec2(0.25 * f32(glyph.w >> 16u) - 0.75, 0.);
+    out.source = vec2(glyph.z, glyph.w & 255u);
+    out.step = 1. / f32(1u << ((glyph.w >> 8u) & 255u));
     return out;
 }
 
-fn contribution(edge: vec4<f32>, x: f32) -> f32 {
-    let l = edge.x - x;
-    let r = edge.y - x;
-    // The signed height times the average width of the trapezoid
-    // inside the pixel, corrected for its left and right overhang.
-    let mid = 1. - 0.5 * (clamp(l, 0., 1.) + clamp(r, 0., 1.));
-    let overhang = max(-l, 0.) * (1. - mid) - max(r - 1., 0.) * mid;
-    return edge.z * mid + edge.w * overhang;
+// What one line covers of the pixel, given how far its right side is.
+fn cover(line: vec2<u32>, right: f32, step: f32) -> f32 {
+    // How far that is from both ends, up to the pixel's left side, and the
+    // area this leaves inside it below a slope of one.
+    let reach = right - vec2(f32(line.x & 0xffffu), f32(line.x >> 16u)) * step;
+    let inside = saturate(reach);
+    let covered = inside * (reach - 0.5 * inside);
+    return (covered.x - covered.y) * bitcast<f32>(line.y);
 }
 
 @fragment
 fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
-    // Record zero holds the page dimensions, never an outline. A zero
-    // reference clears this rectangle using the same blend as coverage.
-    if in.edges.x == 0u { return vec4(0.); }
-    let row = u32(-in.local.y);
-    // One word per row. Its low half is a record offset relative to the
-    // outline and the high half is the number of crossings on this row.
-    let band = load_record(in.edges.x + row / 4u)[row % 4u];
-    let first = in.edges.x + (band & 0xffffu);
-    let channel = in.edges.y;
-    let x = floor(in.local.x) + in.origin.x;
+    let channel = in.source.y;
+    // A clear uses the same blend as coverage: nothing added, nothing kept.
+    if channel == 5u { return vec4(0.); }
+    // From the middle of the pixel to its right side.
+    let right = in.local.x + 0.5;
+    let y = u32(in.local.y);
+    let rows = load(in.source.x + (y >> 1u));
+    let row = in.source.x + select(rows.xy, rows.zw, (y & 1u) == 1u);
     var area = 0.;
-    // Load two edges at a time but accumulate in contour order. A row can
-    // have an odd number of edges at a join or a horizontal tangent.
-    let end = first + (band >> 16u);
-    var i = first;
-    for (; i + 1u < end; i += 2u) {
-        area += contribution(record(i), x);
-        area += contribution(record(i + 1u), x);
-    }
-    if i < end {
-        area += contribution(record(i), x);
+    for (var i = row.x; i < row.y; i++) {
+        let lines = load(i);
+        area += cover(lines.xy, right, in.step) + cover(lines.zw, right, in.step);
     }
     let coverage = abs(area);
     // The destination factor is src-alpha. An alpha of zero replaces old coverage.
