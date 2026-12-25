@@ -267,6 +267,44 @@ mod tests {
         assert_eq!(Schedule(None).line_gap(0.), None);
     }
 
+    #[test]
+    fn a_word_moved_later_is_timed_as_one_measured_there() {
+        let mut source = ThemeProgram::default();
+        for (name, value) in
+            [("animate-word-wobble", "1"), ("wobble-duration", "formula(value number word.duration 2 mul)")]
+        {
+            source.values.insert(format!("--blyrics-{name}"), value.into());
+        }
+        let theme = source.theme(10.);
+        let part = |words: &str, start_time_ms| LyricPart {
+            words: words.into(),
+            start_time_ms,
+            duration_ms: 400.,
+            ..Default::default()
+        };
+        let lyric = Lyric {
+            words: "over it".into(),
+            duration_ms: 14000.,
+            parts: Some(vec![part("ov", 1000.), part("er ", 1300.), part("it", 6000.)]),
+            ..Default::default()
+        };
+        let mut song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let mut engine = Typesetter::bundled();
+        let measure = |engine: &mut Typesetter, song: &crate::song::Song| {
+            engine.measure(640., false, song, &theme).unwrap();
+            engine.take_line(0, &song.lines[0], &theme).unwrap()
+        };
+        let mut moved = measure(&mut engine, &song);
+        let before = moved.schedule.clone();
+        song.lines[0].parts[1].start_s = 1.9;
+        moved.retime(&song.lines[0], &theme);
+        let fresh = measure(&mut engine, &song);
+        assert_ne!(moved.schedule, before);
+        assert_eq!(moved.schedule, fresh.schedule);
+        let wobbles = |layout: &LineLayout| layout.effects.iter().map(|theme| theme.wobble_s).collect::<Vec<_>>();
+        assert_eq!(wobbles(&moved), wobbles(&fresh));
+    }
+
     /// Paints a line all through its life, dimmed now and then, and after seeks into and out of its
     /// motions, and checks that leaving what the schedule lets stand, and working out only the parts it
     /// says have moved, gives the very same quads as painting it all. Returns how many frames stood, and

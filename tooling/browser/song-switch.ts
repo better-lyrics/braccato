@@ -82,4 +82,45 @@ runCheck(async check => {
   // A time set by hand is not the old song's, and stays with the lyrics that follow it.
   const scrolled = await check.evaluate<number>("elementAt(40)");
   check.expect("<braccato-lyrics> keeps the time set before its lyrics", scrolled > 500, `scrolled to ${scrolled}`);
+  // A line far out of view keeps the layout of its old words until it is due again.
+  const edited = await check.evaluate<{ far: number; error: string }>(`(async () => {
+    const core = await import("/js/renderer.js");
+    document.getElementById("scroller").outerHTML = '<div id="scroller"><div id="mount"></div></div>';
+    const scroller = document.getElementById("scroller"), mount = document.getElementById("mount");
+    const view = core.createLyricsRenderer({ document, window, mount, host: { getScrollElement: () => scroller } });
+    const lyrics = long => Array.from({ length: 40 }, (_, i) => {
+      const words = long ? ["line ", "number ", i + " of ", "the song"] : ["la"];
+      const startTimeMs = i * 1000, durationMs = 1000 / words.length;
+      const parts = words.map((words, j) => ({ words, startTimeMs: startTimeMs + j * durationMs, durationMs }));
+      return { words: words.join(""), startTimeMs, durationMs: 1000, parts };
+    });
+    const play = async (seconds, frames) => {
+      for (let i = 0; i < frames; i++) {
+        view.tick(seconds + i / 60, { isPlaying: true, eventCreationTime: Date.now() });
+        await new Promise(requestAnimationFrame);
+      }
+    };
+    let far = 0;
+    try {
+      const values = { "--blyrics-word-pulse-weight": "300", "--blyrics-word-pulse-scope": "letter" };
+      view.setTheme("", {
+        rules: [{ conditions: [], values }], sync: "richsync", playing: true, host: { mode: "scroll", root: 16 },
+      });
+      view.setLyrics(lyrics(true), { mount, songKey: "edited" });
+      await play(1, 60);
+      await play(35, 180);
+      far = scroller.scrollTop;
+      view.setLyrics(lyrics(false), { mount, songKey: "edited" });
+      view.renderer.setStart(0, undefined, 0.1);
+      await play(1, 60);
+      return { far, error: "" };
+    } catch (error) {
+      return { far, error: String(error) };
+    }
+  })()`);
+  check.expect(
+    "a line can be moved after its words were replaced out of view",
+    edited.far > 1500 && !edited.error,
+    `scrolled to ${edited.far} ${edited.error}`
+  );
 });

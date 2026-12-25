@@ -252,7 +252,9 @@ impl Slot {
 }
 
 impl LineLayout {
-    fn finish_parts(&mut self, line: &Line, theme: &Theme) {
+    /// Prepares what goes by the words' lengths, which change with where one starts. `theme` is the
+    /// line's own.
+    pub(crate) fn retime(&mut self, line: &Line, theme: &Theme) {
         if theme.numeric.part.iter().any(|field| field.fixed()) {
             self.effects = (0..line.parts.len())
                 .map(|i| {

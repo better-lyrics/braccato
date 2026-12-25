@@ -985,9 +985,13 @@ impl View {
         }
         // Until a new one is ready, a line is drawn from the layout it has, and its old words.
         let state = &mut self.lines[index];
+        let resolved = self.theme.numeric.for_layout(&self.theme, line);
         let drawn = state.ink.as_mut().filter(|_| state.previous.is_none());
         for ink in drawn.into_iter().chain(state.pending_ink.as_deref_mut()) {
-            ink.time_motions(line, &self.theme);
+            // Out of view it may still have that of words since replaced.
+            if ink.parts.len() == line.parts.len() {
+                ink.retime(line, resolved.as_deref().unwrap_or(&self.theme));
+            }
         }
         state.painted_for = None;
         self.time_overrides.retain(|o| (o.line, o.part) != (index, part));

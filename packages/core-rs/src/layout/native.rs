@@ -1051,7 +1051,7 @@ impl Typesetter {
                 });
             }
         }
-        layout.finish_parts(line, theme);
+        layout.retime(line, theme);
         Some(layout)
     }
 }
