@@ -8,6 +8,7 @@ struct Params {
     timing: vec4f, // now, dim transition, strength, palette blend (-1 skips palette)
     palette: vec4f, // inverse grid height, stability, cut detection, filtered direct input
     brightness: f32, // fixed linear gain, independent of automatic dimming
+    corner: vec2f, // from the middle of a map texel to the place this frame samples
 }
 @group(0) @binding(0) var linearSampler: sampler;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -15,14 +16,8 @@ struct Params {
 @group(0) @binding(3) var history: texture_2d<f32>;
 @group(0) @binding(4) var frame: texture_external;
 
-struct Vertex {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-}
-@vertex fn vertex(@builtin(vertex_index) id: u32) -> Vertex {
-    let uv = vec2f(f32((id << 1u) & 2u), f32(id & 2u));
-    return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1), 0, 1), uv);
-}
+// Taking in a picture is one compute pass, and each step of it a dispatch that writes here.
+@group(0) @binding(8) var into: texture_storage_2d<rgba16float, write>;
 
 fn sampleAt(uv:vec2f) -> vec3f {
     return textureSampleLevel(source,linearSampler,uv,0.).rgb;
@@ -30,31 +25,30 @@ fn sampleAt(uv:vec2f) -> vec3f {
 fn videoAt(uv:vec2f) -> vec3f {
     return decode(textureSampleBaseClampToEdge(frame,linearSampler,uv).rgb);
 }
-fn blend(uv:vec2f,c:vec3f) -> vec4f {
-    let old = textureSampleLevel(history,linearSampler,uv,0.).rgb;
-    return vec4f(mix(old,c,params.light.x),1.);
+fn blend(at:vec2u,c:vec3f) {
+    let old = textureLoad(history,at,0).rgb;
+    textureStore(into,at,vec4f(mix(old,c,params.light.x),1.));
 }
+// A texel of the map is the average of four places in the frame.
 fn spatial(uv: vec2f) -> vec3f {
     let d = params.map.xy * 0.25;
     let e = vec2f(d.x,-d.y);
     return 0.25*(videoAt(uv+d)+videoAt(uv-d)+videoAt(uv+e)+videoAt(uv-e));
 }
-@fragment fn direct(v: Vertex) -> @location(0) vec4f {
-    return vec4f(spatial(v.uv),1.);
+// Nearly every sample of a large frame misses the cache. While history averages over
+// many frames, each of them can do with one of the four places, taken in turn.
+@compute @workgroup_size(8,8) fn video(@builtin(global_invocation_id) id: vec3u) {
+    let uv = (vec2f(id.xy)+.5)*params.map.xy;
+    if any(uv > vec2f(1.)) { return; }
+    if params.light.x == 1. {
+        textureStore(into,id.xy,vec4f(spatial(uv),1.));
+    } else {
+        blend(id.xy,videoAt(uv+params.corner));
+    }
 }
-@fragment fn video(v: Vertex) -> @location(0) vec4f {
-    return blend(v.uv,spatial(v.uv));
-}
-struct Capture {
-    @location(0) background: vec4f,
-    @location(1) raw: vec4f,
-}
-@fragment fn videoShared(v: Vertex) -> Capture {
-    let raw = spatial(v.uv);
-    return Capture(blend(v.uv,raw),vec4f(raw,1.));
-}
-@fragment fn artwork(v: Vertex) -> @location(0) vec4f {
-    return blend(v.uv,decode(sampleAt(v.uv)));
+@compute @workgroup_size(8,8) fn artwork(@builtin(global_invocation_id) id: vec3u) {
+    let uv = (vec2f(id.xy)+.5)*params.map.xy;
+    if all(uv < vec2f(1.)) { blend(id.xy,decode(sampleAt(uv))); }
 }
 // One workgroup builds the RGB and luminance histograms. The reduction
 // never leaves this command buffer. The first 48 bytes also feed lyric ink.
@@ -222,7 +216,7 @@ fn analyzeVideo(@builtin(local_invocation_index) lane:u32) {
     for (var i = lane; i < u32(params.grid.y); i += 128u) {
         let uv = gridUV(i);
         if params.palette.w > 0. {
-            // Match the nearest raw-map texel even between background captures.
+            // The nearest texel of the map, before it is blended with history.
             addPixel(encode(spatial((floor(uv/params.map.xy)+.5)*params.map.xy)));
         } else {
             addPixel(textureSampleBaseClampToEdge(frame,linearSampler,uv).rgb);
@@ -233,12 +227,7 @@ fn analyzeVideo(@builtin(local_invocation_index) lane:u32) {
 @compute @workgroup_size(128)
 fn analyzeMap(@builtin(local_invocation_index) lane:u32) {
     for (var i = lane; i < u32(params.grid.y); i += 128u) {
-        let uv = gridUV(i);
-        if params.light.y > 0. {
-            addPixel(encode(textureLoad(source,vec2i(uv*vec2f(textureDimensions(source))),0).rgb));
-        } else {
-            addPixel(encode(sampleAt(uv)));
-        }
+        addPixel(encode(sampleAt(gridUV(i))));
     }
     reduce(lane);
 }
@@ -259,18 +248,18 @@ fn tinted(uv: vec2f) -> vec3f {
     let dark = 1. - smoothstep(0.,0.5,dot(c,vec3f(0.299,0.587,0.114)));
     return mix(c,vec3f(0.157,0.157,0.235),dark*0.15);
 }
-@fragment fn tint(v:Vertex) -> @location(0) vec4f {
+@compute @workgroup_size(8,8) fn tint(@builtin(global_invocation_id) id: vec3u) {
     let step = 128u / u32(kernel.cells);
-    let first = vec2u(v.position.xy) * step;
+    let first = id.xy * step;
     var sum = vec3f(0.);
     for (var y = first.y; y < first.y + step; y++) {
         for (var x = first.x; x < first.x + step; x++) {
             sum += tinted((vec2f(vec2u(x,y)) + 0.5) / 128.) * kernel.share[x] * kernel.share[y];
         }
     }
-    return vec4f(sum,1.);
+    textureStore(into,id.xy,vec4f(sum,1.));
 }
-fn gather(at: vec2u, axis: vec2u) -> vec4f {
+fn gather(at: vec2u, axis: vec2u) {
     let taps = u32(kernel.taps);
     let row = dot(at,axis) * (taps + 1u);
     let start = at * (1u - axis) + axis * u32(kernel.rows[row]);
@@ -278,10 +267,10 @@ fn gather(at: vec2u, axis: vec2u) -> vec4f {
     for (var i = 0u; i < taps; i++) {
         sum += textureLoad(source,start + axis * i,0).rgb * kernel.rows[row + 1u + i];
     }
-    return vec4f(sum,1.);
+    textureStore(into,at,vec4f(sum,1.));
 }
-@fragment fn across(v:Vertex) -> @location(0) vec4f { return gather(vec2u(v.position.xy),vec2u(1,0)); }
-@fragment fn down(v:Vertex) -> @location(0) vec4f { return gather(vec2u(v.position.xy),vec2u(0,1)); }
+@compute @workgroup_size(8,8) fn across(@builtin(global_invocation_id) id: vec3u) { gather(id.xy,vec2u(1,0)); }
+@compute @workgroup_size(8,8) fn down(@builtin(global_invocation_id) id: vec3u) { gather(id.xy,vec2u(0,1)); }
 
 // Kawarp's two-octave simplex domain warp, evaluated in bottom-up coordinates.
 fn permute(x:vec3f) -> vec3f {
