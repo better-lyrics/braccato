@@ -714,7 +714,7 @@ macro_rules! guides {
 
 pub const SECTIONS: &[Guide] = guides! {
     "background", "Player", "Adjust the optional GPU background.", "background { video { color-smoothing: 0ms; } }";
-    "media", "Palette", "Set the lyric palette independently of background animation.", "media { video { framerate: native; } }";
+    "media", "Palette", "Set how the lyric palette follows the video.", "media { video { framerate: native; } }";
     "video", "Video", "Control how new video frames affect this surface.", "video { framerate: native; }";
     "artwork", "Cover", "Style the background in Song mode.", "artwork { transition: 500ms; }";
     "@lyrics", "Theme block", "Set renderer styles separately from page CSS.", "@lyrics { line { color: white; } }";
@@ -773,7 +773,7 @@ pub const EASINGS: &[Guide] = guides! {
 };
 
 pub const PROPERTIES: &[Guide] = guides! {
-    "framerate", "native or FPS", "Limit background draws (30 by default, native with less blur or faster motion) or video samples per second. Zero means native.", "native";
+    "framerate", "native or FPS", "Limit background draws (30 by default, native with less blur or faster motion) or video samples per second. Zero sets no limit of its own, but video samples never outpace the background.", "native";
     "color-smoothing", "Time · 0–2000 ms", "Blend successive colors over time. Zero disables blending.", "100ms";
     "color-stability", "Percentage · 0–100%", "Keep a similar lyric accent until a challenger beats its score by this margin.", "15%";
     "scene-cut", "Boolean", "Skip lyric color smoothing and stability on abrupt scene changes.", "true";

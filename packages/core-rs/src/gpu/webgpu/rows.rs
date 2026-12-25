@@ -232,7 +232,7 @@ impl Rows {
 pub(super) enum Step {
     /// The base canvas, with everything on it.
     Whole,
-    /// The strip in a new place, and the base with everything but the strip's rows.
+    /// The strip in a new place, and the rows above and below it on canvases of their own.
     Place(Rows),
     /// The strip alone, where it is.
     Strip,
