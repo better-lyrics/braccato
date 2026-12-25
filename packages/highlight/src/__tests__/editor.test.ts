@@ -682,6 +682,19 @@ describe("attachEditor incremental rendering", () => {
 		expect(rendered()).toEqual(expected());
 	});
 
+	it("keeps the ranges before an edit on its line and moves the ones after it", () => {
+		const { textarea, attach } = mount();
+		textarea.value = "<tt><p>one</p><p>two</p></tt>";
+		const line = (attach().layer as unknown as FakeNode).children[0];
+		const before = rangesOf(line);
+		textarea.value = "<tt><p>one</p><p>two!</p></tt>";
+		textarea.dispatch("input");
+		const after = rangesOf(line);
+		const edit = "<tt><p>one</p><p>two".length;
+		expect(after.filter((range) => before.includes(range))).toEqual(before.filter((range) => range.endOffset <= edit));
+		expect(paintedTokens(line)).toEqual(expected0(textarea.value));
+	});
+
 	it("keeps the text node of one long line through a structural edit", () => {
 		const { layer, input, leaves, rendered, expected } = mountWith(ONE_LINE);
 		const before = leaves(layer);

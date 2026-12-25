@@ -8,7 +8,8 @@ export interface PaintedToken {
 }
 
 export interface TokenPainter {
-	paint(text: Text, tokens: readonly Token[]): PaintedToken[];
+	/** Colours `text`. Ranges in `prev`, its colours so far, that still fit are kept, the rest are cleared. */
+	paint(text: Text, tokens: readonly Token[], prev?: readonly PaintedToken[]): PaintedToken[];
 	clear(painted: readonly PaintedToken[]): void;
 }
 
@@ -31,29 +32,44 @@ export function tokenPainter(view: Window): TokenPainter | null {
 		registry.set(name, created);
 		return created;
 	};
+	const clear = (painted: readonly PaintedToken[]) => {
+		for (const { type, range } of painted) {
+			const name = highlightName(type);
+			const highlight = registry.get(name);
+			if (!highlight) continue;
+			highlight.delete(range);
+			if (highlight.size === 0) registry.delete(name);
+		}
+	};
 	return {
-		paint(text, tokens) {
+		clear,
+		paint(text, tokens, prev = []) {
 			const painted: PaintedToken[] = [];
+			let keeping = true;
 			let at = 0;
 			for (const { type, text: chunk } of tokens) {
 				const end = at + chunk.length;
 				if (type !== "text") {
-					const range = new StaticRange({ startContainer: text, startOffset: at, endContainer: text, endOffset: end });
-					highlightOf(type).add(range);
-					painted.push({ type, range });
+					const old = keeping ? prev[painted.length] : undefined;
+					if (old?.type === type && old.range.startOffset === at && old.range.endOffset === end) painted.push(old);
+					else {
+						// StaticRange offsets are fixed, so everything after an edit that moves text needs new ranges.
+						if (keeping) clear(prev.slice(painted.length));
+						keeping = false;
+						const range = new StaticRange({
+							startContainer: text,
+							startOffset: at,
+							endContainer: text,
+							endOffset: end,
+						});
+						highlightOf(type).add(range);
+						painted.push({ type, range });
+					}
 				}
 				at = end;
 			}
+			if (keeping) clear(prev.slice(painted.length));
 			return painted;
-		},
-		clear(painted) {
-			for (const { type, range } of painted) {
-				const name = highlightName(type);
-				const highlight = registry.get(name);
-				if (!highlight) continue;
-				highlight.delete(range);
-				if (highlight.size === 0) registry.delete(name);
-			}
 		},
 	};
 }
