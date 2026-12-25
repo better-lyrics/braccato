@@ -13,10 +13,16 @@ mod effects;
 mod trail;
 pub(crate) use effects::PaintState;
 pub(crate) mod flow;
+#[cfg(any(target_arch = "wasm32", test))]
+mod painted;
 mod schedule;
 use crate::animation::Property as Fx;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use painted::Painted;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use schedule::resting_gap;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use schedule::Gap;
 pub(crate) use schedule::{handover_s, schedule, Schedule};
 
 use crate::animation::{Clock, Pose, Timing};
@@ -760,6 +766,8 @@ fn sweep_ramp(slot: &Slot, glyph: &Glyph, edge: f32, fade: f32, dpr: f32) -> [f3
 pub struct Blur {
     pub quads: Vec<Quad>,
     pub sigma: f32,
+    /// The timed part it is the glow of.
+    pub part: Option<usize>,
 }
 
 impl Blur {
@@ -1005,24 +1013,26 @@ pub(crate) fn paint_line(
     blurs: &mut Vec<Blur>,
     layout: &LineLayout,
     placement: Placement,
-    frame: Frame<'_>,
+    frame: &Frame<'_>,
 ) {
     if frame.effects.is_some() {
-        draw_line::<true>(out, under, blurs, layout, placement, frame)
+        draw_line::<true>(out, under, blurs, layout, placement, frame, None)
     } else {
-        draw_line::<false>(out, under, blurs, layout, placement, frame)
+        draw_line::<false>(out, under, blurs, layout, placement, frame, None)
     }
 }
 
+/// With `parts`, only the slots of the ones it has set.
 fn draw_line<const EFFECTS: bool>(
     out: &mut Vec<Quad>,
     under: &mut Vec<Quad>,
     blurs: &mut Vec<Blur>,
     layout: &LineLayout,
     placement: Placement,
-    frame: Frame<'_>,
+    frame: &Frame<'_>,
+    parts: Option<&[bool]>,
 ) {
-    let Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
+    let &Frame { line, theme, phase, moment, ref poses, line_pose, ref changes, .. } = frame;
     let scale = line_scale(line, phase, moment, theme, placement.rest_scale);
     let (hover_to, hovered) = placement.hover_scale;
     let scale = scale + (hover_to - scale) * hovered;
@@ -1058,7 +1068,7 @@ fn draw_line<const EFFECTS: bool>(
     } else {
         theme.word_upcoming
     };
-    let hover = if EFFECTS { effects::hover(&frame, &placement) } else { None };
+    let hover = if EFFECTS { effects::hover(frame, &placement) } else { None };
     let line_paint = if EFFECTS { frame.effects.as_ref().map(|e| &e.line) } else { None };
     if let Some(c) = hover.as_ref().or(line_paint).and_then(|p| p.color(Fx::Backdrop)) {
         let rect = Rect { x: 0., y: 0., w: layout.geometry.width, h: layout.geometry.height };
@@ -1128,7 +1138,7 @@ fn draw_line<const EFFECTS: bool>(
         for (layers, alpha) in accent_layers {
             if alpha > 0. {
                 for &(_, _, _, sigma) in layers.iter().rev() {
-                    blurs.push(Blur { quads: Vec::new(), sigma });
+                    blurs.push(Blur { quads: Vec::new(), sigma, part: None });
                 }
             }
         }
@@ -1136,11 +1146,14 @@ fn draw_line<const EFFECTS: bool>(
     let shadow_start = blurs.len();
     let shadows = &theme.typography.shadows;
     for &(_, _, _, sigma) in shadows.iter().rev() {
-        blurs.push(Blur { quads: Vec::new(), sigma });
+        blurs.push(Blur { quads: Vec::new(), sigma, part: None });
     }
     let mut glow_part = None;
     let mut previous = None;
     for (idx, slot) in layout.slots.iter().enumerate() {
+        if parts.is_some_and(|parts| !matches!(slot.owner, Owner::Part(index) if parts[index])) {
+            continue;
+        }
         let effect = if EFFECTS { frame.effects.as_ref().map(|e| &e.slots[idx]) } else { None };
         let ink = effect.map(|e| &e.0);
         let row = effect.map_or(Pose::REST, |e| e.1);
@@ -1296,6 +1309,7 @@ fn draw_line<const EFFECTS: bool>(
                         if custom.glow_radius.is_some() || custom.radius_delta != 0. { None } else { Some(index) };
                     blurs.push(Blur {
                         quads: Vec::new(),
+                        part: Some(index),
                         sigma: (custom
                             .glow_radius
                             .or(pose.glow_radius)
@@ -1411,7 +1425,7 @@ fn draw_line<const EFFECTS: bool>(
                 }
                 let blur = (line_pose.blur + word.blur + pose.blur + custom.blur).clamp(0., 128.);
                 if blur > 0. {
-                    blurs.push(Blur { sigma: blur, quads: vec![quad] });
+                    blurs.push(Blur { sigma: blur, quads: vec![quad], part: Some(index) });
                     glow_part = None;
                 } else {
                     out.push(quad);
@@ -1490,6 +1504,7 @@ fn draw_line<const EFFECTS: bool>(
                     {
                         let glow = premultiply(filtered(color, &placement), placement.opacity * swell);
                         blurs.push(Blur {
+                            part: None,
                             quads: vec![Quad { unlit: glow, lit: glow, ..q }],
                             sigma: theme.instrumental_pulse_radius * 0.5,
                         });
@@ -1579,7 +1594,7 @@ fn draw_line<const EFFECTS: bool>(
                     p.shadow(quad, quad.lit[3], blurs);
                 }
                 if row.blur > 0. {
-                    blurs.push(Blur { sigma: row.blur, quads: vec![quad] })
+                    blurs.push(Blur { sigma: row.blur, quads: vec![quad], part: None })
                 } else {
                     out.push(quad);
                 }
@@ -1722,7 +1737,7 @@ fn push_note(
     let lowest_surface = level - amplitude.abs();
     if lowest_surface < NOTE_BOTTOM_UNITS {
         let glow = premultiply(active, 0.6 * opacity * placement.opacity);
-        blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit });
+        blurs.push(Blur { quads: vec![Quad { lit: glow, ..fill }], sigma: NOTE_GLOW_UNITS * unit, part: None });
     }
     out.push(fill);
 }
@@ -2154,7 +2169,7 @@ mod tests {
     #[test]
     fn only_skip_text_glows_that_stay_below_an_sdr_step_even_in_overlap() {
         let faint = Quad { lit: [0.0001; 4], wave: [0., 0., Quad::TEXT, 0.], ..Default::default() };
-        let mut glow = Blur { quads: vec![faint; 8], sigma: 4. };
+        let mut glow = Blur { quads: vec![faint; 8], sigma: 4., part: None };
         assert!(!glow.visible(false));
         assert!(glow.visible(true));
         glow.quads.extend([faint; 2]);

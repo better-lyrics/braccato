@@ -12,15 +12,50 @@ const SETTLE_S: f32 = 0.002;
 /// An animation handed over to the next one eases on the wall clock, which playback can outrun.
 const FASTEST: f32 = 4.;
 
-/// The spans a line moves in, apart and in order, in lyric seconds. `None` for a line that can move
-/// at any time, as one animated by a formula over the playback time does.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Schedule(Option<Vec<(f32, f32)>>);
+/// The span of lyric time between two motions, over all of which what moves in them stands still.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) type Gap = (f32, f32);
 
+/// When a line moves, and when each of its timed parts does. `None` for a line that can move at any
+/// time, as one animated by a formula over the playback time does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Schedule(Option<Motions>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Motions {
+    /// What moves all of the line.
+    line: Spans,
+    parts: Vec<Spans>,
+    /// Whether a part can be painted without the rest: it moves nothing but its own letters.
+    apart: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 impl Schedule {
-    fn new(mut spans: Vec<(f32, f32)>) -> Self {
+    /// Where `lyric` is among the motions of the line as a whole, `None` in one.
+    pub fn line_gap(&self, lyric: f32) -> Option<Gap> {
+        self.0.as_ref()?.line.gap(lyric)
+    }
+
+    /// And among those of each of its parts.
+    pub fn part_gaps(&self, lyric: f32) -> impl Iterator<Item = Option<Gap>> + '_ {
+        self.0.iter().flat_map(move |motions| motions.parts.iter().map(move |spans| spans.gap(lyric)))
+    }
+
+    pub fn apart(&self) -> bool {
+        self.0.as_ref().is_some_and(|motions| motions.apart)
+    }
+}
+
+/// Spans of lyric seconds, apart and in order.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Spans(Vec<(f32, f32)>);
+
+impl Spans {
+    /// `None` with a time that is not a number.
+    fn new(mut spans: Vec<(f32, f32)>) -> Option<Self> {
         if spans.iter().any(|&(from, until)| from.is_nan() || until.is_nan()) {
-            return Self(None);
+            return None;
         }
         spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         spans.dedup_by(|next, last| {
@@ -30,13 +65,12 @@ impl Schedule {
             }
             joined
         });
-        Self(Some(spans))
+        Some(Self(spans))
     }
 
-    /// The span between two motions that `lyric` is in, over all of which the line looks the same.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub fn gap(&self, lyric: f32) -> Option<(f32, f32)> {
-        let spans = self.0.as_ref()?;
+    fn gap(&self, lyric: f32) -> Option<Gap> {
+        let spans = &self.0;
         let next = spans.partition_point(|&(_, until)| until <= lyric);
         let from = if next == 0 { f32::NEG_INFINITY } else { spans[next - 1].1 };
         let until = spans.get(next).map_or(f32::INFINITY, |&(from, _)| from);
@@ -44,10 +78,10 @@ impl Schedule {
     }
 }
 
-/// The span, as `Schedule::gap` gives, of a line at rest, which shows only whether the song has reached
-/// it and whether it is over.
+/// The gap a line at rest is in, which shows only whether the song has reached it and whether it is
+/// over.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn resting_gap(line: &Line, lyric: f32) -> (f32, f32) {
+pub(crate) fn resting_gap(line: &Line, lyric: f32) -> Gap {
     let (start, end) = (line.start_s, line.end_s());
     if lyric < start {
         (f32::NEG_INFINITY, start)
@@ -60,10 +94,10 @@ pub(crate) fn resting_gap(line: &Line, lyric: f32) -> (f32, f32) {
 
 /// `Schedule` of a line painted live from `layout`.
 pub(crate) fn schedule(line: &Line, layout: &LineLayout, theme: &Theme) -> Schedule {
-    spans(line, layout, theme).map_or(Schedule(None), Schedule::new)
+    Schedule(motions(line, layout, theme))
 }
 
-fn spans(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Vec<(f32, f32)>> {
+fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
     let tracks = &theme.animations;
     let text = &theme.typography;
     // The ring turns from before its line starts, and what these animate can follow anything.
@@ -79,12 +113,9 @@ fn spans(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Vec<(f32, f3
     {
         return None;
     }
-    let mut spans = Vec::with_capacity(line.parts.len() + 4);
-    let mut push = |start: f32, from: f32, until: f32| {
-        if until >= from {
-            spans.push((start + from, start + until + SETTLE_S));
-        }
-    };
+    let span = |start: f32, from: f32, until: f32| (until >= from).then_some((start + from, start + until + SETTLE_S));
+    let mut spans = Vec::with_capacity(8);
+    let mut push = |start, from, until| spans.extend(span(start, from, until));
     let (start, end) = (line.start_s, line.end_s());
     if line.instrumental || line.blank {
         // Its icon keeps moving until it is over, from before the start where the theme leads it in.
@@ -98,15 +129,19 @@ fn spans(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Vec<(f32, f3
     if !theme.reduced_motion && !(text.active_shadows.is_empty() && text.hot_shadows.is_empty()) {
         push(start, 0., theme.shadow_duration);
     }
-    let mut inputs = Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
+    let words = line.groups.len() as u32;
+    let mut inputs = Inputs { line_ms: line.duration_s * 1000., words, ..Default::default() };
     if !tracks.line.is_empty() {
         let (from, until) = tracks.line.span(&inputs, line.duration_s, 0)?;
         push(start, from, until);
     }
+    let whole = Spans::new(spans)?;
+    let mut parts = vec![Vec::new(); line.parts.len()];
     let pulses = theme.pulse.weight != 0. || theme.pulse.width != 0. || !theme.numeric.pulse.fields.is_empty();
     for (index, (part, style)) in line.parts.iter().zip(&layout.parts).enumerate() {
         let theme = layout.effects.get(index).unwrap_or(theme);
         let group = &line.groups[part.group];
+        let mut push = |start, from, until| parts[index].extend(span(start, from, until));
         let d = part.duration_s;
         if !d.is_finite() || d < 0. || !part.start_s.is_finite() {
             return None;
@@ -151,8 +186,8 @@ fn spans(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Vec<(f32, f3
     }
     if pulses {
         for cell in &layout.flow {
-            let (from, until) = cell.pulse_span(line, theme);
-            push(0., from, until);
+            let (part, (from, until)) = cell.pulse_span(line, theme);
+            parts[part].extend(span(0., from, until));
         }
     }
     if layout.timings.is_empty() && !tracks.letter.is_empty() {
@@ -165,10 +200,27 @@ fn spans(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Vec<(f32, f3
                 letter_inputs(layout.effects.get(i).unwrap_or(theme), &inputs, &slot.glyph, &layout.parts[i], group);
             let run = if part.duration_s > 0. { part.duration_s } else { line.duration_s };
             let (from, until) = tracks.letter.span(&inputs, run, letter as usize)?;
-            push(part.start_s, from, until);
+            parts[i].extend(span(part.start_s, from, until));
         }
     }
-    Some(spans)
+    let owners = layout.slots.iter().filter_map(|slot| match slot.owner {
+        Owner::Part(part) => Some(part),
+        _ => None,
+    });
+    let apart = layout.flow.is_empty()
+        && layout.stages != crate::weights::Stages::Exact
+        && !(line.instrumental || line.blank)
+        // These can widen a part, which moves the ones around it.
+        && tracks.word.is_empty()
+        && tracks.syllable.is_empty()
+        && theme.pulse.width == 0.
+        && line.parts.iter().all(|part| part.expression.is_none())
+        // All of the line's letters share the blur of one shadow.
+        && text.shadows.is_empty()
+        && text.active_shadows.is_empty()
+        && text.hot_shadows.is_empty()
+        && owners.is_sorted();
+    Some(Motions { line: whole, parts: parts.into_iter().map(Spans::new).collect::<Option<_>>()?, apart })
 }
 
 /// How long a sweep moves for, its trail with it.
@@ -195,22 +247,24 @@ mod tests {
 
     #[test]
     fn a_line_stands_between_its_spans_and_not_across_one() {
-        let schedule = Schedule::new(vec![(6., 7.), (1., 2.), (1.5, 3.), (5., 5.)]);
-        assert_eq!(schedule.0.as_deref(), Some(&[(1., 3.), (5., 5.), (6., 7.)][..]));
+        let spans = Spans::new(vec![(6., 7.), (1., 2.), (1.5, 3.), (5., 5.)]).unwrap();
+        assert_eq!(spans.0, [(1., 3.), (5., 5.), (6., 7.)]);
         let (start, end) = (f32::NEG_INFINITY, f32::INFINITY);
-        assert_eq!(schedule.gap(0.5), Some((start, 1.)));
-        assert_eq!(schedule.gap(1.), None);
-        assert_eq!(schedule.gap(3.), Some((3., 5.)));
+        assert_eq!(spans.gap(0.5), Some((start, 1.)));
+        assert_eq!(spans.gap(1.), None);
+        assert_eq!(spans.gap(3.), Some((3., 5.)));
         // A change that takes no time still has to be painted.
-        assert_eq!(schedule.gap(5.), Some((5., 6.)));
-        assert_eq!(schedule.gap(9.), Some((7., end)));
-        assert_eq!(Schedule(None).gap(0.), None);
-        assert_eq!(Schedule::new(vec![]).gap(0.), Some((start, end)));
+        assert_eq!(spans.gap(5.), Some((5., 6.)));
+        assert_eq!(spans.gap(9.), Some((7., end)));
+        assert_eq!(Spans::default().gap(0.), Some((start, end)));
+        assert_eq!(Spans::new(vec![(0., f32::NAN)]), None);
+        assert_eq!(Schedule(None).line_gap(0.), None);
     }
 
-    /// Paints a line all through its life, and checks that wherever the schedule lets what was
-    /// painted stand, painting again would have given the very same quads.
-    fn holds(values: &[(&str, &str)], frames: &str, synced: bool) -> usize {
+    /// Paints a line all through its life, and checks that leaving what the schedule lets stand, and
+    /// painting only the parts it says have moved, gives the very same quads as painting it all. Returns
+    /// how many frames stood, and how many were painted in parts.
+    fn holds(values: &[(&str, &str)], frames: &str, synced: bool) -> (usize, usize) {
         let mut source = ThemeProgram::from_stylesheet(frames);
         for (name, value) in values {
             source.values.insert(format!("--blyrics-{name}"), (*value).into());
@@ -241,8 +295,8 @@ mod tests {
         engine.measure(640., false, &song, &theme).unwrap();
         let layout = engine.take_line(0, line, &theme).unwrap();
         let placement = super::super::tests::placement(1., 1.);
-        let mut painted: Option<((f32, f32), Vec<u8>)> = None;
-        let mut kept = 0;
+        let (mut painted, mut at) = (Painted::default(), None);
+        let (mut kept, mut apart) = (0, 0);
         for tick in 0..1700 {
             let lyric = tick as f32 * 0.01;
             let moment = Moment {
@@ -254,30 +308,40 @@ mod tests {
                 sync: song.sync,
                 ring_motion: 0.,
             };
-            let (mut quads, mut under, mut blurs) = (vec![], vec![], vec![]);
             let frame = Frame::new(line, &layout, Phase::Live, moment, &theme);
-            paint_line(&mut quads, &mut under, &mut blurs, &layout, placement, frame);
-            quads.append(&mut under);
-            for blur in blurs {
-                quads.extend(blur.quads);
+            let mut fresh = Painted::default();
+            fresh.paint(&layout, placement, &frame, false, |_| {});
+            let gap = layout.schedule.line_gap(lyric);
+            let (stale, until) = if gap.is_some() { painted.look(&layout.schedule, lyric) } else { (true, None) };
+            // As the renderer does.
+            if gap.is_none() || at != gap || stale {
+                let parts = gap.is_some() && at == gap && layout.schedule.apart();
+                apart += usize::from(parts);
+                painted.paint(&layout, placement, &frame, parts, |_| {});
+            } else {
+                assert!(until.is_some());
+                kept += 1;
             }
-            let quads = bytemuck::cast_slice(&quads).to_vec();
-            let gap = layout.schedule.gap(lyric);
-            match &painted {
-                Some((at, old)) if gap == Some(*at) => {
-                    assert!(*old == quads, "{values:?} moved in {at:?}, by {lyric}");
-                    kept += 1;
-                }
-                _ => painted = gap.map(|gap| (gap, quads)),
-            }
+            at = gap;
+            assert!(same(&fresh, &painted), "{values:?} moved in {gap:?}, by {lyric}");
         }
-        kept
+        (kept, apart)
+    }
+
+    fn same(a: &Painted, b: &Painted) -> bool {
+        fn bytes(quads: &[Quad]) -> &[u8] {
+            bytemuck::cast_slice(quads)
+        }
+        bytes(&a.quads) == bytes(&b.quads)
+            && bytes(&a.under) == bytes(&b.under)
+            && a.blurs.len() == b.blurs.len()
+            && a.blurs.iter().zip(&b.blurs).all(|(a, b)| a.sigma == b.sigma && bytes(&a.quads) == bytes(&b.quads))
     }
 
     #[test]
     fn what_a_schedule_lets_stand_is_what_would_be_painted() {
         let lift = "@keyframes lift { from { transform: translateY(0) } 40% { transform: translateY(-0.2em) } to { transform: scale(1.1) } }";
-        let cases: [&[(&str, &str)]; 9] = [
+        let cases: [&[(&str, &str)]; 10] = [
             &[],
             &[("animate-word-wobble", "1"), ("animate-highlight-glow", "1"), ("glow-color", "red")],
             &[(
@@ -294,6 +358,11 @@ mod tests {
                 ("word-animation", "lift 2s"),
             ],
             &[("line-animation", "lift 3s"), ("edge-color", "red"), ("edge-trail-half-life", "200ms")],
+            &[
+                ("animate-word-wobble", "0"),
+                ("animate-highlight-glow", "0"),
+                ("line-animation", "lift formula(duration number line.words 700 mul)"),
+            ],
             &[("word-pulse-weight", "300"), ("word-pulse-width", "0.1"), ("word-pulse-scope", "letter")],
             &[("word-pulse-weight", "300"), ("word-pulse-width", "0.1"), ("word-past-opacity", "0.4")],
             &[
@@ -302,20 +371,29 @@ mod tests {
                 ("line-active-shadow", "1px 1px 4px red"),
             ],
         ];
+        let mut partly = 0;
         for case in cases {
             for synced in [false, true] {
                 // From 2 s to 16 s, the words move for a second or two at a time.
-                let kept = holds(case, lift, synced);
+                let (kept, apart) = holds(case, lift, synced);
                 assert!(kept > 250, "{case:?} stood for only {kept} frames");
+                partly += usize::from(apart > 100);
             }
         }
+        assert!(partly >= 4, "only {partly} cases were painted in parts");
     }
 
     #[test]
     fn a_line_that_follows_the_playback_time_never_stands() {
         let lift = "@keyframes lift { to { transform: translateY(-1em) } }";
-        assert_eq!(holds(&[("letter-animation", "lift formula(animation-timeline number time sin)")], lift, false), 0);
-        assert_eq!(holds(&[("line-animation", "lift formula(duration number 500 playback.rate mul)")], lift, false), 0);
-        assert_eq!(holds(&[("scale", "formula(value number 1 line.progress 0.1 mul sub)")], "", false), 0);
+        assert_eq!(
+            holds(&[("letter-animation", "lift formula(animation-timeline number time sin)")], lift, false).0,
+            0
+        );
+        assert_eq!(
+            holds(&[("line-animation", "lift formula(duration number 500 playback.rate mul)")], lift, false).0,
+            0
+        );
+        assert_eq!(holds(&[("scale", "formula(value number 1 line.progress 0.1 mul sub)")], "", false).0, 0);
     }
 }

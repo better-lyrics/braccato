@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn a_line_drawn_over_itself_leaves_the_scene_a_full_pass_would() {
         let quad = |x: f32| Quad { rect: [x, 0., 1., 1.], ..Quad::default() };
-        let glow = |x: f32| Blur { quads: vec![quad(x)], sigma: 4. };
+        let glow = |x: f32| Blur { quads: vec![quad(x)], sigma: 4., part: None };
         let scene = |glows: &[Blur], sung: &[Quad]| {
             let mut scene = Compositor::default();
             let mut lines = vec![];

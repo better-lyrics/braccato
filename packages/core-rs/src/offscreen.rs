@@ -475,7 +475,7 @@ impl Renderer {
             under.clear();
             blurs.clear();
             if let Some(pose) = pose {
-                paint::paint_line(quads, under, blurs, layout, placement, pose);
+                paint::paint_line(quads, under, blurs, layout, placement, &pose);
             } else {
                 paint::paint_static(quads, layout, layout.static_color, placement, theme.rest_scale, &theme.typography);
             }

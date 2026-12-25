@@ -145,7 +145,7 @@ impl Paint {
         shadow.rect[1] += self.number(ShadowY, 0.);
         shadow.unlit = premultiply(color, opacity);
         shadow.lit = shadow.unlit;
-        blurs.push(Blur { sigma: self.number(ShadowBlur, 0.).clamp(0., 128.) * 0.5, quads: vec![shadow] });
+        blurs.push(Blur { sigma: self.number(ShadowBlur, 0.).clamp(0., 128.) * 0.5, quads: vec![shadow], part: None });
     }
 }
 

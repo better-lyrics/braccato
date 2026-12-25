@@ -7,7 +7,7 @@
 use crate::clock::Clock;
 use crate::dom::{self, element, set_style};
 use crate::easing::Easing;
-use crate::gpu::{Gpu, LineTexture, Quad};
+use crate::gpu::{Gpu, LineTexture};
 use crate::hold::{self, Hold, Wake, PREPARE_S};
 use crate::layout::{self, LayoutDom, LineDom, LineGeometry, LineLayout, Measured, Owner};
 use crate::model::{Lyric, LyricPart, LyricsOptions, SyncType};
@@ -197,21 +197,14 @@ struct LineState {
     sung: bool,
     media_epoch: Option<u32>,
     /// What the line drew last, which it draws again as long as nothing it is drawn from has changed.
-    painted: PaintCache,
+    painted: paint::Painted,
+    /// What `painted` is for. `None` where it can only be drawn once.
+    painted_for: Option<PaintKey>,
 }
 
-/// A line's quads, placed on its texture, as painted at `placement` with its top at 0. As long as the
-/// song does not move the line it looks the same, and moving it down only moves its quads; a line
-/// that snaps to whole pixels keeps its top in `placement`.
-#[derive(Default)]
-struct PaintCache {
-    /// What the quads are for. `None` where they can only be drawn once.
-    key: Option<PaintKey>,
-    quads: Vec<Quad>,
-    under: Vec<Quad>,
-    blurs: Vec<paint::Blur>,
-}
-
+/// What a line is painted from, at `placement` with its top at 0. As long as the song does not move it
+/// a line looks the same, and moving it down only moves its quads; a line that snaps to whole pixels
+/// keeps its top in `placement`.
 #[derive(Clone, Copy, PartialEq)]
 struct PaintKey {
     epoch: u32,
@@ -220,8 +213,8 @@ struct PaintKey {
     /// For the animations that follow it.
     distance: f32,
     live: bool,
-    /// The span of the song it stands still in.
-    gap: (f32, f32),
+    /// The span of the song the line as a whole stands still in.
+    gap: paint::Gap,
 }
 
 /// A value easing from `from` to `to` since `since_ms`.
@@ -457,7 +450,7 @@ pub struct View {
     credits_texture: Option<LineTexture>,
     media_paint: crate::media::Media,
     /// Counts changes to what lines are painted from (the theme, the song, its layout, the pixel
-    /// ratio), so a line's `PaintCache` from before one is not used.
+    /// ratio), so what a line painted before one is not used.
     paint_epoch: u32,
     /// How far the credits have brightened, from the theme's resting look to its focused look.
     credits_focus: Tween,
@@ -2171,7 +2164,7 @@ impl View {
             } else if let Some(texture) = state.texture.take() {
                 self.gpu.release(texture);
             }
-            state.painted.key = None;
+            state.painted_for = None;
             state.media_epoch = None;
             state.ink = Some(ink);
             state.needs_ink = false;
@@ -2861,7 +2854,8 @@ impl View {
         if distant {
             state.previous = None;
             state.pending_ink = None;
-            state.painted = PaintCache::default();
+            state.painted = Default::default();
+            state.painted_for = None;
             if let Some(texture) = state.texture.take() {
                 self.gpu.release(texture);
             }
@@ -3026,7 +3020,7 @@ impl View {
             Phase::Idle if tracks.follow_distance() && tracks.timed() => None,
             Phase::Idle if moment.sync != SyncType::None && layout.finishing(line, lyric) => None,
             Phase::Idle => Some(paint::resting_gap(line, lyric)),
-            Phase::Live => layout.schedule.gap(lyric),
+            Phase::Live => layout.schedule.line_gap(lyric),
             Phase::Exiting { .. } => None,
         };
         let key = gap.map(|gap| PaintKey {
@@ -3038,11 +3032,14 @@ impl View {
             gap,
         });
         let painted = &mut state.painted;
-        if key.is_none() || painted.key != key {
-            painted.key = None;
-            painted.quads.clear();
-            painted.under.clear();
-            painted.blurs.clear();
+        // The words of a line being sung each move in their own time.
+        let (stale, until) = match gap {
+            Some(_) if state.phase == Phase::Live => painted.look(&layout.schedule, lyric),
+            _ => (false, Some(f32::INFINITY)),
+        };
+        let fits = key.is_some() && state.painted_for == key;
+        if !fits || stale {
+            state.painted_for = None;
             let frame = paint::Frame::new(line, layout, state.phase, moment, theme);
             if frame.update_exact(layout, &at) {
                 self.profile.lap(profile::Phase::Paint);
@@ -3054,18 +3051,15 @@ impl View {
                 pass.complete = false;
                 return None;
             };
-            paint::paint_line(&mut painted.quads, &mut painted.under, &mut painted.blurs, layout, at, frame);
-            texture.place(&mut painted.quads);
-            texture.place(&mut painted.under);
-            for blur in &mut painted.blurs {
-                texture.place(&mut blur.quads);
-            }
-            painted.key = key.map(|key| PaintKey { spot: texture.spot(), ..key });
+            painted.paint(layout, at, &frame, fits && layout.schedule.apart(), |quads| texture.place(quads));
+            state.painted_for = key.map(|key| PaintKey { spot: texture.spot(), ..key });
         }
+        // Until when all of it stands.
+        let still = gap.zip(until).map(|(gap, until)| gap.1.min(until));
         let upload = state.texture.as_ref().unwrap().upload;
         let layers = (&painted.under[..], &painted.quads[..], &painted.blurs[..]);
-        let quads = self.compositor.line(over, gap.is_some(), upload, dy, line_blur, self.dpr, layers);
-        Some((Row { line: index, quads, moving: gap.is_none() }, gap.map_or(f32::INFINITY, |gap| gap.1)))
+        let quads = self.compositor.line(over, still.is_some(), upload, dy, line_blur, self.dpr, layers);
+        Some((Row { line: index, quads, moving: still.is_none() }, still.unwrap_or(f32::INFINITY)))
     }
 
     /// Draws the credits after the lines. Returns how far they are from where the page has them and

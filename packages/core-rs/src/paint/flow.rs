@@ -36,14 +36,14 @@ impl Cell {
 }
 
 impl Cell {
-    /// The lyric seconds its pulse moves the row over.
-    pub(super) fn pulse_span(&self, line: &Line, theme: &Theme) -> (f32, f32) {
+    /// Its part, and the lyric seconds its pulse moves the row over.
+    pub(super) fn pulse_span(&self, line: &Line, theme: &Theme) -> (usize, (f32, f32)) {
         let part = &line.parts[self.part];
         let start = match self.window {
             Some((start, _)) => part.start_s + start * 0.001,
             None => line.parts[line.groups[part.group].parts[0]].start_s,
         };
-        (start, self.pulse_end(line, theme))
+        (self.part, (start, self.pulse_end(line, theme)))
     }
 }
 
