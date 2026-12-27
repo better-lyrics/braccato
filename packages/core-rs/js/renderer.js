@@ -235,20 +235,6 @@ function findScrollElement(win, mount) {
 	return mount?.ownerDocument.scrollingElement ?? null;
 }
 
-function resolveTickOptions(options) {
-	return {
-		eventCreationTime: options.eventCreationTime ?? NO_SNAPSHOT,
-		isPlaying: Boolean(options.isPlaying),
-		smoothScroll: options.smoothScroll ?? true,
-		globalLyricOffset: options.globalLyricOffset ?? 0,
-		lyricOffset: options.lyricOffset ?? 0,
-		richsyncOffsetTrim: options.richsyncOffsetTrim ?? 0,
-		lineOffsetTrim: options.lineOffsetTrim ?? 0,
-		passiveScrollEnabled: options.passiveScrollEnabled ?? false,
-		playbackRate: options.playbackRate ?? 1,
-	};
-}
-
 /**
  * A lyrics view with `@braccato/core`'s `LyricsRenderer` interface, drawn by the Rust renderer.
  * `load()` must have resolved first.
@@ -287,7 +273,6 @@ export function createLyricsRenderer(rendererOptions) {
 	let destroyed = false;
 	let listening = null;
 	let scrollElement;
-	let tickKey = "";
 	let records = [];
 	let recordsGeneration = -1;
 	let pendingPosition = null;
@@ -463,22 +448,27 @@ export function createLyricsRenderer(rendererOptions) {
 
 	function tick(currentTimeS, options) {
 		if (destroyed) return "lyrics-missing";
-		const resolved = resolveTickOptions(options ?? {});
+		// Read each option once before updating the clock or calling the host.
+		const eventCreationTime = options?.eventCreationTime ?? NO_SNAPSHOT;
+		const isPlaying = Boolean(options?.isPlaying);
+		const smoothScroll = options?.smoothScroll ?? true;
+		const globalLyricOffset = options?.globalLyricOffset ?? 0;
+		const lyricOffset = options?.lyricOffset ?? 0;
+		const richsyncOffsetTrim = options?.richsyncOffsetTrim ?? 0;
+		const lineOffsetTrim = options?.lineOffsetTrim ?? 0;
+		const passive = options?.passiveScrollEnabled ?? false;
+		const playbackRate = options?.playbackRate ?? 1;
 		snapshot.timeS = currentTimeS;
-		snapshot.isPlaying = resolved.isPlaying;
-		snapshot.eventCreationTime = resolved.eventCreationTime;
-		if (currentTimeS === 0 && !resolved.isPlaying) {
+		snapshot.isPlaying = isPlaying;
+		snapshot.eventCreationTime = eventCreationTime;
+		if (currentTimeS === 0 && !isPlaying) {
 			// As in core, a stop at zero (a player loading, or between songs) moves nothing. Core
 			// simply skips the tick; this renderer runs its own clock from the last snapshot, so it is
 			// told to hold where that clock had got to.
 			if (sent?.isPlaying) {
 				const now = Date.now();
 				const elapsedS = sent.eventCreationTime > 0 ? Math.max(0, now - sent.eventCreationTime) / 1000 : 0;
-				sent = {
-					timeS: sent.timeS + elapsedS * (resolved.playbackRate ?? 1),
-					isPlaying: false,
-					eventCreationTime: now,
-				};
+				sent = { timeS: sent.timeS + elapsedS * playbackRate, isPlaying: false, eventCreationTime: now };
 				rust?.setSnapshot(sent.timeS, false, now);
 			}
 			return "ok";
@@ -493,26 +483,34 @@ export function createLyricsRenderer(rendererOptions) {
 		}
 		rust.setHidden(false);
 		syncScrollElement();
-		// As core: unsynced lyrics hold their drift while the host shows its loader (a better source
-		// still on its way). The host slides the lyrics down under it, and a drift would carry the
-		// loader out of view and the canvas's top edge into it.
-		resolved.passiveScrollEnabled &&= !host.isLoaderActive();
-		const key = JSON.stringify([
-			resolved.smoothScroll,
-			resolved.globalLyricOffset,
-			resolved.lyricOffset,
-			resolved.richsyncOffsetTrim,
-			resolved.lineOffsetTrim,
-			resolved.passiveScrollEnabled,
-			resolved.playbackRate,
-		]);
-		if (key !== tickKey) {
-			tickKey = key;
-			tickOptions = resolved;
-			rust.setTickOptions(resolved);
+		// Unsynced lyrics hold their drift until the loader leaves the scroll area.
+		const passiveScrollEnabled = passive && !host.isLoaderActive();
+		// Usually only the clock changes. Keep a private settings snapshot for GPU recovery.
+		if (
+			tickOptions?.smoothScroll !== smoothScroll ||
+			tickOptions.passiveScrollEnabled !== passiveScrollEnabled ||
+			!Object.is(tickOptions.globalLyricOffset, globalLyricOffset) ||
+			!Object.is(tickOptions.lyricOffset, lyricOffset) ||
+			!Object.is(tickOptions.richsyncOffsetTrim, richsyncOffsetTrim) ||
+			!Object.is(tickOptions.lineOffsetTrim, lineOffsetTrim) ||
+			!Object.is(tickOptions.playbackRate, playbackRate)
+		) {
+			tickOptions = {
+				smoothScroll,
+				passiveScrollEnabled,
+				globalLyricOffset,
+				lyricOffset,
+				richsyncOffsetTrim,
+				lineOffsetTrim,
+				playbackRate,
+			};
+			rust.setTickOptions(tickOptions);
 		}
-		rust.setSnapshot(currentTimeS, resolved.isPlaying, resolved.eventCreationTime);
-		sent = { timeS: currentTimeS, isPlaying: resolved.isPlaying, eventCreationTime: resolved.eventCreationTime };
+		rust.setSnapshot(currentTimeS, isPlaying, eventCreationTime);
+		sent ??= {};
+		sent.timeS = currentTimeS;
+		sent.isPlaying = isPlaying;
+		sent.eventCreationTime = eventCreationTime;
 		return "ok";
 	}
 

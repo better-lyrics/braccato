@@ -22,7 +22,8 @@ extern "C" {
         from: &JsValue,
         to: Option<&JsValue>,
     ) -> Result<JsValue, JsValue>;
-    // The lists are copies: recording a background first can grow the Wasm memory, which ends views of it.
+    // All slices stay alive through the synchronous call. Form views of the
+    // command lists in JS after recording the background, which can grow Wasm memory.
     #[wasm_bindgen(catch, js_name = submitBatch)]
     fn submit_frame(
         groups: &JsValue,
@@ -34,7 +35,8 @@ extern "C" {
         pointer: u32,
         length: u32,
         tiles: u32,
-        copies: Option<Vec<u32>>,
+        copies_ptr: u32,
+        copies_len: u32,
         count: u32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = maskBindings)]
@@ -62,12 +64,13 @@ extern "C" {
         length: u32,
         edges_ptr: u32,
         edges_length: u32,
-        offset: u32,
-        ranges: Vec<u32>,
+        ranges_ptr: u32,
+        ranges_len: u32,
         line_count: u32,
         glow: Option<&JsValue>,
         tiles: u32,
-        copies: Option<Vec<u32>>,
+        copies_ptr: u32,
+        copies_len: u32,
         count: u32,
         sources: u32,
         dirty: u32,
@@ -207,6 +210,7 @@ impl Context {
                 }
             }
             let count = draw.canvas.len() as u32;
+            let copies = draw.copies.unwrap_or_default().as_flattened();
             let shown = usize::from(self.tiled);
             let atlas_view = if self.tiled { &self.glow_target.as_ref()?.view } else { atlas };
             // With new masks, a frame reads the glows from here even if none changed.
@@ -267,12 +271,13 @@ impl Context {
                     draw.upload.len() as u32,
                     records.as_ptr() as u32,
                     records.len() as u32,
-                    0,
-                    ranges.to_vec(),
+                    ranges.as_ptr() as u32,
+                    ranges.len() as u32,
                     self.lines.len() as u32,
                     if glowing { glow.as_ref() } else { None },
                     draw.tiles.unwrap_or(0),
-                    draw.copies.map(|c| c.as_flattened().to_vec()),
+                    copies.as_ptr() as u32,
+                    copies.len() as u32,
                     count,
                     draw.sources,
                     draw.dirty,
@@ -306,7 +311,8 @@ impl Context {
                     draw.upload.as_ptr() as u32,
                     draw.upload.len() as u32,
                     tiles,
-                    draw.copies.map(|c| c.as_flattened().to_vec()),
+                    copies.as_ptr() as u32,
+                    copies.len() as u32,
                     count,
                 )
                 .ok()
@@ -325,8 +331,7 @@ impl Context {
             }
         }
         if !self.lines.is_empty() {
-            self.geometry.clear();
-            self.lines.clear();
+            self.finish_masks();
         }
         true
     }

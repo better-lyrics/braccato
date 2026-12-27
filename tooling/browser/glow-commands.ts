@@ -31,6 +31,7 @@ runCheck(async check => {
     const plain = ${mode === "text only"};
     const core = await import(navigator.gpu ? "/pkg/braccato_core_rs.js" : "/pkg/webgl/braccato_gl.js");
     const { memory } = await core.default();
+    const { joinPresentation } = await import("/js/commands.js");
     const view = new core.Renderer(document.getElementById("mount"));
     view.setFonts([window.fixtureFont]);
     const proto = GPURenderPassEncoder.prototype;
@@ -40,6 +41,7 @@ runCheck(async check => {
     const encoder = GPUCommandEncoder.prototype;
     const begin = encoder.beginRenderPass;
     const copy = encoder.copyTextureToTexture;
+    let leave, grew = 0;
     let rejected = 0;
     if (plain) {
       encoder.beginRenderPass = function(descriptor) {
@@ -104,7 +106,12 @@ runCheck(async check => {
         return { ...part, durationMs: 5000, parts: [part] };
       }), {});
       view.setTime(.1, false);
-      for (let i = 0; i < 120 && !view.stats().drawnFrames; i++) await new Promise(requestAnimationFrame);
+      // Software adapters can spend several seconds compiling the first pipelines.
+      const deadline = performance.now() + 30000;
+      while (!view.stats().drawnFrames) {
+        if (performance.now() >= deadline) throw new Error("WebGPU did not draw the first frame");
+        await new Promise(requestAnimationFrame);
+      }
       // The shader for plain panels takes over once it is compiled.
       const settled = () => !panel || gradient || last.endsWith("fs_panels");
       for (let i = 0; i < 120 && !settled(); i++) {
@@ -115,18 +122,28 @@ runCheck(async check => {
       passUndrawn(2000);
       pixels(.15);
       glow = mips = masks = clears = copies = batched = 0;
+      if (copied || exact) {
+        // The background runs after the batch enters JS and before it reads
+        // the mask ranges and glow rectangles. Invalidate any earlier views.
+        const canvas = document.querySelector("#mount canvas").getContext("webgpu");
+        leave = joinPresentation(canvas.getConfiguration().device, () => {
+          memory.grow(1);
+          grew++;
+        });
+      }
       const expected = pixels(.35);
       // Existing command groups must upload from the new Wasm buffer.
       memory.grow(1);
       const other = pixels(.65);
       const fast = batched;
       const prepared = masks === (exact ? 2 : 0) && clears === (passes ? 2 : 0) && copies === (copied ? 2 : 0);
-      const filtered = {glow, mips, masks, clears, fast};
+      const filtered = {glow, mips, masks, clears, fast, grew};
       general = 0;
       failNext = true;
       const retry = pixels(.35);
       const next = pixels(.65);
       return {
+        ...(copied || exact) ? { "background memory growth preserves both batches": filtered.grew === 2 && prepared && fast === 2 } : {},
         ...weightedGlow ? { "weighted glow rebuilds mip levels before computing": filtered.glow === 2 && filtered.mips >= 2 } : {},
         ...masksOnly ? { "unblurred weights require only the glyph masks": !filtered.glow && !filtered.mips && !filtered.clears } : {},
         ...plain ? { "an older browser needs only one retry with a view": rejected === 1 } : {},
@@ -138,6 +155,7 @@ runCheck(async check => {
           expected.every((x,i) => x === retry[i]) && other.every((x,i) => x === next[i]),
       };
     } finally {
+      leave?.();
       thaw();
       proto.setPipeline = original;
       compute.setPipeline = dispatch;
