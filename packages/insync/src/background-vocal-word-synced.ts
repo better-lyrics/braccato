@@ -23,8 +23,11 @@ import type { WordTiming } from "./word-timing";
 
 // -- Functions ----------------------------------------------------------------
 
-const groupsText = (groups: readonly ParenGroup[], separator: BackgroundSeparator) =>
-	joinExtractedParts(groups.map((group) => group.inner.trim()).filter(Boolean), separator);
+const groupsText = (groups: readonly ParenGroup[], separator: BackgroundSeparator) => {
+	if (groups.length === 1) return groups[0].inner.trim();
+	const parts = groups.map((group) => group.inner.trim()).filter(Boolean);
+	return separator === "space" ? parts.join(" ") : joinExtractedParts(parts, separator);
+};
 
 function hasSungContent(text: string, splitChar: string): boolean {
 	return [...text].some((char) => !"() ".includes(char) && char !== splitChar);
@@ -49,15 +52,7 @@ function extractInlineWordSynced(
 	const bracketed: Syllable[] = [];
 	for (let i = 0; i < words.length; i++) {
 		const span = spans[i];
-		let insideCount = 0;
-		for (const g of groups) {
-			const groupStart = g.start;
-			const groupEnd = g.end + 1;
-			const overlaps = span.start < groupEnd && span.end > groupStart;
-			if (!overlaps) continue;
-			insideCount++;
-		}
-		if (insideCount === 0) {
+		if (!groups.some((group) => span.start < group.end + 1 && span.end > group.start)) {
 			survivors.push(words[i]);
 			continue;
 		}
@@ -67,18 +62,18 @@ function extractInlineWordSynced(
 			survivors[survivors.length - 1] = { ...previous, sep: " " };
 		if (options.preserveBrackets || hasSungContent(words[i].text, splitChar)) bracketed.push(words[i]);
 	}
-	if (survivors.length === 0) return line;
-	const trimmedSurvivors = survivors.map((word, i) =>
-		i === survivors.length - 1
-			? { ...word, ...splitTrailingWhitespace((word.text + word.sep).replace(/ +$/, "")), joinsNext: false }
-			: word,
-	);
+	const last = survivors.at(-1);
+	if (!last) return line;
+	survivors[survivors.length - 1] = {
+		...last,
+		...splitTrailingWhitespace((last.text + last.sep).replace(/ +$/, "")),
+		joinsNext: false,
+	};
 	const base = backgroundText(line, splitChar)?.trim();
 	const fromExtraction = backgroundTrack(line)?.source === "extraction";
 	const joined = joinBackgroundText(base, bgText, options);
-	const timedBracketed = bracketed.filter(isTimedSyllable);
-	const carried = timedBracketed.length === bracketed.length ? timedBracketed : [];
-	const withMain = withMainTrack(line, withTrackSyllables(mainTrack(line), trimmedSurvivors));
+	const carried = bracketed.every(isTimedSyllable) ? bracketed : [];
+	const withMain = withMainTrack(line, withTrackSyllables(mainTrack(line), survivors));
 	if (keepsBackgroundTiming(line, splitChar, songEnd))
 		return withTimedBackgroundJoined(withMain, joined, options, splitChar);
 	return withBackground(

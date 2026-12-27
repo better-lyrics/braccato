@@ -1,11 +1,11 @@
 import type { Doc } from "./doc";
 import { type Instance, type TemplateLine, isInstanceSpan } from "./group";
-import { ownTimedTrack, retimedTrack, untimedTrack } from "./group-template-line";
-import type { LineTrack, LyricLine, Syllable } from "./line";
+import { ownTimedTrack, retimedTrack } from "./group-template-line";
+import type { LineTrack, LyricLine } from "./line";
 import { isTimedSyllable } from "./line-track";
 import type { PartSection } from "./part";
 import { msFromSeconds } from "./time";
-import { type TrackRule, isWarningRule, validateTrack } from "./validate-track";
+import { type TrackRule, checkSpan, isWarningRule } from "./validate-track";
 
 // -- Types --------------------------------------------------------------------
 
@@ -40,71 +40,40 @@ interface DocValidationOptions {
 	songEnd?: number;
 }
 
-type Span = readonly [number, number];
-
-// A track's times as one line holds them: stored on a plain line, or placed by an instance on a template line.
-interface TrackTimes {
-	span?: Span;
-	syllables: readonly { text: string; sep: string; joinsNext: boolean; span?: Span }[];
-}
-
-// -- Constants ----------------------------------------------------------------
-
-// Template times are relative to the anchor, so these are checked only where an instance places them.
-const TIME_RULES = new Set<TrackRule>(["non-finite-time", "negative-begin", "begin-after-end", "overlaps-previous"]);
-
 // -- Times --------------------------------------------------------------------
 
-function syllableParts({ text, sep, joinsNext }: Syllable) {
-	return { text, sep, joinsNext };
+// Template text is checked once. Its times are checked only where an instance places them.
+// Compare whole-track spans in seconds and round only syllable times to milliseconds.
+function trackFindings(
+	track: LineTrack,
+	node: string,
+	report: DocReport,
+	kind: "line" | "template" | "instance",
+): void {
+	const add = (rule: TrackRule) => (isWarningRule(rule) ? report.warnings : report.errors).push({ node, rule });
+	if (kind !== "template" && track.begin !== undefined) checkSpan(track.begin, track.end, add);
+	let previousEnd: number | undefined;
+	track.syllables.forEach((syllable, index) => {
+		if (kind !== "instance" && syllable.text === "") add("empty-text");
+		if (kind !== "template" && isTimedSyllable(syllable)) {
+			previousEnd = checkSpan(msFromSeconds(syllable.begin), msFromSeconds(syllable.end), add, previousEnd);
+		}
+		if (kind !== "instance" && index === track.syllables.length - 1 && syllable.joinsNext) add("last-joins-next");
+	});
 }
 
-function storedTimes(track: LineTrack): TrackTimes {
-	return {
-		...(track.begin !== undefined && { span: [track.begin, track.end] }),
-		syllables: track.syllables.map((syllable: Syllable) => ({
-			...syllableParts(syllable),
-			...(isTimedSyllable(syllable) && { span: [syllable.begin, syllable.end] as const }),
-		})),
-	};
-}
-
-// The times flattening gives a template track in an instance: its own times by template id, the template moved to
-// the anchor, or none.
-function placedTimes(track: LineTrack, instance: Instance): TrackTimes {
-	if (instance.ownTiming) return storedTimes(ownTimedTrack(track, instance.ownTiming));
-	return storedTimes(instance.at === undefined ? untimedTrack(track) : retimedTrack(track, instance.at));
-}
-
-function spanRules([begin, end]: Span): TrackRule[] {
-	if (!Number.isFinite(begin) || !Number.isFinite(end)) return ["non-finite-time"];
-	return [...(begin < 0 ? ["negative-begin" as const] : []), ...(begin > end ? ["begin-after-end" as const] : [])];
-}
-
-function trackRules(times: TrackTimes): TrackRule[] {
-	const report = validateTrack(
-		times.syllables.map(({ span, ...parts }) => ({
-			...parts,
-			...(span && { span: [msFromSeconds(span[0]), msFromSeconds(span[1])] as const }),
-		})),
-	);
-	return [
-		...(times.span ? spanRules(times.span) : []),
-		...[...report.errors, ...report.warnings].map(({ rule }) => rule),
-	];
+function placedTracks(tracks: readonly LineTrack[], { ownTiming, at }: Instance): readonly LineTrack[] {
+	if (ownTiming) return tracks.map((track) => ownTimedTrack(track, ownTiming));
+	return at === undefined ? [] : tracks.map((track) => retimedTrack(track, at));
 }
 
 // The latest end of any finite time, for the song end check.
-function latestEnd(times: TrackTimes): number {
-	let latest = Number.NEGATIVE_INFINITY;
-	for (const span of [times.span, ...times.syllables.map((syllable) => syllable.span)]) {
-		if (span && Number.isFinite(span[1])) latest = Math.max(latest, span[1]);
-	}
+function latestEnd(track: LineTrack): number {
+	let latest = track.begin !== undefined && Number.isFinite(track.end) ? track.end : Number.NEGATIVE_INFINITY;
+	track.syllables.forEach((syllable) => {
+		if (isTimedSyllable(syllable) && Number.isFinite(syllable.end)) latest = Math.max(latest, syllable.end);
+	});
 	return latest;
-}
-
-function pushRules(rules: readonly TrackRule[], node: string, report: DocReport): void {
-	for (const rule of rules) (isWarningRule(rule) ? report.warnings : report.errors).push({ node, rule });
 }
 
 // -- Lines --------------------------------------------------------------------
@@ -119,18 +88,16 @@ function lineFindings(
 ): void {
 	const ids = new Set<string>();
 	const fail = (rule: DocRule) => report.errors.push({ node, rule });
-	for (const id of [
-		...line.tracks.map((track) => track.id),
-		...line.tracks.flatMap((track) => track.syllables.map((syllable) => syllable.id)),
-	]) {
+	const checkId = (id: string) => {
 		if (ids.has(id)) fail("duplicate-id");
 		ids.add(id);
-	}
+	};
+	for (const track of line.tracks) checkId(track?.id);
+	line.tracks.forEach((track) => track.syllables.forEach((syllable) => checkId(syllable.id)));
 	line.tracks.forEach((track, index) => {
 		if (track.role !== (index === 0 ? "main" : "bg") || index > 1) fail("track-order");
 		if (track.begin !== undefined && track.syllables.some(isTimedSyllable)) fail("span-and-syllable-times");
-		const rules = trackRules(storedTimes(track));
-		pushRules(isTemplate ? rules.filter((rule) => !TIME_RULES.has(rule)) : rules, node, report);
+		trackFindings(track, node, report, isTemplate ? "template" : "line");
 		if (track.role === "main" && !agentIds.has(track.agentId)) fail("unknown-agent");
 	});
 }
@@ -142,7 +109,7 @@ interface BodyWalk {
 	report: DocReport;
 	templateLines: ReadonlyMap<string, ReadonlyMap<number, TemplateLine>>;
 	placedSlots: Map<string, Set<number>>;
-	latestEndByInstance: Map<string, number>;
+	latestEndByInstance?: Map<string, number>;
 }
 
 // One instance span of the body: each slot is placed once and flattens to a replaced or a template line, whose
@@ -155,10 +122,11 @@ function spanFindings(key: string, slots: readonly number[], walk: BodyWalk): vo
 		report.errors.push({ node, rule: "unknown-instance" });
 		return;
 	}
+	const placedSlots = walk.placedSlots.get(key) ?? new Set<number>();
+	walk.placedSlots.set(key, placedSlots);
 	for (const slot of slots) {
-		const placed = walk.placedSlots.get(key) ?? new Set<number>();
-		if (placed.has(slot)) report.errors.push({ node, rule: "duplicate-slot" });
-		walk.placedSlots.set(key, placed.add(slot));
+		if (placedSlots.has(slot)) report.errors.push({ node, rule: "duplicate-slot" });
+		placedSlots.add(slot);
 		if (instance.lineIds[slot] === undefined) {
 			report.errors.push({ node, rule: "unknown-slot" });
 			continue;
@@ -169,26 +137,22 @@ function spanFindings(key: string, slots: readonly number[], walk: BodyWalk): vo
 			report.errors.push({ node, rule: "unknown-template-line" });
 			continue;
 		}
-		const tracks = replaced
-			? replaced.tracks.map(storedTimes)
-			: (template?.tracks ?? []).map((track) => placedTimes(track, instance));
+		const tracks = replaced ? replaced.tracks : placedTracks(template?.tracks ?? [], instance);
 		if (template) {
-			for (const times of tracks)
-				pushRules(
-					trackRules(times).filter((rule) => TIME_RULES.has(rule)),
-					`instance ${key}:${slot}`,
-					report,
-				);
+			for (const track of tracks) trackFindings(track, `instance ${key}:${slot}`, report, "instance");
 		}
-		const latest = Math.max(walk.latestEndByInstance.get(key) ?? Number.NEGATIVE_INFINITY, ...tracks.map(latestEnd));
-		walk.latestEndByInstance.set(key, latest);
+		if (walk.latestEndByInstance) {
+			const latest = walk.latestEndByInstance.get(key) ?? Number.NEGATIVE_INFINITY;
+			walk.latestEndByInstance.set(key, Math.max(latest, ...tracks.map(latestEnd)));
+		}
 	}
 }
 
 // -- Validation ---------------------------------------------------------------
 
-function sectionLineIds(section: PartSection): string[] {
-	return [...section.lineIds, ...(section.sections ?? []).flatMap(sectionLineIds)];
+function missingLine(section: PartSection, lineIds: ReadonlySet<string>): boolean {
+	for (const id of section.lineIds) if (!lineIds.has(id)) return true;
+	return section.sections?.some((child) => missingLine(child, lineIds)) ?? false;
 }
 
 // Unique ids, the track span rule, ordered spans (as warnings), flattened instances inside the song when its end is
@@ -212,7 +176,7 @@ function validateDoc(doc: Doc, { songEnd }: DocValidationOptions = {}): DocRepor
 			]),
 		),
 		placedSlots: new Map(),
-		latestEndByInstance: new Map(),
+		latestEndByInstance: songEnd === undefined ? undefined : new Map(),
 	};
 	for (const item of doc.body) {
 		if (isInstanceSpan(item)) {
@@ -234,14 +198,13 @@ function validateDoc(doc: Doc, { songEnd }: DocValidationOptions = {}): DocRepor
 		for (const [slot, line] of Object.entries(instance.replaced ?? {}))
 			lineFindings(line, `${node}:${slot}`, agentIds, report);
 		if (!groupIds.has(instance.groupId)) report.errors.push({ node, rule: "unknown-group" });
-		const latest = walk.latestEndByInstance.get(key);
+		const latest = walk.latestEndByInstance?.get(key);
 		if (songEnd !== undefined && latest !== undefined && msFromSeconds(latest) > msFromSeconds(songEnd)) {
 			report.errors.push({ node, rule: "out-of-song" });
 		}
 	}
 	for (const part of doc.parts) {
-		if (sectionLineIds(part).some((id) => !lineIds.has(id)))
-			report.errors.push({ node: `part ${part.id}`, rule: "unknown-line" });
+		if (missingLine(part, lineIds)) report.errors.push({ node: `part ${part.id}`, rule: "unknown-line" });
 	}
 	return report;
 }

@@ -1,5 +1,5 @@
 import { splitTrailingWhitespace } from "./from-words";
-import { wordFromSpaced } from "./word-spaced-words";
+import { spacedText, wordFromSpaced } from "./word-spaced-words";
 import type { WordTiming } from "./word-timing";
 
 // -- Types --------------------------------------------------------------------
@@ -72,7 +72,8 @@ function joinExtractedParts(parts: readonly string[], separator: BackgroundSepar
 
 function withMark(text: string, separator: BackgroundSeparator): string {
 	const mark = SEPARATOR_MARK[separator];
-	return text.trimEnd().endsWith(mark) ? text.trimEnd() : `${text}${mark}`;
+	const trimmed = text.trimEnd();
+	return trimmed.endsWith(mark) ? trimmed : `${text}${mark}`;
 }
 
 // -- Groups -------------------------------------------------------------------
@@ -111,25 +112,20 @@ const COMMA = SEPARATOR_MARK.comma;
 
 // One pair's syllables without its brackets or, with the comma separator, the commas between its parts.
 function barePair<S extends PairSyllable>(syllables: readonly S[], separator: BackgroundSeparator): BarePair<S> {
-	const unbracketed = unbracketWordList(syllables);
-	if (separator === "space") return { syllables: unbracketed, partEnds: new Set() };
-	const endsPart = (syllable: S, index: number) =>
-		index < unbracketed.length - 1 && !syllable.joinsNext && syllable.text.endsWith(COMMA);
-	const partEnds = new Set(unbracketed.filter(endsPart).map((syllable) => syllable.id));
-	const bare = unbracketed.map((syllable) =>
-		partEnds.has(syllable.id) ? { ...syllable, text: syllable.text.slice(0, -COMMA.length) } : syllable,
-	);
-	return { syllables: bare, partEnds };
-}
-
-// The kept syllable that ends a part once the part's last syllable has gone.
-function partHeir(pair: BarePair<PairSyllable>, index: number, kept: ReadonlySet<string>): string | undefined {
-	for (let before = index - 1; before >= 0; before--) {
-		const { id } = pair.syllables[before];
-		if (pair.partEnds.has(id)) return undefined;
-		if (kept.has(id)) return id;
+	const bare = unbracketWordList(syllables);
+	const partEnds = new Set<string>();
+	if (separator === "comma") {
+		for (let i = 0; i < bare.length - 1; i++) {
+			const { id, joinsNext, text } = bare[i];
+			if (!joinsNext && text.endsWith(COMMA)) partEnds.add(id);
+		}
+		if (partEnds.size) {
+			bare.forEach((syllable, i) => {
+				if (partEnds.has(syllable.id)) bare[i] = { ...syllable, text: syllable.text.slice(0, -COMMA.length) };
+			});
+		}
 	}
-	return undefined;
+	return { syllables: bare, partEnds };
 }
 
 // For each moved syllable, the settled syllable it follows in `order`.
@@ -143,37 +139,39 @@ function settledBefore(order: readonly PairSyllable[], moved: ReadonlySet<string
 	return before;
 }
 
-// Moved syllables of the pair that no longer follow the settled syllable they followed in it.
-function displacedSyllables(
-	syllables: readonly PairSyllable[],
-	pair: BarePair<PairSyllable>,
-	moved: ReadonlySet<string>,
-): Set<string> {
-	const own = new Set(pair.syllables.map((syllable) => syllable.id));
-	const settled = new Set(syllables.flatMap(({ id }) => (own.has(id) && !moved.has(id) ? [id] : [])));
-	const was = settledBefore(pair.syllables, moved, settled);
-	const now = settledBefore(syllables, moved, settled);
-	return new Set([...now].flatMap(([id, before]) => (was.has(id) && was.get(id) !== before ? [id] : [])));
-}
-
 // The inverse of `barePair`: syllables new to a comma-joined pair, or moved within it, are a part of their own.
 function framedPair<S extends PairSyllable>(
 	syllables: readonly S[],
 	pair: BarePair<PairSyllable>,
 	moved: ReadonlySet<string>,
 ): S[] {
-	const displaced = displacedSyllables(syllables, pair, moved);
-	const own = new Set(pair.syllables.flatMap(({ id }) => (displaced.has(id) ? [] : [id])));
-	const kept = new Set(syllables.flatMap(({ id }) => (displaced.has(id) ? [] : [id])));
+	if (pair.partEnds.size === 0) return bracketWordList([...syllables]);
+
+	const own = new Set(pair.syllables.map(({ id }) => id));
+	const kept = new Set(syllables.map(({ id }) => id));
+	if (moved.size) {
+		// A moved syllable that no longer follows the same settled syllable starts a new part.
+		const settled = new Set([...kept].filter((id) => own.has(id) && !moved.has(id)));
+		const was = settledBefore(pair.syllables, moved, settled);
+		const now = settledBefore(syllables, moved, settled);
+		for (const [id, before] of now) {
+			if (!was.has(id) || was.get(id) === before) continue;
+			own.delete(id);
+			kept.delete(id);
+		}
+	}
 	const partEnds = new Set([...pair.partEnds].filter((id) => kept.has(id)));
-	pair.syllables.forEach(({ id }, index) => {
-		const heir = pair.partEnds.has(id) && !kept.has(id) ? partHeir(pair, index, kept) : undefined;
-		if (heir) partEnds.add(heir);
-	});
-	const joinsByComma = pair.partEnds.size > 0;
+	// The last kept syllable of a part takes its mark if the original end was removed.
+	let heir: string | undefined;
+	for (const { id } of pair.syllables) {
+		if (pair.partEnds.has(id)) {
+			if (heir && !kept.has(id)) partEnds.add(heir);
+			heir = undefined;
+		} else if (kept.has(id)) heir = id;
+	}
 	const marked = syllables.map((syllable, index) => {
 		const next = syllables[index + 1];
-		const seam = joinsByComma && next !== undefined && own.has(syllable.id) !== own.has(next.id);
+		const seam = next !== undefined && own.has(syllable.id) !== own.has(next.id);
 		const endsPart = next !== undefined && !syllable.joinsNext && (partEnds.has(syllable.id) || seam);
 		return endsPart ? { ...syllable, text: withMark(syllable.text, "comma"), sep: syllable.sep || " " } : syllable;
 	});
@@ -184,40 +182,39 @@ function framedPair<S extends PairSyllable>(
 
 function hasBalancedBrackets(text: string): boolean {
 	let depth = 0;
-	for (const char of text) {
-		if (char === "(") depth++;
-		else if (char === ")" && --depth < 0) return false;
+	for (let i = 0; i < text.length; i++) {
+		if (text[i] === "(") depth++;
+		else if (text[i] === ")" && --depth < 0) return false;
 	}
 	return depth === 0;
 }
 
 const hasBalancedPairs = (text: string) => text.includes("(") && hasBalancedBrackets(text);
 
-const isBracket = (char: string) => char === "(" || char === ")";
+function balancedParts(text: string): string[] | null {
+	if (!hasBalancedPairs(text)) return null;
+	const parts: string[] = [];
+	let from = 0;
+	for (let i = 0; i <= text.length; i++) {
+		if (i < text.length && text[i] !== "(" && text[i] !== ")") continue;
+		const part = text.slice(from, i).trim();
+		if (part) parts.push(part);
+		from = i + 1;
+	}
+	return parts;
+}
 
 // The parts a background already holds: each pair's content, nested ones too, and the bare text between pairs, in
 // order. Unbalanced text, or text with no pair, is one part as it is.
 function backgroundParts(text: string): string[] {
-	if (!hasBalancedPairs(text)) return text ? [text] : [];
-	const parts: string[] = [];
-	let current = "";
-	for (const char of text) {
-		if (!isBracket(char)) {
-			current += char;
-			continue;
-		}
-		if (current.trim()) parts.push(current.trim());
-		current = "";
-	}
-	if (current.trim()) parts.push(current.trim());
-	return parts;
+	return balancedParts(text) ?? (text ? [text] : []);
 }
 
 // The word-level twin of `backgroundParts`: every bracket comes off, and each part but the last ends in the mark.
 function wordsAsParts(words: readonly WordTiming[], separator: BackgroundSeparator): WordTiming[] {
-	if (!hasBalancedPairs(words.map((word) => word.text + word.sep).join(""))) return [...words];
+	if (!hasBalancedPairs(spacedText(words))) return [...words];
 	return words.map((word, index) => {
-		const text = [...word.text].filter((char) => !isBracket(char)).join("");
+		const text = word.text.replace(/[()]/g, "");
 		const next = words[index + 1];
 		const endsPart = next !== undefined && text !== "" && (word.text.includes(")") || next.text.startsWith("("));
 		return { ...word, text: endsPart ? withMark(text, separator) : text };
@@ -227,21 +224,24 @@ function wordsAsParts(words: readonly WordTiming[], separator: BackgroundSeparat
 // A background holding pairs that extraction writes differently: as one pair, or without brackets when none are kept.
 function needsOnePair(text: string, join: BracketJoin): boolean {
 	const trimmed = text.trim();
-	if (!hasBalancedPairs(trimmed) || backgroundParts(trimmed).length === 0) return false;
-	return onePairText(trimmed, join) !== trimmed;
+	const parts = balancedParts(trimmed);
+	return !!parts?.length && wrappedPair(parts, join) !== trimmed;
 }
 
 function onePairText(text: string, join: BracketJoin): string {
-	return wrappedPair(joinExtractedParts(backgroundParts(text.trim()), join.separator), join);
+	return wrappedPair(backgroundParts(text.trim()), join);
 }
 
-const wrappedPair = (joined: string, join: BracketJoin) => (join.preserveBrackets ? `(${joined})` : joined);
+function wrappedPair(parts: readonly string[], join: BracketJoin): string {
+	const joined = joinExtractedParts(parts, join.separator);
+	return join.preserveBrackets ? `(${joined})` : joined;
+}
 
 // -- Joins --------------------------------------------------------------------
 
 // A line's background is one pair: the parts it held, then each addition after the separator.
 function joinBackgroundText(existing: string | undefined, addition: string, join: BracketJoin): string {
-	return wrappedPair(joinExtractedParts([...backgroundParts(existing?.trim() ?? ""), addition], join.separator), join);
+	return wrappedPair([...backgroundParts(existing?.trim() ?? ""), addition], join);
 }
 
 // The word-level twin of `joinBackgroundText`, so timed words spell the same text.

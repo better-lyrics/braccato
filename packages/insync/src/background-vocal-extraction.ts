@@ -45,43 +45,34 @@ interface ExtractOptions extends BracketJoin {
 
 function scanParenGroups(text: string): ParenScan {
 	const groups: ParenGroup[] = [];
-	let depth = 0;
+	if (!text.includes("(")) return { status: text.includes(")") ? "unbalanced" : "balanced", groups };
 	let openIndex = -1;
 	for (let i = 0; i < text.length; i++) {
-		const ch = text[i];
-		if (ch === "(") {
-			depth++;
-			if (depth > 1) return { status: "nested", groups: [] };
+		if (text[i] === "(") {
+			if (openIndex !== -1) return { status: "nested", groups: [] };
 			openIndex = i;
-		} else if (ch === ")") {
-			depth--;
-			if (depth < 0) return { status: "unbalanced", groups: [] };
+		} else if (text[i] === ")") {
+			if (openIndex === -1) return { status: "unbalanced", groups: [] };
 			groups.push({ inner: text.slice(openIndex + 1, i), start: openIndex, end: i });
+			openIndex = -1;
 		}
 	}
-	if (depth !== 0) return { status: "unbalanced", groups: [] };
+	if (openIndex !== -1) return { status: "unbalanced", groups: [] };
 	return { status: "balanced", groups };
 }
 
 // -- Classification -----------------------------------------------------------
 
-function stripGroups(text: string, groups: ParenGroup[]): string {
-	let result = text;
-	for (let i = groups.length - 1; i >= 0; i--) {
-		result = result.slice(0, groups[i].start) + result.slice(groups[i].end + 1);
-	}
-	return result;
-}
-
-function collapseSpaces(text: string): string {
-	return text.replace(/ {2,}/g, " ").trim();
-}
-
 function classifyGroups(text: string, groups: ParenGroup[]): LineClassification {
-	if (groups.length === 0) return { kind: "none", groups: [], bgText: "", mainText: text };
-	const bgText = groupsText(groups, "space");
-	if (bgText.length === 0) return { kind: "none", groups, bgText: "", mainText: text };
-	const mainText = collapseSpaces(stripGroups(text, groups));
+	const bgText = groups.length ? groupsText(groups, "space") : "";
+	if (!bgText) return { kind: "none", groups, bgText, mainText: text };
+	let rest = "";
+	let from = 0;
+	for (const group of groups) {
+		rest += text.slice(from, group.start);
+		from = group.end + 1;
+	}
+	const mainText = (rest + text.slice(from)).replace(/ {2,}/g, " ").trim();
 	return { kind: mainText.length === 0 ? "standalone" : "inline", groups, bgText, mainText };
 }
 
@@ -94,23 +85,18 @@ function classifyLine(text: string): LineClassification {
 // -- Extraction ---------------------------------------------------------------
 
 // A background timed by hand keeps typed brackets beside it as text; a seeded one is seeded again with them, as a paste.
-function backgroundRefuses(line: LyricLine, classified: LineClassification): boolean {
-	return classified.kind === "inline" && bgBounds(line) !== null && backgroundTrack(line)?.source !== "extraction";
+function backgroundRefuses(line: LyricLine): boolean {
+	return bgBounds(line) !== null && backgroundTrack(line)?.source !== "extraction";
 }
 
-// `keptGroups` are group indices that stay text, as every linked copy keeps the groups any one of them keeps.
 function extractInline(
 	line: LyricLine,
+	classified: LineClassification,
 	options: ExtractOptions,
 	splitChar: string,
 	songEnd = Number.POSITIVE_INFINITY,
-	keptGroups?: ReadonlySet<number>,
 ): LyricLine {
-	const text = lineText(line, splitChar);
-	const scanned = classifyLine(text);
-	const extractable = keptGroups && scanned.groups.filter((_, index) => !keptGroups.has(index));
-	const classified = extractable ? classifyGroups(text, extractable) : scanned;
-	if (classified.kind !== "inline" || backgroundRefuses(line, classified)) return line;
+	if (classified.kind !== "inline" || backgroundRefuses(line)) return line;
 	if (isWordSynced(line)) return extractInlineWordSynced(line, classified, options, splitChar, songEnd);
 	const base = backgroundText(line, splitChar);
 	const fromExtraction = backgroundTrack(line)?.source === "extraction";
@@ -131,7 +117,7 @@ function extractInlineFromLine(
 	splitChar: string,
 	songEnd = Number.POSITIVE_INFINITY,
 ): LyricLine {
-	const extracted = extractInline(line, options, splitChar, songEnd);
+	const extracted = extractInline(line, classifyLine(lineText(line, splitChar)), options, splitChar, songEnd);
 	return extracted === line ? line : withSeededBackground(extracted, splitChar, songEnd);
 }
 
@@ -158,15 +144,13 @@ function extractionSlot(line: LyricLine): string | null {
 
 // A linked line with inline brackets that extraction leaves as it is keeps every instance of its template line.
 function refusesExtraction(line: LyricLine, options: ExtractOptions, splitChar: string): boolean {
-	return (
-		extractionSlot(line) !== null &&
-		classifyLine(lineText(line, splitChar)).kind === "inline" &&
-		extractInline(line, options, splitChar) === line
-	);
+	if (!isSlotLine(line)) return false;
+	const classified = classifyLine(lineText(line, splitChar));
+	return classified.kind === "inline" && extractInline(line, classified, options, splitChar) === line;
 }
 
 function keepsTypedBackgroundGroups(line: LyricLine, splitChar: string): boolean {
-	return bgBounds(line) !== null && backgroundRefuses(line, classifyLine(lineText(line, splitChar)));
+	return backgroundRefuses(line) && lineHasInlineParens(line, splitChar);
 }
 
 // Group indices a timed copy keeps as text because one of its words reaches into them, by slot.
@@ -175,7 +159,8 @@ function slotKeptGroups(lines: readonly LyricLine[], splitChar: string): Map<str
 	for (const line of lines) {
 		const slot = extractionSlot(line);
 		if (slot === null || !isWordSynced(line)) continue;
-		const { groups } = classifyLine(lineText(line, splitChar));
+		const { groups } = scanParenGroups(lineText(line, splitChar));
+		if (!groups.length) continue;
 		const glued = gluedGroups(line, groups, splitChar);
 		if (glued.size === 0) continue;
 		const slotKept = kept.get(slot) ?? new Set<number>();
@@ -205,19 +190,27 @@ function extractLines(
 	onePair: boolean,
 ): LyricLine[] {
 	const result: LyricLine[] = [];
-	const sameSessionWriteIndices = new Set<number>();
-	const slotLines = new Map<number, LyricLine>();
+	// Changed rows need seeding. Keep their originals in case a linked copy refuses extraction.
+	const originals = new Map<number, LyricLine>();
 	const refusedSlots = new Set<string>();
 	const keptBySlot = slotKeptGroups(lines, splitChar);
 	for (const line of lines) {
-		const classified = classifyLine(lineText(line, splitChar));
+		const text = lineText(line, splitChar);
+		const classified = classifyLine(text);
 		if (classified.kind === "inline") {
 			const slot = extractionSlot(line);
-			const extracted = extractInline(line, options, splitChar, songEnd, keptBySlot.get(slot ?? ""));
+			// Every linked copy keeps the groups any one of them keeps.
+			const kept = keptBySlot.get(slot ?? "");
+			const selected = kept
+				? classifyGroups(
+						text,
+						classified.groups.filter((_, i) => !kept.has(i)),
+					)
+				: classified;
+			const extracted = extractInline(line, selected, options, splitChar, songEnd);
+			if (extracted !== line) originals.set(result.length, line);
+			else if (slot !== null) refusedSlots.add(slot);
 			result.push(extracted);
-			if (extracted !== line) sameSessionWriteIndices.add(result.length - 1);
-			if (slot !== null) slotLines.set(result.length - 1, line);
-			if (slot !== null && extracted === line) refusedSlots.add(slot);
 			continue;
 		}
 		if (classified.kind === "standalone" && options.mergeStandaloneLines) {
@@ -234,14 +227,14 @@ function extractLines(
 					prev,
 					line,
 					groupsText(classified.groups, options.separator),
-					sameSessionWriteIndices.has(prevIndex),
+					originals.has(prevIndex),
 					options,
 					splitChar,
 					songEnd,
 				);
 				if (merged) {
 					result[prevIndex] = merged;
-					sameSessionWriteIndices.add(prevIndex);
+					originals.set(prevIndex, prev);
 					continue;
 				}
 			}
@@ -249,16 +242,17 @@ function extractLines(
 		result.push(line);
 	}
 	// Linked instances of one template line show one text, so one instance that cannot be extracted keeps them all.
-	for (const [index, line] of slotLines) {
-		if (!refusedSlots.has(extractionSlot(line) ?? "")) continue;
-		result[index] = line;
-		sameSessionWriteIndices.delete(index);
+	for (let index = 0; index < result.length; index++) {
+		const line = result[index];
+		const original = originals.get(index);
+		if (refusedSlots.size && refusedSlots.has(extractionSlot(line) ?? "")) {
+			result[index] = original ?? line;
+			continue;
+		}
+		const seeded = original ? withSeededBackground(line, splitChar, songEnd) : line;
+		result[index] = onePair ? withOnePairBackground(seeded, options, splitChar) : seeded;
 	}
-	return result.map((line, index) => {
-		const seeded = sameSessionWriteIndices.has(index) ? withSeededBackground(line, splitChar, songEnd) : line;
-		const refused = refusedSlots.has(extractionSlot(seeded) ?? "");
-		return onePair && !refused ? withOnePairBackground(seeded, options, splitChar) : seeded;
-	});
+	return result;
 }
 
 // Brackets move to the background, and every background becomes one pair.

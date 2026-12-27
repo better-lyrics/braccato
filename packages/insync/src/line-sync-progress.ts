@@ -1,10 +1,9 @@
 import { hasLetterOrDigit } from "./letter-or-digit";
 import type { LyricLine } from "./line";
-import { effectiveBounds } from "./line-bounds";
 import { hasMainLyrics, isLineSynced } from "./line-predicates";
 import { backgroundText, lineText } from "./line-text";
 import { backgroundTrack, mainTrack, timedSyllables } from "./line-track";
-import { splitIntoWordsWithMeta } from "./lyric-words";
+import { splitIntoWords } from "./lyric-words";
 import { memoBySplitCharacter } from "./memo-by-identity";
 import type { WordTiming } from "./word-timing";
 
@@ -33,7 +32,7 @@ interface SyncGap {
 	problemSlots: readonly number[];
 }
 
-// Slot indexes [start, end) into `splitIntoWordsWithMeta(text).parts` that one timed word covers.
+// Slot indexes [start, end) into `splitIntoWords(text, splitChar)` that one timed word covers.
 interface SlotRange {
 	start: number;
 	end: number;
@@ -47,7 +46,6 @@ interface LineSyncFacts {
 	slots: number;
 	timedWords: number;
 	fullyTimed: boolean;
-	backgroundComplete: boolean;
 	trackGaps: readonly TrackGap[];
 }
 
@@ -59,8 +57,9 @@ function lettersOf(text: string, splitChar: string): string {
 
 // A timed word spans several slots only when its letters are exactly those slots joined, so stale word text never merges slots.
 function slotsCoveredBy(parts: readonly string[], slot: number, timed: WordTiming, splitChar: string): number {
-	const letters = lettersOf(timed.text, splitChar);
 	let joined = parts[slot];
+	if (timed.text === joined) return 1;
+	const letters = lettersOf(timed.text, splitChar);
 	let end = slot + 1;
 	while (joined.length < letters.length && end < parts.length && letters.startsWith(joined)) joined += parts[end++];
 	return joined === letters ? end - slot : 1;
@@ -80,7 +79,7 @@ function slotRangesOf(parts: readonly string[], words: readonly WordTiming[], sp
 
 // A word timed over several slots merges words only when two of them hold letters or digits: French spaces "capté ?".
 function mergesWords(parts: readonly string[], { start, end }: SlotRange): boolean {
-	return parts.slice(start, end).filter(hasLetterOrDigit).length > 1;
+	return end - start > 1 && parts.slice(start, end).filter(hasLetterOrDigit).length > 1;
 }
 
 function problemSlotsOf(parts: readonly string[], words: readonly WordTiming[], splitChar: string): number[] {
@@ -94,7 +93,7 @@ function problemSlotsOf(parts: readonly string[], words: readonly WordTiming[], 
 }
 
 function timedWordSlotRanges(text: string, words: readonly WordTiming[], splitChar: string): SlotRange[] {
-	return slotRangesOf(splitIntoWordsWithMeta(text, splitChar).parts, words, splitChar);
+	return slotRangesOf(splitIntoWords(text, splitChar), words, splitChar);
 }
 
 function trackGap(
@@ -111,12 +110,14 @@ function trackGap(
 	return { lineId, track, kind: "partial", timedSlots: slotCount - problemSlots.length, slotCount, problemSlots };
 }
 
-function backgroundGap(line: LyricLine, splitChar: string): TrackGap | null {
+function backgroundGap(line: LyricLine, splitChar: string, syncable: boolean): TrackGap | null {
 	const bgText = backgroundText(line, splitChar) ?? "";
 	if (!bgText.trim()) return null;
-	const parts = splitIntoWordsWithMeta(bgText, splitChar).parts;
 	const backgroundWords = timedSyllables(backgroundTrack(line));
-	if (!hasMainLyrics(line, splitChar)) {
+	// A line-synced line times its background with the line itself.
+	if (syncable && isLineSynced(line) && !backgroundWords.length) return null;
+	const parts = splitIntoWords(bgText, splitChar);
+	if (!syncable) {
 		return {
 			lineId: line.id,
 			track: "background",
@@ -126,34 +127,27 @@ function backgroundGap(line: LyricLine, splitChar: string): TrackGap | null {
 			problemSlots: [],
 		};
 	}
-	// A line-synced line times its background with the line itself.
-	if (isLineSynced(line) && backgroundWords.length === 0) return null;
 	return trackGap(line.id, "background", parts, backgroundWords, splitChar);
-}
-
-function mainGap(line: LyricLine, parts: readonly string[], splitChar: string): TrackGap | null {
-	if (!hasMainLyrics(line, splitChar) || isLineSynced(line)) return null;
-	return trackGap(line.id, "main", parts, timedSyllables(mainTrack(line)), splitChar);
 }
 
 // -- Cache --------------------------------------------------------------------
 
 // A tap replaces one line object, so every other line answers from here and a whole-song pass stays cheap.
 const lineSyncFacts = memoBySplitCharacter((line: LyricLine, splitChar: string): LineSyncFacts => {
-	const parts = splitIntoWordsWithMeta(lineText(line, splitChar), splitChar).parts;
+	const parts = splitIntoWords(lineText(line, splitChar), splitChar);
 	const slots = parts.length;
-	const main = mainGap(line, parts, splitChar);
-	const background = backgroundGap(line, splitChar);
-	const trackGaps = [main, background].filter((gap) => gap !== null);
+	const syncable = hasMainLyrics(line, splitChar);
 	const lineSynced = isLineSynced(line);
+	const words = lineSynced ? [] : timedSyllables(mainTrack(line));
+	const main = syncable && !lineSynced ? trackGap(line.id, "main", parts, words, splitChar) : null;
+	const background = backgroundGap(line, splitChar, syncable);
 	return {
-		syncable: hasMainLyrics(line, splitChar),
-		timed: effectiveBounds(line) !== null,
+		syncable,
+		timed: lineSynced || words.length > 0,
 		slots,
-		timedWords: lineSynced ? slots : (main?.timedSlots ?? slots),
+		timedWords: main?.timedSlots ?? slots,
 		fullyTimed: lineSynced || (slots > 0 && main === null),
-		backgroundComplete: background === null,
-		trackGaps,
+		trackGaps: [main, background].filter((gap) => gap !== null),
 	};
 });
 
@@ -192,15 +186,20 @@ function syncProgress(lines: readonly LyricLine[], granularity: SyncGranularity,
 
 function fullySyncedLineCount(lines: readonly LyricLine[], splitChar: string): number {
 	let count = 0;
-	for (const line of lines)
-		if (isSyncableLine(line, splitChar) && lineSyncFacts(line, splitChar).trackGaps.length === 0) count += 1;
+	for (const line of lines) {
+		if (!line) continue;
+		const facts = lineSyncFacts(line, splitChar);
+		if (facts.syncable && !facts.trackGaps.length) count++;
+	}
 	return count;
 }
 
 function syncGaps(lines: readonly LyricLine[], splitChar: string): SyncGap[] {
-	return lines.flatMap((line, lineIndex) =>
-		lineSyncFacts(line, splitChar).trackGaps.map((gap) => ({ ...gap, lineIndex })),
-	);
+	const gaps: SyncGap[] = [];
+	lines.forEach((line, lineIndex) => {
+		for (const gap of lineSyncFacts(line, splitChar).trackGaps) gaps.push({ ...gap, lineIndex });
+	});
+	return gaps;
 }
 
 function isProjectFullySynced(lines: readonly LyricLine[], splitChar: string): boolean {

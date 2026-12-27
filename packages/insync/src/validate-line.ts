@@ -1,5 +1,5 @@
-import type { SavedLine, SavedTrack } from "./saved-line";
-import { type TrackRule, isWarningRule, validateTrack } from "./validate-track";
+import type { SavedLine } from "./saved-line";
+import { type TrackRule, checkSpan, checkSyllables, isWarningRule } from "./validate-track";
 
 // -- Types --------------------------------------------------------------------
 
@@ -18,59 +18,35 @@ interface LineReport {
 
 // -- Validation ---------------------------------------------------------------
 
-function trackSpanFindings(track: SavedTrack, index: number): LineFinding[] {
-	if (!track.span) return [];
-	const findings: LineFinding[] = [];
-	const [begin, end] = track.span;
-	if (!track.span.every(Number.isFinite)) {
-		findings.push({ track: index, rule: "non-finite-time" });
-	} else {
-		if (begin < 0) findings.push({ track: index, rule: "negative-begin" });
-		if (begin > end) findings.push({ track: index, rule: "begin-after-end" });
-	}
-	if (track.syllables.some((syllable) => syllable.span)) {
-		findings.push({ track: index, rule: "span-and-syllable-times" });
-	}
-	return findings;
-}
-
-function duplicateIdFindings(line: SavedLine): LineFinding[] {
+// Duplicate ids and track order are reported before any timing issues.
+function validateLine(line: SavedLine): LineReport {
+	const report: LineReport = { errors: [], warnings: [] };
+	const add = (track: number, rule: LineRule, syllable?: number) => {
+		const findings = isWarningRule(rule) ? report.warnings : report.errors;
+		findings.push({ track, ...(syllable !== undefined && { syllable }), rule });
+	};
 	const seen = new Set<string>();
-	const findings: LineFinding[] = [];
-	const see = (id: string | undefined, finding: LineFinding) => {
+	const see = (id: string | undefined, track: number, syllable?: number) => {
 		if (id === undefined) return;
-		if (seen.has(id)) findings.push(finding);
+		if (seen.has(id)) add(track, "duplicate-id", syllable);
 		seen.add(id);
 	};
 	line.tracks.forEach((track, index) => {
-		see(track.id, { track: index, rule: "duplicate-id" });
-		track.syllables.forEach((syllable, at) => see(syllable.id, { track: index, syllable: at, rule: "duplicate-id" }));
+		see(track.id, index);
+		track.syllables.forEach((syllable, at) => see(syllable.id, index, at));
 	});
-	return findings;
-}
-
-function trackOrderFindings(line: SavedLine): LineFinding[] {
-	return line.tracks.flatMap((track, index): LineFinding[] => {
-		const expected = index === 0 ? "main" : "bg";
-		return track.role === expected && index < 2 ? [] : [{ track: index, rule: "track-order" }];
-	});
-}
-
-// A line's ids are unique, the main track comes first with at most one background after it, and a track is timed
-// by a span or by its syllables, never both. Imported spans reversed or out of order stay as warnings.
-function validateLine(line: SavedLine): LineReport {
-	const errors: LineFinding[] = [...duplicateIdFindings(line), ...trackOrderFindings(line)];
-	const warnings: LineFinding[] = [];
 	line.tracks.forEach((track, index) => {
-		for (const finding of trackSpanFindings(track, index))
-			(isWarningRule(finding.rule) ? warnings : errors).push(finding);
-		const report = validateTrack(
-			track.syllables.map(({ text, sep, joinsNext, span }) => ({ text, sep, joinsNext: joinsNext === true, span })),
-		);
-		errors.push(...report.errors.map(({ index: syllable, rule }) => ({ track: index, syllable, rule })));
-		warnings.push(...report.warnings.map(({ index: syllable, rule }) => ({ track: index, syllable, rule })));
+		if (track.role !== (index === 0 ? "main" : "bg") || index > 1) add(index, "track-order");
 	});
-	return { errors, warnings };
+	line.tracks.forEach(({ span, syllables }, index) => {
+		const finding = (rule: LineRule, at?: number) => add(index, rule, at);
+		if (span) {
+			checkSpan(span[0], span[1], finding, undefined, span.every(Number.isFinite));
+			if (syllables.some((syllable) => syllable.span)) finding("span-and-syllable-times");
+		}
+		checkSyllables(syllables, "saved", finding);
+	});
+	return report;
 }
 
 // -- Exports ------------------------------------------------------------------

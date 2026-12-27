@@ -50,8 +50,13 @@ function isRefused(outcome: Outcome): outcome is { refused: Refusal } {
 }
 
 function changedLineIds(before: readonly LyricLine[], after: readonly LyricLine[]): string[] {
-	const beforeById = new Map(before.map((line) => [line.id, line]));
-	return after.filter((line) => beforeById.get(line.id) !== line).map((line) => line.id);
+	const beforeById = new Map<string, LyricLine>();
+	for (const line of before) beforeById.set(line.id, line);
+	const changed: string[] = [];
+	after.forEach((line) => {
+		if (beforeById.get(line.id) !== line) changed.push(line.id);
+	});
+	return changed;
 }
 
 // Returning the input root unchanged tells commit there is nothing to write.

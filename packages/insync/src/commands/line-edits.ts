@@ -18,14 +18,16 @@ type PlannedEdit = readonly LineUpdate[] | { refused: Refusal };
 // the edit from its template when the commit folds it.
 function withLineUpdates(root: LyricRoot, updates: readonly LineUpdate[]): Applied {
 	const lines = [...root.lines];
-	const indexById = new Map<string, number>();
-	for (let i = 0; i < lines.length; i++) indexById.set(lines[i].id, i);
+	// An edit straddling two lines can look both up directly without indexing the song.
+	const indexById = updates.length > 2 ? new Map<string, number>() : undefined;
+	if (indexById) {
+		for (let i = 0; i < lines.length; i++) indexById.set(lines[i].id, i);
+	}
 
 	for (const { id, updates: lineUpdates } of updates) {
-		const targetIdx = indexById.get(id);
-		const target = targetIdx !== undefined ? lines[targetIdx] : undefined;
-		if (targetIdx === undefined || !target) continue;
-		lines[targetIdx] = { ...target, ...lineUpdates };
+		const targetIdx = indexById ? indexById.get(id) : root.lines.findLastIndex((line) => line.id === id);
+		if (targetIdx === undefined || targetIdx < 0) continue;
+		lines[targetIdx] = { ...lines[targetIdx], ...lineUpdates };
 	}
 	return applied(
 		{ ...root, lines },
