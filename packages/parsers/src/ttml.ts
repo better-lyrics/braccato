@@ -3,16 +3,7 @@ import { uniqueNames } from "./credits.js";
 import { EXPRESSION_NS, normalizeExpressions } from "./expression.js";
 import { isTtml } from "./formatPredicates.js";
 import { type InstrumentalBreakOptions, insertInstrumentalBreaks } from "./instrumentalBreaks.js";
-import type {
-	MetadataElement,
-	ParagraphElementOrBackground,
-	SongwriterContainer,
-	SpanElement,
-	TranslationContainer,
-	TransliterationContainer,
-	TtmlRoot,
-	TtmlRootObject,
-} from "./ttmlTypes.js";
+import type { MetadataElement, SpanElement, TtmlRoot, TtmlRootObject } from "./ttmlTypes.js";
 import type { Lyric, LyricMetadata, LyricParser, LyricPart } from "./types.js";
 
 /**
@@ -22,39 +13,23 @@ function parseTime(timeStr: string | number | undefined): number {
 	if (!timeStr) return 0;
 	if (typeof timeStr === "number") return timeStr;
 
-	const offsetTimeMatch = timeStr.match(/^([\d.]+)(h|m|s|ms)$/);
-	if (offsetTimeMatch) {
-		const value = Number.parseFloat(offsetTimeMatch[1]);
-		const unit = offsetTimeMatch[2];
-		if (unit === "h") return Math.round(value * 60 * 60 * 1000);
-		if (unit === "m") return Math.round(value * 60 * 1000);
-		if (unit === "s") return Math.round(value * 1000);
-		if (unit === "ms") return Math.round(value);
+	if (/^[\d.]+(?:ms|[hms])$/.test(timeStr)) {
+		const value = Number.parseFloat(timeStr);
+		if (timeStr.endsWith("h")) return Math.round(value * 60 * 60 * 1000);
+		if (timeStr.endsWith("m")) return Math.round(value * 60 * 1000);
+		return Math.round(timeStr.endsWith("ms") ? value : value * 1000);
 	}
 
-	// removes any non-numerical character except dots
-	const parts = timeStr.split(":").map((val) => val.replace(/[^0-9.]/g, ""));
-	let totalMs = 0;
-
-	try {
-		if (parts.length === 1) {
-			// Format: ss.mmm
-			totalMs = Number.parseFloat(parts[0]) * 1000;
-		} else if (parts.length === 2) {
-			// Format: mm:ss.mmm
-			totalMs = Number.parseInt(parts[0], 10) * 60 * 1000 + Number.parseFloat(parts[1]) * 1000;
-		} else if (parts.length === 3) {
-			// Format: hh:mm:ss.mmm
-			totalMs =
-				Number.parseInt(parts[0], 10) * 3600 * 1000 +
-				Number.parseInt(parts[1], 10) * 60 * 1000 +
-				Number.parseFloat(parts[2]) * 1000;
-		}
-
-		return Math.round(totalMs);
-	} catch {
-		return 0;
-	}
+	// parseInt stops at the next colon. Only slice the fields that start later in the clock.
+	const clock = timeStr.replace(/[^0-9.:]/g, "");
+	const first = clock.indexOf(":");
+	if (first < 0) return Math.round(Number.parseFloat(clock) * 1000);
+	const second = clock.indexOf(":", first + 1);
+	if (second >= 0 && clock.includes(":", second + 1)) return 0;
+	const seconds = Number.parseFloat(clock.slice((second < 0 ? first : second) + 1));
+	const minutes = Number.parseInt(second < 0 ? clock : clock.slice(first + 1), 10);
+	const hours = second < 0 ? 0 : Number.parseInt(clock, 10);
+	return Math.round(hours * 3600 * 1000 + minutes * 60 * 1000 + seconds * 1000);
 }
 
 export { parseTime as parseTTMLTime };
@@ -63,14 +38,11 @@ export { parseTime as parseTTMLTime };
 
 function extractAgentMapping(metadataElements: MetadataElement[]): Map<string, string> {
 	const mapping = new Map<string, string>();
-	if (!metadataElements || metadataElements.length === 0) return mapping;
-
-	const agentElements = metadataElements.filter((e) => "agent" in e && e[":@"]);
-
 	let voiceIndex = 0;
-	for (const agent of agentElements) {
-		const originalId = agent[":@"]?.["@_id"];
-		const agentType = agent[":@"]?.["@_type"];
+	for (const agent of metadataElements) {
+		if (!("agent" in agent)) continue;
+		const originalId = agent[":@"]?.id;
+		const agentType = agent[":@"]?.type;
 		if (!originalId) continue;
 
 		if (agentType === "person" || agentType === "character") {
@@ -85,16 +57,11 @@ function extractAgentMapping(metadataElements: MetadataElement[]): Map<string, s
 
 // -- Spans --------------------------------------------
 
-interface NestedSpan {
-	"#text"?: string;
-	span?: NestedSpan[];
-}
-
 /**
  * The text of a timed span. Apple and AMLL both put the word straight inside the timed span, but a
  * document that wraps it in a further untimed span is still readable, so the whole subtree counts.
  */
-function collectSpanText(children: NestedSpan[] | undefined): string {
+function collectSpanText(children: SpanElement[] | undefined): string {
 	if (!children) return "";
 	let text = "";
 	for (const child of children) {
@@ -105,128 +72,113 @@ function collectSpanText(children: NestedSpan[] | undefined): string {
 }
 
 function parseLyricPart(
-	paragraph: ParagraphElementOrBackground[],
+	paragraph: SpanElement[],
 	beginTime: number,
 ): { parts: LyricPart[]; text: string; isWordSynced: boolean } {
+	if (paragraph.length === 1 && paragraph[0]["#text"]) {
+		return { parts: [], text: paragraph[0]["#text"], isWordSynced: false };
+	}
+
 	let text = "";
-	let parts: LyricPart[] = [];
+	const parts: LyricPart[] = [];
 	let isWordSynced = false;
-	let backgroundGroups = 0;
-	const isTimedText = (span: { ":@"?: { "@_begin"?: string }; span?: NestedSpan[] }) =>
-		Boolean(span[":@"]?.["@_begin"]) && collectSpanText(span.span) !== "";
-	const lineHasTimedSpans = paragraph.some((element) =>
-		element[":@"]?.["@_role"] === "x-bg" ? (element.span ?? []).some(isTimedText) : isTimedText(element),
-	);
+	let backgroundGroup = 0;
+	// Adjacent syllables often share a boundary, including across a plain space.
+	let lastEnd: string | undefined;
+	let lastEndMs = 0;
+	const append = (span: SpanElement, isBackground: boolean) => {
+		const words = span["#text"] || collectSpanText(span.span);
+		if (!words) return;
+		let part: LyricPart;
+		if (span["#text"]) {
+			const last = parts[parts.length - 1];
+			part = {
+				startTimeMs: last ? last.startTimeMs + last.durationMs : beginTime,
+				durationMs: 0,
+				words,
+				isBackground,
+			};
+		} else {
+			const meta = span[":@"];
+			const begin = meta?.begin;
+			const startTimeMs = begin === lastEnd ? lastEndMs : parseTime(begin);
+			lastEnd = meta?.end;
+			lastEndMs = parseTime(lastEnd);
+			part = {
+				startTimeMs,
+				durationMs: lastEndMs - startTimeMs,
+				isBackground,
+				words,
+				explicit: meta?.explicit === "true" || meta?.obscene === "true",
+			};
+			if (typeof meta?.expression === "object") part.expression = meta.expression;
+			isWordSynced = true;
+		}
+		if (isBackground) part.backgroundGroup = backgroundGroup;
+		parts.push(part);
+		text += words;
+	};
 
+	const isTimedText = (span: SpanElement) => Boolean(span[":@"]?.begin) && collectSpanText(span.span) !== "";
+	let lineHasTimedSpans: boolean | undefined;
 	for (const element of paragraph) {
-		let isBackground = false;
-		let localP: SpanElement[] = [element];
-
-		if (element[":@"]?.["@_role"] === "x-bg") {
-			// traverse one span in. This is a bg lyric
-			isBackground = true;
-			localP = element.span ?? [];
-			const timedInside = localP.some((child) => child[":@"]?.["@_begin"]);
-			// Timing on the x-bg span itself means the same as timing on one span inside it, in a line that is timed by word.
-			const isTimedItself = element[":@"]?.["@_begin"] && element[":@"]?.["@_end"];
-			if (lineHasTimedSpans && isTimedItself && !timedInside) localP = [element];
+		const meta = element[":@"];
+		if (meta?.role !== "x-bg") {
+			append(element, false);
+			continue;
 		}
-		const group = isBackground ? { backgroundGroup: backgroundGroups } : {};
+
+		const children = element.span ?? [];
 		const partsBefore = parts.length;
-
-		for (const subPart of localP) {
-			if (subPart["#text"]) {
-				text += subPart["#text"];
-				const lastPart = parts[parts.length - 1];
-
-				parts.push({
-					startTimeMs: lastPart ? lastPart.startTimeMs + lastPart.durationMs : beginTime,
-					durationMs: 0,
-					words: subPart["#text"],
-					isBackground,
-					...group,
-				});
-			} else if (subPart.span) {
-				const spanText = collectSpanText(subPart.span);
-				if (!spanText) continue;
-
-				const startTimeMs = parseTime(subPart[":@"]?.["@_begin"]);
-				const endTimeMs = parseTime(subPart[":@"]?.["@_end"]);
-				const explicit = subPart[":@"]?.["@_explicit"] === "true" || subPart[":@"]?.["@_obscene"] === "true";
-
-				parts.push({
-					startTimeMs,
-					durationMs: endTimeMs - startTimeMs,
-					isBackground,
-					...group,
-					words: spanText,
-					...(subPart[":@"]?.expression && { expression: subPart[":@"].expression }),
-					explicit,
-				});
-				text += spanText;
-
-				isWordSynced = true;
-			}
+		// The outer x-bg timing counts as a word only on a word-timed line, and only
+		// when there are no nested timings. The timed words may follow this group.
+		const timedGroup = meta.begin && meta.end && !children.some((child) => child[":@"]?.begin);
+		if (timedGroup) {
+			lineHasTimedSpans ??= paragraph.some((span) =>
+				span[":@"]?.role === "x-bg" ? span.span?.some(isTimedText) : isTimedText(span),
+			);
 		}
-		if (isBackground && parts.length > partsBefore) backgroundGroups++;
+		if (timedGroup && lineHasTimedSpans) append(element, true);
+		else for (const child of children) append(child, true);
+		if (parts.length > partsBefore) backgroundGroup++;
 	}
 
-	if (!isWordSynced) {
-		parts = [];
-	}
-
-	return { parts, text, isWordSynced };
-}
-
-// -- AMLL TTML Namespace Recovery --------------------------------------------
-// Some exporters (AMLL, etc.) use prefixes without declaring them; inject synthetic xmlns to keep parsers happy.
-
-const ELEMENT_PREFIX_REGEX = /<\/?([A-Za-z][\w.-]*):/g;
-const ATTRIBUTE_PREFIX_REGEX = /\s([A-Za-z][\w.-]*):[\w.-]+\s*=/g;
-const DECLARED_PREFIX_REGEX = /xmlns:([A-Za-z][\w.-]*)\s*=/g;
-const ROOT_TT_TAG_REGEX = /<tt\b[^>]*>/;
-
-function declareMissingNamespaces(content: string): string {
-	const rootMatch = content.match(ROOT_TT_TAG_REGEX);
-	if (!rootMatch) return content;
-
-	const rootTag = rootMatch[0];
-	const declared = new Set<string>(["xml", "xmlns"]);
-	for (const match of rootTag.matchAll(DECLARED_PREFIX_REGEX)) {
-		declared.add(match[1]);
-	}
-
-	const used = new Set<string>();
-	for (const match of content.matchAll(ELEMENT_PREFIX_REGEX)) {
-		used.add(match[1]);
-	}
-	for (const match of content.matchAll(ATTRIBUTE_PREFIX_REGEX)) {
-		used.add(match[1]);
-	}
-
-	const missing = [...used].filter((prefix) => !declared.has(prefix));
-	if (missing.length === 0) return content;
-
-	const additions = missing.map((prefix) => ` xmlns:${prefix}="urn:braccato:unbound:${prefix}"`).join("");
-	const patchedRootTag = rootTag.replace(/>$/, `${additions}>`);
-	return content.replace(rootTag, patchedRootTag);
+	return { parts: isWordSynced ? parts : [], text, isWordSynced };
 }
 
 // -- Parser --------------------------------------------
 
-const PARSER_OPTIONS: X2jOptions = {
-	ignoreAttributes: false,
-	attributeNamePrefix: "@_",
-	attributesGroupName: false,
-	textNodeName: "#text",
+// Strip even undeclared prefixes. Keep malformed names distinct from the bare TTML names.
+function localName(name: string): string {
+	const colon = name.indexOf(":");
+	return colon < 0 || name.startsWith("/") || name.includes(":", colon + 1) ? name : name.slice(colon + 1);
+}
+
+const SHARED_OPTIONS: X2jOptions = {
 	trimValues: false,
-	removeNSPrefix: true,
+	jPath: false,
 	preserveOrder: true,
 	allowBooleanAttributes: true,
 	parseAttributeValue: false,
 	parseTagValue: false,
 	htmlEntities: true,
 };
+
+const PARSER_OPTIONS: X2jOptions = {
+	...SHARED_OPTIONS,
+	// In preserveOrder mode attributes already have a separate object.
+	attributeNamePrefix: "",
+	ignoreAttributes: (name) => name === "xmlns" || name.startsWith("xmlns:") || !localName(name),
+	transformTagName: localName,
+	transformAttributeName: (name) => {
+		const attr = localName(name);
+		// Preserve unrelated attributes even if the XML reader reserves their bare names.
+		return attr === "constructor" || attr === "__proto__" || attr === "prototype" ? `@_${attr}` : attr;
+	},
+};
+
+let xmlParser: XMLParser | undefined;
+let expressionParser: XMLParser | undefined;
 
 export interface ParseTTMLOptions extends InstrumentalBreakOptions {
 	/** Used for the outro instrumental when the document's `<body>` carries no `dur`. */
@@ -269,15 +221,24 @@ function findInMetadata(
  * than reaching a caller that has no channel for it.
  */
 function readTtmlRoot(xml: string): TtmlRootObject | null {
+	// Expression channels are identified by namespace URI. Keep declarations
+	// and prefixes until their scopes have been resolved.
 	const expressive = xml.includes(EXPRESSION_NS);
-	const parser = new XMLParser(expressive ? { ...PARSER_OPTIONS, removeNSPrefix: false } : PARSER_OPTIONS);
+	let parser: XMLParser;
+	if (expressive) {
+		expressionParser ??= new XMLParser({ ...SHARED_OPTIONS, ignoreAttributes: false });
+		parser = expressionParser;
+	} else {
+		xmlParser ??= new XMLParser(PARSER_OPTIONS);
+		parser = xmlParser;
+	}
 
 	// A TTML document that arrived inside a JSON string keeps its escaped quotes.
 	const cleanedXml = xml.replace(/\\"/g, '"');
 
 	let rawObj: TtmlRoot;
 	try {
-		rawObj = parser.parse(declareMissingNamespaces(cleanedXml)) as TtmlRoot;
+		rawObj = parser.parse(cleanedXml) as TtmlRoot;
 		if (expressive) normalizeExpressions(rawObj as unknown as Record<string, unknown>[]);
 	} catch {
 		return null;
@@ -296,15 +257,15 @@ function readSongwriters(metadataElements: MetadataElement[]): string[] {
 	const names: string[] = [];
 
 	const listElement = findInMetadata(metadataElements, "songwriters");
-	for (const container of (listElement?.songwriters ?? []) as SongwriterContainer[]) {
+	for (const container of listElement?.songwriters ?? []) {
 		names.push(collectSpanText(container.songwriter));
 	}
 
 	for (const element of metadataElements) {
 		if (!("meta" in element)) continue;
 		const attributes = element[":@"];
-		const key = attributes?.["@_key"];
-		if ((key === "songwriter" || key === "songwriters") && attributes?.["@_value"]) names.push(attributes["@_value"]);
+		const key = attributes?.key;
+		if ((key === "songwriter" || key === "songwriters") && attributes?.value) names.push(attributes.value);
 	}
 
 	return uniqueNames(names);
@@ -313,143 +274,126 @@ function readSongwriters(metadataElements: MetadataElement[]): string[] {
 // A caller reading lines and credits from one document parses its XML once: the credits of the last parse are kept.
 let lastParsedCredits: { xml: string; songwriters: string[] } | null = null;
 
+// Element names are literal. A Composer key may use entity references.
+function mayCreditWriters(xml: string): boolean {
+	return xml.includes("metadata") && (xml.includes("songwriter") || xml.includes("&"));
+}
+
 function songwritersOf(xml: string): string[] {
 	if (lastParsedCredits?.xml === xml) return [...lastParsedCredits.songwriters];
-	return readSongwriters(readMetadataElements(readTtmlRoot(xml)));
+	return mayCreditWriters(xml) ? readSongwriters(readMetadataElements(readTtmlRoot(xml))) : [];
 }
 
 export function parseTTMLContent(xml: string, options: ParseTTMLOptions = {}): ParsedTTML {
 	const ttContainer = readTtmlRoot(xml);
-	lastParsedCredits = { xml, songwriters: readSongwriters(readMetadataElements(ttContainer)) };
-	if (!ttContainer) return { lyrics: [], isWordSynced: false };
+	const metadataElements = readMetadataElements(ttContainer);
+	lastParsedCredits = mayCreditWriters(xml) ? { xml, songwriters: readSongwriters(metadataElements) } : null;
+	if (!ttContainer?.tt) return { lyrics: [], isWordSynced: false };
 
 	const tt = ttContainer.tt;
-	if (!tt) return { lyrics: [], isWordSynced: false };
-
 	const ttBodyContainer = tt.find((e) => e.body);
 	const ttBody = ttBodyContainer?.body;
 	const ttMeta = ttBodyContainer?.[":@"];
 
-	const language = ttContainer[":@"]?.["@_lang"] || ttMeta?.["@_lang"];
+	const language = ttContainer[":@"]?.lang || ttMeta?.lang;
 
 	if (!ttBody) return { lyrics: [], isWordSynced: false, language };
 
-	const lyrics = new Map<string, Lyric>();
-	const lyricIds: Record<string, string[]> = {};
-
-	const metadataElements = readMetadataElements(ttContainer);
+	const lyrics: Lyric[] = [];
+	const translationsElement = findInMetadata(metadataElements, "translations");
+	const transliterationsElement = findInMetadata(metadataElements, "transliterations");
+	const byKey = translationsElement || transliterationsElement ? new Map<string, Lyric[]>() : null;
 	const agentMapping = extractAgentMapping(metadataElements);
 
 	const lines = ttBody.flatMap((e) => e.div ?? []).filter((e) => e != null && "p" in e);
-
-	const hasTimingData = lines.length > 0 && lines[0][":@"] !== undefined;
-	if (!hasTimingData) {
-		return { lyrics: [], isWordSynced: false, language };
-	}
+	if (!lines[0]?.[":@"]) return { lyrics: [], isWordSynced: false, language };
 
 	let isWordSynced = false;
 
 	for (const line of lines) {
 		const meta = line[":@"];
-		if (!meta?.["@_begin"]) continue;
+		if (!meta?.begin) continue;
 
-		const beginTimeMs = parseTime(meta["@_begin"]);
-		const endTimeMs = parseTime(meta["@_end"]);
+		const beginTimeMs = parseTime(meta.begin);
+		const endTimeMs = parseTime(meta.end);
 
 		const partParse = parseLyricPart(line.p, beginTimeMs);
 		if (partParse.isWordSynced) isWordSynced = true;
 
-		const rawAgent = meta["@_agent"];
+		const rawAgent = meta.agent;
 		const normalizedAgent = rawAgent ? (agentMapping.get(rawAgent) ?? rawAgent) : undefined;
 
-		// A key repeated across lines (a chorus, say) has to stay one entry per line, so each occurrence
-		// gets a suffixed id and the key keeps its list of them for translations to fan back out over.
-		const rawKey = meta["@_key"];
-		let id: string;
-		if (rawKey) {
-			const seen = lyricIds[rawKey];
-			if (seen) seen.push(`${rawKey}_${seen.length + 1}`);
-			else lyricIds[rawKey] = [`${rawKey}_1`];
-			const ids = lyricIds[rawKey];
-			id = ids[ids.length - 1];
-		} else {
-			id = String(lyrics.size);
-		}
-
-		lyrics.set(id, {
+		const rawKey = meta.key;
+		const lyric: Lyric = {
 			agent: normalizedAgent,
 			durationMs: endTimeMs - beginTimeMs,
 			parts: partParse.parts,
 			startTimeMs: beginTimeMs,
 			words: partParse.text,
-			key: rawKey ?? id,
-		});
-	}
-
-	const forEachLineWithKey = (forKey: string, apply: (line: Lyric) => void) => {
-		const ids = lyricIds[forKey];
-		if (!ids) return;
-		for (const id of ids) {
-			const line = lyrics.get(id);
-			if (line) apply(line);
+			key: rawKey ?? String(lyrics.length),
+		};
+		lyrics.push(lyric);
+		// A repeated chorus can share one key. Its translation belongs to every occurrence.
+		if (rawKey && byKey) {
+			const matches = byKey.get(rawKey);
+			if (matches) matches.push(lyric);
+			else byKey.set(rawKey, [lyric]);
 		}
-	};
+	}
 
 	// -- Translations --------------------------------------------
 	// Two dialects reach this parser. Apple hangs the language off each `<translation>` and the line
 	// key off the `<text>` inside it; the dialect this package shipped first hangs the language off
 	// `<translations>` and the line key off `<translation>`. Both are read.
-	const translationsElement = findInMetadata(metadataElements, "translations");
 	if (translationsElement) {
-		const outerLang = translationsElement[":@"]?.["@_lang"];
-		const containers = (translationsElement.translations ?? []) as TranslationContainer[];
+		const outerLang = translationsElement[":@"]?.lang;
+		const containers = translationsElement.translations ?? [];
 
 		for (const container of containers) {
-			const lang = container[":@"]?.["@_lang"] ?? outerLang;
-			const containerFor = container[":@"]?.["@_for"];
+			const lang = container[":@"]?.lang ?? outerLang;
+			const containerFor = container[":@"]?.for;
 
 			for (const item of container.translation ?? []) {
-				const forKey = item[":@"]?.["@_for"] ?? containerFor;
+				const forKey = item[":@"]?.for ?? containerFor;
 				// The whole subtree, so a `<text>` that wraps its translation in further elements reads
 				// the same as a bare one. 0.1.x used textContent and gathered it the same way.
 				const text = collectSpanText(item.text);
 				if (!lang || !text || !forKey) continue;
 
-				forEachLineWithKey(forKey, (line) => {
+				for (const line of byKey?.get(forKey) ?? []) {
 					if (!line.translations) line.translations = {};
 					line.translations[lang] = text;
 					// `translation` predates `translations` in this package's published shape. The first
 					// language wins so a consumer reading it keeps getting one stable answer.
 					if (!line.translation) line.translation = { text, lang };
-				});
+				}
 			}
 		}
 	}
 
 	// -- Transliterations --------------------------------------------
-	const transliterationsElement = findInMetadata(metadataElements, "transliterations");
 	if (transliterationsElement) {
-		const containers = (transliterationsElement.transliterations ?? []) as TransliterationContainer[];
+		const containers = transliterationsElement.transliterations ?? [];
 
 		for (const container of containers) {
 			for (const item of container.transliteration ?? []) {
-				const forKey = item[":@"]?.["@_for"];
+				const forKey = item[":@"]?.for;
 				// A `for` also reaches this loop on a child that is not a `<text>`, and that child has no
 				// paragraph to read, so the item is passed over rather than parsed.
 				const paragraph = item.text;
 				if (!forKey || !paragraph) continue;
 
-				forEachLineWithKey(forKey, (line) => {
+				for (const line of byKey?.get(forKey) ?? []) {
 					const parseResult = parseLyricPart(paragraph, line.startTimeMs);
 					line.romanization = parseResult.text;
 					if (parseResult.parts.length > 0) line.timedRomanization = parseResult.parts;
-				});
+				}
 			}
 		}
 	}
 
-	const songDurationMs = ttMeta?.["@_dur"] ? parseTime(ttMeta["@_dur"]) : (options.songDurationMs ?? 0);
-	const lyricArray = insertInstrumentalBreaks(Array.from(lyrics.values()), songDurationMs, options.instrumentalGapMs);
+	const songDurationMs = ttMeta?.dur ? parseTime(ttMeta.dur) : (options.songDurationMs ?? 0);
+	const lyricArray = insertInstrumentalBreaks(lyrics, songDurationMs, options.instrumentalGapMs);
 
 	return { lyrics: lyricArray, isWordSynced, language };
 }
