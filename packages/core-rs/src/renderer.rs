@@ -509,6 +509,8 @@ pub struct View {
     credits_curves: Vec<Curve>,
     /// The host elements the renderer moves with the credits, and where it last put them.
     riders: Vec<Rider>,
+    /// How far down the stage's credits their riders belong, from where the page lays them out.
+    credits_text_bottom: f32,
     /// Until when scroll events are taken for the page settling rather than a reader.
     settling_until: f64,
     /// Frames still to start before they stop being taken for it.
@@ -667,6 +669,7 @@ impl View {
             credits_color_from: [0.0; 4],
             credits_curves: Vec::new(),
             riders: Vec::new(),
+            credits_text_bottom: 0.0,
             settling_until: 0.0,
             settling_frames: 0,
             own_scroll_detection: true,
@@ -1086,8 +1089,9 @@ impl View {
     /// Moves the view into `host`: the canvas and the container go with it.
     pub fn set_host(&mut self, host: HtmlElement) {
         if !self.host.is_same_node(Some(&host)) {
-            self.host.class_list().remove_1("brs-host").ok();
+            self.host.class_list().remove_2("brs-host", "brs-stage").ok();
             host.class_list().add_1("brs-host").ok();
+            host.class_list().toggle_with_force("brs-stage", self.stage).ok();
             self.host = host;
         }
         if !self.host.is_same_node(self.canvas.parent_node().as_ref()) {
@@ -1302,6 +1306,11 @@ impl View {
             && self.program.values.values().any(|v| v.contains("responsive(") || v.contains("vw"))
         {
             env.page_width = self.win.inner_width().ok().and_then(|n| n.as_f64()).map(|w| w as f32);
+        }
+        if matches!(env.mode, LayoutMode::Pip | LayoutMode::PipStage) {
+            let side = |n: Result<JsValue, JsValue>| n.ok().and_then(|n| n.as_f64()).map(|n| n as f32);
+            env.portrait =
+                side(self.win.inner_width()).zip(side(self.win.inner_height())).map(crate::program::is_portrait);
         }
         env.reduced_motion |=
             self.win.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches());
@@ -1708,6 +1717,7 @@ impl View {
             }
         }
         let container = &self.container;
+        self.host.class_list().toggle_with_force("brs-stage", self.stage).ok();
         if !self.stage {
             let _ = container.remove_attribute("data-layout");
             let _ = container.remove_attribute("data-stage-duet");
@@ -1817,7 +1827,31 @@ impl View {
         }
 
         let vh = self.viewport.height;
-        let top = self.environment.top(&measured, &self.theme, vh);
+        let riders = self.find_riders();
+        if let (true, Some(shell), Some(credits)) = (self.stage, &dom_.credits, &mut measured.credits) {
+            // The page lays the riders out below the credits' text, which takes no room there.
+            let below_text = |element: &HtmlElement| element.offset_top() + element.offset_height();
+            // Unchecked: another window's elements are not this window's HTMLElement.
+            let text = shell.first_element_child().map_or(0, |e| below_text(e.unchecked_ref()));
+            let bottoms = riders.iter().filter(|rider| rider.in_credits).map(|rider| below_text(&rider.element));
+            let below = (bottoms.max().unwrap_or(text) - text).max(0) as f32;
+            let padding = self.theme.typography.credit_stage_padding[1].max(0.);
+            self.credits_text_bottom = credits.geometry.height - padding - text as f32;
+            credits.geometry.height += below;
+            if let Some([start, end]) = &mut credits.geometry.stage_span {
+                let left = self.container.get_bounding_client_rect().left() as f32 + credits.geometry.left;
+                for rider in self.riders_content(&riders) {
+                    *start = start.min(rider.left() as f32 - left);
+                    *end = end.max(rider.right() as f32 - left);
+                }
+            }
+            set_style(shell, "height", &format!("{}px", credits.geometry.height));
+        }
+        let top = if song.no_lyrics && self.environment.mode == crate::program::LayoutMode::Pip {
+            ((vh - measured.content_height) / 2.).max(0.)
+        } else {
+            self.environment.top(&measured, &self.theme, vh)
+        };
         let bottom = if song.no_lyrics { 0. } else { self.environment.bottom(&measured, &self.theme, vh, top) };
         for (edge, value) in [("top", top), ("bottom", bottom), ("left", 0.), ("right", 0.)] {
             let px = format!("{value}px");
@@ -1859,7 +1893,7 @@ impl View {
         if prior.settle && !self.stage {
             self.settle(&prior, &measured);
         }
-        self.riders = self.find_riders();
+        self.riders = riders;
         self.outer_sizes = self.outer_sizes();
         self.windows = Windows::default();
         self.measured = Some(measured);
@@ -1978,6 +2012,16 @@ impl View {
         riders
     }
 
+    /// Where what the riders hold is on the page. A rider itself may span the whole row.
+    fn riders_content(&self, riders: &[Rider]) -> Vec<web_sys::DomRect> {
+        let Ok(range) = dom::doc_of(&self.host).create_range() else { return Vec::new() };
+        let content = |rider: &Rider| {
+            range.select_node_contents(&rider.element).ok()?;
+            Some(range.get_bounding_client_rect()).filter(|rect| rect.width() > 0.)
+        };
+        riders.iter().filter(|rider| rider.in_credits).filter_map(content).collect()
+    }
+
     /// Moves the riders in the credits by `credits_dy` from where the page laid them out, at
     /// `opacity`, and the ones after the lines by `tail_dy`.
     fn place_riders(&mut self, credits_dy: f32, opacity: f32, tail_dy: f32) {
@@ -1993,6 +2037,12 @@ impl View {
                 let _ = rider.element.style().remove_property("translate");
             } else {
                 set_style(&rider.element, "translate", &format!("0 {dy:.2}px"));
+            }
+            if self.stage && opacity < 1. {
+                let blur = stage::HANDOFF_BLUR_PX * (1. - opacity);
+                set_style(&rider.element, "filter", &format!("blur({blur:.2}px)"));
+            } else {
+                let _ = rider.element.style().remove_property("filter");
             }
         }
         // The opacity goes on the credits, as the DOM renderer's stage set it: its stylesheet hides
@@ -2716,12 +2766,7 @@ impl View {
             crate::backdrop::paint(
                 &mut self.compositor.quads,
                 &self.theme.typography.backdrop,
-                [
-                    0.,
-                    -scene.canvas_top,
-                    self.canvas_size.0,
-                    if self.stage { self.canvas_size.1 } else { measured.content_height },
-                ],
+                [0., -scene.canvas_top, self.canvas_size.0, measured.content_height],
                 1.,
             );
         }
@@ -2888,6 +2933,7 @@ impl View {
             _ if self.stage => (0.0, 0.0),
             _ => (scene.rest(layout, self.dpr) + offset, 1.0),
         };
+        let stage_opacity = opacity;
         let at = index as f32;
         let focus_lines = if self.stage {
             0.
@@ -3024,6 +3070,9 @@ impl View {
         }
         opacity *= look.opacity;
         let mut line_blur = look.blur;
+        if self.stage {
+            line_blur += stage::HANDOFF_BLUR_PX * (1. - stage_opacity);
+        }
         if has_browsing {
             let share = state.browse.at(now_ms, browse_timing.0, browse_timing.1) * (1.0 - hovered);
             if share > 0.0 {
@@ -3221,7 +3270,9 @@ impl View {
             if !self.credits_curves.is_empty() {
                 pass.moving = true;
             }
-            credits_motion = (y + canvas_top - credits.geometry.top, if self.stage { stage_opacity } else { 1.0 });
+            // The page stacks every row of the stage at its top.
+            let laid_out = if self.stage { -self.credits_text_bottom } else { credits.geometry.top };
+            credits_motion = (y + canvas_top - laid_out, if self.stage { stage_opacity } else { 1.0 });
             if stage_opacity > 0.001 && y + credits.geometry.height > 0.0 && y < view_h {
                 if self.credits_texture.is_none() {
                     self.profile.lap(profile::Phase::Paint);
@@ -3289,7 +3340,10 @@ impl View {
                         self.theme.rest_scale,
                         &self.theme.typography,
                     );
-                    texture.place(&mut self.compositor.quads[first..]);
+                    let mut quads = self.compositor.quads.split_off(first);
+                    texture.place(&mut quads);
+                    let blur = if self.stage { stage::HANDOFF_BLUR_PX * (1. - stage_opacity) } else { 0. };
+                    self.compositor.line(first..first, false, texture.upload, 0., blur, self.dpr, (&[], &quads, &[]));
                 }
             }
         }
@@ -3371,7 +3425,8 @@ impl View {
         let current = roles.iter().position(|r| *r == Role::Current).unwrap_or(0);
         self.windows.stage_near = current.saturating_sub(2)..current + 3;
         self.windows.paint = None;
-        if roles != self.stage_roles {
+        let remeasured = roles == self.stage_roles;
+        if !remeasured {
             // As the DOM renderer marked them, for a host that styles or sizes around the sung line.
             if let Some(dom_) = &self.dom {
                 let elements = dom_.lines.iter().map(|l| &l.element).chain(dom_.credits.iter());
@@ -3402,6 +3457,10 @@ impl View {
                 motion.from_y = y + gap;
                 motion.to_y = y + gap;
             }
+            // Nobody took or left the stage, so only a new layout can have moved a row: it holds still.
+            if remeasured {
+                motion.hold(y);
+            }
             let credits_fade = (item.kind == stage::Kind::Credits).then_some(self.theme.credits_fade_s);
             motion.retarget(y, visible, now_ms, instant, credits_fade);
             moving_until = moving_until.max(motion.moving_until());
@@ -3410,6 +3469,7 @@ impl View {
 
         // The box around the sung lines, as the host draws a plate behind them.
         let scale = self.theme.active_scale;
+        let inset = stage::ROW_INSET_EM * self.theme.typography.size;
         let area = roles
             .iter()
             .enumerate()
@@ -3420,7 +3480,9 @@ impl View {
             .filter_map(|(i, _)| {
                 let layout = measured.lines.get(i).or(measured.credits.as_ref().map(|c| &c.geometry))?;
                 let y = rests[i].0;
-                let [start, end] = layout.stage_span.unwrap_or([0., layout.width]);
+                let [start, end] = layout.stage_span.map_or([0., layout.width], |[a, b]| {
+                    [(a - inset).max(-layout.left), (b + inset).min(layout.width + layout.left)]
+                });
                 let (w, h) = ((end - start) * scale, layout.height * scale);
                 Some([
                     layout.left + layout.origin_x * (1.0 - scale) + start * scale,
@@ -3478,7 +3540,7 @@ impl Drop for View {
         self.release_textures();
         self.canvas.remove();
         self.container.remove();
-        self.host.class_list().remove_1("brs-host").ok();
+        self.host.class_list().remove_2("brs-host", "brs-stage").ok();
     }
 }
 

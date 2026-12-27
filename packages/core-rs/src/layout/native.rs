@@ -537,8 +537,9 @@ impl Typesetter {
                 if stage { style.credit_stage_padding } else { [style.credit_padding[0], style.credit_padding[1]] };
             small.typography.padding = pad_top.max(0.);
             small.typography.leading = style.credit_leading;
+            small.typography.balance = stage;
             small.typography.align =
-                style.credit_align.or(if stage { Some(Align::Center) } else { small.typography.align });
+                if stage { Some(Align::Center) } else { style.credit_align.or(small.typography.align) };
             if !style.credit_family.is_empty() {
                 small.typography.family.clone_from(&style.credit_family);
             }
@@ -715,7 +716,9 @@ impl Typesetter {
                 lang,
                 size,
                 weight,
-                balance: style.balance && kind == RowKind::Main && row.is_some(),
+                balance: style.balance
+                    && kind == RowKind::Main
+                    && (row.is_some() || owner == Owner::Icon && !self.no_lyrics),
                 variations: &style.variations,
                 width: width - inset * 2.,
                 leading,
@@ -777,7 +780,7 @@ impl Typesetter {
             let available = paragraph.width;
             let row_align = paragraph.align;
             let (ink, metrics) = self.shape(paragraph);
-            if stage.is_some() && metrics.width > 0. {
+            if metrics.width > 0. {
                 let free = (available - metrics.width).max(0.);
                 let start = x + match row_align {
                     Align::Left => 0.,
@@ -797,6 +800,9 @@ impl Typesetter {
                     Align::Center => space / 2.,
                 };
                 let rect = Rect { x: inset + offset, y: y - t, w: metrics.width + l + r, h: metrics.height + t + b };
+                if let Some([lo, hi]) = &mut geometry.stage_span {
+                    (*lo, *hi) = (lo.min(rect.x), hi.max(rect.right()));
+                }
                 if style.pill[3] > 0. {
                     slots.push(Slot {
                         ink: Ink::Pill { radius: style.pill_radius, solid: style.pill_solid },
@@ -898,10 +904,9 @@ impl Typesetter {
             } else {
                 style.translation.size
             },
-            line_box: if line.instrumental || line.blank {
-                style.line_box
-            } else {
-                style.stage_box.unwrap_or(style.line_box)
+            line_box: match style.stage_box {
+                Some(_) if line.instrumental || line.blank => LineBox::default(),
+                stage_box => stage_box.unwrap_or(style.line_box),
             },
         };
 
@@ -1191,6 +1196,42 @@ mod tests {
         let stage = engine.measure(960., true, &song, &theme).unwrap().credits.unwrap();
         assert_eq!(stage.geometry.origin_x, stage.geometry.width / 2., "stage credits centre");
         assert!(top(&stage) < theme.typography.padding / 2., "stage credits pad by 0.1em");
+    }
+
+    #[test]
+    fn regression_stage_plates_skip_notes_and_credits_ignore_the_panels_side() {
+        let mut p = crate::program::ThemeProgram::default();
+        for (k, v) in [
+            ("line-bg-color", "#fff"),
+            ("line-stage-background", "#000"),
+            ("credits-align", "left"),
+            ("credits-font-size", "20px"),
+        ] {
+            p.values.insert(format!("--blyrics-{k}"), v.into());
+        }
+        let host = crate::program::Host { mode: crate::program::LayoutMode::Stage, ..Default::default() };
+        let theme = host.resolve(&p, (960., 540.));
+        let sung = crate::model::Lyric { words: "Hello".into(), duration_ms: 1000., ..Default::default() };
+        let note = crate::model::Lyric {
+            is_instrumental: true,
+            words: String::new(),
+            start_time_ms: 1000.,
+            duration_ms: 9000.,
+            ..Default::default()
+        };
+        let mut song =
+            crate::song::build_song(&[sung, note], &[], &Default::default(), &theme.settings, Default::default());
+        song.credits = Some("A songwriter".into());
+        let mut engine = Typesetter::bundled();
+        let credits = engine.measure(960., true, &song, &theme).unwrap().credits.unwrap().geometry;
+        let note = song.lines.iter().position(|line| line.instrumental).unwrap();
+        let plate =
+            |engine: &mut Typesetter, i: usize| engine.take_line(i, &song.lines[i], &theme).unwrap().line_box.fill[3];
+        assert_eq!((plate(&mut engine, 0), plate(&mut engine, note)), (1., 0.));
+
+        let [start, end] = credits.stage_span.unwrap();
+        assert!((start + end - credits.width).abs() < 1., "centred: {start}..{end} of {}", credits.width);
+        assert!(end - start < 480., "the span is the text's, not the stage's");
     }
 
     #[test]

@@ -205,7 +205,7 @@ Without a duration, lead blur still switches on during the two-second lead.
 `--blyrics-credits-hover-color` and `--blyrics-credits-hover-opacity` override
 the corresponding values while the pointer is over the credits. Keep the footer
 inside the renderer host. For karaoke plates, use the stage layout event’s
-text bounds and add your own padding.
+bounds, which leave 0.25em beside the text, and add your own padding.
 
 ## Authoring TTML
 

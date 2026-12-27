@@ -1120,11 +1120,12 @@ fn draw_line<const EFFECTS: bool>(
     }
 
     let line_box = layout.line_box;
+    let romanization_active = layout.romanization_active.filter(|_| !theme.typography.romanization_rests);
     let sung_looks = !theme.typography.active_backdrop.is_empty()
         || line_box.active_fill.is_some()
         || line_box.active_border.is_some()
         || layout.static_active.is_some()
-        || layout.romanization_active.is_some();
+        || romanization_active.is_some();
     let active = if sung_looks { active_share(line, phase, moment, theme) } else { 0.0 };
     let singing = phase == Phase::Live && moment.lyric >= line.start_s && moment.lyric < line.end_s();
     let keep_sweep = singing && moment.sync == SyncType::Richsync && theme.word_unsung.is_some();
@@ -1596,7 +1597,7 @@ fn draw_line<const EFFECTS: bool>(
                 };
                 let color = match slot.owner {
                     Owner::Pill => layout.pill_color,
-                    Owner::Romanization => sung(layout.romanization_color, layout.romanization_active),
+                    Owner::Romanization => sung(layout.romanization_color, romanization_active),
                     Owner::Translation => sung(layout.static_color, layout.static_active),
                     _ => layout.static_color,
                 };
@@ -2201,6 +2202,10 @@ pub(crate) fn paint_static(
             for slot in &layout.slots {
                 left = left.min(slot.rect.x);
                 right = right.max(slot.rect.right());
+            }
+            // Includes what the host puts below the text on the stage.
+            if let Some([start, end]) = layout.geometry.stage_span {
+                (left, right) = (left.min(start), right.max(end));
             }
             if right > left {
                 rect.x = left;

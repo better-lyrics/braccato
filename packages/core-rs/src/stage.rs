@@ -15,6 +15,10 @@ pub const MOVE_EASING: Easing = Easing::Bezier(0.2, 0.0, 0.0, 1.0);
 pub const SHOW_MS: f64 = 300.0;
 pub const SHOW_DELAY_MS: f64 = 70.0;
 pub const HIDE_MS: f64 = 220.0;
+/// A line sharpens as it takes the stage and blurs as it leaves.
+pub const HANDOFF_BLUR_PX: f32 = 3.0;
+/// The room beside a row's text, in container font sizes. A plate behind the row includes it.
+pub const ROW_INSET_EM: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -157,6 +161,13 @@ impl Motion {
     pub fn moving_until(&self) -> f64 {
         let fade_ms = if self.visible { SHOW_DELAY_MS + self.entrance().0 } else { HIDE_MS };
         (self.moved_ms + MOVE_MS).max(self.faded_ms + fade_ms)
+    }
+
+    /// Rests at `y` at once, letting a fade run on.
+    pub fn hold(&mut self, y: f32) {
+        self.from_y = y;
+        self.to_y = y;
+        self.moved_ms = f64::NEG_INFINITY;
     }
 
     /// Heads for a new rest. A line coming into view rises from where it was queued; `instant`

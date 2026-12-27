@@ -291,7 +291,7 @@ impl Renderer {
         crate::backdrop::paint(
             &mut self.compositor.quads,
             &theme.typography.backdrop,
-            [0., -offset, width, if self.timeline.is_some() { height } else { self.measured.content_height }],
+            [0., -offset, width, self.measured.content_height],
             1.,
         );
         let timing = |i: usize| {
@@ -387,13 +387,16 @@ impl Renderer {
             let mut d = LineDistance::new(distance, line.start_s, end, lyric);
             let effects = &theme.line_effects;
             d.inputs = Inputs::for_line(line, lyric, distance, effects.uses_cues(), frame);
-            let look = if plain {
+            let mut look = if plain {
                 crate::theme::LineLook::PLAIN
             } else if lyric < line.start_s && (phase == Phase::Live || self.playing && theme.lead_blur_timing.0 > 0.) {
                 theme.lead_in(effects.at(d), line.start_s - lyric, phase == Phase::Live)
             } else {
                 effects.at(d)
             };
+            if self.timeline.is_some() {
+                look.blur += crate::stage::HANDOFF_BLUR_PX * (1. - visibility);
+            }
             let placement = Placement {
                 x: g.left,
                 y: 0.,
