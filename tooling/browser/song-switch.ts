@@ -107,6 +107,7 @@ runCheck(async check => {
         rules: [{ conditions: [], values }], sync: "richsync", playing: true, host: { mode: "scroll", root: 16 },
       });
       view.setLyrics(lyrics(true), { mount, songKey: "edited" });
+      await firstFrame(() => view.renderer);
       await play(1, 60);
       await play(35, 180);
       far = scroller.scrollTop;

@@ -70,8 +70,16 @@ const fontUrl = "/fixture.woff2";
 await core.load(undefined, { fonts: [{ url: fontUrl }] });
 window.fixtureFont = core.decodeWebFont(new Uint8Array(await (await fetch(fontUrl)).arrayBuffer()));
 if (!navigator.gpu) await (await import("/pkg/webgl/braccato_gl.js")).default();
+// Software WebGPU can still be compiling pipelines when the fixture's settling time expires.
+window.firstFrame = async renderer => {
+  const deadline = realNow() + 15000;
+  while (!renderer()?.stats().drawnFrames) {
+    if (realNow() >= deadline) throw new Error("Timed out waiting for the first lyrics frame");
+    await new Promise(realFrame);
+  }
+};
 let view, ticker, scroller, button, seeks;
-window.start = ({ hostFirst = false, playing = true, synced = true, words = false, lines = 40, at = 24 }) => {
+window.start = ({ hostFirst = false, playing = true, synced = true, words = false, lines = 40, at = 24 }, waitForFrame) => {
   clearInterval(ticker);
   thaw();
   view?.destroy();
@@ -125,6 +133,7 @@ window.start = ({ hostFirst = false, playing = true, synced = true, words = fals
   window.seek = seconds => { at += seconds; tick() };
   tick();
   ticker = setInterval(tick, 20);
+  if (waitForFrame) return firstFrame(() => view.renderer);
 };
 // Another song, as Better Lyrics puts one up: the player reads a stopped zero between songs, the
 // view may be cleared first, the player clock reset, and the wrapper may slide the new lines in from
@@ -193,7 +202,8 @@ window.elementAt = async seconds => {
   element.currentTime = seconds;
   element.playing = false;
   scroller.append(element);
-  await new Promise(done => setTimeout(done, 1500));
+  await firstFrame(() => element.renderer);
+  await new Promise(realFrame);
   return scroller.scrollTop;
 };
 // \`<braccato-lyrics>\` that is its own scroller, as 1.x's element could be, paused at a time. With
@@ -217,7 +227,8 @@ window.selfScrolling = async ({ seconds, line, early = false, theme }) => {
   element.playing = false;
   scroller.append(element);
   if (early) defineLyricsElement(tag);
-  await new Promise(done => setTimeout(done, 1500));
+  await firstFrame(() => element.renderer);
+  await new Promise(realFrame);
   const box = element.querySelector('.blyrics--line[data-line-number="' + line + '"]')?.getBoundingClientRect();
   return { scrolled: element.scrollTop, top: box?.top ?? null, bottom: box?.bottom ?? null };
 };
@@ -313,7 +324,7 @@ export class Check {
   }
 
   async start(options: ViewOptions, settleMs = 1700) {
-    await this.evaluate(`start(${JSON.stringify(options)})`);
+    await this.evaluate(`start(${JSON.stringify(options)}, ${!!settleMs})`);
     await sleep(settleMs);
   }
 
