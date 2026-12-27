@@ -104,7 +104,7 @@ runCheck(async check => {
         return { ...part, durationMs: 5000, parts: [part] };
       }), {});
       view.setTime(.1, false);
-      for (let i = 0; i < 120 && !view.stats().drawnFrames; i++) await new Promise(requestAnimationFrame);
+      await firstFrame(() => view);
       // The shader for plain panels takes over once it is compiled.
       const settled = () => !panel || gradient || last.endsWith("fs_panels");
       for (let i = 0; i < 120 && !settled(); i++) {

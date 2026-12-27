@@ -111,27 +111,36 @@ impl Atlas {
     fn place(&mut self, job: &BlurJob, source: &[Quad], dpr: f32, gpu: &mut Gpu) -> Option<Quad> {
         let sigma_px = job.sigma * dpr;
         // What the job covers, and three sigma around it where the blur still shows.
-        let mut region = source
+        let bounds = source
             .iter()
             .map(|q| Rect { x: q.rect[0], y: q.rect[1], w: q.rect[2], h: q.rect[3] })
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
-        let mut ds = coarseness(sigma_px, self.compact, region.w.max(region.h) * dpr);
-        region = region.expand(3.0 * job.sigma, 3.0 * job.sigma);
-        // A job wider than a row (a long line blurred at a high pixel ratio) is drawn coarser
-        // until it fits; its blur hides the difference.
-        let size = |ds: f32| ((region.w * dpr / ds).ceil() + 2.0, (region.h * dpr / ds).ceil() + 2.0);
-        while (size(ds).0 > Self::ROW_WIDTH || size(ds).1 > crate::gpu::MAX_ATLAS as f32) && ds < 256.0 {
+        let mut ds = coarseness(sigma_px, self.compact, bounds.w.max(bounds.h) * dpr);
+        // Keep the sampling grid anchored to the ink. Fractional padding slides the glyphs
+        // across texel centres as the glow shrinks, making entire rows of samples blink.
+        // An oversized job can take a coarser grid, so round the padding at the chosen scale.
+        let (scale, pad, w, h) = loop {
+            let scale = dpr / ds;
+            let pad = (3.0 * sigma_px / ds).ceil();
+            let border = 2.0 * (pad + 1.0);
+            let w = (bounds.w * scale).ceil() + border;
+            let h = (bounds.h * scale).ceil() + border;
+            if w <= Self::ROW_WIDTH && h <= crate::gpu::MAX_ATLAS as f32 {
+                break (scale, pad, w, h);
+            }
+            if ds >= 256.0 {
+                return None;
+            }
             ds *= 2.0;
-        }
-        let scale = dpr / ds;
-        let (w, h) = size(ds);
+        };
+        let region = bounds.expand(pad / scale, pad / scale);
         let shelf = &mut self.shelf;
         if shelf.x + w > Self::ROW_WIDTH {
             (shelf.x, shelf.y, shelf.height) = (0.0, shelf.y + shelf.height, 0.0);
         }
         let (x, y) = (shelf.x, shelf.y);
-        if w > Self::ROW_WIDTH || y + h > crate::gpu::MAX_ATLAS as f32 {
+        if y + h > crate::gpu::MAX_ATLAS as f32 {
             return None;
         }
         shelf.x += w;
@@ -150,8 +159,8 @@ impl Atlas {
         self.quads.extend(source.iter().map(|q| {
             let mut q = *q;
             q.rect = [
-                (q.rect[0] - region.x) * scale + x + 1.0,
-                (q.rect[1] - region.y) * scale + y + 1.0,
+                (q.rect[0] - bounds.x) * scale + x + 1.0 + pad,
+                (q.rect[1] - bounds.y) * scale + y + 1.0 + pad,
                 q.rect[2] * scale,
                 q.rect[3] * scale,
             ];
