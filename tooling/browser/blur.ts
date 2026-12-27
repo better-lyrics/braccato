@@ -39,7 +39,7 @@ runReport(`
         return { ...part, parts: [part] };
       }), {});
       view.setTime(.1, false);
-      for (let i = 0; i < 120 && !view.stats().drawnFrames; i++) await wait();
+      await firstFrame(() => view);
       const first = await sample(.2);
       const initial = Math.max(...regions);
       regions.length = copies = 0;
