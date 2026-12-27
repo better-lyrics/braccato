@@ -1,5 +1,12 @@
 # @braccato/core
 
+## 2.0.0-beta.41
+
+### Patch Changes
+
+- 8543fe2: Keep the active line in view when the lyrics element handles scrolling itself, including when playback starts in the middle of a song.
+- 1bb2a14: Bring back the stage and Picture-in-Picture looks from before the Rust renderer: plates sized to their row, a centred end card with its source, portrait text sizes, the romanization pill, the blur between lines, and no panel background behind instrumentals.
+
 ## 2.0.0-beta.40
 
 ### Patch Changes

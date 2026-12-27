@@ -1,5 +1,11 @@
 # @braccato/rics
 
+## 0.2.0-beta.1
+
+### Patch Changes
+
+- 8dd09f6: RICS now reuses the compiler's error list on successful builds. Compilation errors and timeouts still return the original source.
+
 ## 0.2.0-beta.0
 
 ### Minor Changes
