@@ -56,6 +56,7 @@ function withKeptElements<T>(
 
 // Kept children among written ones with nothing between them, as inside a `<p>`.
 function keptAmongInline(units: readonly Placed<string>[], kept: Passthrough | undefined, order: readonly string[]) {
+	if (!kept?.elements?.length) return units.reduce((text, unit) => text + unit.out, "");
 	return withKeptElements(units, kept, writeXmlElement, order).join("");
 }
 

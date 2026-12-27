@@ -1,5 +1,5 @@
 import type { LyricLine } from "../line";
-import { LYRIC_ROLES, elementRole, isLyricTextElement, isTimedWordSpan } from "./modelled";
+import { LYRIC_ROLES, elementRole, isLyricTextElement, isTimedWordSpan, sectionParagraphs } from "./modelled";
 import type { XmlReadElement, XmlReadNode } from "./xml-read-tree";
 
 // -- Types --------------------------------------------------------------------
@@ -36,7 +36,7 @@ function sectionAnchors(lineByParagraph: ReadonlyMap<XmlReadElement, LyricLine>)
 		const element = asElement(child);
 		if (element?.tagName === "p") return lineByParagraph.get(element)?.id;
 		if (element?.tagName !== "div") return undefined;
-		const paragraphs = element.getElementsByTagName("p");
+		const paragraphs = sectionParagraphs(element);
 		for (let index = paragraphs.length - 1; index >= 0; index--) {
 			const line = lineByParagraph.get(paragraphs[index]);
 			if (line) return line.id;
@@ -53,7 +53,7 @@ function trackAnchors(
 	holdsBackground: boolean,
 	untimed: ReadonlyMap<XmlReadNode, string>,
 ): AnchorOf {
-	const spans = Array.from(container.children).filter(isTimedWordSpan);
+	const spans = container.children.filter(isTimedWordSpan);
 	const syllableOf = new Map(spans.length === timed.length ? spans.map((span, index) => [span, timed[index].id]) : []);
 	const wholeTrack = spans.length === 0 ? TEXT_ANCHOR : undefined;
 	return (child) => {

@@ -7,7 +7,7 @@ import type { XmlElement } from "../xml-node";
 import { type AnchorOf, headAnchors, noAnchors, rootAnchors, sectionAnchors, trackAnchors } from "./anchors";
 import { backgroundEnvelope, capturedTimes, lineEnvelope } from "./kept-times";
 import { markupBaseText } from "./markup";
-import { ITUNES_NS, type TtmlNode, isModelledAttribute, modelledChildTest } from "./modelled";
+import { type TtmlNode, isModelledAttribute, modelledChildTest, ttmlElements } from "./modelled";
 import {
 	type XmlReadDocument,
 	type XmlReadElement,
@@ -60,18 +60,17 @@ function nodePassthrough(
 	return withoutEmpty({ ...(attrs.length > 0 && { attrs }), ...keptChildren(node, element, anchorOf), ...extra });
 }
 
-const childrenNamed = (parent: XmlReadElement | undefined, name: string) =>
-	parent ? Array.from(parent.children).filter((child) => child.tagName === name) : [];
+const firstChild = (parent: XmlReadElement | undefined, name: string) =>
+	parent?.children.find((child) => child.tagName === name);
 
 // -- Document -----------------------------------------------------------------
 
 function docPassthrough(doc: XmlReadDocument, lineByParagraph: ReadonlyMap<XmlReadElement, LyricLine>): DocPassthrough {
 	const root = doc.documentElement;
-	const [head] = childrenNamed(root, "head");
-	const [body] = childrenNamed(root, "body");
-	const [metadata] = childrenNamed(head, "metadata");
-	const iTunesMetadata =
-		doc.getElementsByTagName("iTunesMetadata")[0] ?? doc.getElementsByTagNameNS(ITUNES_NS, "iTunesMetadata")[0];
+	const head = firstChild(root, "head");
+	const body = firstChild(root, "body");
+	const metadata = firstChild(head, "metadata");
+	const { iTunesMetadata } = ttmlElements(doc);
 	const captured: [keyof DocPassthrough, Passthrough | undefined][] = [
 		["tt", nodePassthrough("tt", root, {}, rootAnchors)],
 		["head", head && nodePassthrough("head", head, {}, headAnchors)],

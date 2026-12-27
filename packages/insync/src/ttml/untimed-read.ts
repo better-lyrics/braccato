@@ -93,6 +93,7 @@ function untimedLyricOfTimedSpan(text: string, kept: Passthrough | undefined): U
 
 function trimmedLyric(text: string, spans: readonly KeptSpan[], ends: ReadonlyMap<XmlReadNode, number>): UntimedLyric {
 	const lead = text.length - text.trimStart().length;
+	if (lead === 0) return { text: text.trimEnd(), spans, ends };
 	return {
 		text: text.trim(),
 		spans: spans.map((span) => ({ ...span, start: span.start - lead, end: span.end - lead })),
@@ -125,8 +126,8 @@ function lineSyncedBackground(
 	timed: { words: readonly WordTiming[]; rest: UntimedLyric },
 	splitChar: string,
 ): { lyric: UntimedLyric; span: BackgroundSpan } | null {
-	const [span, ...others] = timed.words;
-	if (!span || others.length > 0 || timed.rest.text !== "" || container.children.length !== 1) return null;
+	const span = timed.words[0];
+	if (!span || timed.words.length > 1 || timed.rest.text !== "" || container.children.length !== 1) return null;
 	const { trailingSpace } = splitIntoWordsWithMeta(span.text, splitChar);
 	if (!trailingSpace.slice(0, -1).some(Boolean)) return null;
 	return {
@@ -208,10 +209,11 @@ function untimedAnchors(
 	track: LineTrack | undefined,
 	splitChar: string,
 ): ReadonlyMap<XmlReadNode, string> {
-	const untimed = track?.syllables.slice(timedSyllables(track).length) ?? [];
-	if (!lyric || syllablesText(untimed, splitChar) !== lyric.text) return new Map();
-	const ranges = syllableRanges(untimed, splitChar);
 	const anchors = new Map<XmlReadNode, string>();
+	if (!lyric?.ends.size) return anchors;
+	const untimed = track?.syllables.slice(timedSyllables(track).length) ?? [];
+	if (syllablesText(untimed, splitChar) !== lyric.text) return anchors;
+	const ranges = syllableRanges(untimed, splitChar);
 	for (const [node, end] of lyric.ends) {
 		const reached = ranges.findLastIndex((range) => range.start < end);
 		if (reached >= 0) anchors.set(node, untimed[reached].id);

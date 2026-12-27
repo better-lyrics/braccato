@@ -84,16 +84,15 @@ function transliterationLines(
 	ind: Indent,
 	splitChar: string,
 ): string[] {
-	const transliterated = keyedLines.flatMap(({ line, key }) => {
-		const transliteration = lineTransliteration(line);
-		return transliteration && hasAlternateText(transliteration) ? [{ line, key, transliteration }] : [];
-	});
-	if (transliterated.length === 0) return [];
-	const byLanguage = new Map<string, typeof transliterated>();
-	for (const item of transliterated) {
-		const language = item.transliteration.language;
-		byLanguage.set(language, [...(byLanguage.get(language) ?? []), item]);
+	const byLanguage = new Map<string, KeyedLine[]>();
+	for (const item of keyedLines) {
+		const track = lineTransliteration(item.line);
+		if (!track || !hasAlternateText(track)) continue;
+		const group = byLanguage.get(track.language);
+		if (group) group.push(item);
+		else byLanguage.set(track.language, [item]);
 	}
+	if (byLanguage.size === 0) return [];
 	const parts = [`${ind(4)}<transliterations>`];
 	for (const [language, languageLines] of byLanguage) {
 		parts.push(`${ind(5)}<transliteration xml:lang="${escapeXmlText(language)}">`);

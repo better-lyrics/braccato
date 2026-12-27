@@ -22,6 +22,7 @@ const ATTRIBUTE_WHITESPACE = /[\t\n\r]/g;
 
 const PARSER = new XMLParser({
 	preserveOrder: true,
+	jPath: false,
 	ignoreAttributes: false,
 	attributeNamePrefix: "",
 	trimValues: false,
@@ -78,6 +79,7 @@ function isXmlCharacter(code: number): boolean {
 }
 
 function decodeReferences(raw: string, entities: Entities): string {
+	if (!raw.includes("&")) return raw;
 	return raw.replace(REFERENCE, (_whole, reference: string | undefined) => {
 		if (reference === undefined) fail("an ampersand starts no reference");
 		if (!reference.startsWith("#")) return entities.expand(reference);
@@ -101,22 +103,22 @@ function declaredEntities(source: string): Entities {
 // -- Names --------------------------------------------------------------------
 
 function splitName(name: string): [prefix: string | null, localName: string] {
+	if (!name.includes(":")) return [null, name];
 	const parts = name.split(":");
-	if (parts.length === 1) return [null, name];
 	if (parts.length > 2 || parts.some((part) => part === "")) fail(`'${name}' is not a qualified name`);
 	return [parts[0], parts[1]];
 }
 
 function scopeOf(attrs: readonly (readonly [string, string])[], parent: Scope): Scope {
-	const declarations = attrs.filter(([name]) => name === "xmlns" || name.startsWith("xmlns:"));
-	if (declarations.length === 0) return parent;
-	const scope = new Map(parent);
-	for (const [name, value] of declarations) {
+	let scope: Map<string | null, string | null> | undefined;
+	for (const [name, value] of attrs) {
+		if (name !== "xmlns" && !name.startsWith("xmlns:")) continue;
+		scope ??= new Map(parent);
 		if (name === "xmlns") scope.set(null, value === "" ? null : value);
 		else if (value === "") fail(`prefix '${name.slice(6)}' is bound to no namespace`);
 		else scope.set(name.slice(6), value);
 	}
-	return scope;
+	return scope ?? parent;
 }
 
 function resolve(scope: Scope, prefix: string): string {
@@ -131,7 +133,8 @@ type ParsedNode = Record<string, unknown>;
 const isParsedNode = (value: unknown): value is ParsedNode => typeof value === "object" && value !== null;
 
 function parsedNodes(value: unknown): ParsedNode[] {
-	return Array.isArray(value) ? value.filter(isParsedNode) : [];
+	if (!Array.isArray(value)) return [];
+	return value.every(isParsedNode) ? value : value.filter(isParsedNode);
 }
 
 const parsedTagName = (node: ParsedNode) => Object.keys(node).find((key) => key !== ":@") ?? "";
@@ -142,12 +145,8 @@ function innerText(node: ParsedNode, key: string): string {
 		.join("");
 }
 
-function rawAttrs(node: ParsedNode): [string, string][] {
-	const attrs = node[":@"];
-	return isParsedNode(attrs) ? Object.entries(attrs).map(([name, value]) => [name, String(value)]) : [];
-}
-
-function decodedAttr([name, raw]: readonly [string, string], entities: Entities): [string, string] {
+function decodedAttr(name: string, value: unknown, entities: Entities): [string, string] {
+	const raw = String(value);
 	if (raw.includes("<")) fail(`attribute '${name}' holds '<'`);
 	return [name, decodeReferences(raw.replace(ATTRIBUTE_WHITESPACE, " "), entities)];
 }
@@ -178,17 +177,21 @@ function readElement(
 	entities: Entities,
 ): XmlReadElement {
 	const tagName = parsedTagName(node);
-	const attrs = rawAttrs(node).map((attr) => decodedAttr(attr, entities));
+	const raw = node[":@"];
+	const attrs = isParsedNode(raw) ? Object.keys(raw).map((name) => decodedAttr(name, raw[name], entities)) : [];
 	const scope = scopeOf(attrs, parentScope);
 	const [prefix, localName] = splitName(tagName);
 	if (prefix === "xmlns") fail(`element '${tagName}' uses the xmlns prefix`);
 	const namespaceURI = prefix === null ? (scope.get(null) ?? null) : resolve(scope, prefix);
 	const attributes = attrs.map((attr) => readAttr(attr, scope));
 	const element = new XmlReadElement(tagName, prefix, localName, namespaceURI, attributes, parent);
-	for (const child of parsedNodes(node[tagName])) {
-		const characters = readCharacters(child, entities);
-		const read = characters ?? readElement(child, element, scope, entities);
-		element.childNodes.push(read);
+	// Most timed spans hold one text node. Size the array once for the exact child count.
+	const children = parsedNodes(node[tagName]);
+	element.childNodes.length = children.length;
+	for (let index = 0; index < children.length; index++) {
+		const child = children[index];
+		const read = readCharacters(child, entities) ?? readElement(child, element, scope, entities);
+		element.childNodes[index] = read;
 		if (read.kind === "element") element.children.push(read);
 	}
 	return element;

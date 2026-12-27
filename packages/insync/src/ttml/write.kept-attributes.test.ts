@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { LyricLine } from "../line";
 import { DEFAULT_SPLIT_CHARACTER } from "../split-character-text";
 import { parseTtml } from "./read";
-import { generateTTML } from "./write";
+import { generateLineTtml, generateTTML } from "./write";
 
 const SPLIT = DEFAULT_SPLIT_CHARACTER;
 
@@ -27,6 +27,26 @@ const savedBeforeTheFix: LyricLine[] = parseTtml(
 const paragraphOf = (ttml: string, text: string) => ttml.match(new RegExp(`<p [^>]*>${text}</p>`))?.[0];
 
 describe("kept paragraph attributes", () => {
+	it("gives an unbound prefix matching an object property a fallback namespace", () => {
+		const { lines } = parseTtml(
+			'<tt><body><div><p begin="1" end="2" constructor:cue="3">A</p></div></body></tt>',
+			SPLIT,
+		);
+		expect(generateLineTtml(lines[0], SPLIT)).toContain('xmlns:constructor="urn:composer:unbound:constructor"');
+	});
+
+	it("keeps namespace declarations local and restores a sibling's missing prefix in the root", () => {
+		const parsed = parseTtml(
+			`<tt><body><div><p begin="1" end="3"><span begin="1" end="2"><q:b xmlns:q="urn:one" xmlns:r="urn:two"><r:i>A</r:i> </q:b></span><span begin="2" end="3"><q:b>B</q:b></span></p></div></body></tt>`,
+			SPLIT,
+		);
+		const xml = generateLineTtml(parsed.lines[0], SPLIT);
+		const root = xml.slice(0, xml.indexOf(">"));
+		expect(root).toContain('xmlns:q="urn:one"');
+		expect(root).not.toContain("xmlns:r");
+		expect(xml).toContain('<q:b xmlns:q="urn:one" xmlns:r="urn:two"><r:i>A</r:i> </q:b></span><span');
+	});
+
 	it("regression: a kept line key from another namespace is not written, the rest are", () => {
 		// A reader that strips prefixes takes the last of `itunes:key` and a kept `lrc:key` as the line's key, and the
 		// kept one goes stale once lines move: the line read another line's translation.

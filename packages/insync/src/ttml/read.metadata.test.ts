@@ -22,6 +22,18 @@ describe("parseTtml metadata round-trip", () => {
 	const ttml = generateTTML({ metadata, agents: [], lines, splitChar: DEFAULT_SPLIT_CHARACTER });
 	const parsed = parseTtml(ttml, DEFAULT_SPLIT_CHARACTER).metadata;
 	it("recovers title from ttm:title", () => expect(parsed.title).toBe("Song"));
+	it("reads metadata outside the head in prefix and namespace priority order", () => {
+		const source = `<tt xmlns:composer="https://composer.betterlyrics.org/ttml"
+			xmlns:c="https://composer.betterlyrics.org/ttml" xmlns:old="https://composer.boidu.dev/ttml">
+			<body><div><p begin="0" end="1">Label</p></div></body>
+			<old:meta key="artists" value="Legacy"/><c:meta key="artists" value="Alias"/>
+			<composer:meta key="artists" value="Primary"/><name type="album">Palette</name>
+			<old:group id="g" label="Legacy"/><composer:group id="g" label="Primary"/>
+		</tt>`;
+		const result = parseTtml(source, DEFAULT_SPLIT_CHARACTER);
+		expect(result.metadata).toMatchObject({ artists: ["Primary", "Alias", "Legacy"], album: "Palette" });
+		expect(result.groups?.map((group) => group.label)).toEqual(["Primary"]);
+	});
 	it("recovers all artists including comma names", () => {
 		expect(parsed.artists).toEqual(["Tyler, The Creator", "Kali Uchis"]);
 	});
@@ -69,6 +81,15 @@ describe("parseTtml metadata round-trip", () => {
 });
 
 describe("parseTtml line timing", () => {
+	it("reads hours, minutes and seconds with short fractions", () => {
+		const source =
+			'<tt><body><p begin="5.2" end="01:05.01">A</p><p begin="1:03:04.005" end="1:03:06">B</p></body></tt>';
+		const result = parseTtml(source, DEFAULT_SPLIT_CHARACTER);
+		expect(result.lines.map((line) => fieldsOfLine(line, DEFAULT_SPLIT_CHARACTER))).toMatchObject([
+			{ begin: 5.2, end: 65.01 },
+			{ begin: 3784.005, end: 3786 },
+		]);
+	});
 	it('regression: a line-timed <p begin="0"> stays timed', () => {
 		const ttml =
 			'<?xml version="1.0" encoding="UTF-8"?><tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div><p begin="0" end="2.5">Hello there</p></div></body></tt>';
@@ -98,6 +119,24 @@ describe("parseTtml escapes", () => {
 describe("parseTtml inline translations", () => {
 	const doc = (head: string, paragraph: string) =>
 		`<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><head><metadata>${head}</metadata></head><body><div>${paragraph}</div></body></tt>`;
+
+	it("prefers the unprefixed iTunes metadata and falls back to the first namespaced block", () => {
+		const block = (tag: string, language: string) =>
+			`<${tag} source="${language}"><transliterations><transliteration xml:lang="${language}"><text for="L1">Head</text></transliteration></transliterations></${tag}>`;
+		const alias = block("itunes:iTunesMetadata", "ja-Latn");
+		const plain = block("iTunesMetadata", "ko-Latn");
+		const paragraph =
+			'<p begin="1" end="2" itunes:key="L1">A<span ttm:role="x-roman" xml:lang="ja-Latn">aa</span><span ttm:role="x-roman" xml:lang="ko-Latn">bb</span></p>';
+		for (const [head, language, kept] of [
+			[alias, "ja-Latn", "bb"],
+			[alias + plain, "ko-Latn", "aa"],
+		]) {
+			const parsed = parseTtml(doc(head, paragraph), DEFAULT_SPLIT_CHARACTER);
+			expect(parsed.lines[0].languages?.transliteration).toMatchObject({ language, main: { text: "Head" } });
+			expect(parsed.lines[0].passthrough?.elements).toMatchObject([{ children: [{ text: kept }] }]);
+			expect(parsed.passthrough?.iTunesMetadata?.attrs).toEqual([["source", language]]);
+		}
+	});
 
 	it("regression: an inline translation is not read as lyric text", () => {
 		const [line] = parseTtml(

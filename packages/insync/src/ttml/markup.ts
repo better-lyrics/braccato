@@ -6,44 +6,40 @@ import { type XmlChild, escapeXmlText, writeXmlAttrs, writeXmlChild } from "../x
 
 // Ruby annotations, not part of the lyric a span spells.
 const ANNOTATION_ELEMENTS: ReadonlySet<string> = new Set(["rt", "rp"]);
-const NO_ELEMENTS: ReadonlySet<string> = new Set();
 
 // -- Markup -------------------------------------------------------------------
 
 const localName = (name: string) => name.slice(name.indexOf(":") + 1);
 
-function markupText(markup: readonly XmlChild[], skipped: ReadonlySet<string>): string {
-	return markup
-		.map((child) =>
-			"text" in child ? child.text : skipped.has(localName(child.name)) ? "" : markupText(child.children, skipped),
-		)
-		.join("");
+function markupText(markup: readonly XmlChild[], skipRuby: boolean): string {
+	let text = "";
+	for (const child of markup) {
+		if ("text" in child) text += child.text;
+		else if (!skipRuby || !ANNOTATION_ELEMENTS.has(localName(child.name))) text += markupText(child.children, skipRuby);
+	}
+	return text;
 }
 
 // The lyric text of a span's markup, without its ruby annotations.
 function markupBaseText(markup: readonly XmlChild[]): string {
-	return markupText(markup, ANNOTATION_ELEMENTS);
+	return markupText(markup, true);
 }
 
 // Kept mixed content, such as a singer name holding an element, while the text it spells is still `text`.
 function keptContent(text: string, markup: readonly XmlChild[] | undefined): string {
-	return markup && markupText(markup, NO_ELEMENTS) === text ? markup.map(writeXmlChild).join("") : escapeXmlText(text);
+	return markup && markupText(markup, false) === text ? markup.map(writeXmlChild).join("") : escapeXmlText(text);
 }
 
 // Kept markup is written back while the syllable still spells it; an edited syllable writes its own text.
-function writesMarkup(text: string, markup: readonly XmlChild[] | undefined): markup is readonly XmlChild[] {
-	return markup !== undefined && markupBaseText(markup).trim() === text;
-}
-
 function spanContent(text: string, markup: readonly XmlChild[] | undefined): string {
-	return writesMarkup(text, markup) ? markup.map(writeXmlChild).join("") : escapeXmlText(text);
+	return markup && markupBaseText(markup).trim() === text ? markup.map(writeXmlChild).join("") : escapeXmlText(text);
 }
 
 // Kept markup that already ends in a space carries the separator itself.
 function spanEndsInSpace(text: string, kept: Passthrough | undefined): boolean {
-	if (!writesMarkup(text, kept?.markup)) return false;
+	if (!kept?.markup) return false;
 	const base = markupBaseText(kept.markup);
-	return base !== base.trimEnd();
+	return base !== base.trimEnd() && base.trim() === text;
 }
 
 // -- Spans --------------------------------------------------------------------

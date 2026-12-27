@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { mergeEditedTtmlLines, mergedLineIds } from "../line-edited-ttml-lines";
 import { lineText } from "../line-text";
 import { DEFAULT_SPLIT_CHARACTER } from "../split-character-text";
+import { modelledChildTest, readInlineAlternates, ttmlElements } from "./modelled";
 import { parseTtml } from "./read";
+import { parseTtmlDocument } from "./read-helpers";
 
 // -- Helpers ------------------------------------------------------------------
 
@@ -10,6 +13,22 @@ function ttml(body: string, translations = ""): string {
 }
 
 // -- Tests --------------------------------------------------------------------
+
+it("pairs a unique key even after a text edit and resolves a repeated key by its original content", () => {
+	const split = DEFAULT_SPLIT_CHARACTER;
+	const first = '<p begin="1" end="2" itunes:key="L1">Red</p>';
+	const second = '<p begin="2" end="3" itunes:key="L2">Blue</p>';
+	const stored = parseTtml(ttml(first + second), split).lines;
+	const edit = parseTtml(
+		ttml(first.replace("Red", "Pink") + second.replace("Blue", "Gray") + second, '<text for="L2">Azul</text>'),
+		split,
+	);
+	const merged = mergeEditedTtmlLines(stored, edit, split);
+	const ids = [stored[0].id, edit.lines[1].id, stored[1].id];
+	expect(merged.map((line) => line.id)).toEqual(ids);
+	expect([...mergedLineIds(stored, edit, split).values()]).toEqual(ids);
+	expect(merged.map((line) => line.languages?.translations?.es?.main.text)).toEqual([undefined, undefined, "Azul"]);
+});
 
 describe("parseTtml · line keys", () => {
 	it("reads each line's itunes:key in document order", () => {
@@ -75,4 +94,26 @@ describe("parseTtml · line keys", () => {
 			]);
 		});
 	});
+});
+
+it("reads the current XML children on separate calls", () => {
+	const parsed = parseTtmlDocument(
+		'<tt><body><div class="kept"><p>X<span ttm:role="x-translation" xml:lang="fr">Y</span></p></div></body></tt>',
+	);
+	if (!parsed.ok) throw new Error(parsed.message);
+	const { doc } = parsed;
+	const [body] = doc.getElementsByTagName("body");
+	const [section] = body.children;
+	const [paragraph] = section.children;
+	const inspect = () => [
+		readInlineAlternates(paragraph).size,
+		modelledChildTest("body", body)(section),
+		ttmlElements(doc).paragraphs.length,
+	];
+	expect(inspect()).toEqual([1, true, 1]);
+	paragraph.children.pop();
+	paragraph.childNodes.pop();
+	section.children.pop();
+	section.childNodes.pop();
+	expect(inspect()).toEqual([0, false, 0]);
 });
