@@ -5,9 +5,10 @@ import type { LineageCounterpart, LineagePair } from "./group-syllable-lineage";
 import type { InstanceAnchors } from "./group-template-copy";
 import { instanceBounds } from "./instance-bounds";
 import { instanceKey } from "./instance-key";
-import { type SlotLine, isLinked, isSlotLine } from "./instance-predicates";
+import { type LinkedLine, type SlotLine, isLinked, isSlotLine } from "./instance-predicates";
 import type { LyricLine } from "./line";
 import { nextLineStart, previousLineEnd } from "./line-neighbour-bounds";
+import { lineLookup } from "./selection-resolve";
 
 // -- Types --------------------------------------------------------------------
 
@@ -36,8 +37,8 @@ interface TemplateEdits {
 }
 
 interface Edit {
-	before: SlotLine;
-	after: SlotLine;
+	before: LyricLine;
+	after: LinkedLine;
 }
 
 // -- Constants ----------------------------------------------------------------
@@ -48,37 +49,32 @@ const DETACHED_SLOT = -1;
 
 const slotKey = (groupId: string, slot: number) => `${groupId}\u0000${slot}`;
 
-type PreviousLine = (line: LyricLine, index: number) => LyricLine | undefined;
-
-// Group lines whose shared content changed, first of each template line in song order, and the line each line was.
-function templateLineEdits(
-	before: readonly LyricLine[],
-	after: readonly LyricLine[],
-): { edits: Edit[]; edited: Set<string>; previousOf: PreviousLine } {
-	let beforeById: Map<string, LyricLine> | undefined;
-	const previousOf: PreviousLine = (line, index) => {
-		if (before[index]?.id === line.id) return before[index];
-		beforeById ??= new Map(before.map((old) => [old.id, old]));
-		return beforeById.get(line.id);
-	};
-	const claimed = new Set<string>();
+// Group lines whose shared content changed, first of each template line in song order. Keep detached edits too
+// so a word moved to or from a detached line stays on this instance.
+function templateLineEdits(before: readonly LyricLine[], after: readonly LyricLine[]) {
+	const byId = lineLookup(before);
+	const bySlot = new Map<string, Edit>();
 	const edited = new Set<string>();
-	const edits: Edit[] = [];
+	const groupIds = new Set<string>();
+	const detached: Edit[] = [];
 	for (let index = 0; index < after.length; index++) {
 		const line = after[index];
-		if (!isSlotLine(line)) continue;
-		if (before[index] === line) continue;
-		const previous = previousOf(line, index);
-		if (!isSlotLine(previous) || previous === line) continue;
-		if (previous.groupId !== line.groupId || previous.templateLineIdx !== line.templateLineIdx) continue;
+		if (before[index] === line || !isLinked(line)) continue;
+		const previous = before[index]?.id === line.id ? before[index] : byId(line.id);
+		if (!previous || previous === line) continue;
+		if (!isSlotLine(line)) {
+			detached.push({ before: previous, after: line });
+			continue;
+		}
+		if (!isSlotLine(previous) || previous.groupId !== line.groupId || previous.templateLineIdx !== line.templateLineIdx)
+			continue;
 		if (sameSharedContent(previous, line)) continue;
 		edited.add(line.id);
+		groupIds.add(line.groupId);
 		const key = slotKey(line.groupId, line.templateLineIdx);
-		if (claimed.has(key)) continue;
-		claimed.add(key);
-		edits.push({ before: previous, after: line });
+		if (!bySlot.has(key)) bySlot.set(key, { before: previous, after: line });
 	}
-	return { edits, edited, previousOf };
+	return { bySlot, edited, groupIds, detached };
 }
 
 // The lines of every instance of the edited groups by template line, read in one pass.
@@ -97,23 +93,10 @@ function linesByInstance(
 	return byInstance;
 }
 
-// Without the doc's anchors, an instance anchors at its first time.
-function firstTimes(byInstance: ReadonlyMap<string, ReadonlyMap<number, SlotLine>>): InstanceAnchors {
-	const byGroup = new Map<string, Map<number, number>>();
-	for (const bySlot of byInstance.values()) {
-		const [first] = bySlot.values();
-		const begin = instanceBounds([...bySlot.values()])?.begin;
-		if (!first || begin === undefined) continue;
-		const anchors = byGroup.get(first.groupId) ?? new Map<number, number>();
-		anchors.set(first.instanceIdx, begin);
-		byGroup.set(first.groupId, anchors);
-	}
-	return (groupId) => byGroup.get(groupId) ?? new Map();
-}
-
 // The other instance's syllable where each syllable of the edited instance stood, on any of its lines, so a word
 // moved from one line to another keeps that instance's timing.
-function counterpartOf(source: Map<number, SlotLine>, target: Map<number, SlotLine>): LineageCounterpart {
+function counterpartOf(source?: Map<number, SlotLine>, target?: Map<number, SlotLine>): LineageCounterpart {
+	if (!source || !target) return () => undefined;
 	const pairs = new Map<string, LineagePair>();
 	for (const [slot, line] of source) {
 		const other = target.get(slot);
@@ -133,45 +116,33 @@ function counterpartOf(source: Map<number, SlotLine>, target: Map<number, SlotLi
 // Template lines a command moved syllables between, by the slots of each: an instance takes such a move only whole. A
 // detached line of the group stands for a slot no instance holds, so a move to or from one reaches no other instance.
 // Syllable ids are matched within one instance, since instances on the template's ids share them.
-function slotsMovedTogether(
-	after: readonly LyricLine[],
-	edits: readonly Edit[],
-	previousOf: PreviousLine,
-): Map<string, number[]> {
-	const groupIds = new Set(edits.map((edit) => edit.after.groupId));
-	const detachedEdits = after.flatMap((line, index) => {
-		if (isSlotLine(line) || !isLinked(line) || !groupIds.has(line.groupId)) return [];
-		const previous = previousOf(line, index);
-		if (!previous || previous === line) return [];
-		const { groupId, instanceIdx } = line;
-		return [{ groupId, instanceIdx, slot: DETACHED_SLOT, before: previous, after: line }];
-	});
-	const moved = [
-		...edits.map((edit) => {
-			const { groupId, instanceIdx, templateLineIdx } = edit.after;
-			return { groupId, instanceIdx, slot: templateLineIdx, ...edit };
-		}),
-		...detachedEdits,
-	];
-	const syllableKey = (groupId: string, instanceIdx: number, id: string) =>
-		`${instanceKey(groupId, instanceIdx)}\u0000${id}`;
-	const slotOfSyllable = new Map<string, number>();
-	for (const { groupId, instanceIdx, slot, before: line } of moved)
-		for (const track of line.tracks)
-			for (const syllable of track.syllables) slotOfSyllable.set(syllableKey(groupId, instanceIdx, syllable.id), slot);
-	const together = new Map<string, number[]>();
+function slotsMovedTogether(moved: Edit[]): Map<string, Set<number>> {
+	const together = new Map<string, Set<number>>();
+	if (moved.length < 2) return together;
+	const slotOf = (line: LinkedLine) => (isSlotLine(line) ? line.templateLineIdx : DETACHED_SLOT);
+	const origins = new Map<string, Map<string, number>>();
+	for (const { before, after } of moved) {
+		const key = instanceKey(after.groupId, after.instanceIdx);
+		const slots = origins.get(key) ?? new Map<string, number>();
+		const slot = slotOf(after);
+		for (const track of before.tracks) for (const { id } of track.syllables) slots.set(id, slot);
+		origins.set(key, slots);
+	}
 	const link = (groupId: string, from: number, to: number) => {
 		const key = slotKey(groupId, from);
-		together.set(key, [...new Set([...(together.get(key) ?? [from]), to])]);
+		together.set(key, (together.get(key) ?? new Set([from])).add(to));
 	};
-	for (const { groupId, instanceIdx, slot, after: line } of moved)
-		for (const track of line.tracks)
-			for (const syllable of track.syllables) {
-				const from = slotOfSyllable.get(syllableKey(groupId, instanceIdx, syllable.id));
+	for (const { after } of moved) {
+		const slot = slotOf(after);
+		const slots = origins.get(instanceKey(after.groupId, after.instanceIdx));
+		for (const track of after.tracks)
+			for (const { id } of track.syllables) {
+				const from = slots?.get(id);
 				if (from === undefined || from === slot) continue;
-				link(groupId, from, slot);
-				link(groupId, slot, from);
+				link(after.groupId, from, slot);
+				link(after.groupId, slot, from);
 			}
+	}
 	return together;
 }
 
@@ -199,44 +170,36 @@ function carryTemplateEdits({
 	splitChar,
 	songEnd = Number.POSITIVE_INFINITY,
 }: TemplateEditInput): TemplateEdits {
-	const { edits, edited, previousOf } = templateLineEdits(before, after);
-	if (edits.length === 0) return { lines: after, splits: [], detachedIds: [] };
+	const { bySlot, edited, groupIds, detached } = templateLineEdits(before, after);
+	if (!bySlot.size) return { lines: after, splits: [], detachedIds: [] };
 	const groupsById = new Map(groups.map((group) => [group.id, group]));
-	const byInstance = linesByInstance(before, new Set(edits.map((edit) => edit.after.groupId)));
-	const anchorsOf = anchors ?? firstTimes(byInstance);
-	const offsetOf = (groupId: string, from: number, to: number) => {
-		const groupAnchors = anchorsOf(groupId);
-		const fromAt = groupAnchors.get(from);
-		const toAt = groupAnchors.get(to);
-		return fromAt === undefined || toAt === undefined ? null : toAt - fromAt;
+	const byInstance = linesByInstance(before, groupIds);
+	// Without the doc's anchors, an instance anchors at its first time.
+	const starts = new Map<string, number | undefined>();
+	const anchor = (groupId: string, idx: number) => {
+		if (anchors) return anchors(groupId).get(idx);
+		const key = instanceKey(groupId, idx);
+		if (!starts.has(key)) starts.set(key, instanceBounds([...(byInstance.get(key)?.values() ?? [])])?.begin);
+		return starts.get(key);
 	};
 	const counterparts = new Map<string, LineageCounterpart>();
 	const counterpartFor = (groupId: string, from: number, to: number) => {
-		const key = `${instanceKey(groupId, from)}\u0000${to}`;
-		let counterpart = counterparts.get(key);
-		if (!counterpart) {
-			const none = new Map<number, SlotLine>();
-			counterpart = counterpartOf(
-				byInstance.get(instanceKey(groupId, from)) ?? none,
-				byInstance.get(instanceKey(groupId, to)) ?? none,
-			);
-			counterparts.set(key, counterpart);
-		}
+		const source = instanceKey(groupId, from);
+		const key = `${source}\u0000${to}`;
+		const known = counterparts.get(key);
+		if (known) return known;
+		const counterpart = counterpartOf(byInstance.get(source), byInstance.get(instanceKey(groupId, to)));
+		counterparts.set(key, counterpart);
 		return counterpart;
 	};
-	const bySlot = new Map(edits.map((edit) => [slotKey(edit.after.groupId, edit.after.templateLineIdx), edit]));
-	const movedTogether = slotsMovedTogether(after, edits, previousOf);
-	const takesWholeMove = (line: SlotLine) =>
-		(movedTogether.get(slotKey(line.groupId, line.templateLineIdx)) ?? []).every((slot) => {
-			const other = byInstance.get(instanceKey(line.groupId, line.instanceIdx))?.get(slot);
-			return other !== undefined && !edited.has(other.id);
-		});
+	const movedTogether = slotsMovedTogether([...bySlot.values(), ...detached]);
 	const splits = new Map<string, Set<number>>();
 	const detachedIds: string[] = [];
 	let lines = after;
 	after.forEach((line, index) => {
-		if (!isSlotLine(line)) return;
-		const edit = bySlot.get(slotKey(line.groupId, line.templateLineIdx));
+		if (!isSlotLine(line) || !groupIds.has(line.groupId)) return;
+		const key = slotKey(line.groupId, line.templateLineIdx);
+		const edit = bySlot.get(key);
 		if (!edit || sameSharedContent(line, edit.after)) return;
 		if (edited.has(line.id)) {
 			if (lines === after) lines = [...after];
@@ -244,18 +207,30 @@ function carryTemplateEdits({
 			detachedIds.push(line.id);
 			return;
 		}
-		if (!takesWholeMove(line)) return;
+		for (const slot of movedTogether.get(key) ?? []) {
+			const other = byInstance.get(instanceKey(line.groupId, line.instanceIdx))?.get(slot);
+			if (!other || edited.has(other.id)) return;
+		}
 		const { groupId, instanceIdx: from } = edit.after;
 		const group = groupsById.get(groupId);
 		const shared = sharesTiming(group, from) && sharesTiming(group, line.instanceIdx);
-		const offset = shared ? offsetOf(groupId, from, line.instanceIdx) : null;
+		const sourceAt = shared ? anchor(groupId, from) : undefined;
+		const targetAt = shared ? anchor(groupId, line.instanceIdx) : undefined;
 		const carried = carriedLine({
 			before: edit.before,
 			after: edit.after,
 			own: line,
-			offset,
+			offset: sourceAt === undefined || targetAt === undefined ? null : targetAt - sourceAt,
 			counterpart: counterpartFor(groupId, from, line.instanceIdx),
-			room: { floor: previousLineEnd(after, index), limit: nextLineStart(after, index) },
+			// Only newly timed syllables need to search across adjacent untimed lines.
+			room: {
+				get floor() {
+					return previousLineEnd(after, index);
+				},
+				get limit() {
+					return nextLineStart(after, index);
+				},
+			},
 			splitChar,
 			songEnd,
 		});

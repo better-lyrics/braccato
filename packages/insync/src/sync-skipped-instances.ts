@@ -1,10 +1,7 @@
 import type { LinkGroup } from "./group";
-import { instanceStart, sharedInstancesInLineOrder } from "./group-shared-timing";
-import { attachedLineIndices } from "./instance-enumerate";
 import type { LyricLine } from "./line";
-import { isSyncableLine } from "./line-sync-progress";
 import { type SyncCursor, nextSyncableLineIndex } from "./sync-cursor";
-import { sharedAnchorAt } from "./sync-shared-anchor";
+import { instancesWithSharedAnchors } from "./sync-shared-anchor";
 
 // -- Types --------------------------------------------------------------------
 
@@ -28,42 +25,26 @@ interface SyncPosition {
 
 // -- Functions ----------------------------------------------------------------
 
-function skippedInstanceOf(
-	lines: readonly LyricLine[],
-	groups: readonly LinkGroup[],
-	groupId: string,
-	instanceIdx: number,
-	splitChar: string,
-): SkippedInstance | null {
-	if (instanceStart(lines, groupId, instanceIdx) === null) return null;
-	const indices = attachedLineIndices(lines, groupId, instanceIdx);
-	const syncable = indices.filter((index) => isSyncableLine(lines[index], splitChar));
-	if (syncable.length === 0) return null;
-	if (!sharedAnchorAt(lines, groups, { lineIndex: syncable[0], wordIndex: 0 }, splitChar)) return null;
-	return {
-		groupId,
-		instanceIdx,
-		lineIds: indices.map((index) => lines[index].id),
-		syncableLineCount: syncable.length,
-		firstLineIndex: syncable[0],
-		lastLineIndex: indices[indices.length - 1],
-	};
-}
-
 // A placed shared instance is skipped when a tap on its first word would place it again from another instance.
 function skippedSharedInstances(
 	lines: readonly LyricLine[],
 	groups: readonly LinkGroup[],
 	splitChar: string,
 ): SkippedInstance[] {
-	return groups
-		.filter((group) => group.sharesTiming)
-		.flatMap((group) =>
-			sharedInstancesInLineOrder(lines, group).flatMap((instanceIdx) => {
-				const skipped = skippedInstanceOf(lines, groups, group.id, instanceIdx, splitChar);
-				return skipped ? [skipped] : [];
-			}),
-		);
+	const skipped: SkippedInstance[] = [];
+	const anchors = instancesWithSharedAnchors(lines, groups, splitChar);
+	for (const { groupId, instanceIdx, indices, syncableIndices, placed } of anchors) {
+		if (!placed) continue;
+		skipped.push({
+			groupId,
+			instanceIdx,
+			lineIds: indices.map((index) => lines[index].id),
+			syncableLineCount: syncableIndices.length,
+			firstLineIndex: syncableIndices[0],
+			lastLineIndex: indices[indices.length - 1],
+		});
+	}
+	return skipped;
 }
 
 function skippedInstanceOfLine(

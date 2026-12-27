@@ -67,13 +67,14 @@ function anchorGesture(lines: readonly LyricLine[], gesture: SyncGesture, ctx: G
 	const commit = commitGesture(lines, gesture, { ...ctx, groups, skippedInstances: undefined });
 	const anchorLine = lines[anchorCursor.lineIndex];
 	const anchorUpdate = commit?.lineUpdates.find((update) => update.id === anchorLine.id);
-	const start = anchorUpdate ? mainBounds(applyLineUpdates([anchorLine], [anchorUpdate])[0])?.begin : undefined;
+	const start = anchorUpdate ? mainBounds({ ...anchorLine, ...anchorUpdate.updates })?.begin : undefined;
 	if (!commit || start === undefined) return null;
 	const instanceIds = new Set(
 		lines.filter((line) => isAttachedToInstance(line, groupId, instanceIdx)).map((line) => line.id),
 	);
 	const precedingUpdates = commit.lineUpdates.filter((update) => !instanceIds.has(update.id));
-	const lineAboveEnd = previousMainEnd(applyLineUpdates(lines, precedingUpdates), anchorCursor.lineIndex);
+	const afterClose = precedingUpdates.length ? applyLineUpdates(lines, precedingUpdates) : lines;
+	const lineAboveEnd = previousMainEnd(afterClose, anchorCursor.lineIndex);
 	return {
 		groupId,
 		instanceIdx,

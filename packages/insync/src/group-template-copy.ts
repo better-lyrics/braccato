@@ -17,6 +17,8 @@ import { instanceBounds } from "./instance-bounds";
 import { instanceKey } from "./instance-key";
 import { type SlotLine, isSlotLine } from "./instance-predicates";
 import type { LyricLine } from "./line";
+import { memoByIdentity } from "./memo-by-identity";
+import { lineLookup } from "./selection-resolve";
 
 // -- Types --------------------------------------------------------------------
 
@@ -58,21 +60,15 @@ function instanceAnchor(doc: LyricDoc, instance: Instance): number | undefined {
 	return fittedAnchor(slots) ?? instanceBounds(slots.map(({ content }) => content))?.begin;
 }
 
-const instancesByGroup = new WeakMap<LyricDoc, Map<string, Instance[]>>();
-
-function groupInstances(doc: LyricDoc, groupId: string): readonly Instance[] {
-	let byGroup = instancesByGroup.get(doc);
-	if (!byGroup) {
-		byGroup = new Map();
-		for (const instance of Object.values(doc.instances)) {
-			const instances = byGroup.get(instance.groupId);
-			if (instances) instances.push(instance);
-			else byGroup.set(instance.groupId, [instance]);
-		}
-		instancesByGroup.set(doc, byGroup);
+const instancesByGroup = memoByIdentity((doc: LyricDoc) => {
+	const byGroup = new Map<string, Instance[]>();
+	for (const instance of Object.values(doc.instances)) {
+		const instances = byGroup.get(instance.groupId);
+		if (instances) instances.push(instance);
+		else byGroup.set(instance.groupId, [instance]);
 	}
-	return byGroup.get(groupId) ?? [];
-}
+	return byGroup;
+});
 
 function instanceAnchors(doc: LyricDoc): InstanceAnchors {
 	const anchors = new Map<string, Map<number, number>>();
@@ -80,7 +76,7 @@ function instanceAnchors(doc: LyricDoc): InstanceAnchors {
 		const known = anchors.get(groupId);
 		if (known) return known;
 		const byIdx = new Map<number, number>();
-		for (const instance of groupInstances(doc, groupId)) {
+		for (const instance of instancesByGroup(doc).get(groupId) ?? []) {
 			const at = instanceAnchor(doc, instance);
 			if (at !== undefined) byIdx.set(instance.idx, at);
 		}
@@ -93,14 +89,20 @@ function instanceAnchors(doc: LyricDoc): InstanceAnchors {
 
 const slotKey = (groupId: string, idx: number, slot: number) => `${instanceKey(groupId, idx)}\u0000${slot}`;
 
-function copySources(input: CopyInput, groups: ReadonlyMap<string, LinkGroup>): SlotLine[] {
-	const beforeById = new Map(input.before.map((line) => [line.id, line]));
-	const afterById = new Map(input.after.map((line) => [line.id, line]));
-	return [...new Set(input.touched)].flatMap((id) => {
-		const line = afterById.get(id);
-		if (!isSlotLine(line) || !sharesTiming(groups.get(line.groupId), line.instanceIdx)) return [];
-		return timingChanged(beforeById.get(id), line) ? [line] : [];
-	});
+function copySources(
+	input: CopyInput,
+	groups: ReadonlyMap<string, LinkGroup>,
+	touched: ReadonlySet<string>,
+): SlotLine[] {
+	const before = lineLookup(input.before, touched.size);
+	const after = lineLookup(input.after, touched.size);
+	const sources: SlotLine[] = [];
+	for (const id of touched) {
+		const line = after(id);
+		if (!isSlotLine(line) || !sharesTiming(groups.get(line.groupId), line.instanceIdx)) continue;
+		if (timingChanged(before(id), line)) sources.push(line);
+	}
+	return sources;
 }
 
 // Instances in the order they first appear in the song.
@@ -111,11 +113,14 @@ function instanceOrder(doc: LyricDoc): Map<string, number> {
 }
 
 function sourceTemplateLine(doc: LyricDoc, source: SlotLine, at: number): TemplateLine | undefined {
-	const instance = doc.instances[instanceKey(source.groupId, source.instanceIdx)];
-	const template = doc.templates[source.groupId]?.find((line) => line.slot === source.templateLineIdx);
-	if (!instance || !template || instance.replaced?.[source.templateLineIdx]) return undefined;
-	const renames = invertedIds(instance.ids?.[source.templateLineIdx] ?? {});
-	return toTemplateLine(withLineIds(lineContent(source), template.id, renames), source.templateLineIdx, at);
+	const { groupId, instanceIdx, templateLineIdx: slot } = source;
+	const instance = doc.instances[instanceKey(groupId, instanceIdx)];
+	const lines = doc.templates[groupId] ?? [];
+	const bySlot = templateBySlot(lines);
+	const template = bySlot.size === lines.length ? bySlot.get(slot) : lines.find((line) => line.slot === slot);
+	if (!instance || !template || instance.replaced?.[slot]) return undefined;
+	const renames = invertedIds(instance.ids?.[slot] ?? {});
+	return toTemplateLine(withLineIds(lineContent(source), template.id, renames), slot, at);
 }
 
 // -- Functions ----------------------------------------------------------------
@@ -134,39 +139,34 @@ function copyThroughTemplate(input: CopyInput): TemplateCopy {
 	};
 	if (!input.groups.some((group) => group.sharesTiming)) return result;
 	const groups = new Map(input.groups.map((group) => [group.id, group]));
-	const edited = copySources(input, groups);
-	if (edited.length === 0) return result;
-	const order = instanceOrder(doc);
-	const rank = (line: SlotLine) => order.get(instanceKey(line.groupId, line.instanceIdx)) ?? order.size;
-	const sources = edited.toSorted((a, b) => rank(a) - rank(b));
+	// An instance the command edited to other content than the source keeps its own edit.
+	const touched = new Set(input.touched);
+	const sources = copySources(input, groups, touched);
+	if (!sources.length) return result;
+	if (sources.length > 1) {
+		const order = instanceOrder(doc);
+		const rank = (line: SlotLine) => order.get(instanceKey(line.groupId, line.instanceIdx)) ?? order.size;
+		sources.sort((a, b) => rank(a) - rank(b));
+	}
 
 	const indexBySlot = new Map<string, number>();
 	after.forEach((line, index) => {
 		if (isSlotLine(line)) indexBySlot.set(slotKey(line.groupId, line.instanceIdx, line.templateLineIdx), index);
 	});
-	const claimed = new Set<string>();
 	const copied = new Set<string>();
 	let lines = after;
 	const copiedInstances = new Set<string>();
-	// An instance the command edited to other content than the source keeps its own edit.
-	const touched = new Set(input.touched);
+	const replacements = new Map<string, TemplateLine | undefined>();
 	for (const source of sources) {
 		const { groupId, instanceIdx, templateLineIdx: slot } = source;
 		const claim = `${groupId}\u0000${slot}`;
-		if (claimed.has(claim)) continue;
-		claimed.add(claim);
+		if (replacements.has(claim)) continue;
 		const groupAnchors = anchors(groupId);
 		const sourceAt = groupAnchors?.get(instanceIdx);
+		const templateLine = sourceAt === undefined ? undefined : sourceTemplateLine(doc, source, sourceAt);
+		replacements.set(claim, templateLine);
 		if (sourceAt === undefined || !groupAnchors) continue;
-		const templateLine = sourceTemplateLine(doc, source, sourceAt);
-		if (templateLine) {
-			const template = result.templates.get(groupId) ?? doc.templates[groupId] ?? [];
-			result.templates.set(
-				groupId,
-				template.map((line) => (line.slot === slot ? templateLine : line)),
-			);
-			if (!result.sources.has(groupId)) result.sources.set(groupId, instanceIdx);
-		}
+		if (templateLine && !result.sources.has(groupId)) result.sources.set(groupId, instanceIdx);
 		for (const [idx, at] of groupAnchors) {
 			const index = indexBySlot.get(slotKey(groupId, idx, slot));
 			if (idx === instanceIdx || index === undefined || !sharesTiming(groups.get(groupId), idx)) continue;
@@ -181,6 +181,12 @@ function copyThroughTemplate(input: CopyInput): TemplateCopy {
 			copied.add(groupId);
 			copiedInstances.add(instanceKey(groupId, idx));
 		}
+	}
+	for (const groupId of result.sources.keys()) {
+		result.templates.set(
+			groupId,
+			doc.templates[groupId].map((line) => replacements.get(`${groupId}\u0000${line.slot}`) ?? line),
+		);
 	}
 	const fitted = withCopiesInSong(lines, copiedInstances, input.songEnd);
 	if (!fitted) return { ...result, blocked: true };

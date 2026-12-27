@@ -4,22 +4,25 @@ import { backgroundTrack, isSpanTimed, mainTrack, timedSyllables } from "./line-
 import { withMainTrack, withRoleTrack, withTrackSpan, withTrackWords, withoutTrackTiming } from "./line-track-writes";
 import { isStructurallyEqual } from "./structural-equal";
 import type { Bounds } from "./word-bounds";
-import { withIdsOf } from "./word-id";
-import type { WordTiming } from "./word-timing";
+import { newWordId } from "./word-id";
 
 // -- Timing fields ------------------------------------------------------------
 
 // A copy has its source's structure, so the timed words land on the target's syllables in order and keep their ids.
-function offsetWords(words: readonly WordTiming[] | undefined, offset: number, target: readonly { id: string }[]) {
-	const shifted = words?.map((word) => ({ ...word, begin: word.begin + offset, end: word.end + offset }));
-	return target.length >= (shifted?.length ?? 0)
-		? shifted?.map((word, index) => ({ ...word, id: target[index].id }))
-		: withIdsOf(shifted, target);
-}
-
 function offsetTrack<T extends LineTrack>(source: LineTrack | undefined, offset: number, target: T): T {
-	const words = offsetWords(timedSyllables(source), offset, target.syllables);
-	if (words?.length) return withTrackWords(target, words);
+	const words = timedSyllables(source);
+	if (words.length) {
+		const keep = target.syllables.length >= words.length;
+		return withTrackWords(
+			target,
+			words.map((word, index) => ({
+				...word,
+				id: keep ? target.syllables[index].id : newWordId(),
+				begin: word.begin + offset,
+				end: word.end + offset,
+			})),
+		);
+	}
 	if (source && isSpanTimed(source)) return withTrackSpan(target, source.begin + offset, source.end + offset);
 	return withoutTrackTiming(target);
 }
@@ -43,19 +46,16 @@ function offsetTimingFields(source: LyricLine, offset: number, target: LyricLine
 
 // -- Bounds -------------------------------------------------------------------
 
-function updatedTimes(updates: LineUpdate["updates"]): Bounds[] {
-	return (updates.tracks ?? []).flatMap((track) => {
-		const span = isSpanTimed(track) ? [{ begin: track.begin, end: track.end }] : [];
-		return [...span, ...timedSyllables(track)];
-	});
+function anyTime(updates: LineUpdate["updates"], test: (time: Bounds) => boolean): boolean {
+	return !!updates.tracks?.some((track) => (isSpanTimed(track) && test(track)) || timedSyllables(track).some(test));
 }
 
 function hasNegativeTime(updates: LineUpdate["updates"]): boolean {
-	return updatedTimes(updates).some((time) => time.begin < 0);
+	return anyTime(updates, (time) => time.begin < 0);
 }
 
 function endsAfter(updates: LineUpdate["updates"], songEnd: number): boolean {
-	return updatedTimes(updates).some((time) => time.end > songEnd);
+	return anyTime(updates, (time) => time.end > songEnd);
 }
 
 // -- Exports ------------------------------------------------------------------

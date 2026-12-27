@@ -1,8 +1,8 @@
 import { splitWordsKeepingTransliteration } from "./language-reconcile-syllable-split";
-import type { LineTrack, LyricLine, TrackRole } from "./line";
+import type { LineTrack, LyricLine } from "./line";
 import { syllablesFromText } from "./line-syllables-from-text";
-import { trackText } from "./line-text";
-import { type WordTrack, backgroundTrack, isTimedSyllable, mainTrack, roleWords, untimedSyllable } from "./line-track";
+import { backgroundText, lineText } from "./line-text";
+import { type WordTrack, mainTrack, trackRole, trackWords, untimedSyllable, untimedSyllablesOf } from "./line-track";
 import { withRoleTrack, withTrackSyllables, withTrackText } from "./line-track-writes";
 import { splitWordIntoSyllables } from "./single-word-syllable-split";
 import { withoutSplitCharacter } from "./split-character-text";
@@ -10,22 +10,24 @@ import type { WordTiming } from "./word-timing";
 
 // -- Types --------------------------------------------------------------------
 
-interface TrackFields {
-	type: WordTrack;
-	text: (line: LyricLine, splitChar: string) => string | undefined;
-	words: (line: LyricLine) => WordTiming[] | undefined;
-	writeWords: (line: LyricLine, words: WordTiming[]) => LyricLine;
-	write: (line: LyricLine, text: string, words: WordTiming[] | undefined, splitChar: string) => LyricLine;
+interface TrackSplits {
+	text: string;
+	plain: string;
+	words?: WordTiming[];
+	textSplits: Set<number>;
+	wordSplits: Set<number>;
 }
 
-// -- Constants ----------------------------------------------------------------
+interface TrackPlan {
+	type: WordTrack;
+	copies: TrackSplits[];
+	targets: number[];
+}
 
-// The timed words lead the track; the untimed syllables after them stay as they are.
-function wordsWriter(role: TrackRole): TrackFields["writeWords"] {
-	return (line, words) =>
-		withRoleTrack(line, role, (track) =>
-			withTrackSyllables(track, [...words, ...track.syllables.filter((syllable) => !isTimedSyllable(syllable))]),
-		);
+// -- Helpers ------------------------------------------------------------------
+
+function textOf(line: LyricLine, type: WordTrack, splitChar: string): string {
+	return type === "word" ? lineText(line, splitChar) : (backgroundText(line, splitChar) ?? "");
 }
 
 // The timed words keep their own text; the text gives the joint after them and the untimed syllables that follow.
@@ -40,43 +42,12 @@ function textedSyllables(track: LineTrack, text: string, words: readonly WordTim
 	return [...words.with(last, closing), ...parts.slice(words.length)];
 }
 
-function textAndWordsWriter(role: TrackRole): TrackFields["write"] {
-	return (line, text, words, splitChar) =>
-		withRoleTrack(line, role, (track) =>
-			words?.length
-				? withTrackSyllables(track, textedSyllables(track, text, words, splitChar))
-				: withTrackText(track, text, splitChar),
-		);
-}
-
-const MAIN_TRACK: TrackFields = {
-	type: "word",
-	text: (line, splitChar) => trackText(mainTrack(line), splitChar),
-	words: (line) => roleWords(line, "main"),
-	writeWords: wordsWriter("main"),
-	write: textAndWordsWriter("main"),
-};
-
-const BACKGROUND_TRACK: TrackFields = {
-	type: "bg",
-	text: (line, splitChar) => {
-		const track = backgroundTrack(line);
-		return track && trackText(track, splitChar);
-	},
-	words: (line) => roleWords(line, "bg"),
-	writeWords: wordsWriter("bg"),
-	write: textAndWordsWriter("bg"),
-};
-
-// -- Helpers ------------------------------------------------------------------
-
 function isSpace(char: string | undefined): boolean {
 	return char !== undefined && char.trim() === "";
 }
 
 // Offsets into the split-free text where a split character divides two letters.
-function textSplitOffsets(text: string, splitChar: string): Set<number> {
-	const plain = withoutSplitCharacter(text, splitChar);
+function textSplitOffsets(text: string, plain: string, splitChar: string): Set<number> {
 	const offsets = new Set<number>();
 	let at = 0;
 	for (const piece of text.split(splitChar).slice(0, -1)) {
@@ -99,52 +70,37 @@ function wordSplitOffsets(words: readonly WordTiming[], plain: string): Set<numb
 	return offsets;
 }
 
-function trackSplitOffsets(line: LyricLine, track: TrackFields, splitChar: string): Set<number> | null {
-	const text = track.text(line, splitChar) ?? "";
-	const offsets = textSplitOffsets(text, splitChar);
-	const words = track.words(line);
-	if (!words?.length) return offsets;
-	const fromWords = wordSplitOffsets(words, withoutSplitCharacter(text, splitChar));
-	if (!fromWords) return null;
-	for (const offset of fromWords) offsets.add(offset);
-	return offsets;
-}
+// Per word, one copy's splits must contain every other copy's. At each split keep just the copies
+// that have every split so far in this word. If none remain the splits cross.
+function planTrack(lines: readonly LyricLine[], type: WordTrack, splitChar: string): TrackPlan | null {
+	const copies: TrackSplits[] = [];
+	const targets: number[] = [];
+	const plan = { type, copies, targets };
+	for (const line of lines) {
+		const text = textOf(line, type, splitChar);
+		const plain = withoutSplitCharacter(text, splitChar);
+		const words = trackWords(line, type);
+		const wordSplits = words ? wordSplitOffsets(words, plain) : new Set<number>();
+		if (!wordSplits) return null;
+		const textSplits = textSplitOffsets(text, plain, splitChar);
+		copies.push({ text, plain, words, textSplits, wordSplits });
+	}
+	if (!copies.some((copy) => copy.textSplits.size || copy.wordSplits.size)) return plan;
 
-function containsAll(outer: ReadonlySet<number>, inner: ReadonlySet<number>): boolean {
-	for (const offset of inner) if (!outer.has(offset)) return false;
-	return true;
-}
-
-function wordRanges(plain: string): [number, number][] {
-	const ranges: [number, number][] = [];
-	let start = -1;
-	for (let i = 0; i <= plain.length; i++) {
-		const inWord = i < plain.length && !isSpace(plain[i]);
-		if (inWord && start === -1) start = i;
-		if (!inWord && start !== -1) {
-			ranges.push([start, i]);
-			start = -1;
+	const plain = copies[0].plain;
+	let candidates = copies;
+	for (let offset = 1; offset < plain.length; offset++) {
+		if (isSpace(plain[offset]) || isSpace(plain[offset - 1])) {
+			candidates = copies;
+			continue;
 		}
+		const hasSplit = (copy: TrackSplits) => copy.textSplits.has(offset) || copy.wordSplits.has(offset);
+		if (!copies.some(hasSplit)) continue;
+		candidates = candidates.filter(hasSplit);
+		if (!candidates.length) return null;
+		targets.push(offset);
 	}
-	return ranges;
-}
-
-// Per word, one copy's splits must contain every other copy's: splits that cross mean the copies disagree.
-function trackTargets(copies: readonly LyricLine[], track: TrackFields, splitChar: string): Set<number> | null {
-	const sets: Set<number>[] = [];
-	for (const copy of copies) {
-		const offsets = trackSplitOffsets(copy, track, splitChar);
-		if (!offsets) return null;
-		sets.push(offsets);
-	}
-	const targets = new Set<number>();
-	for (const [start, end] of wordRanges(withoutSplitCharacter(track.text(copies[0], splitChar) ?? "", splitChar))) {
-		const inWord = sets.map((set) => new Set([...set].filter((offset) => offset > start && offset < end)));
-		const finest = inWord.find((candidate) => inWord.every((other) => containsAll(candidate, other)));
-		if (!finest) return null;
-		for (const offset of finest) targets.add(offset);
-	}
-	return targets;
+	return plan;
 }
 
 function withSplitsAdded(text: string, offsets: ReadonlySet<number>, splitChar: string): string {
@@ -164,41 +120,56 @@ function withSplitsAdded(text: string, offsets: ReadonlySet<number>, splitChar: 
 	return result;
 }
 
-function wordSplitPoints(words: readonly WordTiming[], plain: string, offsets: ReadonlySet<number>): number[][] {
+function wordSplitPoints(words: readonly WordTiming[], plain: string, points: readonly number[]): number[][] {
+	// Targets are collected in text order, so each split belongs to at most one timed word.
+	let next = 0;
 	let at = plain.length - plain.trimStart().length;
 	return words.map((word) => {
 		const start = at;
 		at += word.text.length + word.sep.length;
 		const contentEnd = start + word.text.length;
-		return [...offsets].filter((offset) => offset > start && offset < contentEnd).map((offset) => offset - start);
+		const inside: number[] = [];
+		while (next < points.length && points[next] < contentEnd) {
+			const offset = points[next++];
+			if (offset > start) inside.push(offset - start);
+		}
+		return inside;
 	});
 }
 
-function evenedTrack(line: LyricLine, track: TrackFields, offsets: ReadonlySet<number>, splitChar: string): LyricLine {
-	const text = track.text(line, splitChar);
-	if (!text) return line;
-	const plain = withoutSplitCharacter(text, splitChar);
-	const words = track.words(line);
-	const textSplits = textSplitOffsets(text, splitChar);
-	const wordSplits = (words?.length && wordSplitOffsets(words, plain)) || new Set<number>();
-	const addedToText = new Set([...offsets].filter((offset) => !textSplits.has(offset)));
-	const addedToWords = new Set([...offsets].filter((offset) => !wordSplits.has(offset)));
-	if (addedToText.size === 0 && (!words?.length || addedToWords.size === 0)) return line;
-	const target = withSplitsAdded(text, addedToText, splitChar);
-	if (!words?.length) return track.write(line, target, words, splitChar);
-
-	const points = wordSplitPoints(words, plain, addedToWords);
-	if (points.every((wordPoints) => wordPoints.length === 0)) return track.write(line, target, words, splitChar);
-	let current = line;
-	for (let index = words.length - 1; index >= 0; index--) {
-		if (points[index].length === 0) continue;
-		const syllables = splitWordIntoSyllables({ word: words[index], splitPoints: points[index] });
-		const split = splitWordsKeepingTransliteration(current, track.type, index, syllables, splitChar);
-		const currentWords = track.words(current) ?? words;
-		current = track.writeWords(current, split?.words ?? currentWords.toSpliced(index, 1, ...syllables));
-		if (split) current = { ...current, languages: split.languages };
+function evenedTrack(line: LyricLine, plan: TrackPlan, copyIndex: number, splitChar: string): LyricLine {
+	const { type, targets } = plan;
+	const { text, plain, words, textSplits, wordSplits } = plan.copies[copyIndex];
+	if (!targets.length || !text) return line;
+	const addedToText = new Set<number>();
+	const addedToWords: number[] = [];
+	for (const offset of targets) {
+		if (!textSplits.has(offset)) addedToText.add(offset);
+		if (words && !wordSplits.has(offset)) addedToWords.push(offset);
 	}
-	return track.write(current, target, track.words(current), splitChar);
+	if (!addedToText.size && !addedToWords.length) return line;
+	const target = addedToText.size ? withSplitsAdded(text, addedToText, splitChar) : text;
+	const role = trackRole(type);
+	let current = line;
+	if (words && addedToWords.length) {
+		const points = wordSplitPoints(words, plain, addedToWords);
+		// The timed words lead the track; the untimed syllables after them stay as they are.
+		const tail = untimedSyllablesOf(line, role);
+		for (let index = words.length - 1; index >= 0; index--) {
+			if (points[index].length === 0) continue;
+			const syllables = splitWordIntoSyllables({ word: words[index], splitPoints: points[index] });
+			const split = splitWordsKeepingTransliteration(current, type, index, syllables, splitChar);
+			const written = split?.words ?? (trackWords(current, type) ?? words).toSpliced(index, 1, ...syllables);
+			current = withRoleTrack(current, role, (track) => withTrackSyllables(track, [...written, ...tail]));
+			if (split) current = { ...current, languages: split.languages };
+		}
+	}
+	const timed = trackWords(current, type);
+	return withRoleTrack(current, role, (track) =>
+		timed?.length
+			? withTrackSyllables(track, textedSyllables(track, target, timed, splitChar))
+			: withTrackText(track, target, splitChar),
+	);
 }
 
 // -- Functions ----------------------------------------------------------------
@@ -206,8 +177,8 @@ function evenedTrack(line: LyricLine, track: TrackFields, offsets: ReadonlySet<n
 function repeatKey(line: LyricLine, splitChar: string): string {
 	return [
 		mainTrack(line).agentId,
-		withoutSplitCharacter(MAIN_TRACK.text(line, splitChar) ?? "", splitChar),
-		withoutSplitCharacter(BACKGROUND_TRACK.text(line, splitChar) ?? "", splitChar),
+		withoutSplitCharacter(lineText(line, splitChar), splitChar),
+		withoutSplitCharacter(backgroundText(line, splitChar) ?? "", splitChar),
 	].join("\u0000");
 }
 
@@ -223,18 +194,13 @@ function withEvenSyllableSplits(
 		const copies = starts.map((start) => lines[start + offset]);
 		const key = repeatKey(copies[0], splitChar);
 		if (copies.some((copy) => repeatKey(copy, splitChar) !== key)) return null;
-		const mainTargets = trackTargets(copies, MAIN_TRACK, splitChar);
-		const backgroundTargets = trackTargets(copies, BACKGROUND_TRACK, splitChar);
-		if (!mainTargets || !backgroundTargets) return null;
-		for (const start of starts) {
-			const copy = lines[start + offset];
-			const evened = evenedTrack(
-				evenedTrack(copy, MAIN_TRACK, mainTargets, splitChar),
-				BACKGROUND_TRACK,
-				backgroundTargets,
-				splitChar,
-			);
-			result[start + offset] = evened;
+		const main = planTrack(copies, "word", splitChar);
+		if (!main) return null;
+		const bg = planTrack(copies, "bg", splitChar);
+		if (!bg) return null;
+		for (const [index, start] of starts.entries()) {
+			const copy = evenedTrack(copies[index], main, index, splitChar);
+			result[start + offset] = evenedTrack(copy, bg, index, splitChar);
 		}
 	}
 	return result;

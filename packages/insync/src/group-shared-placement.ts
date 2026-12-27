@@ -1,14 +1,8 @@
 import type { LinkGroup } from "./group";
 import { endsAfter, hasNegativeTime, offsetTimingFields } from "./group-offset-timing";
 import { replacedInstances } from "./group-replaced-instances";
-import {
-	attachedLinesOfInstance,
-	firstFullyTimedInstance,
-	instanceOffset,
-	instanceStart,
-	sharedInstancesInLineOrder,
-	sharesTiming,
-} from "./group-shared-timing";
+import { attachedByInstance, firstTimedIn, offsetBetweenInstanceLines, sharesTiming } from "./group-shared-timing";
+import { instanceBounds } from "./instance-bounds";
 import type { LineUpdate, LyricLine } from "./line";
 import { applyLineUpdates } from "./line-apply-line-updates";
 import { mainBounds } from "./line-bounds";
@@ -43,35 +37,27 @@ interface RealignedInstances extends SharingOutcome {
 
 // -- Helpers ------------------------------------------------------------------
 
-function referenceInstance(
-	lines: readonly LyricLine[],
-	group: LinkGroup,
+function referenceLines(
+	instances: ReadonlyMap<number, LyricLine[]>,
+	groups: readonly LinkGroup[],
+	groupId: string,
 	excluding: number,
 	splitChar: string,
-): number | null {
-	const others = sharedInstancesInLineOrder(lines, group).filter((instanceIdx) => instanceIdx !== excluding);
-	return firstFullyTimedInstance(lines, group.id, others, splitChar) ?? null;
-}
-
-function sharedGroup(groups: readonly LinkGroup[], groupId: string, instanceIdx: number): LinkGroup | null {
+): LyricLine[] | null {
 	const group = groups.find((candidate) => candidate.id === groupId);
-	return group && sharesTiming(group, instanceIdx) ? group : null;
+	if (!group || !sharesTiming(group, excluding)) return null;
+	const others = [...instances.keys()].filter((idx) => idx !== excluding && sharesTiming(group, idx));
+	const reference = firstTimedIn(instances, others, splitChar);
+	return reference === undefined ? null : (instances.get(reference) ?? null);
 }
 
-function copyInstanceTiming(
-	lines: readonly LyricLine[],
-	groupId: string,
-	fromIdx: number,
-	toIdx: number,
-	offset: number,
-): LineUpdate[] {
-	const sourceByTemplateLine = new Map(
-		attachedLinesOfInstance(lines, groupId, fromIdx).map((line) => [line.templateLineIdx, line]),
-	);
-	const updates = attachedLinesOfInstance(lines, groupId, toIdx).flatMap((target) => {
-		const source = sourceByTemplateLine.get(target.templateLineIdx);
-		return source ? [{ id: target.id, updates: offsetTimingFields(source, offset, target) }] : [];
-	});
+function copyInstanceTiming(source: LyricLine[], target: LyricLine[], offset: number): LineUpdate[] {
+	const bySlot = new Map(source.map((line) => [line.templateLineIdx, line]));
+	const updates: LineUpdate[] = [];
+	for (const line of target) {
+		const from = bySlot.get(line.templateLineIdx);
+		if (from) updates.push({ id: line.id, updates: offsetTimingFields(from, offset, line) });
+	}
 	return updates;
 }
 
@@ -109,18 +95,15 @@ function placeSharedInstance(
 	splitChar: string,
 	songEnd = Number.POSITIVE_INFINITY,
 ): LineUpdate[] {
-	const group = sharedGroup(groups, groupId, instanceIdx);
-	const reference = group ? referenceInstance(lines, group, instanceIdx, splitChar) : null;
-	if (reference === null) return [];
-	const anchorLine = attachedLinesOfInstance(lines, groupId, instanceIdx).find((value) =>
-		isSyncableLine(value, splitChar),
-	);
-	const referenceLine = attachedLinesOfInstance(lines, groupId, reference).find(
-		(line) => line.templateLineIdx === anchorLine?.templateLineIdx,
-	);
+	const instances = attachedByInstance(lines, groupId);
+	const reference = referenceLines(instances, groups, groupId, instanceIdx, splitChar);
+	if (!reference) return [];
+	const target = instances.get(instanceIdx) ?? [];
+	const anchorLine = target.find((line) => isSyncableLine(line, splitChar));
+	const referenceLine = reference.find((line) => line.templateLineIdx === anchorLine?.templateLineIdx);
 	const referenceTime = referenceLine ? mainBounds(referenceLine)?.begin : undefined;
 	if (referenceTime === undefined) return [];
-	const updates = copyInstanceTiming(lines, groupId, reference, instanceIdx, anchorTime - referenceTime);
+	const updates = copyInstanceTiming(reference, target, anchorTime - referenceTime);
 	return startsBeforeSong(updates) || runsPastSong(updates, songEnd) ? [] : updates;
 }
 
@@ -133,16 +116,15 @@ function realignSharedInstance(
 	splitChar: string,
 	songEnd = Number.POSITIVE_INFINITY,
 ): Realignment {
-	if (instanceStart(lines, groupId, instanceIdx) === null) return { updates: [] };
-	const group = sharedGroup(groups, groupId, instanceIdx);
-	const reference = group ? referenceInstance(lines, group, instanceIdx, splitChar) : null;
-	if (reference === null) return { refusal: "no-fully-synced-instance" };
-	const offset = instanceOffset(lines, groupId, reference, instanceIdx);
+	const instances = attachedByInstance(lines, groupId);
+	const target = instances.get(instanceIdx) ?? [];
+	if (!instanceBounds(target)) return { updates: [] };
+	const reference = referenceLines(instances, groups, groupId, instanceIdx, splitChar);
+	if (!reference) return { refusal: "no-fully-synced-instance" };
+	const offset = offsetBetweenInstanceLines(reference, target);
 	if (offset === null) return { refusal: "no-common-timed-line" };
-	const updates = copyInstanceTiming(lines, groupId, reference, instanceIdx, offset);
-	if (dropsWordTiming(attachedLinesOfInstance(lines, groupId, instanceIdx), updates, splitChar)) {
-		return { refusal: "would-lose-word-timing" };
-	}
+	const updates = copyInstanceTiming(reference, target, offset);
+	if (dropsWordTiming(target, updates, splitChar)) return { refusal: "would-lose-word-timing" };
 	if (startsBeforeSong(updates)) return { refusal: "before-song-start" };
 	if (runsPastSong(updates, songEnd)) return { refusal: "past-song-end" };
 	return { updates };

@@ -1,10 +1,7 @@
 import type { LinkGroup } from "./group";
-import { sharedInstancesInLineOrder } from "./group-shared-timing";
-import { attachedLineIndices } from "./instance-enumerate";
 import type { LyricLine } from "./line";
-import { isSyncableLine } from "./line-sync-progress";
 import type { SyncCursor } from "./sync-cursor";
-import { sharedAnchorAt } from "./sync-shared-anchor";
+import { instancesWithSharedAnchors } from "./sync-shared-anchor";
 
 // -- Functions ----------------------------------------------------------------
 
@@ -16,17 +13,11 @@ function foldedLineIds(
 	splitChar: string,
 ): Set<string> {
 	const folded = new Set<string>();
-	for (const group of groups) {
-		if (!group.sharesTiming) continue;
-		for (const instanceIdx of sharedInstancesInLineOrder(lines, group)) {
-			const indices = attachedLineIndices(lines, group.id, instanceIdx);
-			const anchor = indices.find((index) => isSyncableLine(lines[index], splitChar));
-			if (anchor === undefined || !sharedAnchorAt(lines, groups, { lineIndex: anchor, wordIndex: 0 }, splitChar))
-				continue;
-			const onAnchor = cursor.lineIndex === anchor && cursor.wordIndex === 0;
-			if (indices.includes(cursor.lineIndex) && !onAnchor) continue;
-			for (const index of indices) if (index !== anchor) folded.add(lines[index].id);
-		}
+	for (const { indices, syncableIndices } of instancesWithSharedAnchors(lines, groups, splitChar)) {
+		const anchor = syncableIndices[0];
+		const onAnchor = cursor.lineIndex === anchor && cursor.wordIndex === 0;
+		if (indices.includes(cursor.lineIndex) && !onAnchor) continue;
+		for (const index of indices) if (index !== anchor) folded.add(lines[index].id);
 	}
 	return folded;
 }

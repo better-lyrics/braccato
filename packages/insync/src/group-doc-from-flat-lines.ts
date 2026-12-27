@@ -7,7 +7,7 @@ import {
 	instanceSlots,
 } from "./group";
 import { withFlatLines } from "./group-flatten";
-import { readInstance } from "./group-read-instance";
+import { readInstances } from "./group-read-instance";
 import { toTemplateLine } from "./group-template-line";
 import { instanceBounds } from "./instance-bounds";
 import { instanceKey } from "./instance-key";
@@ -19,9 +19,10 @@ import { isLineFullyTimed, isSyncableLine } from "./line-sync-progress";
 
 // One instance's lines, wherever they sit, in song order.
 interface InstanceRun {
-	groupId: string;
+	key: string;
 	idx: number;
 	lines: LyricLine[];
+	slots: Set<number>;
 }
 
 interface GroupRead {
@@ -44,7 +45,6 @@ function readBody(lines: readonly LyricLine[]): BodyRead {
 	const body: BodyItem[] = [];
 	const runsByGroup = new Map<string, InstanceRun[]>();
 	const runs = new Map<string, InstanceRun>();
-	const takenSlots = new Set<string>();
 	let open: OpenSpan | null = null;
 	for (const line of lines) {
 		const { groupId, instanceIdx, templateLineIdx: slot } = line;
@@ -54,66 +54,59 @@ function readBody(lines: readonly LyricLine[]): BodyRead {
 			continue;
 		}
 		const key = instanceKey(groupId, instanceIdx);
-		const slotKey = `${key}\u0000${slot}`;
-		if (takenSlots.has(slotKey)) {
+		let run = runs.get(key);
+		if (run?.slots.has(slot)) {
 			body.push(line);
 			open = null;
 			continue;
 		}
-		takenSlots.add(slotKey);
-		let run = runs.get(key);
 		if (!run) {
-			run = { groupId, idx: instanceIdx, lines: [] };
+			run = { key, idx: instanceIdx, lines: [], slots: new Set() };
 			runs.set(key, run);
 			const groupRuns = runsByGroup.get(groupId);
 			if (groupRuns) groupRuns.push(run);
 			else runsByGroup.set(groupId, [run]);
 		}
+		run.slots.add(slot);
 		run.lines.push(line);
-		if (open && open.key === key) {
-			open.slots.push(slot);
-			continue;
+		if (open && open.key === key) open.slots.push(slot);
+		else {
+			const span: OpenSpan = { kind: "instance", key, slots: [slot] };
+			body.push(span);
+			open = span;
 		}
-		const span: OpenSpan = { kind: "instance", key, slots: [slot] };
-		body.push(span);
-		open = span;
 	}
 	return { body, runsByGroup };
 }
 
 // -- Templates ----------------------------------------------------------------
 
-const attachedLines = (run: InstanceRun) => run.lines.filter((line) => !line.detached);
-
-function isFullyTimed(run: InstanceRun, splitChar: string): boolean {
-	const syncable = attachedLines(run).filter((value) => isSyncableLine(value, splitChar));
-	return syncable.length > 0 && syncable.every((value) => isLineFullyTimed(value, splitChar));
-}
-
-// The instance the template is read from: the first fully timed one, preferring word timing so none is dropped.
+// The first fully timed instance, preferring word timing so none is dropped.
 function templateRun(runs: readonly InstanceRun[], splitChar: string, preferredIdx?: number): InstanceRun {
 	const preferred = runs.find((run) => run.idx === preferredIdx);
 	if (preferred) return preferred;
-	const fullyTimed = runs.filter((value) => isFullyTimed(value, splitChar));
-	const wordSynced = fullyTimed.find((run) =>
-		attachedLines(run)
-			.filter((value) => isSyncableLine(value, splitChar))
-			.every(isWordSynced),
-	);
-	return wordSynced ?? fullyTimed[0] ?? runs[0];
+	let first: InstanceRun | undefined;
+	for (const run of runs) {
+		const syncable = run.lines.filter((line) => !line.detached && isSyncableLine(line, splitChar));
+		if (!syncable.length || !syncable.every((line) => isLineFullyTimed(line, splitChar))) continue;
+		if (syncable.every(isWordSynced)) return run;
+		first ??= run;
+	}
+	return first ?? runs[0];
 }
 
 function templateFromRuns(runs: readonly InstanceRun[], splitChar: string, preferredIdx?: number): TemplateLine[] {
-	const ordered = [templateRun(runs, splitChar, preferredIdx), ...runs];
 	const bySlot = new Map<number, TemplateLine>();
-	for (const run of ordered) {
-		const at = instanceBounds(attachedLines(run))?.begin;
-		for (const line of attachedLines(run)) {
+	for (const run of [templateRun(runs, splitChar, preferredIdx), ...runs]) {
+		if (run.lines.every((line) => bySlot.has(line.templateLineIdx ?? 0))) continue;
+		const attached = run.lines.filter((line) => !line.detached);
+		const at = instanceBounds(attached)?.begin;
+		for (const line of attached) {
 			const slot = line.templateLineIdx ?? 0;
 			if (!bySlot.has(slot)) bySlot.set(slot, toTemplateLine(line, slot, at));
 		}
 	}
-	return [...bySlot.values()].toSorted((a, b) => a.slot - b.slot);
+	return [...bySlot.values()].sort((a, b) => a.slot - b.slot);
 }
 
 // -- Groups -------------------------------------------------------------------
@@ -123,10 +116,6 @@ interface GroupHint {
 	template?: readonly TemplateLine[];
 	preferredIdx?: number;
 	anchors?: ReadonlyMap<number, number>;
-}
-
-function readRuns(runs: readonly InstanceRun[], template: readonly TemplateLine[], hint: GroupHint): Instance[] {
-	return runs.map((run) => readInstance(run.groupId, run.idx, run.lines, template, hint.anchors?.get(run.idx)));
 }
 
 // A template is read again from the group's lines when an attached slot follows it in no instance, or it holds a slot
@@ -145,42 +134,40 @@ function isStale(template: readonly TemplateLine[], instances: readonly Instance
 	return [...attached].some(unfollowed) || template.some((line) => unfollowed(line.slot));
 }
 
-function readGroup(runs: readonly InstanceRun[], splitChar: string, hint: GroupHint = {}): GroupRead {
+function readGroup(groupId: string, runs: readonly InstanceRun[], splitChar: string, hint: GroupHint = {}): GroupRead {
+	const read = (template: readonly TemplateLine[]) => readInstances(groupId, runs, template, hint.anchors);
 	if (hint.template) {
-		const instances = readRuns(runs, hint.template, hint);
+		const instances = read(hint.template);
 		if (!isStale(hint.template, instances)) return { template: hint.template, instances };
 	}
 	const template = templateFromRuns(runs, splitChar, hint.preferredIdx);
-	return { template, instances: readRuns(runs, template, hint) };
+	return { template, instances: read(template) };
 }
 
 // -- Functions ----------------------------------------------------------------
 
 // Reads the given groups of a body; every other group keeps its instances and template from `previous`.
-function docFromBody(
-	{ body, runsByGroup }: BodyRead,
+function readDoc(
 	lines: LyricLine[],
-	reread: (groupId: string) => boolean,
-	previous: LyricDoc | null,
-	hints: ReadonlyMap<string, GroupHint>,
 	splitChar: string,
+	hints: ReadonlyMap<string, GroupHint>,
+	previous?: LyricDoc,
+	changedGroups?: ReadonlySet<string>,
 ): LyricDoc {
+	const { body, runsByGroup } = readBody(lines);
 	const instances: Record<string, Instance> = {};
 	const templates: Record<string, readonly TemplateLine[]> = {};
 	for (const [groupId, runs] of runsByGroup) {
-		const kept = !reread(groupId) && previous ? previous.templates[groupId] : undefined;
+		const kept = !changedGroups?.has(groupId) && previous?.templates[groupId];
 		if (kept && previous) {
 			templates[groupId] = kept;
-			for (const run of runs) {
-				const key = instanceKey(groupId, run.idx);
-				instances[key] = previous.instances[key];
-			}
+			for (const { key } of runs) instances[key] = previous.instances[key];
 			continue;
 		}
-		const read = readGroup(runs, splitChar, hints.get(groupId));
+		const read = readGroup(groupId, runs, splitChar, hints.get(groupId));
 		templates[groupId] = read.template;
 		runs.forEach((run, order) => {
-			instances[instanceKey(groupId, run.idx)] = read.instances[order];
+			instances[run.key] = read.instances[order];
 		});
 	}
 	return withFlatLines({ body, instances, templates }, lines);
@@ -193,7 +180,7 @@ function docFromFlatLines(
 	splitChar: string,
 	hints: ReadonlyMap<string, GroupHint> = new Map(),
 ): LyricDoc {
-	return docFromBody(readBody(lines), lines, () => true, null, hints, splitChar);
+	return readDoc(lines, splitChar, hints);
 }
 
 // The doc of new lines that keeps the instances and templates of every group whose lines did not change.
@@ -204,7 +191,7 @@ function docAfterLines(
 	hints: ReadonlyMap<string, GroupHint>,
 	splitChar: string,
 ): LyricDoc {
-	return docFromBody(readBody(lines), lines, (groupId) => changedGroups.has(groupId), previous, hints, splitChar);
+	return readDoc(lines, splitChar, hints, previous, changedGroups);
 }
 
 // -- Exports ------------------------------------------------------------------

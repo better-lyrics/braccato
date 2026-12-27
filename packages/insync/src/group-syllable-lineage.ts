@@ -56,30 +56,29 @@ function timedPair(pair: LineagePair | undefined): { source: WordTiming; target:
 		: undefined;
 }
 
-// The source syllables a timed syllable of the edit came from: the ones its span covers, or the one it kept the id of.
-// "untimed" when the other instance has one of them untimed; null when the edit added the syllable.
-function parentPairs(
-	syllable: WordTiming,
-	before: readonly Syllable[],
-	counterpart: LineageCounterpart,
-): { source: WordTiming; target: WordTiming }[] | "untimed" | null {
-	const covered = before.filter((parent) => isTimedSyllable(parent) && overlaps(parent, syllable));
-	const parents = covered.length > 0 ? covered : [counterpart(syllable.id)?.source].flatMap((s) => s ?? []);
-	if (parents.length === 0) return null;
-	const pairs = parents.map((parent) => timedPair(counterpart(parent.id)));
-	return pairs.every((pair) => pair !== undefined) ? pairs : "untimed";
-}
-
+// A split or merge spans the first through the last covered parent. A moved syllable can come
+// from a different line, so fall back to its id when none of this line's parents overlap it.
 function carriedTimes(syllable: Syllable, before: readonly Syllable[], counterpart: LineageCounterpart): CarriedTimes {
 	if (!isTimedSyllable(syllable)) return "untimed";
 	const own = counterpart(syllable.id);
 	if (own && isTimedSyllable(own.source) && own.source.begin === syllable.begin && own.source.end === syllable.end) {
 		return isTimedSyllable(own.target) ? [own.target.begin, own.target.end] : "untimed";
 	}
-	const parents = parentPairs(syllable, before, counterpart);
-	if (!parents || parents === "untimed") return parents;
-	const first = parents[0];
-	const last = parents[parents.length - 1];
+	let first: ReturnType<typeof timedPair>;
+	let last: ReturnType<typeof timedPair>;
+	for (const parent of before) {
+		if (!isTimedSyllable(parent) || !overlaps(parent, syllable)) continue;
+		const pair = timedPair(counterpart(parent.id));
+		if (!pair) return "untimed";
+		first ??= pair;
+		last = pair;
+	}
+	if (!first || !last) {
+		if (!own) return null;
+		const pair = timedPair(counterpart(own.source.id));
+		if (!pair) return "untimed";
+		first = last = pair;
+	}
 	return [mappedTime(syllable.begin, first.source, first.target), mappedTime(syllable.end, last.source, last.target)];
 }
 
@@ -146,17 +145,17 @@ function leadsIn(
 // Added before the first or after the last syllable the instance has, they keep the edit's gaps and lengths at the
 // instance's scale, inside the instance's room: after the line before it ends, before the line after it starts, but never
 // past the instance's syllable beside them. With no timed syllable of the instance beside them they stay untimed.
-function withGapsFilled(after: readonly Syllable[], times: readonly CarriedTimes[], room: LineRoom): CarriedTimes[] {
+function withGapsFilled(after: readonly Syllable[], filled: CarriedTimes[], room: LineRoom): CarriedTimes[] {
+	if (!filled.includes(null)) return filled;
 	const { floor, limit } = room;
-	const filled = [...times];
-	const scale = timeScale(after, times);
+	const scale = timeScale(after, filled);
 	const spanAt = (index: number) => {
 		const span = filled[index];
 		return Array.isArray(span) ? span : undefined;
 	};
-	for (let start = 0; start < filled.length; start++) {
+	for (let start = 0, end = 0; start < filled.length; start = end + 1) {
+		end = start;
 		if (filled[start] !== null) continue;
-		let end = start;
 		while (end + 1 < filled.length && filled[end + 1] === null) end++;
 		const previous = spanAt(start - 1);
 		const next = spanAt(end + 1);
@@ -170,17 +169,9 @@ function withGapsFilled(after: readonly Syllable[], times: readonly CarriedTimes
 				const begin = Math.min(ceiling, reached[1] + (syllable.begin - earlier.end) * scale);
 				filled[index] = [tidy(begin), tidy(Math.min(ceiling, begin + (syllable.end - syllable.begin) * scale))];
 			}
-			start = end;
 			continue;
 		}
-		if (!previous && next && leadsIn(after, filled, start, end, scale, floor)) {
-			start = end;
-			continue;
-		}
-		if (!previous && !next) {
-			start = end;
-			continue;
-		}
+		if (!previous && (!next || leadsIn(after, filled, start, end, scale, floor))) continue;
 		const from = previous?.[1] ?? Math.min(floor, next?.[0] ?? floor);
 		const to = Math.max(from, next?.[0] ?? from);
 		// With under a millisecond each before the next syllable, the added ones share its slot by letters, as typed words do.
@@ -188,14 +179,12 @@ function withGapsFilled(after: readonly Syllable[], times: readonly CarriedTimes
 		const shared = msFromSeconds(to) - msFromSeconds(from) <= end - start && next && textSlots(texts, from, next[1]);
 		if (shared) {
 			for (const [offset, slot] of shared.entries()) filled[start + offset] = [tidy(slot.begin), tidy(slot.end)];
-			start = end;
 			continue;
 		}
 		const step = (to - from) / (end - start + 1);
 		for (let index = start; index <= end; index++) {
 			filled[index] = [tidy(from + (index - start) * step), tidy(from + (index - start + 1) * step)];
 		}
-		start = end;
 	}
 	return filled;
 }
@@ -268,18 +257,22 @@ function lineageByLetters(
 		if (length > 0 && isTimedSyllable(syllable)) ownSpans.push({ start: letters, length, syllable });
 		letters += length;
 	}
-	if (after.reduce((total, syllable) => total + letterCount(syllable.text), 0) !== letters) return null;
+	const lengths = after.map((syllable) => letterCount(syllable.text));
+	if (lengths.reduce((total, length) => total + length, 0) !== letters) return null;
+	// The next edge belongs to this span or a later one, even when a split lands exactly on a boundary.
+	let cursor = 0;
 	const timeAt = (letter: number, edge: "begin" | "end") => {
 		const index = edge === "begin" ? letter : letter - 1;
-		const span = ownSpans.find(({ start, length }) => index >= start && index < start + length);
-		if (!span) return undefined;
+		while (cursor < ownSpans.length && index >= ownSpans[cursor].start + ownSpans[cursor].length) cursor++;
+		const span = ownSpans[cursor];
+		if (!span || index < span.start) return undefined;
 		const { begin, end } = span.syllable;
 		return tidy(begin + ((letter - span.start) / span.length) * (end - begin));
 	};
 	let start = 0;
 	let timedRun = true;
-	return after.map((syllable) => {
-		const length = letterCount(syllable.text);
+	return after.map((syllable, position) => {
+		const length = lengths[position];
 		const begin = timeAt(start, "begin");
 		const end = timeAt(start + length, "end");
 		start += length;

@@ -8,7 +8,7 @@ import { clampShiftDelta, shiftLineTiming, shiftTrack } from "./line-shift";
 import { type SyncGranularity, isSyncableLine } from "./line-sync-progress";
 import { backgroundTrack, mainTrack, timedSyllables } from "./line-track";
 import { withBackgroundTrack, withMainTrack, withRoleWordsUntimingRest, withTrackSpan } from "./line-track-writes";
-import { type SyncCursor, advanceCursor, previousSlot } from "./sync-cursor";
+import { type SyncCursor, type SyncSlot, advanceCursor } from "./sync-cursor";
 import { anchorBefore, earlyWithoutRoom } from "./sync-early-tap";
 import { closeHeld, closeHeldLine } from "./sync-hold-close";
 import { type SkippedInstance, skippedSharedInstances } from "./sync-skipped-instances";
@@ -52,20 +52,11 @@ interface SlotWrite {
 }
 
 // A placed shared instance keeps the shared end of its last word, even when an undo lost the jump past it.
-function followsSkippedInstance(
-	lines: readonly LyricLine[],
-	ctx: GestureContext,
-	granularity: "line" | "word",
-): boolean {
-	const previous = previousSlot(lines, ctx.cursor, granularity, ctx.splitChar);
+function followsSkippedInstance(lines: readonly LyricLine[], ctx: GestureContext, previous: SyncSlot | null): boolean {
 	if (!previous || !ctx.groups?.some((group) => group.sharesTiming)) return false;
 	const previousId = lines[previous.lineIndex].id;
 	const skippedInstances = ctx.skippedInstances ?? skippedSharedInstances(lines, ctx.groups, ctx.splitChar);
 	return skippedInstances.some((skipped) => skipped.lineIds.includes(previousId));
-}
-
-function withJumpPastSkipped(lines: readonly LyricLine[], ctx: GestureContext, granularity: "line" | "word") {
-	return ctx.jumped || !followsSkippedInstance(lines, ctx, granularity) ? ctx : { ...ctx, jumped: true };
 }
 
 function rangeOfLine(lines: readonly LyricLine[], line: LyricLine, ctx: GestureContext): TimeRange {
@@ -87,12 +78,7 @@ function withBackgroundFrom(line: LyricLine, begin: number, oldMain: Bounds | nu
 
 // -- Word slot writing ----------------------------------------------------------
 
-function writeWord(
-	lines: readonly LyricLine[],
-	gestureCtx: GestureContext,
-	open: boolean,
-): SlotWrite | "no-room" | null {
-	const ctx = withJumpPastSkipped(lines, gestureCtx, "word");
+function writeWord(lines: readonly LyricLine[], ctx: GestureContext, open: boolean): SlotWrite | "no-room" | null {
 	const { cursor } = ctx;
 	const line = lines[cursor.lineIndex];
 	if (!isSyncableLine(line, ctx.splitChar)) return null;
@@ -120,7 +106,7 @@ function writeWord(
 		replacedBegin: cursor.wordIndex === 0 ? mainBounds(line)?.begin : existing[cursor.wordIndex]?.begin,
 		begin,
 		open,
-		jumped: ctx.jumped,
+		jumped: ctx.jumped || followsSkippedInstance(lines, ctx, slot),
 		defaultWordDuration: ctx.defaultWordDuration,
 		songEnd: ctx.songEnd ?? Number.POSITIVE_INFINITY,
 	});
@@ -142,8 +128,7 @@ function writeWord(
 
 // -- Line slot writing ------------------------------------------------------------
 
-function writeLine(lines: readonly LyricLine[], gestureCtx: GestureContext): SlotWrite | "no-room" | null {
-	const ctx = withJumpPastSkipped(lines, gestureCtx, "line");
+function writeLine(lines: readonly LyricLine[], ctx: GestureContext): SlotWrite | "no-room" | null {
 	const { cursor } = ctx;
 	const line = lines[cursor.lineIndex];
 	if (!isSyncableLine(line, ctx.splitChar)) return null;
@@ -175,27 +160,12 @@ function writeLine(lines: readonly LyricLine[], gestureCtx: GestureContext): Slo
 				replacedBegin: oldMain?.begin,
 				begin,
 				open: false,
-				jumped: ctx.jumped,
+				jumped: ctx.jumped || followsSkippedInstance(lines, ctx, slot),
 				defaultWordDuration: ctx.defaultWordDuration,
 				songEnd: ctx.songEnd ?? Number.POSITIVE_INFINITY,
 			}),
 		),
 	};
-}
-
-// -- Merge and apply ---------------------------------------------------------------
-
-function mergeUpdates(a: readonly LineUpdate[], b: readonly LineUpdate[]): LineUpdate[] {
-	const merged = new Map(a.map((u) => [u.id, u.updates]));
-	for (const u of b) {
-		const earlier = merged.get(u.id);
-		merged.set(u.id, earlier ? { ...earlier, ...u.updates } : u.updates);
-	}
-	return [...merged].map(([id, updates]) => ({ id, updates }));
-}
-
-function slotWriteToUpdates(write: SlotWrite): LineUpdate[] {
-	return write.closes ? [write.update, write.closes] : [write.update];
 }
 
 // -- Dispatcher -------------------------------------------------------------------
@@ -213,30 +183,21 @@ function planGesture(lines: readonly LyricLine[], requested: SyncGesture, ctx: G
 			closed && { lineUpdates: [closed.update], nextCursor: ctx.cursor, nextJumped: false, clampedTo: closed.clampedTo }
 		);
 	}
-	if (gesture === "tap-word" || gesture === "hold-start") {
+	if (gesture === "tap-word" || gesture === "hold-start" || gesture === "tap-line") {
 		const open = gesture === "hold-start";
-		const write = writeWord(lines, ctx, open);
-		if (!write || write === "no-room") return write;
-		return {
-			lineUpdates: slotWriteToUpdates(write),
-			nextCursor: open ? ctx.cursor : advanceCursor(lines, ctx.cursor, "word", ctx.splitChar),
-			nextJumped: open ? ctx.jumped : false,
-			clampedTo: write.clampedTo,
-		};
-	}
-
-	if (gesture === "tap-line") {
-		const write = writeLine(lines, ctx);
+		const mode = gesture === "tap-line" ? "line" : "word";
+		const write = mode === "line" ? writeLine(lines, ctx) : writeWord(lines, ctx, open);
 		if (write === "no-room") return write;
 		if (!write) {
+			if (mode === "word") return null;
 			const closed = lastLineClose(lines, ctx.cursor, ctx.time, ctx.splitChar);
 			if (closed === "no-room" || !closed) return closed;
 			return { lineUpdates: [closed], nextCursor: ctx.cursor, nextJumped: false, clampedTo: null };
 		}
 		return {
-			lineUpdates: slotWriteToUpdates(write),
-			nextCursor: advanceCursor(lines, ctx.cursor, "line", ctx.splitChar),
-			nextJumped: false,
+			lineUpdates: write.closes ? [write.update, write.closes] : [write.update],
+			nextCursor: open ? ctx.cursor : advanceCursor(lines, ctx.cursor, mode, ctx.splitChar),
+			nextJumped: open && ctx.jumped,
 			clampedTo: write.clampedTo,
 		};
 	}
@@ -254,8 +215,10 @@ function planGesture(lines: readonly LyricLine[], requested: SyncGesture, ctx: G
 	const opened = writeWord(linesAfterClose, { ...ctx, cursor: nextCursor, jumped: true, time: closed.closeEnd }, true);
 	// At the song end nothing more can open, so the tap only ends the held word.
 	if (opened === "no-room") return closed.closeEnd >= rangeEnd ? ended : opened;
-	const lineUpdates = opened ? mergeUpdates([closed.update], [opened.update]) : [closed.update];
-	return { lineUpdates, nextCursor, nextJumped: false, clampedTo: closed.clampedTo };
+	if (!opened) return ended;
+	// Opening on the same row already wrote its tracks from the closed word.
+	const lineUpdates = opened.update.id === closed.update.id ? [opened.update] : [closed.update, opened.update];
+	return { ...ended, lineUpdates };
 }
 
 function commitGesture(lines: readonly LyricLine[], gesture: SyncGesture, ctx: GestureContext): GestureCommit | null {

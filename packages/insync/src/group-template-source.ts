@@ -1,11 +1,6 @@
 import type { LinkGroup } from "./group";
-import {
-	firstFullyTimedInstance,
-	offsetBetweenInstanceLines,
-	sharedInstancesInLineOrder,
-	sharesTiming,
-} from "./group-shared-timing";
-import { isLinked } from "./instance-predicates";
+import { attachedByInstance, firstTimedIn, offsetBetweenInstanceLines, sharesTiming } from "./group-shared-timing";
+import { isSlotLine } from "./instance-predicates";
 import type { LyricLine } from "./line";
 
 // -- Types --------------------------------------------------------------------
@@ -27,8 +22,9 @@ function templateSourceInstance(
 	splitChar: string,
 ): number {
 	if (!group?.sharesTiming) return fallback;
-	const shared = sharedInstancesInLineOrder(lines, group);
-	return firstFullyTimedInstance(lines, group.id, shared, splitChar) ?? shared[0] ?? fallback;
+	const instances = attachedByInstance(lines, group.id);
+	const shared = [...instances.keys()].filter((idx) => sharesTiming(group, idx));
+	return firstTimedIn(instances, shared, splitChar) ?? shared[0] ?? fallback;
 }
 
 function pickedTemplateSource(
@@ -41,53 +37,42 @@ function pickedTemplateSource(
 	return templateSourceInstance(lines, group, picked, splitChar);
 }
 
-interface AttachedInstances {
-	linesByInstance: Map<number, LyricLine[]>;
-	slotsByInstance: Map<number, Map<number, LyricLine>>;
-}
-
-function attachedInstances(lines: readonly LyricLine[], groupId: string): AttachedInstances {
-	const linesByInstance = new Map<number, LyricLine[]>();
-	const slotsByInstance = new Map<number, Map<number, LyricLine>>();
-	for (const line of lines) {
-		if (!isLinked(line) || line.groupId !== groupId || line.detached) continue;
-		const attached = linesByInstance.get(line.instanceIdx) ?? [];
-		attached.push(line);
-		linesByInstance.set(line.instanceIdx, attached);
-		if (line.templateLineIdx === undefined) continue;
-		const slots = slotsByInstance.get(line.instanceIdx) ?? new Map<number, LyricLine>();
-		if (!slots.has(line.templateLineIdx)) slots.set(line.templateLineIdx, line);
-		slotsByInstance.set(line.instanceIdx, slots);
-	}
-	return { linesByInstance, slotsByInstance };
-}
-
 // Every slot of the group from the picked instance's attached lines. A slot it lost (detached or missing) comes from
 // an instance holding every slot, else from any instance holding that one, moved into the picked instance's time; an
 // instance that shares a timed slot with the pick comes first, as only it can be moved there.
 function templateSlotSources(lines: readonly LyricLine[], groupId: string, picked: number): SlotSource[] {
-	const { linesByInstance, slotsByInstance: byInstance } = attachedInstances(lines, groupId);
-	const slots = [...new Set([...byInstance.values()].flatMap((held) => [...held.keys()]))].toSorted((a, b) => a - b);
-	const instances = [...byInstance.keys()].toSorted((a, b) => a - b);
-	const isIntact = (idx: number) => byInstance.get(idx)?.size === slots.length;
-	const donors = [...instances.filter(isIntact), ...instances.filter((idx) => !isIntact(idx))];
-	const pickedLines = linesByInstance.get(picked) ?? [];
+	const byInstance = new Map<number, Map<number, LyricLine>>();
+	const all = new Set<number>();
+	for (const line of lines) {
+		if (!isSlotLine(line) || line.groupId !== groupId) continue;
+		const held = byInstance.get(line.instanceIdx) ?? new Map<number, LyricLine>();
+		if (!held.has(line.templateLineIdx)) held.set(line.templateLineIdx, line);
+		byInstance.set(line.instanceIdx, held);
+		all.add(line.templateLineIdx);
+	}
+	const slots = [...all].sort((a, b) => a - b);
+	const own = byInstance.get(picked);
+	const complete = (idx: number) => byInstance.get(idx)?.size === slots.length;
+	const instances = [...byInstance.keys()].sort((a, b) => a - b);
+	const donors = [...instances.filter(complete), ...instances.filter((idx) => !complete(idx))];
 	const offsets = new Map<number, number | null>();
-	const offsetFrom = (donor: number) => {
-		if (!offsets.has(donor)) {
-			offsets.set(donor, offsetBetweenInstanceLines(linesByInstance.get(donor) ?? [], pickedLines));
-		}
-		return offsets.get(donor) ?? null;
-	};
+	let attached: Map<number, LyricLine[]> | undefined;
 	return slots.flatMap((slot) => {
-		const own = byInstance.get(picked)?.get(slot);
-		if (own) return [{ line: own, slot, shift: 0 }];
-		const holders = donors.flatMap((idx) => {
+		const local = own?.get(slot);
+		if (local) return [{ line: local, slot, shift: 0 }];
+		let first: SlotSource | undefined;
+		for (const idx of donors) {
 			const line = byInstance.get(idx)?.get(slot);
-			return line ? [{ line, slot, shift: offsetFrom(idx) }] : [];
-		});
-		const placed = holders.find(({ shift }) => shift !== null);
-		return placed ? [placed] : holders.slice(0, 1);
+			if (!line) continue;
+			if (!offsets.has(idx)) {
+				attached ??= attachedByInstance(lines, groupId);
+				offsets.set(idx, offsetBetweenInstanceLines(attached.get(idx) ?? [], attached.get(picked) ?? []));
+			}
+			const shift = offsets.get(idx) ?? null;
+			if (shift !== null) return [{ line, slot, shift }];
+			first ??= { line, slot, shift };
+		}
+		return first ? [first] : [];
 	});
 }
 
