@@ -35,6 +35,15 @@ describe("LRCParser", () => {
 			expect(result[1].words).toBe("Second line");
 		});
 
+		it("keeps a stated zero duration when sorting lines and dropping blank entries", () => {
+			const src = "[00:03.00]C\n[00:01.00][00:01.00]A\n[00:02.50]\n[00:02.00]B";
+			expect(parseLRC(src, 4000).map((line) => [line.words, line.durationMs])).toEqual([
+				["A", 0],
+				["B", 500],
+				["C", 1000],
+			]);
+		});
+
 		it("calculates durations from next line start", () => {
 			const lrc = `[00:10.00]Line one
 [00:15.00]Line two
@@ -567,6 +576,16 @@ describe("LRCParser", () => {
 	});
 
 	describe("LySy background vocals", () => {
+		it("keeps an open background word until the next line after the lead closes", () => {
+			const src = "[00:01.00]<00:01.00>lead<00:01.50> [bg:<00:01.70>echo]\n[00:04.00]next";
+			const [first] = parseLRC(src, 5000);
+			expect(first.durationMs).toBe(3000);
+			expect(first.parts?.map((p) => [p.words, p.durationMs, p.isBackground])).toEqual([
+				["lead", 500, false],
+				["echo", 2300, true],
+			]);
+		});
+
 		const line =
 			"[01:09.858]<01:09.858>We <01:10.182>rise <01:12.830>throne<01:13.201> [bg:<01:13.887>(Throne, <01:14.238><01:14.544>throne, <01:14.944><01:15.282>throne)<01:15.679>]";
 
@@ -640,6 +659,12 @@ describe("LRCParser.metadata", () => {
 	it("reads a credit line split into enhanced word timings", () => {
 		const lrc = "[00:00.00]<00:00.00>Lyrics <00:00.50>by: <00:01.00>Sia <00:01.50>Furler\n[00:10.00]Real lyric";
 		expect(LRCParser.metadata(lrc).songwriters).toEqual(["Sia Furler"]);
+	});
+
+	it("reads a credit next to a timestamp and a background group", () => {
+		const text = "[00:01.00]作詞<00:01.50>：A [bg:<00:01.80>echo]";
+		expect(LRCParser.metadata(text).songwriters).toEqual(["A"]);
+		expect(parseLRC(text, 5000)).toEqual([]);
 	});
 
 	it("combines the credit tags with the credit lines", () => {

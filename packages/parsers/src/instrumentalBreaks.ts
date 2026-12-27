@@ -23,39 +23,19 @@ export function insertInstrumentalBreaks(
 
 	const result: Lyric[] = [];
 
-	const createInstrumental = (startTimeMs: number, durationMs: number): Lyric => ({
-		startTimeMs,
-		durationMs,
-		words: "",
-		parts: [],
-		isInstrumental: true,
-	});
-
-	if (lyrics[0].startTimeMs > gapThreshold) {
-		result.push(createInstrumental(0, lyrics[0].startTimeMs));
-	}
-
-	for (let i = 0; i < lyrics.length; i++) {
-		result.push(lyrics[i]);
-
-		if (i < lyrics.length - 1) {
-			const currentEnd = lyrics[i].startTimeMs + lyrics[i].durationMs;
-			const nextStart = lyrics[i + 1].startTimeMs;
-			const gap = nextStart - currentEnd;
-
-			if (gap > gapThreshold) {
-				result.push(createInstrumental(currentEnd, gap));
-			}
+	let end = 0;
+	const fillUntil = (start: number) => {
+		const durationMs = start - end;
+		if (durationMs > gapThreshold) {
+			result.push({ startTimeMs: end, durationMs, words: "", parts: [], isInstrumental: true });
 		}
+	};
+	for (const lyric of lyrics) {
+		fillUntil(lyric.startTimeMs);
+		result.push(lyric);
+		end = lyric.startTimeMs + lyric.durationMs;
 	}
-
-	const lastLyric = lyrics[lyrics.length - 1];
-	const lastLyricEnd = lastLyric.startTimeMs + lastLyric.durationMs;
-	const outroGap = songDurationMs - lastLyricEnd;
-
-	if (outroGap > gapThreshold) {
-		result.push(createInstrumental(lastLyricEnd, outroGap));
-	}
+	fillUntil(songDurationMs);
 
 	return result;
 }

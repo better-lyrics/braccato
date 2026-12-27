@@ -12,24 +12,6 @@ export interface QrcMetadata {
 
 // -- Line/Word Time Parsing --------------------------
 
-function parseLineTime(src: string): { startTime: number; duration: number; rest: string } | null {
-	if (src[0] !== "[") return null;
-	const close = src.indexOf("]");
-	if (close === -1) return null;
-	const comma = src.indexOf(",", 1);
-	if (comma === -1 || comma > close) return null;
-	const startTime = Number.parseInt(src.slice(1, comma), 10);
-	const duration = Number.parseInt(src.slice(comma + 1, close), 10);
-	if (Number.isNaN(startTime) || Number.isNaN(duration)) return null;
-	return { startTime, duration, rest: src.slice(close + 1) };
-}
-
-interface ParsedWord {
-	text: string;
-	time: number;
-	duration: number;
-}
-
 const TIMING_TOKEN_REGEX = /\((\d+),(\d+)\)/g;
 
 /**
@@ -39,20 +21,32 @@ const TIMING_TOKEN_REGEX = /\((\d+),(\d+)\)/g;
  * line holds unmatched brackets, and a `[^(]*` that avoids the backtracking cannot read a syllable
  * with a bracket in it. Reading the span keeps both.
  */
-function parseWords(src: string): ParsedWord[] {
-	const words: ParsedWord[] = [];
-	let textStart = 0;
+function parseLine(src: string): Lyric | null {
+	if (src[0] !== "[") return null;
+	const close = src.indexOf("]");
+	if (close === -1) return null;
+	const comma = src.indexOf(",", 1);
+	if (comma === -1 || comma > close) return null;
+	const startTimeMs = Number.parseInt(src.slice(1, comma), 10);
+	const durationMs = Number.parseInt(src.slice(comma + 1, close), 10);
+	if (Number.isNaN(startTimeMs) || Number.isNaN(durationMs)) return null;
 
-	for (const match of src.matchAll(TIMING_TOKEN_REGEX)) {
-		words.push({
-			text: src.slice(textStart, match.index),
-			time: Number.parseInt(match[1], 10),
-			duration: Number.parseInt(match[2], 10),
+	const parts: LyricPart[] = [];
+	let words = "";
+	let from = close + 1;
+	TIMING_TOKEN_REGEX.lastIndex = from;
+	for (let match = TIMING_TOKEN_REGEX.exec(src); match; match = TIMING_TOKEN_REGEX.exec(src)) {
+		const text = src.slice(from, match.index);
+		words += text;
+		parts.push({
+			startTimeMs: Number.parseInt(match[1], 10),
+			words: text,
+			durationMs: Number.parseInt(match[2], 10),
 		});
-		textStart = match.index + match[0].length;
+		from = TIMING_TOKEN_REGEX.lastIndex;
 	}
 
-	return words;
+	return { startTimeMs, words, durationMs, parts: parts.length ? parts : undefined, agent: undefined };
 }
 
 // -- Singer/Agent Detection --------------------------
@@ -63,50 +57,28 @@ interface AgentsCtx {
 	currentSinger: string | null;
 }
 
-interface ParsedLine {
-	time: number;
-	duration: number;
-	text: string;
-	syllables: ParsedWord[];
-	agent: string | null;
-}
-
-function assignAgent(singerName: string, parsedLine: ParsedLine, ctx: AgentsCtx): void {
+function assignAgent(singerName: string, line: Lyric, ctx: AgentsCtx): void {
 	if (!ctx.aliases[singerName]) {
 		const upper = singerName.toUpperCase();
 		const type = upper === "合" || upper === "ALL" || upper === "合唱" ? "group" : "person";
 		ctx.aliases[singerName] = type === "group" ? "v1000" : `v${ctx.nextVoiceId++}`;
 	}
-	parsedLine.agent = ctx.aliases[singerName];
-}
-
-function updateLineTiming(parsedLine: ParsedLine): void {
-	if (parsedLine.syllables.length > 0) {
-		const first = parsedLine.syllables[0];
-		const last = parsedLine.syllables[parsedLine.syllables.length - 1];
-		parsedLine.time = first.time;
-		parsedLine.duration = last.time + last.duration - first.time;
-	}
+	ctx.currentSinger = ctx.aliases[singerName];
+	line.agent = ctx.currentSinger;
 }
 
 const NON_WORD_REGEX = /[^a-z0-9　-鿿가-힯]/g;
 
-function extractSinger(
-	parsedLine: ParsedLine,
-	ctx: AgentsCtx,
-	isFirstFewLines: boolean,
-	metadata?: QrcMetadata,
-): boolean {
-	if (!parsedLine.syllables.length) {
-		if (ctx.currentSinger) parsedLine.agent = ctx.currentSinger;
-		return true;
-	}
+function extractSinger(line: Lyric, ctx: AgentsCtx, isFirstFewLines: boolean, metadata?: QrcMetadata): boolean {
+	if (ctx.currentSinger) line.agent = ctx.currentSinger;
+	const parts = line.parts;
+	if (!parts) return true;
 
 	// Drop lines near the start that echo title/artist
 	if (isFirstFewLines) {
 		if (metadata && (metadata.title || metadata.artist)) {
 			const norm = (s: string) => s.toLowerCase().replace(NON_WORD_REGEX, "");
-			const text = norm(parsedLine.text);
+			const text = norm(line.words);
 			const title = norm(metadata.title ?? "");
 			const artist = norm(metadata.artist ?? "");
 
@@ -115,69 +87,41 @@ function extractSinger(
 			if (artist && text === artist) return false;
 
 			const ref = `${metadata.title ?? ""} ${metadata.artist ?? ""}`;
-			if (stringSimilarity(parsedLine.text, ref) > 0.5) return false;
+			if (stringSimilarity(line.words, ref) > 0.5) return false;
 		}
 
-		const allSameDuration =
-			parsedLine.syllables.length > 2 &&
-			parsedLine.syllables.every((w, _, arr) => {
-				return Math.abs(w.duration - arr[0].duration) < 10;
-			});
-		if (allSameDuration) return false;
+		if (parts.length > 2 && parts.every((part) => Math.abs(part.durationMs - parts[0].durationMs) < 10)) return false;
 	}
 
-	if (ctx.currentSinger) parsedLine.agent = ctx.currentSinger;
+	const colon = line.words.search(/[:：]/);
+	if (colon <= 0) return true;
 
-	let accText = "";
-	let syllablesToRemove = 0;
-	for (const syl of parsedLine.syllables) {
-		accText += syl.text;
-		syllablesToRemove++;
-		if (accText.includes(":") || accText.includes("：")) break;
-		if (accText.length > 40) return true;
+	// A singer prefix can span syllables. Stop looking after 40 characters without a colon.
+	let index = 0;
+	let start = 0;
+	while (start + parts[index].words.length <= colon) {
+		start += parts[index++].words.length;
+		if (start > 40) return true;
 	}
 
-	// Case A: the whole accumulated text is "Name:" with nothing after the colon
-	const fullMatch = accText.match(/^([^:：]+)\s*[:：]\s*$/);
-	if (fullMatch) {
-		const singerName = fullMatch[1].trim();
-		if (isCreditRole(singerName)) return false;
-		if (singerName.length > 30) return true;
+	const name = line.words.slice(0, colon).trim();
+	if (isCreditRole(name)) return false;
+	const syllable = parts[index];
+	const remainder = syllable.words.slice(colon - start + 1).trimStart();
+	if (name.length > (remainder ? 20 : 30)) return true;
 
-		parsedLine.syllables = parsedLine.syllables.slice(syllablesToRemove);
-		parsedLine.text = parsedLine.text.substring(accText.length);
-		assignAgent(singerName, parsedLine, ctx);
-		ctx.currentSinger = ctx.aliases[singerName];
-		updateLineTiming(parsedLine);
-		return true;
+	// Strip only the prefix from the joined line, preserving later syllables and their spacing.
+	line.words = line.words.slice(start + syllable.words.length - remainder.length);
+	if (remainder) syllable.words = remainder;
+	else index++;
+	assignAgent(name, line, ctx);
+	line.parts = index < parts.length ? parts.slice(index) : undefined;
+	if (line.parts) {
+		const first = line.parts[0];
+		const last = line.parts[line.parts.length - 1];
+		line.startTimeMs = first.startTimeMs;
+		line.durationMs = last.startTimeMs + last.durationMs - first.startTimeMs;
 	}
-
-	// Case B: "Name: lyrics..." where the colon lands mid-syllable with content after it
-	const prefixBeforeColon = accText.match(/^([^:：]+)\s*[:：]\s*([\s\S]*)$/);
-	if (!prefixBeforeColon) return true;
-
-	const singerName = prefixBeforeColon[1].trim();
-	if (isCreditRole(singerName)) return false;
-	if (singerName.length > 20) return true;
-
-	const afterColon = prefixBeforeColon[2] || "";
-	const colonSylIdx = syllablesToRemove - 1;
-	const colonSyl = parsedLine.syllables[colonSylIdx];
-	const colonMatch = colonSyl.text.match(/[:：]\s*([\s\S]*)$/);
-	const remainderInColonSyl = colonMatch ? colonMatch[1] : "";
-
-	if (remainderInColonSyl.length > 0) {
-		colonSyl.text = remainderInColonSyl;
-		parsedLine.syllables = parsedLine.syllables.slice(colonSylIdx);
-	} else {
-		parsedLine.syllables = parsedLine.syllables.slice(syllablesToRemove);
-	}
-
-	assignAgent(singerName, parsedLine, ctx);
-	ctx.currentSinger = ctx.aliases[singerName];
-	parsedLine.text = afterColon;
-	updateLineTiming(parsedLine);
-
 	return true;
 }
 
@@ -207,73 +151,25 @@ function unwrapEnvelope(qrcXml: string): string {
 export function parseQRC(qrcXml: string, songDurationMs: number, metadata?: QrcMetadata): Lyric[] {
 	if (!qrcXml) return [];
 
-	const lyricContent = unwrapEnvelope(qrcXml);
-
-	const parsedLines: ParsedLine[] = [];
-	const agentsCtx: AgentsCtx = { aliases: {}, nextVoiceId: 1, currentSinger: null };
-
-	for (const raw of lyricContent.split("\n")) {
-		const trimmed = raw.trim();
-		if (!trimmed) continue;
-
-		// Skip the bracketed metadata tags a QQ Music body carries
-		if (/^\[[a-zA-Z]+:/.test(trimmed)) continue;
-
-		const lineTime = parseLineTime(trimmed);
-		if (!lineTime) continue;
-
-		const syllables = parseWords(lineTime.rest);
-		const text = syllables.map((w) => w.text).join("");
-
-		const parsed: ParsedLine = {
-			time: lineTime.startTime,
-			duration: lineTime.duration,
-			text,
-			syllables,
-			agent: null,
-		};
-
-		if (extractSinger(parsed, agentsCtx, parsedLines.length < 5, metadata)) {
-			parsedLines.push(parsed);
-		}
+	const lyrics: Lyric[] = [];
+	const agentsCtx: AgentsCtx = { aliases: Object.create(null), nextVoiceId: 1, currentSinger: null };
+	for (const raw of unwrapEnvelope(qrcXml).split("\n")) {
+		const line = parseLine(raw.trim());
+		if (line && extractSinger(line, agentsCtx, lyrics.length < 5, metadata)) lyrics.push(line);
 	}
 
-	if (parsedLines.length === 0) return [];
-
-	const lyrics: Lyric[] = parsedLines.map((line, index) => {
-		const parts: LyricPart[] = line.syllables.map((syl) => ({
-			startTimeMs: syl.time,
-			words: syl.text,
-			durationMs: syl.duration,
-		}));
-
-		// Take the duration from the next line when the line carries none
-		let duration = line.duration;
-		if (duration === 0 && index + 1 < parsedLines.length) {
-			duration = Math.max(parsedLines[index + 1].time - line.time, 0);
-		} else if (duration === 0) {
-			duration = songDurationMs - line.time;
+	// Take missing durations from the next retained line, after removing singer prefixes and credits.
+	for (let i = 0; i < lyrics.length; i++) {
+		const line = lyrics[i];
+		const next = lyrics[i + 1];
+		const last = line.parts?.[line.parts.length - 1];
+		if (line.durationMs === 0) {
+			line.durationMs = next ? Math.max(next.startTimeMs - line.startTimeMs, 0) : songDurationMs - line.startTimeMs;
 		}
-
-		if (parts.length > 0) {
-			const lastPart = parts[parts.length - 1];
-			if (lastPart.durationMs === 0) {
-				if (index + 1 < parsedLines.length) {
-					lastPart.durationMs = Math.max(parsedLines[index + 1].time - lastPart.startTimeMs, 0);
-				} else {
-					lastPart.durationMs = songDurationMs - lastPart.startTimeMs;
-				}
-			}
+		if (last?.durationMs === 0) {
+			last.durationMs = next ? Math.max(next.startTimeMs - last.startTimeMs, 0) : songDurationMs - last.startTimeMs;
 		}
-
-		return {
-			startTimeMs: line.time,
-			words: line.text,
-			durationMs: duration,
-			parts: parts.length > 0 ? parts : undefined,
-			agent: line.agent ?? undefined,
-		};
-	});
+	}
 
 	return insertInstrumentalBreaks(lyrics, songDurationMs);
 }
@@ -281,13 +177,9 @@ export function parseQRC(qrcXml: string, songDurationMs: number, metadata?: QrcM
 function readSongwriters(qrcXml: string): string[] {
 	const names: string[] = [];
 	for (const raw of unwrapEnvelope(qrcXml).split("\n")) {
-		const lineTime = parseLineTime(raw.trim());
-		if (!lineTime) continue;
-
-		const text = parseWords(lineTime.rest)
-			.map((w) => w.text)
-			.join("");
-		names.push(...songwritersInCreditLine(text));
+		if (!/[:：]/.test(raw)) continue;
+		const line = parseLine(raw.trim());
+		if (line) names.push(...songwritersInCreditLine(line.words));
 	}
 	return uniqueNames(names);
 }

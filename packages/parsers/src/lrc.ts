@@ -9,37 +9,71 @@ const SONGWRITER_ID_TAGS = ["au", "lr"];
 
 const TIME_TAG_REGEX = /\[(\d+:\d+\.\d+)\]/g;
 const ENHANCED_WORD_REGEX = /<(\d+:\d+\.\d+)>/g;
-const ID_TAG_REGEX = /^\[(\w+):(.*)\]$/;
+const ID_TAG_REGEX = /^\[([a-z]+):(.*)\]$/;
+// Skip timing and [bg:] colons when looking for a credit role.
+const CREDIT_SEPARATOR = /(?<!\d|\[bg)[:：]/;
 // LySy enhanced LRC encodes background vocals as a trailing [bg:...] group. The [bg:] marker is
 // format and comes off; whatever the source wrote inside, parens included, passes through untouched.
 const BG_MARKER_REGEX = /\[bg:(.*)\]\s*$/;
 // A timed line with no words, or only music notes, marks where the line before it stops.
 const GAP_MARKER_REGEX = /^[\s♪♫♬♩🎵🎶]*$/u;
 
-function parseTime(timeStr: string | number | undefined): number {
-	if (!timeStr) return 0;
-	if (typeof timeStr === "number") return timeStr;
+// Both timestamp patterns capture only minutes:seconds.fraction.
+function parseTime(stamp: string): number {
+	const minutes = Number.parseInt(stamp, 10);
+	const seconds = Number.parseFloat(stamp.slice(stamp.indexOf(":") + 1));
+	return Math.round(minutes * 60 * 1000 + seconds * 1000);
+}
 
-	const parts = timeStr.split(":");
-	let totalMs = 0;
-
-	try {
-		if (parts.length === 1) {
-			totalMs = Number.parseFloat(parts[0]) * 1000;
-		} else if (parts.length === 2) {
-			const minutes = Number.parseInt(parts[0], 10);
-			const seconds = Number.parseFloat(parts[1]);
-			totalMs = minutes * 60 * 1000 + seconds * 1000;
-		} else if (parts.length === 3) {
-			const hours = Number.parseInt(parts[0], 10);
-			const minutes = Number.parseInt(parts[1], 10);
-			const seconds = Number.parseFloat(parts[2]);
-			totalMs = hours * 3600 * 1000 + minutes * 60 * 1000 + seconds * 1000;
-		}
-		return Math.round(totalMs);
-	} catch {
-		return 0;
+function parseWords(text: string): { words: string; parts?: LyricPart[]; closedAt?: number } | null {
+	const bg = text.endsWith("]") ? text.match(BG_MARKER_REGEX) : null;
+	const lead = bg ? text.slice(0, bg.index) : text;
+	if (!text.includes("<")) {
+		if (CREDIT_SEPARATOR.test(lead) && isCreditLine(lead)) return null;
+		return { words: bg ? (lead + bg[1]).trim() : lead };
 	}
+
+	const leadFragments = lead.split(ENHANCED_WORD_REGEX);
+	// Some sources wrap each word with paired <ts>, separated by whitespace-only "gap" fragments.
+	const paired = leadFragments.some(
+		(f, i) => i % 2 === 0 && i > 0 && i < leadFragments.length - 1 && f.length > 0 && f.trim() === "",
+	);
+	const parts: LyricPart[] = [];
+	let words = "";
+	const consume = (fragments: string[], isBackground: boolean) => {
+		for (let i = 0; i < fragments.length; i++) {
+			const previous = parts[parts.length - 1];
+			const raw = fragments[i];
+			if (i % 2 === 1) {
+				const startTimeMs = parseTime(raw);
+				if (previous) previous.durationMs = startTimeMs - previous.startTimeMs;
+				parts.push({ startTimeMs, words: "", durationMs: 0, isBackground });
+			} else {
+				const fragment = paired && raw ? raw.trim() || " " : raw;
+				words += fragment;
+				if (previous) previous.words += fragment;
+			}
+		}
+	};
+	consume(leadFragments, false);
+	if (CREDIT_SEPARATOR.test(words) && isCreditLine(paired ? lead.replace(ENHANCED_WORD_REGEX, "") : words)) return null;
+	const leadEnd = parts.length - 1;
+	if (bg) consume(bg[1].split(ENHANCED_WORD_REGEX), true);
+
+	// Untimed background text can land on the lead's last part, so only now can an empty
+	// trailing timestamp be read as a closing time. A closed line ends at the later closing.
+	let closedAt: number | undefined;
+	const last = parts[parts.length - 1];
+	if (last && !last.words.trim()) {
+		closedAt = last.startTimeMs;
+		parts.pop();
+	}
+	const leadLast = parts[leadEnd];
+	if (leadLast && !leadLast.words.trim()) {
+		if (closedAt !== undefined) closedAt = Math.max(closedAt, leadLast.startTimeMs);
+		parts.splice(leadEnd, 1);
+	}
+	return { words: words.trim(), parts: parts.length ? parts : undefined, closedAt };
 }
 
 /**
@@ -55,16 +89,15 @@ function parseTime(timeStr: string | number | undefined): number {
  */
 export function parseLRC(lrcText: string, songDurationMs: number, options: InstrumentalBreakOptions = {}): Lyric[] {
 	const lines = lrcText.split("\n");
-	// `statedEnd` is where the document says a line ends, or null when only the next line can tell.
-	const entries: { lyric: Lyric; statedEnd: number | null }[] = [];
-	const idTags: Record<string, string> = {};
+	const entries: Lyric[] = [];
+	let offsetMs = 0;
 
 	for (const rawLine of lines) {
 		const line = rawLine.trim();
 
 		const idTagMatch = line.match(ID_TAG_REGEX);
 		if (idTagMatch && POSSIBLE_ID_TAGS.includes(idTagMatch[1])) {
-			idTags[idTagMatch[1]] = idTagMatch[2];
+			if (idTagMatch[1] === "offset") offsetMs = Number(idTagMatch[2]) * 1000 || 0;
 			continue;
 		}
 
@@ -73,206 +106,109 @@ export function parseLRC(lrcText: string, songDurationMs: number, options: Instr
 		let lineStartTime = Number.POSITIVE_INFINITY;
 		let lineEndTime = Number.NEGATIVE_INFINITY;
 		let timeTagCount = 0;
-		for (const match of line.matchAll(TIME_TAG_REGEX)) {
+		let text = "";
+		let from = 0;
+		for (let match = TIME_TAG_REGEX.exec(line); match; match = TIME_TAG_REGEX.exec(line)) {
 			const time = parseTime(match[1]);
 			if (time < lineStartTime) lineStartTime = time;
 			if (time > lineEndTime) lineEndTime = time;
 			timeTagCount++;
+			text += line.slice(from, match.index);
+			from = TIME_TAG_REGEX.lastIndex;
 		}
+		if (!timeTagCount) continue;
 
-		if (timeTagCount === 0) continue;
-
-		const lyricPart = line.replace(TIME_TAG_REGEX, "").trim();
-
-		const parts: LyricPart[] = [];
-		let lastTime: number | null = null;
-		let plainText = "";
-
-		const bgMatch = lyricPart.match(BG_MARKER_REGEX);
-		const leadText = bgMatch ? lyricPart.slice(0, bgMatch.index) : lyricPart;
-		const bgText = bgMatch ? bgMatch[1] : null;
-
-		const leadFragments = leadText.split(ENHANCED_WORD_REGEX);
-
-		// Some sources wrap each word with paired <ts>, separated by whitespace-only "gap" fragments;
-		// canonical LRC has none.
-		const isPairedStyle = leadFragments.some(
-			(f, i) => i % 2 === 0 && i > 0 && i < leadFragments.length - 1 && f.length > 0 && f.trim() === "",
-		);
-
-		// Returns the segment's last part, or undefined when the segment has no timestamps.
-		const consumeSegment = (segmentText: string, isBackground: boolean): LyricPart | undefined => {
-			const firstPart = parts.length;
-			segmentText.split(ENHANCED_WORD_REGEX).forEach((rawFragment, index) => {
-				if (index % 2 === 0) {
-					let fragment = rawFragment;
-					if (isPairedStyle) {
-						const trimmed = fragment.trim();
-						fragment = trimmed === "" && fragment.length > 0 ? " " : trimmed;
-					}
-					plainText += fragment;
-					// Every fragment but the one before the first timestamp belongs to the part that the
-					// preceding timestamp opened, whatever time that timestamp states.
-					if (parts.length > 0) {
-						parts[parts.length - 1].words += fragment;
-					}
-				} else {
-					const startTime = parseTime(rawFragment);
-					if (lastTime !== null && parts.length > 0) {
-						parts[parts.length - 1].durationMs = startTime - lastTime;
-					}
-					parts.push({ startTimeMs: startTime, words: "", durationMs: 0, isBackground });
-					lastTime = startTime;
-				}
-			});
-			return parts.length > firstPart ? parts[parts.length - 1] : undefined;
-		};
-
-		const leadLast = consumeSegment(leadText, false);
-		const bgLast = bgText === null ? undefined : consumeSegment(bgText, true);
-		if (isCreditLine(leadText.replace(ENHANCED_WORD_REGEX, ""))) continue;
-
-		// A timestamp with nothing sung after it is where the word before it ends, not a word. Read only
-		// once both segments are in, since untimed background text lands on the lead's last part.
-		const closings = [leadLast, bgLast].filter((part): part is LyricPart => part?.words.trim() === "");
-		const finalPart = bgLast ?? leadLast;
-		const closedAt =
-			finalPart && closings.includes(finalPart) ? Math.max(...closings.map((part) => part.startTimeMs)) : null;
-		const sungParts = parts.filter((part) => !closings.includes(part));
-		const words = plainText.trim();
-
+		const parsed = parseWords((text + line.slice(from)).trim());
+		if (!parsed) continue;
+		const { words, parts, closedAt } = parsed;
+		const end = closedAt ?? (timeTagCount > 1 ? lineEndTime : undefined);
+		const last = parts?.[parts.length - 1];
+		if (end !== undefined && last?.durationMs === 0) last.durationMs = Math.max(end - last.startTimeMs, 0);
 		entries.push({
-			lyric: {
-				startTimeMs: lineStartTime,
-				words: GAP_MARKER_REGEX.test(words) ? "" : words,
-				durationMs: lineEndTime - lineStartTime,
-				parts: sungParts.length > 0 ? sungParts : undefined,
-			},
-			statedEnd: closedAt ?? (timeTagCount > 1 ? lineEndTime : null),
+			startTimeMs: lineStartTime,
+			words: GAP_MARKER_REGEX.test(words) ? "" : words,
+			// Only lines without a stated end need a duration from the next line.
+			durationMs: end === undefined ? -1 : Math.max(end - lineStartTime, 0),
+			parts,
 		});
 	}
 
-	entries.sort((a, b) => a.lyric.startTimeMs - b.lyric.startTimeMs);
-	const result = entries.map((entry) => entry.lyric);
-
-	for (let i = 0; i < result.length; i++) {
-		const lyric = result[i];
-		const { statedEnd } = entries[i];
-		if (statedEnd !== null) {
-			lyric.durationMs = Math.max(statedEnd - lyric.startTimeMs, 0);
+	entries.sort((a, b) => a.startTimeMs - b.startTimeMs);
+	// Blank entries still close the preceding line. Compact the array only as we pass them.
+	let sung = 0;
+	for (let i = 0; i < entries.length; i++) {
+		const lyric = entries[i];
+		if (!lyric.words) continue;
+		if (lyric.durationMs < 0) {
+			const next = entries[i + 1];
 			const lastPart = lyric.parts?.[lyric.parts.length - 1];
-			if (lastPart && lastPart.durationMs === 0) lastPart.durationMs = Math.max(statedEnd - lastPart.startTimeMs, 0);
-		} else if (i + 1 < result.length) {
-			const nextLyric = result[i + 1];
-			if (lyric.durationMs === 0) {
-				lyric.durationMs = Math.max(nextLyric.startTimeMs - lyric.startTimeMs, 0);
+			let end = next?.startTimeMs ?? songDurationMs;
+			if (lastPart && (next || end > lastPart.startTimeMs)) {
+				lastPart.durationMs = Math.max(end - lastPart.startTimeMs, 0);
 			}
-			if (lyric.parts && lyric.parts.length > 0) {
-				let latestStart = nextLyric.startTimeMs;
-				for (const val of lyric.parts) {
-					latestStart = Math.max(latestStart, val.startTimeMs);
-				}
-				const lastPart = lyric.parts[lyric.parts.length - 1];
-				lastPart.durationMs = Math.max(nextLyric.startTimeMs - lastPart.startTimeMs, 0);
-				lyric.durationMs = Math.max(latestStart - lyric.startTimeMs, 0);
-			}
-		} else {
-			// The song duration is what the last line ends against, and a caller that passed none left
-			// it at 0. Everything it would produce there runs backwards, so the lengths already on the
-			// line are kept instead.
-			const lineTail = songDurationMs - lyric.startTimeMs;
-			if (lyric.durationMs === 0 && lineTail > 0) {
-				lyric.durationMs = lineTail;
-			}
-			if (lyric.parts && lyric.parts.length > 0) {
-				const lastPart = lyric.parts[lyric.parts.length - 1];
-				const partTail = songDurationMs - lastPart.startTimeMs;
-				if (partTail > 0) lastPart.durationMs = partTail;
-			}
+			if (next && lyric.parts) for (const part of lyric.parts) end = Math.max(end, part.startTimeMs);
+			lyric.durationMs = Math.max(end || 0, lyric.startTimeMs) - lyric.startTimeMs;
 		}
+		if (offsetMs) {
+			lyric.startTimeMs -= offsetMs;
+			if (lyric.parts) for (const part of lyric.parts) part.startTimeMs -= offsetMs;
+		}
+		entries[sung++] = lyric;
 	}
 
-	const sung = result.filter((lyric) => lyric.words !== "");
-
-	if (idTags.offset) {
-		let offset = Number(idTags.offset);
-		if (Number.isNaN(offset)) offset = 0;
-		offset = offset * 1000;
-		for (const lyric of sung) {
-			lyric.startTimeMs -= offset;
-			lyric.parts?.forEach((part) => {
-				part.startTimeMs -= offset;
-			});
-		}
-	}
-
-	return insertInstrumentalBreaks(sung, songDurationMs, options.instrumentalGapMs);
+	entries.length = sung;
+	return insertInstrumentalBreaks(entries, songDurationMs, options.instrumentalGapMs);
 }
 
 export function lrcFixers(lyrics: Lyric[]): void {
-	for (const lyric of lyrics) {
-		if (lyric.parts) {
-			for (let i = 1; i < lyric.parts.length; i++) {
-				const thisPart = lyric.parts[i];
-				const prevPart = lyric.parts[i - 1];
-				if (thisPart.words === " " && prevPart.words !== " ") {
-					const deltaTime = thisPart.durationMs - prevPart.durationMs;
-					if (Math.abs(deltaTime) <= 15 || thisPart.durationMs <= 100) {
-						const durationChange = thisPart.durationMs;
-						prevPart.durationMs += durationChange;
-						thisPart.durationMs -= durationChange;
-						thisPart.startTimeMs += durationChange;
-					}
-				}
+	for (const { parts } of lyrics) {
+		if (!parts) continue;
+		for (let i = 1; i < parts.length; i++) {
+			const gap = parts[i];
+			const prev = parts[i - 1];
+			if (gap.words !== " " || prev.words === " ") continue;
+			const duration = gap.durationMs;
+			if (Math.abs(duration - prev.durationMs) <= 15 || duration <= 100) {
+				prev.durationMs += duration;
+				gap.durationMs -= duration;
+				gap.startTimeMs += duration;
 			}
 		}
 	}
 
 	let shortDurationCount = 0;
 	let durationCount = 0;
-	for (const lyric of lyrics) {
-		if (!lyric.parts || lyric.parts.length === 0) continue;
-		for (let i = 0; i < lyric.parts.length - 2; i++) {
-			const part = lyric.parts[i];
-			if (part.words !== " ") {
-				if (part.durationMs <= 100) shortDurationCount++;
-				durationCount++;
-			}
+	for (const { parts } of lyrics) {
+		if (!parts) continue;
+		for (let i = 0; i < parts.length - 2; i++) {
+			if (parts[i].words === " ") continue;
+			if (parts[i].durationMs <= 100) shortDurationCount++;
+			durationCount++;
 		}
 	}
+	if (shortDurationCount * 2 <= durationCount) return;
 
-	if (durationCount > 0 && shortDurationCount / durationCount > 0.5) {
-		for (let i = 0; i < lyrics.length; i++) {
-			const lyric = lyrics[i];
-			if (!lyric.parts || lyric.parts.length === 0) continue;
+	for (let i = 0; i < lyrics.length; i++) {
+		const { parts, startTimeMs, durationMs } = lyrics[i];
+		if (!parts) continue;
+		for (let j = 0; j < parts.length; j++) {
+			const part = parts[j];
+			if (part.words !== " " && part.durationMs <= 400) {
+				const next = parts[j + 1] ?? lyrics[i + 1]?.parts?.[0];
+				if (!next) {
+					part.durationMs = Math.max(part.durationMs, 300);
+				} else if (next.words === " ") {
+					part.durationMs += next.durationMs;
+					next.startTimeMs += next.durationMs;
+					next.durationMs = 0;
+				} else {
+					part.durationMs = next.startTimeMs - part.startTimeMs;
+				}
 
-			for (let j = 0; j < lyric.parts.length; j++) {
-				const part = lyric.parts[j];
-				if (part.words === " ") continue;
-				if (part.durationMs <= 400) {
-					let nextPart: LyricPart | null = null;
-					if (j + 1 < lyric.parts.length) {
-						nextPart = lyric.parts[j + 1];
-					} else if (i + 1 < lyrics.length && lyrics[i + 1].parts && lyrics[i + 1].parts!.length > 0) {
-						nextPart = lyrics[i + 1].parts![0];
-					}
-
-					if (nextPart === null) {
-						part.durationMs = Math.max(part.durationMs, 300);
-					} else if (nextPart.words === " ") {
-						part.durationMs += nextPart.durationMs;
-						nextPart.startTimeMs += nextPart.durationMs;
-						nextPart.durationMs = 0;
-					} else {
-						part.durationMs = nextPart.startTimeMs - part.startTimeMs;
-					}
-
-					// The next line's first word can sit on the far side of a gap, so the last word
-					// stops where its own line does.
-					const lineEnd = lyric.startTimeMs + lyric.durationMs;
-					if (j === lyric.parts.length - 1 && lyric.durationMs > 0 && lineEnd > part.startTimeMs) {
-						part.durationMs = Math.min(part.durationMs, lineEnd - part.startTimeMs);
-					}
+				// A word does not stretch across the gap to the next line.
+				const end = startTimeMs + durationMs;
+				if (j === parts.length - 1 && durationMs > 0 && end > part.startTimeMs) {
+					part.durationMs = Math.min(part.durationMs, end - part.startTimeMs);
 				}
 			}
 		}
@@ -291,6 +227,7 @@ export const LRCParser: LyricParser = {
 	metadata(input: string): LyricMetadata {
 		const names: string[] = [];
 		for (const rawLine of input.split("\n")) {
+			if (!CREDIT_SEPARATOR.test(rawLine)) continue;
 			const line = rawLine.trim();
 			const idTagMatch = line.match(ID_TAG_REGEX);
 			if (idTagMatch && SONGWRITER_ID_TAGS.includes(idTagMatch[1])) names.push(...splitCreditNames(idTagMatch[2]));
