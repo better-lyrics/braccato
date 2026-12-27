@@ -288,6 +288,9 @@ impl Paint {
     }
 }
 impl Clips {
+    pub(crate) fn paints(&self) -> bool {
+        self.paint_keys().next().is_some()
+    }
     pub(super) fn paint_keys(&self) -> impl Iterator<Item = Property> + '_ {
         self.0
             .iter()

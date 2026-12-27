@@ -62,6 +62,7 @@ pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell
     if dynamic.fields.is_empty() && dynamic.timeline.is_none() && !theme.pulse.letter && !theme.animations.reflows() {
         return cells;
     }
+    let default = theme.highlight();
     for (slot_index, slot) in layout.slots.iter().enumerate() {
         let Owner::Part(part) = slot.owner else { continue };
         let glyph = &slot.glyph;
@@ -72,13 +73,8 @@ pub(crate) fn cells(line: &Line, layout: &LineLayout, theme: &Theme) -> Vec<Cell
             let mut inputs = crate::formula::Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
             super::part_durations(line, part, &mut inputs);
             let rect = layout.groups.get(line.parts[part].group).copied().unwrap_or(slot.rect);
-            inputs.letter = super::letter_inputs(
-                layout.effects.get(part).unwrap_or(theme),
-                &inputs,
-                glyph,
-                &layout.parts[part],
-                rect,
-            );
+            inputs.letter =
+                super::letter_inputs(layout.highlight(part, &default), &inputs, glyph, &layout.parts[part], rect);
             window = dynamic.timeline.as_ref().and_then(|p| p.window()?.resolve(&inputs));
             Some(dynamic.prepared(theme.pulse, &inputs))
         };
@@ -165,7 +161,7 @@ pub(super) fn sample(
                     let slot = &layout.slots[cell.slot];
                     let rect = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
                     clock.inputs.letter = super::letter_inputs(
-                        frame.part_themes.get(cell.part).or_else(|| layout.effects.get(cell.part)).unwrap_or(theme),
+                        frame.part_theme(cell.part, layout).1,
                         &clock.inputs,
                         &slot.glyph,
                         &layout.parts[cell.part],
@@ -313,8 +309,13 @@ mod tests {
                 continue;
             }
             super::super::part_durations(line, i, &mut inputs);
-            inputs.letter =
-                super::super::letter_inputs(&theme, &inputs, &slot.glyph, &layout.parts[i], layout.groups[1]);
+            inputs.letter = super::super::letter_inputs(
+                &theme.highlight(),
+                &inputs,
+                &slot.glyph,
+                &layout.parts[i],
+                layout.groups[1],
+            );
             let n = seen.len();
             for (name, value) in [
                 ("line.words", 2),

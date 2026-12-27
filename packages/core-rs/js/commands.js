@@ -84,14 +84,16 @@ export function glowBindings(programs, pages, atlas, buffer, plain, size, result
 	return { ...textBindings(programs, pages, atlas, buffer), glow, source, from, to };
 }
 
-function dispatchGlow(groups, encoder, tiles, copies) {
+function dispatchGlow(groups, encoder, tiles, copyPtr, copyLen) {
 	const { glow, source, from, to } = groups;
 	const compute = encoder.beginComputePass();
 	compute.setPipeline(glow);
 	compute.setBindGroup(0, source);
 	compute.dispatchWorkgroups(tiles);
 	compute.end();
-	for (let i = 0; i < copies?.length; i += 6) {
+	if (!copyLen) return;
+	const copies = new Uint32Array(groups.programs.memory.buffer, copyPtr, copyLen);
+	for (let i = 0; i < copies.length; i += 6) {
 		encoder.copyTextureToTexture(
 			{ texture: from, origin: [copies[i], copies[i + 1]] },
 			{ texture: to, origin: [copies[i + 2], copies[i + 3]] },
@@ -100,7 +102,20 @@ function dispatchGlow(groups, encoder, tiles, copies) {
 	}
 }
 
-export function submitBatch(groups, kind, hdr, texture, globals, rest, pointer, length, tiles, copies, count) {
+export function submitBatch(
+	groups,
+	kind,
+	hdr,
+	texture,
+	globals,
+	rest,
+	pointer,
+	length,
+	tiles,
+	copyPtr,
+	copyLen,
+	count,
+) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
 	programs.text = canvasPipeline(programs, kind, hdr);
@@ -112,7 +127,7 @@ export function submitBatch(groups, kind, hdr, texture, globals, rest, pointer, 
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
 	const background = backgrounds?.get(device)?.(encoder);
-	if (tiles) dispatchGlow(groups, encoder, tiles, copies);
+	if (tiles) dispatchGlow(groups, encoder, tiles, copyPtr, copyLen);
 	present(groups, encoder, texture, globals, rest, groups.source ? length - count * stride : 0, count, background);
 }
 
@@ -181,12 +196,13 @@ export function submitMasks(
 	length,
 	edgesPtr,
 	edgesLength,
-	offset,
-	ranges,
+	rangePtr,
+	rangeLen,
 	lineCount,
 	glow,
 	tiles,
-	copies,
+	copyPtr,
+	copyLen,
 	count,
 	sources,
 	dirty,
@@ -196,9 +212,12 @@ export function submitMasks(
 	const { device, stride, region, compose, clear, filter } = programs;
 	programs.text = canvasPipeline(programs, kind, hdr);
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
-	if (lineCount) device.queue.writeBuffer(edges, offset, programs.memory.buffer, edgesPtr, edgesLength);
+	if (lineCount) device.queue.writeBuffer(edges, 0, programs.memory.buffer, edgesPtr, edgesLength);
 	const encoder = device.createCommandEncoder();
 	const background = backgrounds?.get(device)?.(encoder);
+	// Recording a background can grow Wasm memory and detach its old buffer.
+	// Make the range and glow views only when the commands need them.
+	const ranges = rangeLen ? new Uint32Array(programs.memory.buffer, rangePtr, rangeLen) : null;
 	// Preserve draw order when updates cross page boundaries.
 	for (let i = 0; i < lineCount * 3; ) {
 		const layer = ranges[i];
@@ -212,9 +231,9 @@ export function submitMasks(
 		page.end();
 	}
 
-	if (ranges.length > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
+	if (rangeLen > lineCount * 3) downsample(groups, encoder, ranges, lineCount * 3);
 	if (glow) {
-		if (tiles) dispatchGlow(glow, encoder, tiles, copies);
+		if (tiles) dispatchGlow(glow, encoder, tiles, copyPtr, copyLen);
 		present(glow, encoder, texture, globals, rest, length - count * stride, count, background);
 		return;
 	}

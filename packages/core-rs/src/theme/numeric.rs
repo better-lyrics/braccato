@@ -23,10 +23,70 @@ impl<T> Binding<T> {
     }
 }
 
+/// The values a formula can override independently for each timed part.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Highlight {
+    pub glow_opacity: f32,
+    pub glow_duration_ratio: f32,
+    pub glow_min_s: f32,
+    pub glow_radius_px: f32,
+    pub glow_to: f32,
+    pub glow_progress: Option<f32>,
+    pub swipe_lead_ratio: f32,
+    pub swipe_duration_ratio: f32,
+    pub swipe_start_from: f32,
+    pub swipe_start_to: f32,
+    pub swipe_end_from: f32,
+    pub swipe_end_to: f32,
+    pub swipe_progress: Option<f32>,
+    pub wobble_progress: Option<f32>,
+    pub wobble_duration_ratio: f32,
+    pub wobble_s: f32,
+    pub wobble_peak_offset: f32,
+    pub wobble_settle_offset: f32,
+    pub word_rise_extra_s: f32,
+    pub active_opacity: f32,
+    pub upcoming_opacity: f32,
+}
+
+impl Highlight {
+    pub(crate) fn swipe_fade(&self) -> f32 {
+        (self.swipe_end_to - self.swipe_start_to).max(1e-3)
+    }
+}
+
+impl Theme {
+    pub(crate) fn highlight(&self) -> Highlight {
+        Highlight {
+            glow_opacity: self.glow_opacity,
+            glow_duration_ratio: self.glow_duration_ratio,
+            glow_min_s: self.glow_min_s,
+            glow_radius_px: self.glow_radius_px,
+            glow_to: self.glow_to,
+            glow_progress: self.glow_progress,
+            swipe_lead_ratio: self.settings.swipe_lead_ratio,
+            swipe_duration_ratio: self.settings.swipe_duration_ratio,
+            swipe_start_from: self.swipe_start_from,
+            swipe_start_to: self.swipe_start_to,
+            swipe_end_from: self.swipe_end_from,
+            swipe_end_to: self.swipe_end_to,
+            swipe_progress: self.swipe_progress,
+            wobble_progress: self.wobble_progress,
+            wobble_duration_ratio: self.wobble_duration_ratio,
+            wobble_s: self.wobble_s,
+            wobble_peak_offset: self.wobble_peak_offset,
+            wobble_settle_offset: self.wobble_settle_offset,
+            word_rise_extra_s: self.word_rise_extra_s,
+            active_opacity: self.typography.active_opacity,
+            upcoming_opacity: self.typography.upcoming_opacity,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Numeric {
     pub line: Vec<Binding<Theme>>,
-    pub part: Vec<Binding<Theme>>,
+    pub part: Vec<Binding<Highlight>>,
     layout: Vec<Binding<Theme>>,
     typography: Option<std::sync::Arc<LayoutInputs>>,
     viewport: (f32, f32),
@@ -166,8 +226,8 @@ impl Numeric {
             "highlight-glow-radius-to" => |t, v| t.glow_to = v.clamp(0., 128.),
             "highlight-glow-timeline" => |t, v| t.glow_progress = Some(v),
             "highlight-glow-easing" => |t, v| t.glow_progress = Some(v.clamp(0., 1.)),
-            "swipe-lead-ratio" => |t, v| t.settings.swipe_lead_ratio = v,
-            "swipe-duration-ratio" => |t, v| t.settings.swipe_duration_ratio = v.max(0.),
+            "swipe-lead-ratio" => |t, v| t.swipe_lead_ratio = v,
+            "swipe-duration-ratio" => |t, v| t.swipe_duration_ratio = v.max(0.),
             "highlight-swipe-start-from" => |t, v| t.swipe_start_from = v,
             "highlight-swipe-start-to" => |t, v| t.swipe_start_to = v,
             "highlight-swipe-end-from" => |t, v| t.swipe_end_from = v,
@@ -182,8 +242,8 @@ impl Numeric {
             "word-wobble-peak-offset" => |t, v| t.wobble_peak_offset = v.clamp(0., 1.),
             "word-wobble-settle-offset" => |t, v| t.wobble_settle_offset = v.clamp(0., 1.),
             "word-rise-extra-duration" => |t, v| t.word_rise_extra_s = (v * 0.001).max(0.),
-            "word-active-opacity" => |t, v| t.typography.active_opacity = v.clamp(0., 1.),
-            "word-upcoming-opacity" => |t, v| t.typography.upcoming_opacity = v.clamp(0., 1.),
+            "word-active-opacity" => |t, v| t.active_opacity = v.clamp(0., 1.),
+            "word-upcoming-opacity" => |t, v| t.upcoming_opacity = v.clamp(0., 1.),
         );
         bind!(result.line,
             "expression-strength" => |t, v| t.expression_strength = v.clamp(0., 2.),
@@ -287,8 +347,7 @@ impl Numeric {
         }
         Some(out)
     }
-    pub fn for_part(&self, theme: &Theme, inputs: &Inputs, fixed: bool) -> Theme {
-        let mut out = theme.clone();
+    pub fn for_part(&self, mut out: Highlight, inputs: &Inputs, fixed: bool) -> Highlight {
         for field in self.part.iter().filter(|f| f.fixed() == fixed) {
             field.apply(&mut out, inputs)
         }
@@ -308,6 +367,10 @@ mod tests {
             ("word-pulse-weight", "formula(value number 120 playback.rate mul)"),
             ("highlight-glow-min-duration", "formula(value number word.duration 2 div)"),
             ("highlight-swipe-start-from", "formula(value number 0.2 word.progress mul)"),
+            ("highlight-swipe-start-to", "formula(value number word.duration 1000 div)"),
+            ("highlight-swipe-feather", "formula(value number word.progress 0.5 mul)"),
+            ("word-active-opacity", "formula(value number 1 word.progress sub)"),
+            ("swipe-lead-ratio", "formula(value number word.progress 0.1 mul)"),
             ("ring-wave-duration", "formula(value number line.duration 2 div)"),
         ] {
             source.values.insert(format!("--blyrics-{name}"), value.into());
@@ -329,13 +392,21 @@ mod tests {
         let live = pulse.update(prepared, &inputs);
         assert_eq!(live.attack_s, prepared.attack_s);
         assert_eq!(live.weight, 180.);
-        let fixed = theme.numeric.for_part(&theme, &inputs, true);
-        let mut updated = theme.numeric.for_part(&fixed, &inputs, false);
+        let fixed = theme.numeric.for_part(theme.highlight(), &inputs, true);
+        let updated = theme.numeric.for_part(fixed, &inputs, false);
+        let mut line = theme.clone();
         for field in &theme.numeric.line {
-            field.apply(&mut updated, &inputs);
+            field.apply(&mut line, &inputs);
         }
         assert_eq!(updated.swipe_start_from, 0.1);
+        assert_eq!(updated.swipe_end_to, fixed.swipe_start_to + 0.25);
+        assert_eq!(updated.active_opacity, 0.5);
+        assert_eq!(updated.swipe_lead_ratio, 0.05);
+        inputs.word = 0.;
+        let sought = theme.numeric.for_part(fixed, &inputs, false);
+        assert_eq!(sought.swipe_end_to, fixed.swipe_start_to);
+        assert_eq!(sought.active_opacity, 1.);
         assert!((updated.glow_min_s - 0.6).abs() < 0.0001);
-        assert!((updated.ring_wave_s - 3.).abs() < 0.0001);
+        assert!((line.ring_wave_s - 3.).abs() < 0.0001);
     }
 }

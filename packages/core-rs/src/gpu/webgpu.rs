@@ -146,6 +146,8 @@ impl LineMips {
 struct Pages {
     pipelines: PagePipelines,
     mips: Vec<LineMips>,
+    /// Queued masks have coordinates, but do not need the old texture yet.
+    written: bool,
     texture: wgpu::Texture,
     /// Every layer and level, as the quads read them.
     view: wgpu::TextureView,
@@ -551,7 +553,10 @@ struct Context {
     glow_target: Option<glow::Target>,
     tiled: bool,
     blur_cache: BlurCache,
+    #[cfg(not(feature = "webgl"))]
     glyph_data: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    #[cfg(feature = "webgl")]
+    glyph_data: Option<(wgpu::Texture, wgpu::BindGroup)>,
     geometry: crate::raster::Geometry,
     lines: Vec<MaskLine>,
 
@@ -929,6 +934,7 @@ impl Context {
         Pages {
             pipelines,
             mips: Vec::new(),
+            written: false,
             texture,
             view,
             targets,
@@ -938,9 +944,9 @@ impl Context {
         }
     }
 
-    /// Doubles the pages' layers, keeping every line where it is, mip levels and all.
+    /// Layer numbers and dimensions stay fixed. Queued masks can draw directly
+    /// into the larger texture, often before anything has used the old one.
     fn grow_pages(&mut self) -> Option<()> {
-        self.flush_records();
         let old = self.pages.as_ref()?;
         let (width, height, count) = (old.shelves.width, old.shelves.height, old.shelves.layers.len() as u32);
         if count >= MAX_LAYERS {
@@ -948,21 +954,25 @@ impl Context {
         }
         let layers = (count * 2).min(MAX_LAYERS);
         let (texture, views) = self.page_texture(width, height, layers, &old.pipelines);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        for level in 0..PAGE_LEVELS {
-            let at = |texture| wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: level,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            };
-            encoder.copy_texture_to_texture(
-                at(&old.texture),
-                at(&texture),
-                wgpu::Extent3d { width: width >> level, height: height >> level, depth_or_array_layers: count },
-            );
+        if old.written {
+            // Partially invalidated levels still hold pixels outside the patch.
+            let last = old.mips.iter().map(|line| line.ready.max(line.patch_through)).max().unwrap_or(0);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            for level in 0..=last {
+                let at = |texture| wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                };
+                encoder.copy_texture_to_texture(
+                    at(&old.texture),
+                    at(&texture),
+                    wgpu::Extent3d { width: width >> level, height: height >> level, depth_or_array_layers: count },
+                );
+            }
+            self.queue.submit([encoder.finish()]);
         }
-        self.queue.submit([encoder.finish()]);
         let old = self.pages.take().unwrap();
         let mut shelves = old.shelves;
         shelves.add_layers(layers - count);
@@ -972,7 +982,7 @@ impl Context {
         Some(())
     }
 
-    /// Preserve ordering before a page copy, a CPU upload or a bounded batch rollover.
+    /// Preserve ordering before a CPU upload or a bounded batch rollover.
     fn flush_records(&mut self) {
         if !self.lines.is_empty() {
             let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -981,22 +991,18 @@ impl Context {
         }
     }
 
-    /// Write all records once. Render consecutive lines on the same page layer in
-    /// one pass, retaining clear/draw order for shelf allocations reused in this frame.
-    fn record_masks(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self.lines.is_empty() {
-            return;
-        }
-        let pages = self.pages.as_ref().unwrap();
-        if cfg!(feature = "webgl") {
-            let line = &self.lines[0];
-            let width = 1024;
-            let height = self.geometry.pending.len().div_ceil(width);
-            self.geometry.pending.resize(width * height, [0; 4]);
-            let size = wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 };
+    /// WebGL2 reads the same records from an integer texture. Reuse it and
+    /// write only the rows in this batch. A narrow row keeps padding on
+    /// animated glyphs small, but a large upload must fit the height limit.
+    #[cfg(feature = "webgl")]
+    fn upload_records(&mut self) {
+        let count = self.geometry.pending.len() as u32;
+        if self.glyph_data.as_ref().is_none_or(|(t, _)| t.width() * t.height() < count) {
+            let capacity = count.next_power_of_two();
+            let width = capacity.div_ceil(self.max_texture_size).next_power_of_two().max(64);
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("glyph records"),
-                size,
+                size: wgpu::Extent3d { width, height: capacity.div_ceil(width), depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -1005,26 +1011,29 @@ impl Context {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
-            self.queue.write_texture(
-                texture.as_image_copy(),
-                as_bytes(&self.geometry.pending),
-                wgpu::TexelCopyBufferLayout { bytes_per_row: Some(size.width * 16), ..Default::default() },
-                size,
-            );
             let group = Self::bind_group(
                 &self.device,
                 "glyph records",
-                &pages.pipelines.glyphs.get_bind_group_layout(0),
+                &self.pages.as_ref().unwrap().pipelines.glyphs.get_bind_group_layout(0),
                 [wgpu::BindingResource::TextureView(&texture.create_view(&Default::default()))],
             );
-            let mut pass = render_pass(encoder, &pages.targets[line.layer as usize][0], None, None);
-            pass.set_pipeline(&pages.pipelines.glyphs);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..4, line.instances.clone());
-            self.geometry.clear();
-            self.lines.clear();
-            return;
+            self.glyph_data = Some((texture, group));
         }
+        let (texture, _) = self.glyph_data.as_ref().unwrap();
+        let width = texture.width();
+        let height = count.div_ceil(width);
+        self.geometry.pending.resize((width * height) as usize, [0; 4]);
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            as_bytes(&self.geometry.pending),
+            wgpu::TexelCopyBufferLayout { bytes_per_row: Some(width * 16), ..Default::default() },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+    }
+
+    #[cfg(not(feature = "webgl"))]
+    fn upload_records(&mut self) {
+        let pages = self.pages.as_ref().unwrap();
         let bytes = as_bytes(&self.geometry.pending);
         let size = bytes.len() as u64;
         if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
@@ -1041,9 +1050,19 @@ impl Context {
             });
             self.glyph_data = Some((buffer, group));
         }
-        let (buffer, group) = self.glyph_data.as_ref().unwrap();
+        let (buffer, _) = self.glyph_data.as_ref().unwrap();
         self.queue.write_buffer(buffer, 0, bytes);
+    }
 
+    /// Write all records once. Render consecutive lines on the same page layer in
+    /// one pass, retaining clear/draw order for shelf allocations reused in this frame.
+    fn record_masks(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.lines.is_empty() {
+            return;
+        }
+        self.upload_records();
+        let pages = self.pages.as_ref().unwrap();
+        let (_, group) = self.glyph_data.as_ref().unwrap();
         let mut i = 0;
         while i < self.lines.len() {
             let layer = self.lines[i].layer;
@@ -1060,6 +1079,11 @@ impl Context {
                 i += 1;
             }
         }
+        self.finish_masks();
+    }
+
+    fn finish_masks(&mut self) {
+        self.pages.as_mut().unwrap().written = true;
         self.geometry.clear();
         self.lines.clear();
     }
@@ -1074,7 +1098,7 @@ impl Context {
     ) {
         let full = [crate::raster::MaskEdit { rect: [0, 0, held.0, held.1], clear: true }];
         let edits = if edits.is_empty() { &full[..] } else { &edits };
-        if cfg!(feature = "webgl") || !self.geometry.fits(&data, edits.len()) {
+        if !self.geometry.fits(&data, edits.len()) {
             self.flush_records();
         }
         let pages = self.pages.as_ref().unwrap();
@@ -1090,7 +1114,8 @@ impl Context {
             return;
         }
         self.flush_records();
-        let Some(pages) = self.pages.as_ref() else { return };
+        let Some(pages) = self.pages.as_mut() else { return };
+        pages.written = true;
         let (width, height) = source.size();
         let Pixels::Rgba(mut pixels, ..) = source else { unreachable!() };
         let stride = pages.pipelines.stride();

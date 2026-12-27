@@ -66,6 +66,7 @@ struct CachedParagraph {
     variations: String,
     metrics: [f32; 5],
     balance: bool,
+    optical: bool,
     shift: f32,
     width: f32,
     align: Align,
@@ -85,6 +86,7 @@ struct Paragraph<'a> {
     align: Align,
     families: &'a str,
     balance: bool,
+    optical: bool,
     variations: &'a str,
 }
 
@@ -254,7 +256,10 @@ impl Typesetter {
                         hi = mid;
                     }
                 }
-                layout.break_all_lines(Some(hi));
+                // A successful last probe already placed every line at hi.
+                if layout.layout_max_advance() != hi {
+                    layout.break_all_lines(Some(hi));
+                }
                 shift = (width - hi)
                     * match p.align {
                         Align::Center => 0.5,
@@ -275,16 +280,26 @@ impl Typesetter {
         let bytes = self.text_bytes.saturating_add(p.text.len());
         let cacheable = self.paragraphs < 512 && bytes <= 65536;
         let mut alternate = None;
+        let mut recycled = None;
         if let Some(variants) = self.cache.get_mut(p.text) {
-            for entry in variants {
+            for entry in variants.iter_mut() {
                 if entry.metrics != metrics
                     || entry.lang != p.lang
                     || entry.families != family
+                    || entry.optical != p.optical
                     || entry.variations != p.variations
                 {
                     continue;
                 }
-                let changed = entry.width != width || entry.align != p.align || entry.balance != p.balance;
+                // A left-aligned LTR row that already fits needs no reflow
+                // at a wider size. Keep the narrowest width we actually tried.
+                let wider = width > entry.width
+                    && entry.layout.len() == 1
+                    // Parley may hang just the overflowing portion of a trailing space.
+                    && entry.layout.full_width() <= entry.width
+                    && entry.align == Align::Left
+                    && !entry.layout.is_rtl();
+                let changed = (entry.width != width && !wider) || entry.align != p.align || entry.balance != p.balance;
                 if let Some(prev) = Rc::get_mut(entry) {
                     // No pending row references this layout, so we can rewrap it.
                     if !cacheable {
@@ -302,15 +317,22 @@ impl Typesetter {
                 } else if changed {
                     // A duet may use the same text on opposite sides at once.
                     // Reuse its shaping but leave the other row's alignment untouched.
-                    alternate = Some(&entry.layout);
+                    alternate = Some(entry.clone());
                     continue;
                 }
                 return (RowInk::Cached(entry.clone()), measure(&entry.layout, entry.shift));
             }
+            // Rebuilding at a different font size can use this text's old
+            // shape and line buffers. Never take one from a pending row.
+            if alternate.is_none() && cacheable {
+                if let Some(i) = variants.iter().position(|v| Rc::strong_count(v) == 1) {
+                    recycled = Rc::into_inner(variants.swap_remove(i)).map(|entry| entry.layout);
+                }
+            }
         }
 
-        let mut layout = if let Some(layout) = alternate {
-            layout.clone()
+        let mut layout = if let Some(entry) = alternate {
+            entry.layout.clone()
         } else {
             // Reuse the parsed main family list. Decorations may request an
             // independent stack and still fall back to the font catalog.
@@ -326,10 +348,19 @@ impl Typesetter {
             if self.dictionaries.covers(p.text) {
                 b.set_dictionary_provider(Some(&self.dictionaries));
             }
+            // Size and the optical flag are already part of the cache key.
+            // Put opsz first so explicit variations can still override it.
+            let axes;
+            let variations = if p.optical {
+                axes = format!("'opsz' {}, {}", p.size, p.variations);
+                &axes
+            } else {
+                p.variations
+            };
             let style = b.push_style(
                 TextStyle {
                     font_family,
-                    font_variations: p.variations.into(),
+                    font_variations: variations.into(),
                     font_size: p.size,
                     font_weight: FontWeight::new(p.weight),
                     line_height: if p.leading > 0. {
@@ -346,7 +377,9 @@ impl Typesetter {
                 None,
             );
             b.push_style_run(style, ..);
-            b.build(p.text)
+            let mut layout = recycled.unwrap_or_default();
+            b.build_into(&mut layout, p.text);
+            layout
         };
         let shift = reflow(&mut layout);
         let row = measure(&layout, shift);
@@ -362,6 +395,7 @@ impl Typesetter {
                 metrics,
                 shift,
                 balance: p.balance,
+                optical: p.optical,
                 width,
                 align: p.align,
                 layout,
@@ -716,6 +750,7 @@ impl Typesetter {
                 size,
                 weight,
                 balance: style.balance && kind == RowKind::Main && row.is_some(),
+                optical: style.optical,
                 variations: &style.variations,
                 width: width - inset * 2.,
                 leading,
@@ -767,12 +802,6 @@ impl Typesetter {
                 paragraph.weight = style.backing_weight;
                 paragraph.leading = style.backing_leading.unwrap_or(size * leading / em);
                 paragraph.spacing = style.backing_spacing.unwrap_or(paragraph.spacing);
-            }
-            let axes;
-            if style.optical {
-                // First, so that a valid explicit `opsz` overrides it and an invalid list cannot drop it.
-                axes = format!("'opsz' {}, {}", paragraph.size, paragraph.variations);
-                paragraph.variations = &axes;
             }
             let available = paragraph.width;
             let row_align = paragraph.align;
@@ -913,6 +942,8 @@ impl Typesetter {
             }
         }
         let dynamic_weight = theme.animations.axes || theme.dynamic_weight() || varies_weight(line);
+        let letters = !theme.animations.letter.is_empty() || theme.animations.reflows();
+        let pulse = theme.pulse.letter || !theme.numeric.pulse.fields.is_empty();
         for PendingRow { ink, row, owner, x: inset, y, em } in rows {
             let resolved = self.resolve(ink);
             let RowClusters { atoms: clusters, runs } = &*resolved;
@@ -924,8 +955,9 @@ impl Typesetter {
                     start += usize::from(row.spaced_before[g]);
                     for &i in &line.groups[index].parts {
                         let text = &line.parts[i].text;
-                        if !text.is_ascii() {
-                            starts.extend(crate::text::grapheme_ranges(text).into_iter().map(|(byte, _)| start + byte));
+                        if (letters || pulse) && !text.is_ascii() {
+                            use unicode_segmentation::UnicodeSegmentation;
+                            starts.extend(text.grapheme_indices(true).map(|(byte, _)| start + byte));
                         }
                         start += text.len();
                         ranges.push((start, (i, start - text.len())));
@@ -982,10 +1014,7 @@ impl Typesetter {
                         ps.em = em;
                         ps.weight = weight;
                         ps.bounds = Some(ps.bounds.map_or(cell, |b| b.union(&cell)));
-                        if ((!theme.animations.letter.is_empty() || theme.animations.reflows()) && part.can_split)
-                            || ((theme.pulse.letter || !theme.numeric.pulse.fields.is_empty())
-                                && !line.groups[part.group].joining)
-                        {
+                        if (letters && part.can_split) || (pulse && !line.groups[part.group].joining) {
                             grapheme = if part.structure.syllable_letters as usize == part.text.len() {
                                 c.start.saturating_sub(start) as u32
                             } else {
@@ -1244,6 +1273,66 @@ mod tests {
     }
 
     #[test]
+    fn widening_a_romanization_restores_its_trailing_space() {
+        let mut engine = Typesetter::bundled();
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        let style = &mut theme.typography;
+        style.inset = 0.;
+        style.margin_inline = 0.;
+        style.content_left = 0.;
+        style.content_right = 0.;
+        style.romanization.size = 24.;
+        style.romanization.align = Some(Align::Left);
+        style.romanization.padding = [0.; 4];
+        style.romanization.margin = [0.; 4];
+        style.romanization.visible = true;
+        style.pill = [1.; 4];
+        let line =
+            crate::model::Lyric { words: "hi".into(), romanization: Some("roman ".into()), ..Default::default() };
+        let show = crate::song::Decorations { translations: true, romanizations: true };
+        let song = crate::song::build_song(&[line], &[], &Default::default(), &theme.settings, show);
+        let pill = |engine: &mut Typesetter, width| {
+            engine.measure(width, false, &song, &theme).unwrap();
+            let layout = engine.take_line(0, &song.lines[0], &theme).unwrap();
+            layout.slots.iter().find(|s| s.owner == Owner::Pill).unwrap().rect
+        };
+        let small = pill(&mut engine, 78.);
+        let cached = pill(&mut engine, 600.);
+        engine.clear();
+        let fresh = pill(&mut engine, 600.);
+        assert!(fresh.w > small.w);
+        assert_eq!(cached, fresh);
+    }
+
+    #[test]
+    fn cached_rows_match_fresh_layout_after_rewrapping_and_resizing() {
+        let mut engine = Typesetter::bundled();
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        let lyric = crate::model::Lyric { words: "Small office with a tall window".into(), ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        for (width, size, stage, balance) in [
+            (680., 24., false, false),
+            (940., 24., false, false),
+            (160., 24., false, true),
+            (256., 35., true, true),
+            (462., 35., true, true),
+            (820., 24., false, false),
+        ] {
+            theme.typography.size = size;
+            theme.typography.balance = balance;
+            let measure = |engine: &mut Typesetter| {
+                engine.measure(width, stage, &song, &theme).unwrap();
+                engine.take_line(0, &song.lines[0], &theme).unwrap()
+            };
+            let cached = measure(&mut engine);
+            engine.clear();
+            let fresh = measure(&mut engine);
+            assert_eq!(cached.geometry.height, fresh.geometry.height);
+            assert!(cached.same_ink(&fresh));
+        }
+    }
+
+    #[test]
     fn cached_rows_respect_style_language_and_source_limits() {
         let mut engine = Typesetter::bundled();
         engine.select_family("sans-serif");
@@ -1259,6 +1348,7 @@ mod tests {
             spacing: 0.,
             word_spacing: 0.,
             balance: false,
+            optical: false,
             align: Align::Left,
         };
         let (first, _) = engine.shape(paragraph(400., "en"));
@@ -1432,6 +1522,7 @@ mod tests {
             weight: 500.,
             leading: 1.3,
             balance: false,
+            optical: false,
             word_spacing: 0.,
             spacing: 0.,
             align: Align::Left,
