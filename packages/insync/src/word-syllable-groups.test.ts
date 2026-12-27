@@ -174,6 +174,22 @@ describe("absorbDeletedSyllablesIntoNeighbors", () => {
 		expect(result[0].end).toBe(1);
 	});
 
+	it("keeps each survivor's timing within its word and hands back the last deleted boundary", () => {
+		const words = [
+			{ id: "a", text: "a", sep: "", begin: 0, end: 1, joinsNext: true },
+			{ id: "b", text: "b", sep: "", begin: 1, end: 3, joinsNext: true },
+			{ id: "c", text: "c", sep: " ", begin: 2, end: 2.5, joinsNext: false },
+			{ id: "d", text: "d", sep: "\u3000", begin: 3, end: 4, joinsNext: false },
+			{ id: "e", text: "e", sep: "", begin: 5, end: 5.5, joinsNext: true },
+			{ id: "f", text: "f", sep: "", begin: 4, end: 6, joinsNext: true },
+			{ id: "g", text: "g", sep: "", begin: 6, end: 7, joinsNext: true },
+		];
+
+		const result = absorbDeletedSyllablesIntoNeighbors(words, [4, 3, 1, 5, 2]);
+		expect(result[0]).toEqual({ ...words[0], end: 3, sep: "\u3000", joinsNext: false });
+		expect(result[6]).toEqual({ ...words[6], begin: 4 });
+	});
+
 	it("does not touch words outside the deleted syllable's group", () => {
 		const input = [
 			{ id: "w45", text: "hello", sep: " ", begin: 0, end: 1, joinsNext: false },
@@ -237,6 +253,10 @@ describe("expandSelectionToGroupmates", () => {
 	it("returns sorted unique indices", () => {
 		expect(expandSelectionToGroupmates(words, [3, 2, 1])).toEqual([1, 2, 3]);
 		expect(expandSelectionToGroupmates(words, [2, 2])).toEqual([1, 2, 3]);
+	});
+
+	it("expands positions between joined syllables only", () => {
+		expect(expandSelectionToGroupmates(words, [0.5, 1.5])).toEqual([0.5, 1, 1.5, 2, 3]);
 	});
 
 	it("returns an empty array for empty input", () => {

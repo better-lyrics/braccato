@@ -1,13 +1,14 @@
 import { type TimeRange, timeRangeResolver } from "../group-shared-timing";
-import type { LanguagePieces, LanguageSide } from "../language";
-import { languageSide, pieceOf, withAddedPieces } from "../language-pieces";
+import type { LanguagePiece, LanguageSide } from "../language";
+import { pieceOf, withAddedPieces } from "../language-pieces";
 import type { LineUpdate, LyricLine } from "../line";
 import { drawnPieces, drawnSyllables } from "../line-drawn-track";
 import { manualBackgroundWordEdit } from "../line-lane-word-edits";
 import { type WordTrack, trackRole, untimedSyllablesOf } from "../line-track";
 import { mainTimingEdit } from "../line-track-writes";
+import { selectionIndexesByLine } from "../selection-indexes-by-line";
 import type { SyllableAddress } from "../selection-model";
-import { type ResolvedAddress, resolveAddresses } from "../selection-resolve";
+import { type ResolvedAddress, resolveAddresses, resolveLineIndex } from "../selection-resolve";
 import { cloneWord } from "../word-clone";
 import { newWordId } from "../word-id";
 import { mergeWordsIntoTrack } from "../word-merge-track";
@@ -18,7 +19,7 @@ import { reorderWordTrack } from "../word-reorder-track";
 import type { WordTiming } from "../word-timing";
 import type { LyricCommand } from "./command";
 import { lineEditCommand } from "./line-edits";
-import { refused } from "./outcome";
+import { type LyricRoot, refused } from "./outcome";
 
 // -- Types --------------------------------------------------------------------
 
@@ -39,178 +40,110 @@ interface DuplicatePlan {
 	rejectedLineSynced: boolean;
 }
 
+type Readings = Map<LanguageSide, Map<string, LanguagePiece>>;
+
 // -- Helpers ------------------------------------------------------------------
 
-function byLine(selections: readonly ResolvedAddress[]): Map<string, ResolvedAddress[]> {
-	const grouped = new Map<string, ResolvedAddress[]>();
-	for (const selection of selections) {
-		const forLine = grouped.get(selection.lineId) ?? [];
-		forLine.push(selection);
-		grouped.set(selection.lineId, forLine);
-	}
-	return grouped;
+function moveSelection(root: LyricRoot, args: MoveArgs, splitChar: string) {
+	return {
+		rangeOf: timeRangeResolver(root.lines, root.groups, args.duration),
+		selections: resolveAddresses(root.lines, args.addresses, splitChar),
+	};
 }
 
-function linesById(lines: readonly LyricLine[]): Map<string, LyricLine> {
-	return new Map(lines.map((line) => [line.id, line]));
-}
-
-function reorderUpdates(
-	lines: readonly LyricLine[],
-	selections: readonly ResolvedAddress[],
-	timeDelta: number,
-	rangeOf: (line: LyricLine) => TimeRange,
-	splitChar: string,
-): LineUpdate[] {
-	const byId = linesById(lines);
-	return [...byLine(selections)].flatMap(([lineId, forLine]) => {
-		const line = byId.get(lineId);
-		if (!line) return [];
-		const lineUpdates: Partial<LyricLine> = {};
-		const range = rangeOf(line);
-		const wordIndices = new Set(forLine.flatMap((s) => (s.type === "word" ? [s.wordIndex] : [])));
-		const bgIndices = new Set(forLine.flatMap((s) => (s.type === "bg" ? [s.wordIndex] : [])));
-		const mainWords = drawnSyllables(line, "main", splitChar);
-		if (wordIndices.size > 0 && mainWords.length > 0) {
-			const edit = mainTimingEdit(line, reorderWordTrack(mainWords, wordIndices, timeDelta, range));
-			if (edit) Object.assign(lineUpdates, edit);
-		}
-		const bgWords = drawnSyllables(line, "bg", splitChar);
-		if (bgIndices.size > 0 && bgWords.length > 0) {
-			const reordered = reorderWordTrack(bgWords, bgIndices, timeDelta, range);
-			Object.assign(lineUpdates, manualBackgroundWordEdit(line, reordered, splitChar, lineUpdates));
-		}
-		return Object.keys(lineUpdates).length > 0 ? [{ id: lineId, updates: lineUpdates }] : [];
-	});
-}
-
-function crossLineMoves(
-	lines: readonly LyricLine[],
-	selections: readonly ResolvedAddress[],
-	args: CrossLineMoveArgs,
-	rangeOf: (line: LyricLine) => TimeRange,
-	splitChar: string,
-): WordMove[] {
-	const byId = linesById(lines);
-	const targetLine = byId.get(args.targetLineId);
-	if (!targetLine) return [];
-	const targetRange = rangeOf(targetLine);
-	return selections.flatMap((selection) => {
-		if (selection.lineId !== args.fromLineId) return [];
-		const sourceLine = byId.get(selection.lineId);
-		const source = sourceLine && drawnSyllables(sourceLine, trackRole(selection.type), splitChar)[selection.wordIndex];
-		if (!source) return [];
-		const newBegin = Math.max(targetRange.min, source.begin + args.timeDelta);
-		const newEnd = Math.min(targetRange.max, source.end + args.timeDelta);
-		if (newEnd <= newBegin) return [];
-		return [
-			{
-				sourceLineId: selection.lineId,
-				sourceWordIndex: selection.wordIndex,
-				sourceTrack: selection.type,
-				targetLineId: args.targetLineId,
-				targetTrack: args.targetTrack,
-				word: cloneWord(source, { begin: newBegin, end: newEnd }),
-			},
-		];
-	});
-}
-
-// A moved word keeps its id, so its reading is written under that id on the side it lands on.
-function withMovedPieces(
-	lines: readonly LyricLine[],
-	moves: readonly WordMove[],
-	updates: LineUpdate[],
-	splitChar: string,
-): LineUpdate[] {
-	const byId = linesById(lines);
-	return updates.map((update) => {
-		const carried = moves.flatMap((move) => {
-			const source = move.targetLineId === update.id ? byId.get(move.sourceLineId) : undefined;
-			const piece = source && pieceOf(drawnPieces(source, languageSide(move.sourceTrack), splitChar), move.word);
-			return piece ? [{ side: languageSide(move.targetTrack), pieces: { [move.word.id]: piece } }] : [];
-		});
-		if (!carried.length) return update;
-		const languages = carried.reduce(
-			(written, { side, pieces }) => withAddedPieces(written, side, pieces),
-			update.updates.languages ?? byId.get(update.id)?.languages,
-		);
-		return { id: update.id, updates: { ...update.updates, languages } };
-	});
-}
-
-function duplicatesFor(
+function shiftedWord(
 	line: LyricLine,
-	forLine: readonly ResolvedAddress[],
+	selection: ResolvedAddress,
 	timeDelta: number,
 	range: TimeRange,
 	splitChar: string,
-) {
-	const wordDups: WordTiming[] = [];
-	const bgDups: WordTiming[] = [];
-	const readings: { side: LanguageSide; pieces: LanguagePieces }[] = [];
-	for (const selection of forLine) {
-		const word = drawnSyllables(line, trackRole(selection.type), splitChar)[selection.wordIndex];
-		if (!word) continue;
-		const newBegin = Math.max(range.min, word.begin + timeDelta);
-		const newEnd = Math.min(range.max, word.end + timeDelta);
-		if (newEnd <= newBegin) continue;
-		const dup = cloneWord(word, { begin: newBegin, end: newEnd, id: newWordId() });
-		if (selection.type === "word") wordDups.push(dup);
-		else bgDups.push(dup);
-		const side = languageSide(selection.type);
-		const piece = pieceOf(drawnPieces(line, side, splitChar), word);
-		if (piece) readings.push({ side, pieces: { [dup.id]: piece } });
-	}
-	return { wordDups, bgDups, readings };
+): WordTiming | null {
+	const source = drawnSyllables(line, trackRole(selection.type), splitChar)[selection.wordIndex];
+	if (!source) return null;
+	const begin = Math.max(range.min, source.begin + timeDelta);
+	const end = Math.min(range.max, source.end + timeDelta);
+	return end <= begin ? null : cloneWord(source, { begin, end });
 }
 
-const overlapsAny = (dups: readonly WordTiming[], existing: readonly WordTiming[]) =>
-	dups.some((dup) => existing.some((word) => boundsOverlap(dup, word)));
+// Batch a side's readings so the complete track is copied just once. Held readings keep their last-write order.
+function carryReading(readings: Readings, side: LanguageSide, id: string, piece: LanguagePiece | undefined) {
+	if (!piece) return;
+	const pieces = readings.get(side) ?? new Map<string, LanguagePiece>();
+	pieces.set(id, piece);
+	if (readings.size > 1) readings.delete(side);
+	readings.set(side, pieces);
+}
 
-// -- Functions ----------------------------------------------------------------
+function withReadings(line: LyricLine, updates: Partial<LyricLine>, readings: Readings): Partial<LyricLine> {
+	if (!readings.size) return updates;
+	let languages = updates.languages ?? line.languages;
+	for (const [side, pieces] of readings) languages = withAddedPieces(languages, side, Object.fromEntries(pieces));
+	return { ...updates, languages };
+}
+
+function reorderUpdates(root: LyricRoot, args: MoveArgs, splitChar: string): LineUpdate[] {
+	const { selections, rangeOf } = moveSelection(root, args, splitChar);
+	const updates: LineUpdate[] = [];
+	for (const [id, { first, mainIdxs, bgIdxs }] of selectionIndexesByLine(selections)) {
+		const line = root.lines[first.lineIndex];
+		const range = rangeOf(line);
+		let edit: Partial<LyricLine> | null = null;
+		if (mainIdxs.size) {
+			const words = drawnSyllables(line, "main", splitChar);
+			edit = mainTimingEdit(line, reorderWordTrack(words, mainIdxs, args.timeDelta, range));
+		}
+		if (bgIdxs.size) {
+			const words = drawnSyllables(line, "bg", splitChar);
+			const reordered = reorderWordTrack(words, bgIdxs, args.timeDelta, range);
+			edit = manualBackgroundWordEdit(line, reordered, splitChar, edit ?? undefined);
+		}
+		if (edit) updates.push({ id, updates: edit });
+	}
+	return updates;
+}
+
+function duplicateTrack(line: LyricLine, side: LanguageSide, copies: WordTiming[], splitChar: string) {
+	if (!copies.length) return null;
+	const words = drawnSyllables(line, side, splitChar);
+	if (copies.some((copy) => words.some((word) => boundsOverlap(copy, word)))) return null;
+	return mergeWordsIntoTrack(words, copies, untimedSyllablesOf(line, side));
+}
 
 // Copies that land on a taken spot are dropped; a line-synced line cannot take word copies.
-function planDuplicate(
-	lines: readonly LyricLine[],
-	selections: readonly ResolvedAddress[],
-	timeDelta: number,
-	rangeOf: (line: LyricLine) => TimeRange,
-	splitChar: string,
-): DuplicatePlan {
-	const byId = linesById(lines);
+function planDuplicate(root: LyricRoot, args: MoveArgs, splitChar: string): DuplicatePlan {
+	const { selections, rangeOf } = moveSelection(root, args, splitChar);
+	// Preserve selection order and repeats: each selected occurrence gets a new ID.
+	const byLine = new Map<LyricLine, ResolvedAddress[]>();
+	for (const selection of selections) {
+		const line = root.lines[selection.lineIndex];
+		const selected = byLine.get(line);
+		if (selected) selected.push(selection);
+		else byLine.set(line, [selection]);
+	}
+
+	const updates: LineUpdate[] = [];
 	let rejectedLineSynced = false;
-	const updates = [...byLine(selections)].flatMap(([lineId, forLine]) => {
-		const line = byId.get(lineId);
-		if (!line) return [];
-		const { wordDups, bgDups, readings } = duplicatesFor(line, forLine, timeDelta, rangeOf(line), splitChar);
-		const lineUpdates: Partial<LyricLine> = {};
-		const existingWords = drawnSyllables(line, "main", splitChar);
-		if (wordDups.length > 0 && !overlapsAny(wordDups, existingWords)) {
-			const edit = mainTimingEdit(line, mergeWordsIntoTrack(existingWords, wordDups, untimedSyllablesOf(line, "main")));
-			if (edit) Object.assign(lineUpdates, edit);
-			else rejectedLineSynced = true;
+	for (const [line, selected] of byLine) {
+		const range = rangeOf(line);
+		const copies: Record<WordTrack, WordTiming[]> = { word: [], bg: [] };
+		const readings: Readings = new Map();
+		for (const selection of selected) {
+			const copy = shiftedWord(line, selection, args.timeDelta, range, splitChar);
+			if (!copy) continue;
+			const side = trackRole(selection.type);
+			const id = newWordId();
+			const piece = pieceOf(drawnPieces(line, side, splitChar), copy);
+			copy.id = id;
+			copies[selection.type].push(copy);
+			carryReading(readings, side, copy.id, piece);
 		}
-		const existingBg = drawnSyllables(line, "bg", splitChar);
-		if (bgDups.length > 0 && !overlapsAny(bgDups, existingBg)) {
-			Object.assign(
-				lineUpdates,
-				manualBackgroundWordEdit(
-					line,
-					mergeWordsIntoTrack(existingBg, bgDups, untimedSyllablesOf(line, "bg")),
-					splitChar,
-					lineUpdates,
-				),
-			);
-		}
-		if (Object.keys(lineUpdates).length > 0 && readings.length > 0) {
-			lineUpdates.languages = readings.reduce(
-				(written, { side, pieces }) => withAddedPieces(written, side, pieces),
-				lineUpdates.languages ?? line.languages,
-			);
-		}
-		return Object.keys(lineUpdates).length > 0 ? [{ id: lineId, updates: lineUpdates }] : [];
-	});
+		const words = duplicateTrack(line, "main", copies.word, splitChar);
+		let edit = words && mainTimingEdit(line, words);
+		if (words && !edit) rejectedLineSynced = true;
+		const background = duplicateTrack(line, "bg", copies.bg, splitChar);
+		if (background) edit = manualBackgroundWordEdit(line, background, splitChar, edit ?? undefined);
+		if (edit) updates.push({ id: line.id, updates: withReadings(line, edit, readings) });
+	}
 	return { updates, rejectedLineSynced };
 }
 
@@ -221,16 +154,8 @@ function moveWords(args: MoveArgs, report?: (detachedIds: readonly string[]) => 
 	return lineEditCommand(
 		{ command: "move words", args: [args.timeDelta, ...args.addresses.map((address) => address.syllableId)] },
 		(root, ctx) => {
-			const { lines } = root;
-			const rangeOf = timeRangeResolver(root.lines, root.groups, args.duration);
-			const reordered = reorderUpdates(
-				lines,
-				resolveAddresses(lines, args.addresses, ctx.splitChar),
-				args.timeDelta,
-				rangeOf,
-				ctx.splitChar,
-			);
-			const { updates, detachedIds } = withReorderDetaches(lines, root.groups, reordered, ctx.splitChar);
+			const reordered = reorderUpdates(root, args, ctx.splitChar);
+			const { updates, detachedIds } = withReorderDetaches(root.lines, root.groups, reordered, ctx.splitChar);
 			report?.(detachedIds);
 			return updates;
 		},
@@ -249,19 +174,41 @@ function moveWordsAcrossLines(
 		},
 		(root, ctx) => {
 			const { lines } = root;
-			const rangeOf = timeRangeResolver(root.lines, root.groups, args.duration);
-			const moves = crossLineMoves(
-				lines,
-				resolveAddresses(lines, args.addresses, ctx.splitChar),
-				args,
-				rangeOf,
-				ctx.splitChar,
-			);
+			const targetIndex = resolveLineIndex(lines, args.targetLineId);
+			const sourceIndex = resolveLineIndex(lines, args.fromLineId);
+			if (targetIndex === undefined || sourceIndex === undefined) return [];
+			const target = lines[targetIndex];
+			const source = lines[sourceIndex];
+			const { selections, rangeOf } = moveSelection(root, args, ctx.splitChar);
+			const range = rangeOf(target);
+			const moves: WordMove[] = [];
+			for (const selection of selections) {
+				if (selection.lineIndex !== sourceIndex) continue;
+				const word = shiftedWord(source, selection, args.timeDelta, range, ctx.splitChar);
+				if (!word) continue;
+				moves.push({
+					sourceLineId: source.id,
+					sourceWordIndex: selection.wordIndex,
+					sourceTrack: selection.type,
+					targetLineId: target.id,
+					targetTrack: args.targetTrack,
+					word,
+				});
+			}
 			if (moves.length === 0) return [];
 			const result = applyWordMoveAcrossLines(lines, moves, rangeOf, ctx.splitChar, ctx.backgroundSeparator);
 			if (!result.ok) return refused({ reason: "move", reject: result.reject });
 			report?.(result.detachedIds);
-			return withMovedPieces(lines, moves, result.updates, ctx.splitChar);
+
+			// A moved word keeps its id, so its reading is written under that id on the side it lands on.
+			const readings: Readings = new Map();
+			for (const { sourceTrack, targetTrack, word } of moves) {
+				const piece = pieceOf(drawnPieces(source, trackRole(sourceTrack), ctx.splitChar), word);
+				carryReading(readings, trackRole(targetTrack), word.id, piece);
+			}
+			return result.updates.map((update) =>
+				update.id === target.id ? { id: target.id, updates: withReadings(target, update.updates, readings) } : update,
+			);
 		},
 	);
 }
@@ -271,15 +218,7 @@ function duplicateWords(args: MoveArgs, report?: (plan: DuplicatePlan) => void):
 	return lineEditCommand(
 		{ command: "duplicate words", args: [args.timeDelta, ...args.addresses.map((address) => address.syllableId)] },
 		(root, ctx) => {
-			const { lines } = root;
-			const rangeOf = timeRangeResolver(root.lines, root.groups, args.duration);
-			const plan = planDuplicate(
-				lines,
-				resolveAddresses(lines, args.addresses, ctx.splitChar),
-				args.timeDelta,
-				rangeOf,
-				ctx.splitChar,
-			);
+			const plan = planDuplicate(root, args, ctx.splitChar);
 			report?.(plan);
 			return plan.updates;
 		},

@@ -57,9 +57,12 @@ function diffEditTextChange(oldLines: LyricLine[], newLines: LyricLine[]): DiffR
 }
 
 // Where a group line that left the text stood, a new row in its place is that line with the text it now has.
-function rowsTakingTheirPlace(oldLines: readonly LyricLine[], newLines: readonly LyricLine[]): Map<number, LyricLine> {
-	const newIndexById = new Map(newLines.map((line, index) => [line.id, index]));
-	const oldIds = new Set(oldLines.map((line) => line.id));
+function rowsTakingTheirPlace(
+	oldLines: readonly LyricLine[],
+	newLines: readonly LyricLine[],
+	oldById: ReadonlyMap<string, LyricLine>,
+	newIndexById: ReadonlyMap<string, number>,
+): Map<number, LyricLine> {
 	const taken = new Map<number, LyricLine>();
 	let nextIndex = 0;
 	for (const old of oldLines) {
@@ -69,7 +72,8 @@ function rowsTakingTheirPlace(oldLines: readonly LyricLine[], newLines: readonly
 			continue;
 		}
 		const row = newLines[nextIndex];
-		if (!isLinked(old) || old.detached || !row || oldIds.has(row.id) || isLinked(row) || taken.has(nextIndex)) continue;
+		if (!isLinked(old) || old.detached || !row || oldById.has(row.id) || isLinked(row) || taken.has(nextIndex))
+			continue;
 		taken.set(nextIndex, old);
 		nextIndex++;
 	}
@@ -82,14 +86,13 @@ function rowsTakingTheirPlace(oldLines: readonly LyricLine[], newLines: readonly
 // A group line Enter broke into the text it had when this run of typing began and text typed in the run: the row
 // showing the run's start text is that line again, unchanged, and the typed text is a row of its own.
 function rowsBackAtRunStart(
-	oldLines: readonly LyricLine[],
+	oldById: ReadonlyMap<string, LyricLine>,
 	newLines: readonly LyricLine[],
 	replacing: ReadonlyMap<number, LyricLine>,
 	runStart: RunStart | undefined,
 ): Map<number, LyricLine> {
 	const restored = new Map<number, LyricLine>();
-	if (!runStart) return restored;
-	const oldIds = new Set(oldLines.map((line) => line.id));
+	if (!runStart || !replacing.size) return restored;
 	const startById = new Map(runStart.lines.map((line) => [line.id, line]));
 	const shows = (line: LyricLine) =>
 		`${lineText(line, runStart.splitChar)}\u0000${backgroundText(line, runStart.splitChar) ?? ""}`;
@@ -98,7 +101,7 @@ function rowsBackAtRunStart(
 		if (!isSlotLine(start) || start.detached || shows(start) === shows(replaced)) continue;
 		const at = [index + 1, index - 1].find((row) => {
 			const line = newLines[row];
-			return line && !oldIds.has(line.id) && !isLinked(line) && !replacing.has(row) && shows(line) === shows(start);
+			return line && !oldById.has(line.id) && !isLinked(line) && !replacing.has(row) && shows(line) === shows(start);
 		});
 		if (at !== undefined && !restored.has(at)) restored.set(at, start);
 	}
@@ -106,9 +109,12 @@ function rowsBackAtRunStart(
 }
 
 function withMovedTextDetached(oldLines: readonly LyricLine[], newLines: LyricLine[], runStart?: RunStart): MovedText {
-	const oldById = new Map(oldLines.map((line) => [line.id, line]));
-	const taking = rowsTakingTheirPlace(oldLines, newLines);
-	const restored = rowsBackAtRunStart(oldLines, newLines, taking, runStart);
+	const oldById = new Map<string, LyricLine>();
+	for (const line of oldLines) oldById.set(line.id, line);
+	const newIndexById = new Map<string, number>();
+	for (let i = 0; i < newLines.length; i++) newIndexById.set(newLines[i].id, i);
+	const taking = rowsTakingTheirPlace(oldLines, newLines, oldById, newIndexById);
+	const restored = rowsBackAtRunStart(oldById, newLines, taking, runStart);
 	const restoredIds = new Set([...restored.values()].map((line) => line.id));
 	const replacing = new Map([...taking].filter(([, line]) => !restoredIds.has(line.id)));
 	const detachedIds: string[] = [];
@@ -122,17 +128,17 @@ function withMovedTextDetached(oldLines: readonly LyricLine[], newLines: LyricLi
 			return { ...withLineIds(line, replaced.id, {}), groupId, instanceIdx, templateLineIdx, detached: true };
 		}
 		const old = oldById.get(line.id);
-		if (!old || !isLinked(line) || line.detached || !isLinked(old) || sameSharedContent(old, line)) return line;
+		if (!old || old === line || !isLinked(line) || line.detached || !isLinked(old) || sameSharedContent(old, line))
+			return line;
 		detachedIds.push(line.id);
 		return { ...line, detached: true };
 	});
-	const newIds = new Set(newLines.map((line) => line.id));
 	const replacedIds = new Set([...replacing.values()].map((line) => line.id));
-	const removedIds = oldLines.flatMap((old) =>
-		isLinked(old) && !old.detached && !newIds.has(old.id) && !replacedIds.has(old.id) && !restoredIds.has(old.id)
-			? [old.id]
-			: [],
-	);
+	const removedIds: string[] = [];
+	for (const old of oldLines) {
+		if (!isLinked(old) || old.detached || newIndexById.has(old.id)) continue;
+		if (!replacedIds.has(old.id) && !restoredIds.has(old.id)) removedIds.push(old.id);
+	}
 	return {
 		lines: detachedIds.length || restored.size ? lines : newLines,
 		detachedIds,

@@ -31,13 +31,15 @@ function resolveOverlapsForward(words: WordTiming[], duration: number): WordTimi
 	for (let i = 1; i < result.length; i++) {
 		if (result[i].begin < result[i - 1].end) {
 			const overlap = result[i - 1].end - result[i].begin;
-			result[i] = { ...result[i], begin: result[i].begin + overlap, end: result[i].end + overlap };
+			result[i].begin += overlap;
+			result[i].end += overlap;
 		}
 	}
 	const last = result[result.length - 1];
 	if (last.end > duration) {
 		const overflow = last.end - duration;
-		result[result.length - 1] = { ...last, begin: Math.max(0, last.begin - overflow), end: duration };
+		last.begin = Math.max(0, last.begin - overflow);
+		last.end = duration;
 	}
 	return result;
 }

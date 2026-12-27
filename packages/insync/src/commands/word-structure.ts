@@ -23,7 +23,7 @@ import type { WordTiming } from "../word-timing";
 import { withTypedBoundaries } from "../word-typed-boundaries";
 import type { LyricCommand } from "./command";
 import { lineEditCommand } from "./line-edits";
-import { refused, withLines } from "./outcome";
+import { type LyricRoot, refused, withLines } from "./outcome";
 import type { WordWriteExtras } from "./word-edits";
 
 // -- Types --------------------------------------------------------------------
@@ -60,6 +60,12 @@ function splitPiecesInOrder(line: LyricLine, field: TrackField, words: WordTimin
 
 function lineOf(lines: readonly LyricLine[], lineId: string): LyricLine | undefined {
 	return lines.find((line) => line.id === lineId);
+}
+
+function editOneLine(root: LyricRoot, lineId: string, edit: (line: LyricLine) => Partial<LyricLine>) {
+	const line = lineOf(root.lines, lineId);
+	if (!line) return refused({ reason: "line-gone", lineId });
+	return [{ id: lineId, updates: edit(line) }];
 }
 
 // -- Commands -----------------------------------------------------------------
@@ -104,76 +110,53 @@ function typeWordText(address: SyllableAddress, text: string): LyricCommand {
 
 // A new word dropped into a free slot of a track.
 function insertWord(lineId: string, type: WordTrack, word: WordTiming): LyricCommand {
-	return lineEditCommand({ command: "insert word", args: [lineId, type, word.id, word.begin] }, (root, ctx) => {
-		const raw = lineOf(root.lines, lineId);
-		if (!raw) return refused({ reason: "line-gone", lineId });
-		const words = drawnSyllables(raw, trackRole(type), ctx.splitChar);
-		return [
-			{
-				id: lineId,
-				updates: trackWrite(
-					raw,
-					type,
-					mergeWordsIntoTrack(words, [word], untimedSyllablesOf(raw, trackRole(type))),
-					ctx.splitChar,
-				),
-			},
-		];
-	});
+	return lineEditCommand({ command: "insert word", args: [lineId, type, word.id, word.begin] }, (root, ctx) =>
+		editOneLine(root, lineId, (line) => {
+			const role = trackRole(type);
+			const words = drawnSyllables(line, role, ctx.splitChar);
+			const merged = mergeWordsIntoTrack(words, [word], untimedSyllablesOf(line, role));
+			return trackWrite(line, type, merged, ctx.splitChar);
+		}),
+	);
 }
 
 // An empty track takes the line's own text timed from a point, or one placeholder word to type into.
 function fillEmptyTrack(fill: TrackFill): LyricCommand {
-	return lineEditCommand({ command: "fill track", args: [fill.lineId, fill.type] }, (root, ctx) => {
-		const line = lineOf(root.lines, fill.lineId);
-		if (!line) return refused({ reason: "line-gone", lineId: fill.lineId });
-		const words = "timedText" in fill ? fill.timedText : [fill.placeholder];
-		return [{ id: fill.lineId, updates: trackWrite(line, fill.type, words, ctx.splitChar) }];
-	});
+	return lineEditCommand({ command: "fill track", args: [fill.lineId, fill.type] }, (root, ctx) =>
+		editOneLine(root, fill.lineId, (line) => {
+			const words = "timedText" in fill ? fill.timedText : [fill.placeholder];
+			return trackWrite(line, fill.type, words, ctx.splitChar);
+		}),
+	);
 }
 
 function setBackgroundText(lineId: string, text: string): LyricCommand {
-	return lineEditCommand({ command: "set background text", args: [lineId, text] }, (root, ctx) => {
-		const line = lineOf(root.lines, lineId);
-		if (!line) return refused({ reason: "line-gone", lineId });
-		const written = withSeededBackground(
-			withBackground(line, { text, source: "manual" }, ctx.splitChar),
-			ctx.splitChar,
-			ctx.songEnd,
-		);
-		return [{ id: lineId, updates: { tracks: written.tracks } }];
-	});
+	return lineEditCommand({ command: "set background text", args: [lineId, text] }, (root, ctx) =>
+		editOneLine(root, lineId, (line) => {
+			const written = withSeededBackground(
+				withBackground(line, { text, source: "manual" }, ctx.splitChar),
+				ctx.splitChar,
+				ctx.songEnd,
+			);
+			return { tracks: written.tracks };
+		}),
+	);
 }
 
 function clearBackground(lineId: string): LyricCommand {
-	return lineEditCommand({ command: "clear background", args: [lineId] }, (root) => {
-		const line = lineOf(root.lines, lineId);
-		return line
-			? [{ id: lineId, updates: { tracks: withoutBackground(line).tracks } }]
-			: refused({ reason: "line-gone", lineId });
-	});
+	return lineEditCommand({ command: "clear background", args: [lineId] }, (root) =>
+		editOneLine(root, lineId, (line) => ({ tracks: withoutBackground(line).tracks })),
+	);
 }
 
 // A split that keeps the word count on a line, or one with no linked copies to follow it.
 function splitWord(lineId: string, field: TrackField, words: WordTiming[], extras: WordWriteExtras): LyricCommand {
-	return lineEditCommand({ command: "split word", args: [lineId, field, words.length] }, (root, ctx) => {
-		const line = lineOf(root.lines, lineId);
-		if (!line) return refused({ reason: "line-gone", lineId });
-		return [
-			{
-				id: lineId,
-				updates: {
-					...extras,
-					tracks: withFieldWords(
-						line,
-						field,
-						splitPiecesInOrder(line, field, withTypedBoundaries(words, ctx.splitChar)),
-						ctx.splitChar,
-					).tracks,
-				},
-			},
-		];
-	});
+	return lineEditCommand({ command: "split word", args: [lineId, field, words.length] }, (root, ctx) =>
+		editOneLine(root, lineId, (line) => {
+			const split = splitPiecesInOrder(line, field, withTypedBoundaries(words, ctx.splitChar));
+			return { ...extras, tracks: withFieldWords(line, field, split, ctx.splitChar).tracks };
+		}),
+	);
 }
 
 // -- Exports ------------------------------------------------------------------

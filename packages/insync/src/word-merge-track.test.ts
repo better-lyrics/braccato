@@ -422,4 +422,39 @@ describe("mergeWordsIntoTrack syllable groups", () => {
 		expect(result.map((w) => w.text + w.sep)).toEqual(["ti ", "x ", "tle"]);
 		expect(result.map((w) => w.joinsNext)).toEqual([false, false, false]);
 	});
+
+	it("revisits earlier gaps between reversed and overlapping groups on tracks with repeated words", () => {
+		const at = (id: string, begin: number, joinsNext = false): WordTiming => ({
+			id,
+			text: id,
+			begin,
+			end: begin + 0.5,
+			sep: joinsNext ? "" : " ",
+			joinsNext,
+		});
+		const batch = [at("d", 4, true), at("f", 6), at("a", 1, true), at("c", 3), at("m", 3.5, true), at("n", 3.75)];
+		const repeated = at("b", 1.5);
+		const gaps = [
+			at("l", Number.NEGATIVE_INFINITY),
+			repeated,
+			repeated,
+			at("e", 4.5),
+			at("z", Number.POSITIVE_INFINITY),
+		];
+		for (const track of [gaps, gaps.toReversed()]) {
+			const result = mergeWordsIntoTrack(track, batch);
+			expect(syllablesText(result, "|")).toBe("l a b b c m|n d e f z");
+			expect(result[2]).toBe(repeated);
+			expect(result[3].id).toBe(repeated.id);
+		}
+	});
+
+	it("reserves untimed ids and only replaces the second of two identical incoming ids", () => {
+		const [word] = existing;
+		const [placed] = mergeWordsIntoTrack([], [word], [{ id: word.id }]);
+		expect(placed.id).not.toBe(word.id);
+		const [first, second] = mergeWordsIntoTrack([], [word, word]);
+		expect(first).toBe(word);
+		expect(second.id).not.toBe(word.id);
+	});
 });

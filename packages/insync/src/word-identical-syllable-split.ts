@@ -9,18 +9,11 @@ import type { WordTiming } from "./word-timing";
 
 // -- Types --------------------------------------------------------------------
 
-interface SplitTarget {
-	lineId: string;
-	wordIndex: number;
-	type: "word" | "bg";
+interface SplitTarget extends IdenticalMatchSource {
 	word: WordTiming;
 }
 
 // -- Helpers ------------------------------------------------------------------
-
-function replaceWordsAt(track: WordTiming[], wordIndex: number, replacement: WordTiming[]): WordTiming[] {
-	return [...track.slice(0, wordIndex), ...replacement, ...track.slice(wordIndex + 1)];
-}
 
 function applyTargetsToLine(
 	line: LyricLine,
@@ -30,36 +23,32 @@ function applyTargetsToLine(
 ): LyricLine {
 	const originalMain = roleWords(line, "main");
 	const originalBg = roleWords(line, "bg");
-	let mainWords = originalMain;
-	let bgWords = originalBg;
+	let mainWords: WordTiming[] | undefined;
+	let bgWords: WordTiming[] | undefined;
 
-	// Single descending sort across all targets is safe: projecting onto each
-	// track preserves descending order, so per-track splice indices don't drift.
-	const sortedDescending = targets.toSorted((a, b) => b.wordIndex - a.wordIndex);
-	for (const target of sortedDescending) {
-		const replacement = splitWordIntoSyllables({
-			word: target.word,
-			splitPoints,
-		});
-		if (target.type === "word" && mainWords) {
-			mainWords = replaceWordsAt(mainWords, target.wordIndex, replacement);
-		} else if (target.type === "bg" && bgWords) {
-			bgWords = replaceWordsAt(bgWords, target.wordIndex, replacement);
+	// Work backwards in each track so earlier split points keep their original index.
+	if (targets.length > 1) targets.sort((a, b) => b.wordIndex - a.wordIndex);
+	for (const { word, type, wordIndex } of targets) {
+		const replacement = splitWordIntoSyllables({ word, splitPoints });
+		if (type === "word" && originalMain) {
+			mainWords ??= originalMain.slice();
+			mainWords.splice(wordIndex, 1, ...replacement);
+		} else if (type === "bg" && originalBg) {
+			bgWords ??= originalBg.slice();
+			bgWords.splice(wordIndex, 1, ...replacement);
 		}
 	}
 
+	const withMain = mainWords ? withRoleWords(line, "main", mainWords) : line;
+	const edited = bgWords ? withManualBackgroundWords(withMain, bgWords, splitChar) : withMain;
+	if (!line.languages) return edited;
 	const mainLanguages =
-		mainWords && originalMain && mainWords !== originalMain
+		mainWords && originalMain
 			? { ...line, languages: withKeptSyllablePieces(line, "main", originalMain, mainWords) }
 			: line;
 	const languages =
-		bgWords && originalBg && bgWords !== originalBg
-			? withKeptSyllablePieces(mainLanguages, "bg", originalBg, bgWords)
-			: mainLanguages.languages;
-	const withMain = mainWords && mainWords !== originalMain ? withRoleWords(line, "main", mainWords) : line;
-	const withBackground =
-		bgWords && bgWords !== originalBg ? withManualBackgroundWords(withMain, bgWords, splitChar) : withMain;
-	return languages !== line.languages ? { ...withBackground, languages } : withBackground;
+		bgWords && originalBg ? withKeptSyllablePieces(mainLanguages, "bg", originalBg, bgWords) : mainLanguages.languages;
+	return languages !== line.languages ? { ...edited, languages } : edited;
 }
 
 function findSourceTarget(lines: LyricLine[], source: IdenticalMatchSource): SplitTarget | null {
@@ -88,20 +77,11 @@ function applySyllableSplitToLines(
 	});
 
 	const targetsByLine = new Map<string, SplitTarget[]>();
-	const pushTarget = (target: SplitTarget) => {
-		const existing = targetsByLine.get(target.lineId);
-		if (existing) existing.push(target);
-		else targetsByLine.set(target.lineId, [target]);
-	};
-
-	pushTarget(sourceTarget);
+	targetsByLine.set(source.lineId, [sourceTarget]);
 	for (const match of matches) {
-		pushTarget({
-			lineId: match.lineId,
-			wordIndex: match.wordIndex,
-			type: match.type,
-			word: match.word,
-		});
+		const existing = targetsByLine.get(match.lineId);
+		if (existing) existing.push(match);
+		else targetsByLine.set(match.lineId, [match]);
 	}
 
 	return lines.map((line) => {

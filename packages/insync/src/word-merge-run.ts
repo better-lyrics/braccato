@@ -1,5 +1,4 @@
 import { splitTrailingWhitespace } from "./from-words";
-import { computeSyllableGroups } from "./word-syllable-groups";
 import type { WordTiming } from "./word-timing";
 
 // -- Types --------------------------------------------------------------------
@@ -24,8 +23,13 @@ function runSpan(words: WordTiming[], indices: number[]): IndexSpan | null {
 }
 
 function groupSpanAt(words: WordTiming[], index: number): IndexSpan | null {
-	const group = computeSyllableGroups(words).find((g) => index >= g.startIndex && index <= g.endIndex);
-	return group ? { start: group.startIndex, end: group.endIndex } : null;
+	let start = Math.floor(index);
+	let end = Math.ceil(index);
+	// A point between syllables is in a run only when they are joined.
+	if (start !== end && (end >= words.length || !words[start]?.joinsNext)) return null;
+	while (start > 0 && words[start - 1].joinsNext) start--;
+	while (end + 1 < words.length && words[end].joinsNext) end++;
+	return start < end ? { start, end } : null;
 }
 
 function isPartialSyllableRun(words: WordTiming[], indices: number[]): boolean {
@@ -43,13 +47,6 @@ function isWholeSyllableGroupRun(words: WordTiming[], indices: number[]): boolea
 	return group !== null && group.start === span.start && group.end === span.end;
 }
 
-function expandedToWholeGroups(words: WordTiming[], span: IndexSpan): IndexSpan {
-	return {
-		start: groupSpanAt(words, span.start)?.start ?? span.start,
-		end: groupSpanAt(words, span.end)?.end ?? span.end,
-	};
-}
-
 // A merged run ends where its last word ended, so it joins the next word only when that one did. It keeps the
 // first word's id, which is how the run's language pieces find it.
 function mergedWord(run: WordTiming[]): WordTiming {
@@ -64,18 +61,17 @@ function mergedWord(run: WordTiming[]): WordTiming {
 	};
 }
 
-function mergedSpan(words: WordTiming[], indices: number[]): IndexSpan | null {
+function mergeWordRun(words: WordTiming[], indices: number[]): WordTiming[] | null {
 	const span = runSpan(words, indices);
 	if (!span) return null;
-	return isPartialSyllableRun(words, indices) ? span : expandedToWholeGroups(words, span);
-}
-
-function mergeWordRun(words: WordTiming[], indices: number[]): WordTiming[] | null {
-	const span = mergedSpan(words, indices);
-	if (!span) return null;
-	const { start, end } = span;
-	const merged = mergedWord(words.slice(start, end + 1));
-	return [...words.slice(0, start), merged, ...words.slice(end + 1)];
+	const first = groupSpanAt(words, span.start);
+	// A selection inside one joined word merges just that selection. Going beyond it takes both edge groups whole.
+	if (!first || span.end > first.end) {
+		span.start = first?.start ?? span.start;
+		span.end = groupSpanAt(words, span.end)?.end ?? span.end;
+	}
+	const run = words.slice(span.start, span.end + 1);
+	return words.toSpliced(span.start, run.length, mergedWord(run));
 }
 
 // -- Exports ------------------------------------------------------------------
