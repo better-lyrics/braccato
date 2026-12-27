@@ -29,6 +29,17 @@ describe("stringSimilarity", () => {
 		expect(stringSimilarity("a", "a", 2)).toBe(0);
 	});
 
+	it("counts each pair only as often as it occurs in both strings", () => {
+		expect(stringSimilarity("aaaa", "aaa")).toBe(4 / 5);
+		expect(stringSimilarity("a", "a")).toBe(0);
+		expect(stringSimilarity("abcd", "abce", 3)).toBe(1 / 2);
+	});
+
+	it("compares both UTF-16 code units, including surrogate pairs", () => {
+		expect(stringSimilarity("😀a", "😀b")).toBe(1 / 2);
+		expect(stringSimilarity("a\u0100", "a\u0000")).toBe(0);
+	});
+
 	it("handles empty strings", () => {
 		expect(stringSimilarity("", "hello")).toBe(0);
 		expect(stringSimilarity("hello", "")).toBe(0);
