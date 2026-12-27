@@ -24,8 +24,8 @@ struct Key {
     phase: u8,
 }
 
-/// A new exact weight needs a fresh outline, but the advance used
-/// to centre it belongs to the original shaped glyph.
+/// Advances centre a weighted outline on the shaped glyph. Both widths
+/// recur across positions, phases and device pixel ratios.
 #[derive(Default)]
 struct Advances(Vec<Option<(AdvanceKey, f32)>>);
 
@@ -33,7 +33,7 @@ struct Advances(Vec<Option<(AdvanceKey, f32)>>);
 struct AdvanceKey {
     font: [u64; 2],
     size: u32,
-    base: Option<i16>,
+    coord: Option<i16>,
     glyph: u16,
 }
 
@@ -60,10 +60,10 @@ impl Advances {
 #[test]
 fn base_advance_is_shared_only_across_weights_of_the_same_glyph() {
     let mut widths = Advances::default();
-    let key = AdvanceKey { font: [13, 0], size: 30, base: Some(120), glyph: 4 };
+    let key = AdvanceKey { font: [13, 0], size: 30, coord: Some(120), glyph: 4 };
     for other in [
-        AdvanceKey { base: Some(24), ..key },
-        AdvanceKey { base: None, ..key },
+        AdvanceKey { coord: Some(24), ..key },
+        AdvanceKey { coord: None, ..key },
         AdvanceKey { glyph: key.glyph + Advances::COUNT as u16, ..key },
         AdvanceKey { font: [13, 1], ..key },
         AdvanceKey { size: 40, ..key },
@@ -92,6 +92,9 @@ pub struct Masks {
     outlines: outline::Outlines,
     face: Option<Face>,
     base_advances: Advances,
+    // The endpoints of each sampled triple recur across glyphs and lines.
+    // Separate channels keep the low and high widths from evicting one another.
+    sampled_advances: [Advances; 3],
     scale: ScaleContext,
     outline: Outline,
     scratch: Scratch,
@@ -281,7 +284,7 @@ impl Masks {
                             let base = repeat.then(|| AdvanceKey {
                                 font: id,
                                 size: shape.size.to_bits(),
-                                base: shape.coords.first().copied(),
+                                coord: shape.coords.first().copied(),
                                 glyph,
                             });
                             let width = self.base_advances.get_or_insert(base, || {
@@ -296,10 +299,20 @@ impl Masks {
                                 };
                                 base.advance_width(glyph)
                             });
-                            let sample = advances.get_or_insert_with(|| {
-                                metrics.materialize_glyph_metrics(&font, &key.coords).scale(shape.size)
+                            let sample = (repeat && sampled).then(|| AdvanceKey {
+                                font: id,
+                                size: shape.size.to_bits(),
+                                coord: key.coords.first().copied(),
+                                glyph,
                             });
-                            (width - sample.advance_width(glyph)) * 0.5
+                            let alternate = self.sampled_advances[channel].get_or_insert(sample, || {
+                                advances
+                                    .get_or_insert_with(|| {
+                                        metrics.materialize_glyph_metrics(&font, &key.coords).scale(shape.size)
+                                    })
+                                    .advance_width(glyph)
+                            });
+                            (width - alternate) * 0.5
                         } else {
                             0.
                         };
@@ -654,6 +667,28 @@ mod tests {
         let again = sample(original).unwrap();
         assert_ne!(b.0, again.0);
         assert_eq!((a.1, a.2), (again.1, again.2));
+    }
+
+    #[test]
+    fn sampled_weights_keep_their_own_widths_across_resizes() {
+        use crate::layout::Ink;
+        let mut theme = crate::program::ThemeProgram::default().theme(10.);
+        theme.pulse.weight = 100.;
+        let mut layout = single_glyph(&theme);
+        let mut masks = Masks::default();
+        for (count, weight, size, dpr) in
+            [(3, 400., 30., 1.), (3, 400., 30., 1.25), (5, 650., 30., 1.25), (5, 650., 40., 1.25), (3, 400., 30., 1.)]
+        {
+            let Ink::Native(shape, ..) = &mut layout.slots[0].ink else { unreachable!() };
+            shape.size = size;
+            shape.weight = weight;
+            layout.stages = Stages::Sampled(count);
+            masks.prepare(&mut layout, dpr, true, None).unwrap();
+            assert_eq!(masks.stamps.len(), layout.stages.strips() * 3);
+            let mut fresh = Masks::default();
+            fresh.prepare(&mut layout, dpr, true, None).unwrap();
+            assert_eq!(shapes(&masks), shapes(&fresh));
+        }
     }
 
     #[test]

@@ -425,6 +425,14 @@ struct TimeOverride {
     start_s: f32,
 }
 
+/// A late language applies across the song. Other changes only apply to the
+/// lines the host decorated since the last frame, and settle their movement.
+#[derive(Default)]
+struct Refresh {
+    language: bool,
+    lines: Vec<bool>,
+}
+
 /// Offsets and options a host passes with the clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TickOptions {
@@ -517,9 +525,9 @@ pub struct View {
     /// (`noteUserScroll`) turns this off, as the DOM renderer left it to the host.
     pub own_scroll_detection: bool,
     prior: Option<Prior>,
-    /// Image-highlight addresses already asked for, loaded or not.
-    /// A rebuild of the lyrics on hand queued for the next frame, and whether it slides what moved.
-    pending_refresh: Option<bool>,
+    /// The timing and grouping rules used to build the current lines.
+    line_rules: song::LineRules,
+    pending_refresh: Option<Refresh>,
     /// Bumped whenever the line elements change, so a host holding them knows to read them again.
     pub generation: u32,
     /// The roles the stage last marked on its elements.
@@ -669,6 +677,7 @@ impl View {
             settling_frames: 0,
             own_scroll_detection: true,
             prior: None,
+            line_rules: Default::default(),
             pending_refresh: None,
             generation: 0,
             stage_roles: Vec::new(),
@@ -767,14 +776,36 @@ impl View {
         // Matched as given, without what the host hung on them: a translation is not part of what
         // makes two lines the same line.
         let bare = |lyrics: &[Lyric], options: &LyricsOptions| {
-            song::build_song(lyrics, &[], options, &self.settings, self.decorations).lines
+            song::build_song(lyrics, &[], options, &self.settings, self.decorations)
         };
-        let origins = song::match_lines(&bare(&self.lyrics, &self.options), &bare(&lyrics, &options));
+        let rules = song::LineRules::from(&self.settings);
+        let decorated = |hung: &Hung| hung.translation.is_some() || hung.romanization.is_some();
+        let mut song = bare(&lyrics, &options);
+        let current = self.song.as_ref().filter(|_| {
+            self.pending_refresh.is_none()
+                && !self.needs_build
+                && self.line_rules == rules
+                && self.time_overrides.is_empty()
+                && !self.hung.iter().any(decorated)
+        });
+        let origins = match current {
+            Some(current) => song::match_lines(&current.lines, &song.lines),
+            None => song::match_lines(&bare(&self.lyrics, &self.options).lines, &song.lines),
+        };
         self.hung = song::carry_hung(&self.lyrics, &self.hung, &lyrics, &origins);
+        // The new song is already built. Revisit only lines that kept
+        // decorations the host attached to the previous version.
+        for (i, hung) in self.hung.iter().enumerate() {
+            if decorated(hung) {
+                if let Some(line) = song.redecorate(i, &lyrics, &self.hung, &rules, self.decorations) {
+                    song.lines[i] = line;
+                }
+            }
+        }
+        self.line_rules = rules;
         self.time_overrides.clear();
         self.lyrics = lyrics;
         self.options = options;
-        let song = self.build_song();
         self.apply_song(song, &origins, true);
         self.layout(false);
     }
@@ -799,14 +830,35 @@ impl View {
     }
 
     /// A refresh never changes the line order. Rebuild just the changed decorations.
-    fn refresh(&mut self, settle: bool) {
+    fn refresh(&mut self, refresh: Refresh) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if self.song.is_none() {
             return;
         }
+        self.relayout(!refresh.lines.is_empty());
+        if !refresh.language
+            && !self.options.no_lyrics
+            && self.time_overrides.is_empty()
+            && self.line_rules == song::LineRules::from(&self.settings)
+        {
+            for (i, changed) in refresh.lines.into_iter().enumerate() {
+                if !changed {
+                    continue;
+                }
+                if let Some(line) = self.song.as_ref().unwrap().redecorate(
+                    i,
+                    &self.lyrics,
+                    &self.hung,
+                    &self.line_rules,
+                    self.decorations,
+                ) {
+                    self.replace_row(i, line);
+                }
+            }
+            return;
+        }
         let mut song = self.build_song();
         self.apply_time_overrides(&mut song);
-        self.relayout(settle);
         for (i, line) in song.lines.into_iter().enumerate() {
             let old = &self.song.as_ref().unwrap().lines[i];
             if old == &line {
@@ -942,6 +994,16 @@ impl View {
 
     // -- What a host can do to the song on screen --------------------------------------------
 
+    // A hidden view can receive many edits before its next frame. Keep one flag
+    // per line so the queue stays bounded and refreshes in song order.
+    fn mark_decoration(&mut self, index: usize) {
+        let lines = &mut self.pending_refresh.get_or_insert_with(Refresh::default).lines;
+        if lines.len() <= index {
+            lines.resize(self.hung.len(), false);
+        }
+        lines[index] = true;
+    }
+
     /// Hangs a translation on line `index`, or takes it off with `None`. Applied on the next frame,
     /// with every other decoration hung before it, sliding the lines it moves.
     pub fn hang_translation(&mut self, index: usize, translation: Option<(String, String)>) -> bool {
@@ -949,7 +1011,7 @@ impl View {
         let had = hung.translation.is_some();
         if hung.translation != translation {
             hung.translation = translation;
-            self.pending_refresh = Some(true);
+            self.mark_decoration(index);
         }
         had
     }
@@ -960,7 +1022,7 @@ impl View {
         let had = hung.romanization.is_some();
         if hung.romanization != romanization {
             hung.romanization = romanization;
-            self.pending_refresh = Some(true);
+            self.mark_decoration(index);
         }
         had
     }
@@ -969,7 +1031,7 @@ impl View {
     pub fn set_language(&mut self, language: Option<String>) {
         if self.options.language != language {
             self.options.language = language;
-            self.pending_refresh = Some(self.pending_refresh.unwrap_or(false));
+            self.pending_refresh.get_or_insert_with(Refresh::default).language = true;
         }
     }
 
@@ -1063,6 +1125,7 @@ impl View {
     }
 
     fn drop_song(&mut self) {
+        self.pending_refresh = None;
         self.typesetter.clear();
         self.release_textures();
         self.song = None;
@@ -1237,7 +1300,8 @@ impl View {
 
     /// The song from the lyrics on hand, with the theme's no-lyrics message and icon in place of
     /// the host's message.
-    fn build_song(&self) -> Song {
+    fn build_song(&mut self) -> Song {
+        self.line_rules = song::LineRules::from(&self.settings);
         let message = self.theme.no_lyrics_text.as_ref().filter(|_| self.options.no_lyrics);
         let replaced: Vec<Lyric>;
         let lyrics = match message {
@@ -2188,8 +2252,8 @@ impl View {
         // Fold cached decorations into the first draw. For later batches, let the browser
         // lay out the new DOM between frames instead of forcing synchronous style and layout.
         if self.measured.is_none() {
-            if let Some(settle) = self.pending_refresh.take() {
-                self.refresh(settle);
+            if let Some(refresh) = self.pending_refresh.take() {
+                self.refresh(refresh);
             }
         }
         if !self.typesetter.has_fonts() {
@@ -2223,8 +2287,8 @@ impl View {
         self.gpu.set_hdr(self.theme.hdr_requested);
         let wake = self.frame_with(&song, now_ms);
         self.song = Some(song);
-        if let Some(settle) = self.pending_refresh.take() {
-            self.refresh(settle);
+        if let Some(refresh) = self.pending_refresh.take() {
+            self.refresh(refresh);
             return if self.on_page { Wake::Next } else { Wake::Idle };
         }
         match wake {

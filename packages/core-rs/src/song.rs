@@ -139,14 +139,15 @@ pub fn build_song(
     settings: &CommentSettings,
     decorations: Decorations,
 ) -> Song {
-    let sync = crate::model::detect_sync_type(lyrics, settings.disable_richsync);
+    let rules = LineRules::from(settings);
+    let sync = crate::model::detect_sync_type(lyrics, rules.disable_richsync);
     let langs = resolve_languages(lyrics, options.language.as_deref());
     let none = Hung::default();
     let mut lines: Vec<Line> = lyrics
         .iter()
         .enumerate()
         .map(|(index, lyric)| {
-            build_line(lyric, hung.get(index).unwrap_or(&none), &langs[index], sync, settings, decorations)
+            build_line(lyric, hung.get(index).unwrap_or(&none), langs[index], sync, &rules, decorations)
         })
         .collect();
     inherit_instrumental_neighbours(lyrics, &mut lines);
@@ -166,12 +167,56 @@ fn join_names(names: &[String]) -> String {
     }
 }
 
+/// Only these settings change the words, their timing or their grouping.
+/// A viewport formula can change them between a build and a late decoration.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LineRules {
+    long_word_threshold_ms: f32,
+    long_word_wrap_threshold: usize,
+    long_word_max_letters: usize,
+    line_synced_delay_ms: f32,
+    disable_richsync: bool,
+}
+
+impl From<&CommentSettings> for LineRules {
+    fn from(settings: &CommentSettings) -> Self {
+        Self {
+            long_word_threshold_ms: settings.long_word_threshold_ms,
+            long_word_wrap_threshold: settings.long_word_wrap_threshold,
+            long_word_max_letters: settings.long_word_max_letters,
+            line_synced_delay_ms: settings.line_synced_delay_ms,
+            disable_richsync: settings.disable_richsync,
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Song {
+    /// Reuse the language and sync decisions made across the whole song.
+    /// Instrumentals inherit their neighbours and ignore decorations.
+    pub(crate) fn redecorate(
+        &self,
+        index: usize,
+        lyrics: &[Lyric],
+        hung: &[Hung],
+        rules: &LineRules,
+        decorations: Decorations,
+    ) -> Option<Line> {
+        let old = self.lines.get(index)?;
+        if old.instrumental {
+            return None;
+        }
+        let line = build_line(lyrics.get(index)?, hung.get(index)?, &old.lang, self.sync, rules, decorations);
+        (line != *old).then_some(line)
+    }
+}
+
 fn build_line(
     lyric: &Lyric,
     hung: &Hung,
     lang: &str,
     sync: SyncType,
-    settings: &CommentSettings,
+    settings: &LineRules,
     decorations: Decorations,
 ) -> Line {
     let mut line = Line {
@@ -193,13 +238,13 @@ fn build_line(
         return line;
     }
 
-    let timed_parts = lyric.parts.as_ref().filter(|parts| !parts.is_empty() && sync == SyncType::Richsync);
-    let parts: Vec<LyricPart> = match timed_parts {
-        Some(parts) => parts.clone(),
-        None => line_synced_parts(lyric, settings.line_synced_delay_ms),
-    };
-    let builder = RowBuilder::new(settings);
-    builder.add_parts(&mut line, &parts, true);
+    if let Some(parts) = lyric.parts.as_ref().filter(|parts| !parts.is_empty() && sync == SyncType::Richsync) {
+        settings.add_parts(&mut line, parts.iter().flat_map(tokens_of), false);
+    } else {
+        let source = LyricPart { start_time_ms: lyric.start_time_ms, ..Default::default() };
+        let tokens = line_synced_parts(&lyric.words, &source, settings.line_synced_delay_ms);
+        settings.add_parts(&mut line, tokens, false);
+    }
 
     let (romanization, timed_romanization) = match &hung.romanization {
         Some((text, timed)) => (Some(text), timed.as_ref()),
@@ -208,10 +253,11 @@ fn build_line(
     };
     let timed = timed_romanization.filter(|p| !p.is_empty() && sync == SyncType::Richsync);
     if let Some(parts) = timed {
-        builder.add_romanization(&mut line, parts);
+        settings.add_parts(&mut line, parts.iter().flat_map(tokens_of), true);
     } else if let Some(roman) = romanization.filter(|r| !r.trim().is_empty() && !same_text(r, &lyric.words)) {
         line.romanization = Some(roman.clone());
     }
+    settings.finish_rows(&mut line);
     let translation = match &hung.translation {
         Some(hung) => Some(hung.clone()),
         None if decorations.translations => {
@@ -236,7 +282,15 @@ fn build_line(
 /// its place, and only what is left over is new or gone. This is the DOM renderer's swap: lines the
 /// two share stay as they were, and a rebuilt line takes over the one it replaces.
 pub fn match_lines<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Option<usize>> {
+    // The walk always takes a matching first pair. Keep that prefix out
+    // of the quadratic table, including when the whole song is unchanged.
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let mut origins: Vec<_> = (0..new.len()).map(|i| (i < prefix).then_some(i)).collect();
+    let (old, new) = (&old[prefix..], &new[prefix..]);
     let (n, m) = (old.len(), new.len());
+    if n == 0 || m == 0 {
+        return origins;
+    }
     // common[i][j]: the longest common subsequence of old[i..] and new[j..].
     let mut common = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -245,13 +299,12 @@ pub fn match_lines<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Option<usize>> {
                 if old[i] == new[j] { common[i + 1][j + 1] + 1 } else { common[i + 1][j].max(common[i][j + 1]) };
         }
     }
-    let mut origins = vec![None; m];
     let (mut i, mut j) = (0, 0);
     // Unmatched runs since the last shared line, paired off when the next one is reached.
     let (mut old_run, mut new_run): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     let pair = |old_run: &mut Vec<usize>, new_run: &mut Vec<usize>, origins: &mut Vec<Option<usize>>| {
         for (&o, &n) in old_run.iter().zip(new_run.iter()) {
-            origins[n] = Some(o);
+            origins[prefix + n] = Some(prefix + o);
         }
         old_run.clear();
         new_run.clear();
@@ -259,7 +312,7 @@ pub fn match_lines<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Option<usize>> {
     while i < n && j < m {
         if old[i] == new[j] {
             pair(&mut old_run, &mut new_run, &mut origins);
-            origins[j] = Some(i);
+            origins[prefix + j] = Some(prefix + i);
             i += 1;
             j += 1;
         } else if common[i + 1][j] >= common[i][j + 1] {
@@ -302,113 +355,69 @@ pub fn carry_hung(old: &[Lyric], hung: &[Hung], new: &[Lyric], origins: &[Option
 /// Decorations equal to the lyric (ignoring case, punctuation and edges) are not shown.
 fn same_text(a: &str, b: &str) -> bool {
     let normal = |s: &str| {
-        s.to_lowercase()
-            .chars()
-            .filter(|c| !c.is_ascii_punctuation() && !is_unicode_punctuation(*c))
-            .collect::<String>()
-            .trim()
-            .to_string()
+        let mut lower = s.to_lowercase();
+        lower.retain(|c| !c.is_ascii_punctuation() && !is_unicode_punctuation(c));
+        lower
     };
-    normal(a) == normal(b)
+    a == b || normal(a).trim() == normal(b).trim()
 }
 
 fn is_unicode_punctuation(c: char) -> bool {
     matches!(c as u32, 0x2010..=0x2027 | 0x3000..=0x303F | 0xFF01..=0xFF0F | 0x00A1 | 0x00BF | 0x060C | 0x061F)
 }
 
-/// A lyric with no timed parts becomes one zero-duration part per word, a fixed delay apart.
-fn line_synced_parts(lyric: &Lyric, delay_ms: f32) -> Vec<LyricPart> {
-    let mut word_index = 0usize;
-    split_whitespace_tokens(&lyric.words)
-        .into_iter()
-        .map(|token| {
-            let space = token.chars().all(char::is_whitespace);
-            let part = LyricPart {
-                start_time_ms: lyric.start_time_ms + (word_index as f64) * delay_ms as f64,
-                words: token.to_string(),
-                duration_ms: 0.0,
-                ..Default::default()
-            };
-            if !space {
-                word_index += 1;
-            }
-            part
-        })
-        .collect()
+/// Alternating runs of whitespace and non-whitespace, borrowed from the source.
+fn runs(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut chars = text.char_indices().map(|(i, c)| (i, c.is_whitespace())).peekable();
+    std::iter::from_fn(move || {
+        let (start, space) = chars.next()?;
+        while chars.next_if(|&(_, next)| next == space).is_some() {}
+        let end = chars.peek().map_or(text.len(), |&(i, _)| i);
+        Some((&text[start..end], space))
+    })
 }
 
-/// `/\s+|\S+/gu`: alternating runs of whitespace and non-whitespace.
 pub fn split_whitespace_tokens(text: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    let mut start = 0;
-    let mut current_space: Option<bool> = None;
-    for (index, c) in text.char_indices() {
-        let space = c.is_whitespace();
-        if current_space.is_some_and(|s| s != space) {
-            tokens.push(&text[start..index]);
-            start = index;
-        }
-        current_space = Some(space);
-    }
-    if start < text.len() {
-        tokens.push(&text[start..]);
-    }
-    tokens
+    runs(text).map(|(text, _)| text).collect()
 }
 
-/// A whitespace-free piece of a part, timed pro rata to its share of the part's characters.
+/// A whitespace-free piece of a part, or the space between pieces.
 struct Token<'a> {
+    source: &'a LyricPart,
     text: &'a str,
     space: bool,
     start_ms: f64,
     duration_ms: f64,
-    background: bool,
-    explicit: bool,
-    background_group: u32,
-    zero_duration: bool,
 }
 
-fn tokens_of(part: &LyricPart) -> Vec<Token<'_>> {
-    let pieces = split_whitespace_tokens(&part.words);
-    let length = |s: &str| s.encode_utf16().count() as f64;
-    let spaces: f64 = pieces.iter().filter(|p| p.chars().all(char::is_whitespace)).map(|p| length(p)).sum();
-    let non_space = (length(&part.words) - spaces).max(1.0);
-    let mut cursor = 0.0;
-    pieces
-        .into_iter()
-        .map(|piece| {
-            let space = piece.chars().all(char::is_whitespace);
-            let (start_ms, duration_ms) = if space {
-                (part.start_time_ms, 0.0)
-            } else {
-                let start = (part.duration_ms * cursor / non_space).round();
-                cursor += length(piece);
-                let end = (part.duration_ms * cursor / non_space).round();
-                (part.start_time_ms + start, end - start)
-            };
-            Token {
-                text: piece,
-                space,
-                start_ms,
-                duration_ms,
-                background: part.is_background,
-                explicit: part.explicit,
-                background_group: part.background_group.unwrap_or(0),
-                zero_duration: part.duration_ms == 0.0,
-            }
-        })
-        .collect()
+/// A lyric with no timed parts becomes one zero-duration part per word, a fixed delay apart.
+fn line_synced_parts<'a>(text: &'a str, source: &'a LyricPart, delay_ms: f32) -> impl Iterator<Item = Token<'a>> {
+    let mut word = 0usize;
+    runs(text).map(move |(text, space)| {
+        let start_ms = source.start_time_ms + word as f64 * delay_ms as f64;
+        word += usize::from(!space);
+        Token { source, text, space, start_ms, duration_ms: 0. }
+    })
 }
 
-struct RowBuilder<'s> {
-    settings: &'s CommentSettings,
+fn tokens_of(source: &LyricPart) -> impl Iterator<Item = Token<'_>> {
+    // Timed pieces divide the part by UTF-16 length, excluding spaces.
+    let length = source.words.chars().filter(|c| !c.is_whitespace()).map(char::len_utf16).sum::<usize>().max(1) as f64;
+    let mut cursor = 0.;
+    runs(&source.words).map(move |(text, space)| {
+        let (start_ms, duration_ms) = if space {
+            (source.start_time_ms, 0.)
+        } else {
+            let start = (source.duration_ms * cursor / length).round();
+            cursor += text.encode_utf16().count() as f64;
+            let end = (source.duration_ms * cursor / length).round();
+            (source.start_time_ms + start, end - start)
+        };
+        Token { source, text, space, start_ms, duration_ms }
+    })
 }
 
-impl<'s> RowBuilder<'s> {
-    fn new(settings: &'s CommentSettings) -> Self {
-        RowBuilder { settings }
-    }
-
+impl LineRules {
     fn row_for(line: &mut Line, kind: RowKind) -> usize {
         if let Some(index) = line.rows.iter().position(|row| row.kind == kind) {
             return index;
@@ -424,179 +433,137 @@ impl<'s> RowBuilder<'s> {
         line.rows.len() - 1
     }
 
-    /// Adds a lyric's parts. With `split_background`, background parts go to their own rows, one per
-    /// background group, after the main row.
-    fn add_parts(&self, line: &mut Line, parts: &[LyricPart], split_background: bool) {
-        Self::row_for(line, RowKind::Main);
-        self.fill_rows(line, parts, |token| {
-            if split_background && token.background {
-                RowKind::Background(token.background_group)
+    fn add_parts<'a>(&self, line: &mut Line, tokens: impl Iterator<Item = Token<'a>>, romanized: bool) {
+        Self::row_for(line, if romanized { RowKind::Romanization } else { RowKind::Main });
+        // A space ends the open group in every row. Only a row with a group
+        // before this boundary gets a space before its next group.
+        let mut after_space = 0;
+        let mut open_group: Option<(usize, RowKind, bool, u32)> = None;
+        for token in tokens {
+            if token.space {
+                open_group = None;
+                after_space = line.groups.len();
+                continue;
+            }
+            let part = token.source;
+            let background_group = part.background_group.unwrap_or(0);
+            let kind = if romanized {
+                RowKind::Romanization
+            } else if part.is_background {
+                RowKind::Background(background_group)
             } else {
                 RowKind::Main
-            }
-        });
-        // Main first, then background rows by group number.
-        line.rows.sort_by_key(|row| match row.kind {
-            RowKind::Main => 0,
-            RowKind::Background(group) => 1 + group as u64,
-            RowKind::Romanization => u64::MAX,
-        });
-        for group in &mut line.groups {
-            group.row = line.rows.iter().position(|row| row.kind == group.kind).unwrap_or(0);
-        }
-        for row in line.rows.iter_mut() {
-            row.groups.clear();
-            row.spaced_before.clear();
-        }
-        // Rebuild each row's group list from the groups, which kept their order and spacing.
-        for (index, group) in line.groups.iter().enumerate() {
-            let row = &mut line.rows[group.row];
-            row.groups.push(index);
-            row.spaced_before.push(group.spaced);
-        }
-        for part in &mut line.parts {
-            part.row = line.groups[part.group].row;
-        }
-        self.finish_rows(line);
-    }
-
-    fn add_romanization(&self, line: &mut Line, parts: &[LyricPart]) {
-        let first_group = line.groups.len();
-        let row = Self::row_for(line, RowKind::Romanization);
-        self.fill_rows(line, parts, |_| RowKind::Romanization);
-        for group in &mut line.groups[first_group..] {
-            group.row = row;
-        }
-        self.finish_rows(line);
-    }
-
-    fn fill_rows(&self, line: &mut Line, parts: &[LyricPart], kind_of: impl Fn(&Token) -> RowKind) {
-        // A space is pending separately for every row, and only lands before a group in a row that
-        // already holds something, so leading and trailing whitespace is dropped.
-        let mut pending_space: Vec<(RowKind, bool)> = Vec::new();
-        let mut open_group: Option<(usize, RowKind, bool, u32)> = None;
-        for part in parts {
-            for token in tokens_of(part) {
-                if token.space {
-                    open_group = None;
-                    for kind in [RowKind::Main, RowKind::Romanization, RowKind::Background(token.background_group)] {
-                        set_pending(&mut pending_space, kind, true);
-                    }
-                    for row in &line.rows {
-                        set_pending(&mut pending_space, row.kind, true);
-                    }
-                    continue;
-                }
-                let kind = kind_of(&token);
-                let row = Self::row_for(line, kind);
-                let continues = open_group.is_some_and(|(_, k, bg, bg_group)| {
-                    k == kind && bg == token.background && bg_group == token.background_group
-                });
-                let group = if continues {
-                    open_group.unwrap().0
-                } else {
-                    let spaced = take_pending(&mut pending_space, kind) && !line.rows[row].groups.is_empty();
-                    line.groups.push(Group {
-                        joining: false,
-                        row,
-                        kind,
-                        parts: Vec::new(),
-                        background: token.background,
-                        long: false,
-                        spaced,
-                    });
-                    let group = line.groups.len() - 1;
-                    line.rows[row].groups.push(group);
-                    line.rows[row].spaced_before.push(spaced);
-                    open_group = Some((group, kind, token.background, token.background_group));
-                    group
-                };
-                let start_s = (token.start_ms / 1000.0) as f32;
-                let duration_s = (token.duration_ms / 1000.0) as f32;
-                line.parts.push(Part {
-                    structure: Default::default(),
-                    text: token.text.to_string(),
-                    start_s,
-                    duration_s,
+            };
+            let row = Self::row_for(line, kind);
+            let continues = open_group.is_some_and(|(_, k, bg, bg_group)| {
+                k == kind && bg == part.is_background && bg_group == background_group
+            });
+            let group = if continues {
+                open_group.unwrap().0
+            } else {
+                let spaced = line.rows[row].groups.last().is_some_and(|&previous| previous < after_space);
+                line.groups.push(Group {
+                    joining: false,
                     row,
-                    group,
-                    background: token.background,
-                    line_synced: token.zero_duration,
-                    long_word: token.duration_ms > self.settings.long_word_threshold_ms as f64,
-                    can_split: false,
-                    explicit: token.explicit,
-                    expression: part.expression.clone(),
-                    rtl: text::first_strong_direction(token.text) == Some(text::Direction::Rtl)
-                        || token.text.chars().any(|c| text::char_direction(c) == Some(text::Direction::Rtl)),
+                    kind,
+                    parts: Vec::new(),
+                    background: part.is_background,
+                    long: false,
+                    spaced,
                 });
-                line.groups[group].parts.push(line.parts.len() - 1);
-            }
+                let group = line.groups.len() - 1;
+                line.rows[row].groups.push(group);
+                line.rows[row].spaced_before.push(spaced);
+                open_group = Some((group, kind, part.is_background, background_group));
+                group
+            };
+            let start_s = (token.start_ms / 1000.0) as f32;
+            let duration_s = (token.duration_ms / 1000.0) as f32;
+            line.parts.push(Part {
+                structure: Default::default(),
+                text: token.text.to_string(),
+                start_s,
+                duration_s,
+                row,
+                group,
+                background: part.is_background,
+                line_synced: part.duration_ms == 0.0,
+                long_word: token.duration_ms > self.long_word_threshold_ms as f64,
+                can_split: false,
+                explicit: part.explicit,
+                expression: part.expression.clone(),
+                rtl: !token.text.is_ascii()
+                    && token.text.chars().any(|c| text::char_direction(c) == Some(text::Direction::Rtl)),
+            });
+            line.groups[group].parts.push(line.parts.len() - 1);
         }
     }
 
     /// Settles what depends on whole rows and groups: direction, bidi sensitivity, long groups and
     /// which parts split into letters.
     fn finish_rows(&self, line: &mut Line) {
-        for row in &mut line.rows {
-            let mut text = String::new();
-            for (i, group) in row.groups.iter().enumerate() {
+        // Row group indices and spaces move with the row. Only group and
+        // part back-references need to follow a sorted backing vocal.
+        line.rows.sort_by_key(|row| match row.kind {
+            RowKind::Main => 0,
+            RowKind::Background(group) => 1 + group as u64,
+            RowKind::Romanization => u64::MAX,
+        });
+        for (index, row) in line.rows.iter_mut().enumerate() {
+            for (i, &word) in row.groups.iter().enumerate() {
                 if row.spaced_before[i] {
-                    text.push(' ');
+                    row.text.push(' ');
                 }
-                for &part in &line.groups[*group].parts {
-                    text.push_str(&line.parts[part].text);
+                let start = row.text.len();
+                let group = &mut line.groups[word];
+                group.row = index;
+                for &p in &group.parts {
+                    let part = &mut line.parts[p];
+                    part.row = index;
+                    row.bidi_sensitive |= part.rtl;
+                    row.text.push_str(&part.text);
                 }
+                self.finish_group(word, group, &mut line.parts, &row.text[start..]);
             }
-            row.rtl = text::first_strong_direction(&text) == Some(text::Direction::Rtl);
-            row.bidi_sensitive = text.chars().any(|c| text::char_direction(c) == Some(text::Direction::Rtl));
-            row.text = text;
-        }
-        let threshold = self.settings.long_word_wrap_threshold.max(1);
-        for (word, group) in line.groups.iter_mut().enumerate() {
-            let text: String = group.parts.iter().map(|&p| line.parts[p].text.as_str()).collect();
-            let units = text.encode_utf16().count();
-            group.long = units > 2 * threshold && text::grapheme_ranges(&text).len() > 2 * threshold;
-            let joining = text::has_joining_script(&text);
-            group.joining = joining;
-            let mixed = text::is_mixed_direction(&text);
-            let max_letters = self.settings.long_word_max_letters;
-            let capped = max_letters > 0 && text::grapheme_ranges(text.trim()).len() > max_letters;
-            let can_split = !joining && !mixed;
-            let mut offset = 0;
-            for (syllable, &p) in group.parts.iter().enumerate() {
-                let part = &mut line.parts[p];
-                let letters = text::letter_count(&part.text);
-                part.structure = crate::formula::Structure {
-                    word: word as u32,
-                    syllables: group.parts.len() as u32,
-                    syllable: syllable as u32,
-                    offset,
-                    syllable_letters: letters,
-                    letter_ms: if part.line_synced { 0. } else { part.duration_s * 1000. / letters.max(1) as f32 },
-                    ..Default::default()
-                };
-                offset += letters;
-                part.long_word &= !capped;
-                part.can_split = can_split;
-            }
-            for &p in &group.parts {
-                line.parts[p].structure.word_letters = offset;
-            }
+            row.rtl = text::first_strong_direction(&row.text) == Some(text::Direction::Rtl);
         }
     }
-}
 
-fn set_pending(pending: &mut Vec<(RowKind, bool)>, kind: RowKind, value: bool) {
-    match pending.iter_mut().find(|(k, _)| *k == kind) {
-        Some(entry) => entry.1 = value,
-        None => pending.push((kind, value)),
-    }
-}
-
-fn take_pending(pending: &mut [(RowKind, bool)], kind: RowKind) -> bool {
-    match pending.iter_mut().find(|(k, _)| *k == kind) {
-        Some(entry) => std::mem::replace(&mut entry.1, false),
-        None => false,
+    fn finish_group(&self, word: usize, group: &mut Group, parts: &mut [Part], text: &str) {
+        let limit = 2 * self.long_word_wrap_threshold.max(1);
+        let max_letters = self.long_word_max_letters;
+        // Bytes bound both thresholds. Count graphemes across syllable
+        // boundaries only when that could change one of these decisions.
+        let count = if text.len() > limit || (max_letters > 0 && text.len() > max_letters) {
+            text::letter_count(text) as usize
+        } else {
+            text.len()
+        };
+        group.long = count > limit;
+        let capped = max_letters > 0 && count > max_letters;
+        let ascii = text.is_ascii();
+        group.joining = !ascii && text::has_joining_script(text);
+        let can_split = ascii || (!group.joining && !text::is_mixed_direction(text));
+        let mut offset = 0;
+        for (syllable, &p) in group.parts.iter().enumerate() {
+            let part = &mut parts[p];
+            let letters = text::letter_count(&part.text);
+            part.structure = crate::formula::Structure {
+                word: word as u32,
+                syllables: group.parts.len() as u32,
+                syllable: syllable as u32,
+                offset,
+                syllable_letters: letters,
+                letter_ms: if part.line_synced { 0. } else { part.duration_s * 1000. / letters.max(1) as f32 },
+                ..Default::default()
+            };
+            offset += letters;
+            part.long_word &= !capped;
+            part.can_split = can_split;
+        }
+        for &p in &group.parts {
+            parts[p].structure.word_letters = offset;
+        }
     }
 }
 
@@ -619,55 +586,54 @@ fn inherit_instrumental_neighbours(lyrics: &[Lyric], lines: &mut [Line]) {
 }
 
 /// The `lang` of every line: the source language, unless a line's own script says otherwise.
-fn resolve_languages(lyrics: &[Lyric], source: Option<&str>) -> Vec<String> {
+fn resolve_languages<'a>(lyrics: &[Lyric], source: Option<&'a str>) -> Vec<&'a str> {
     let language = match source.map(str::trim) {
-        None | Some("") | Some("auto") | Some("und") => String::new(),
-        Some(lang) => lang.to_string(),
+        None | Some("") | Some("auto") | Some("und") => "",
+        Some(lang) => lang,
     };
-    let hint = |lyric: &Lyric| -> Option<&'static str> {
-        if lyric.is_instrumental {
-            return None;
+    let hint = |lyric: &Lyric| {
+        let (mut kana, mut hangul, mut han) = (false, false, false);
+        if !lyric.is_instrumental && !lyric.words.is_ascii() {
+            for c in lyric.words.chars() {
+                match c as u32 {
+                    0x3040..=0x30FF | 0x31F0..=0x31FF => kana = true,
+                    0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => hangul = true,
+                    0x4E00..=0x9FFF | 0x3400..=0x4DBF => han = true,
+                    _ => {}
+                }
+            }
         }
-        let kana = lyric.words.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF));
-        let hangul =
-            lyric.words.chars().any(|c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F));
-        if kana {
+        let lang = if kana {
             Some("ja")
         } else if hangul {
             Some("ko")
         } else {
             None
-        }
+        };
+        (lang, han)
     };
-    let hints: Vec<Option<&str>> = lyrics.iter().map(hint).collect();
-    let mut distinct: Vec<&str> = hints.iter().flatten().copied().collect();
-    distinct.sort();
-    distinct.dedup();
-    let song_hint = if distinct.len() == 1 { distinct[0] } else { "" };
+    let hints: Vec<_> = lyrics.iter().map(hint).collect();
+    let mut languages = hints.iter().filter_map(|&(hint, _)| hint);
+    let song_hint = languages.next().filter(|&first| languages.all(|lang| lang == first));
     let is_cjk = |lang: &str| {
         let primary = lang.split('-').next().unwrap_or("");
         matches!(primary, "ja" | "ko" | "zh" | "yue") || lang.contains("-Hans") || lang.contains("-Hant")
     };
-    let fallback = if is_cjk(&language) {
-        language.clone()
-    } else if !song_hint.is_empty() {
-        song_hint.to_string()
-    } else {
-        language.clone()
-    };
+    let fallback = if is_cjk(language) { language } else { song_hint.unwrap_or(language) };
+    let primary = fallback.split('-').next();
+    let cjk = is_cjk(fallback);
     lyrics
         .iter()
         .zip(hints)
-        .map(|(lyric, hint)| {
-            let has_han = lyric.words.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF));
+        .map(|(lyric, (hint, has_han))| {
             if lyric.is_instrumental {
-                String::new()
-            } else if let Some(h) = hint.filter(|h| fallback.split('-').next() != Some(*h)) {
-                h.to_string()
-            } else if has_han && !is_cjk(&fallback) {
-                String::new()
+                ""
+            } else if let Some(h) = hint.filter(|h| primary != Some(*h)) {
+                h
+            } else if has_han && !cjk {
+                ""
             } else {
-                fallback.clone()
+                fallback
             }
         })
         .collect()
@@ -725,6 +691,80 @@ mod tests {
         // Pro-rated by characters: "(let" is 4 of 11 non-space characters.
         let first = line.parts.iter().find(|p| p.text == "(let").unwrap();
         assert!((first.duration_s - 0.327).abs() < 0.002);
+    }
+
+    #[test]
+    fn spaces_follow_their_backing_rows_through_sorting() {
+        let backing =
+            |group, text| LyricPart { is_background: true, background_group: Some(group), ..part(0., text, 500.) };
+        let lyrics = [lyric(vec![
+            part(0., "main", 500.),
+            backing(8, "eight"),
+            backing(2, "two\u{2003}"),
+            backing(8, "next"),
+            part(500., "tail", 500.),
+            backing(2, "more"),
+            backing(8, "again"),
+        ])];
+        let song = build_song(&lyrics, &[], &Default::default(), &Default::default(), Default::default());
+        let line = &song.lines[0];
+        assert_eq!(
+            line.rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            ["main tail", "two more", "eight nextagain",]
+        );
+        assert_eq!(line.parts.iter().map(|part| part.row).collect::<Vec<_>>(), [0, 2, 1, 2, 0, 1, 2]);
+        for (word, group) in line.groups.iter().enumerate() {
+            assert_eq!(line.rows[group.row].kind, group.kind);
+            for &i in &group.parts {
+                assert_eq!(line.parts[i].structure.word, word as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn timed_words_divide_the_duration_by_utf16_length_without_spaces() {
+        let lyrics = [lyric(vec![part(0., "a 😀\tnoon", 700.)])];
+        let song = build_song(&lyrics, &[], &Default::default(), &Default::default(), Default::default());
+        let durations: Vec<_> = song.lines[0].parts.iter().map(|p| p.duration_s).collect();
+        assert_eq!(durations, [0.1, 0.2, 0.4]);
+    }
+
+    #[test]
+    fn updating_one_decoration_matches_rebuilding_the_whole_song() {
+        let mut first = lyric(vec![part(0., "かな", 1200.)]);
+        first.agent = Some("v2".into());
+        let words = Lyric {
+            words: "漢字".into(),
+            start_time_ms: 2000.,
+            duration_ms: 1200.,
+            translation: Some(crate::model::OldTranslation { text: "Original".into(), lang: "en".into() }),
+            ..Default::default()
+        };
+        let lyrics = [first, Lyric { is_instrumental: true, ..Default::default() }, words];
+        let options = LyricsOptions { language: Some("en".into()), ..Default::default() };
+        let show = Decorations { translations: true, romanizations: true };
+        let settings = CommentSettings::default();
+        let rules = LineRules::from(&settings);
+        let build = |hung: &[Hung]| build_song(&lyrics, hung, &options, &settings, show);
+        let mut song = build(&[]);
+        let mut hung = vec![Hung::default(); 3];
+        hung[1].translation = Some(("Ignored".into(), "en".into()));
+        assert!(song.redecorate(1, &lyrics, &hung, &rules, show).is_none());
+        let timed = [part(2000., "kan ", 500.), part(2500., "ji", 700.)];
+        for value in [
+            Hung {
+                translation: Some(("New".into(), "en".into())),
+                romanization: Some(("kan ji".into(), Some(timed.into()))),
+            },
+            Hung { translation: None, romanization: Some(("kan ji".into(), None)) },
+            Hung::default(),
+        ] {
+            hung[2] = value;
+            song.lines[2] = song.redecorate(2, &lyrics, &hung, &rules, show).unwrap();
+            assert_eq!(song.lines[2].lang, "ja");
+            assert_eq!(song.lines, build(&hung).lines);
+            assert!(song.redecorate(2, &lyrics, &hung, &rules, show).is_none());
+        }
     }
 
     #[test]

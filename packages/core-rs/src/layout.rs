@@ -1,6 +1,6 @@
 //! Browser-independent line geometry, shaped glyphs and animation slots.
 use crate::song::{Align, Line, RowKind, Song};
-use crate::theme::{InstrumentalIcon, Motion, Theme};
+use crate::theme::{Highlight, InstrumentalIcon, Motion, Theme};
 #[cfg(target_arch = "wasm32")]
 pub use crate::transcript::*;
 
@@ -188,7 +188,8 @@ pub struct LineLayout {
     pub(crate) schedule: crate::paint::Schedule,
     pub(crate) history: crate::animation::History,
     pub(crate) timings: Vec<crate::animation::Timing>,
-    pub(crate) effects: Vec<Theme>,
+    /// Fixed part values share the theme they were evaluated against.
+    pub(crate) effects: Vec<(std::sync::Arc<Theme>, Highlight)>,
     pub(crate) flow: Vec<crate::paint::flow::Cell>,
     pub geometry: LineGeometry,
     pub slots: Vec<Slot>,
@@ -256,17 +257,28 @@ impl LineLayout {
     /// line's own.
     pub(crate) fn retime(&mut self, line: &Line, theme: &Theme) {
         if theme.numeric.part.iter().any(|field| field.fixed()) {
+            let base = std::sync::Arc::new(theme.clone());
+            let defaults = theme.highlight();
             self.effects = (0..line.parts.len())
                 .map(|i| {
                     let mut inputs = crate::formula::Inputs { line_ms: line.duration_s * 1000., ..Default::default() };
                     crate::paint::part_durations(line, i, &mut inputs);
-                    theme.numeric.for_part(theme, &inputs, true)
+                    (base.clone(), theme.numeric.for_part(defaults, &inputs, true))
                 })
                 .collect();
         }
         self.timings = crate::paint::prepare_timings(line, self, theme).unwrap_or_default();
         self.flow = crate::paint::flow::cells(line, self, theme);
         self.time_motions(line, theme);
+    }
+
+    /// Keep any fixed values and their base together, even if the line has live overrides.
+    pub(crate) fn part_theme(&self, index: usize) -> Option<(&Theme, &Highlight)> {
+        self.effects.get(index).map(|(base, value)| (base.as_ref(), value))
+    }
+
+    pub(crate) fn highlight<'a>(&'a self, index: usize, default: &'a Highlight) -> &'a Highlight {
+        self.part_theme(index).map_or(default, |(_, value)| value)
     }
 
     /// Works out when the line moves, from where `line` now has its words.
