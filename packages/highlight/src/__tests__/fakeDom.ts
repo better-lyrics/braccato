@@ -28,10 +28,12 @@ export interface FakeNode {
 	style: { setProperty(prop: string, value: string): void; getPropertyValue(prop: string): string };
 	replaceChildren(...nodes: FakeNode[]): void;
 	append(...nodes: FakeNode[]): void;
+	appendChild(child: FakeNode): FakeNode;
 	before(...nodes: FakeNode[]): void;
 	insertBefore(node: FakeNode, reference: FakeNode | null): FakeNode;
 	remove(): void;
 	data: string;
+	replaceData(offset: number, count: number, value: string): void;
 	setAttribute(name: string, value: string): void;
 	getAttribute(name: string): string | null;
 	removeAttribute(name: string): void;
@@ -352,9 +354,13 @@ export function createFakeDocument(): FakeDocument {
 					n.children.push(child);
 				}
 			},
+			appendChild(child) {
+				n.append(child);
+				return child;
+			},
 			insertBefore(child, reference) {
-				if (reference === null) n.append(child);
-				else reference.before(child);
+				if (reference === null) return n.appendChild(child);
+				reference.before(child);
 				return child;
 			},
 			before(...nodes) {
@@ -375,6 +381,10 @@ export function createFakeDocument(): FakeDocument {
 			set data(value: string) {
 				if (nodeName !== "#text") throw new Error("data needs a text node");
 				data = value;
+			},
+			replaceData(offset, count, value) {
+				if (nodeName !== "#text" || offset < 0 || offset > data.length) throw new Error("invalid text offset");
+				data = data.slice(0, offset) + value + data.slice(offset + count);
 			},
 			setAttribute: (name, value) => attributes.set(name, value),
 			getAttribute: (name) => attributes.get(name) ?? null,

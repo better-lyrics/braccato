@@ -34,11 +34,11 @@ const editor = attachEditor(textarea);
 
 The layer holds one `span.bh-line` block per source line, and each block holds a single text node. The colours come from the [CSS Custom Highlight API](https://developer.mozilla.org/docs/Web/API/CSS_Custom_Highlight_API): one highlight per token type, registered in `CSS.highlights` as `bh-<type>` and shared by every editor on the page. Splitting a line into elements would make the browser round each piece's width separately, and a row that only just fits in the textarea would then wrap one word early in the layer and push every later line down a row. A single text node is laid out exactly as the textarea lays out its value. Where the API is missing, the layer shows plain text in the same position.
 
-Every input re-tokenizes the whole document, so TTML state such as background vocals stays correct on later lines, but only the lines that changed are rewritten and recoloured.
+In LRC, QRC and SRT, the editor can tokenize each line independently. Long lines with word timestamps only need the stamps around the visible text. In TTML, changing a word or timestamp can reuse the surrounding tokens. After a markup edit, the editor resumes at a saved text boundary before the edit and the visible text, or at the start of the document. It tracks open elements so changing a background vocal tag can recolour later lines without rewriting them.
 
 Only the text within one editor height above and below the visible part is coloured. The rest has no highlight ranges. A scroll that stays inside that margin restyles once scrolling settles, and a scroll past it restyles before the next paint.
 
-Keystroke cost in Chrome 152 on an Apple M4 Pro, for a keystroke typed mid-document in a 900 by 600 pixel editor. Script and layout is the median script plus forced style and layout time; paint is the paint phase of the frame that follows:
+The following measurements predate incremental tokenization. They cover a keystroke typed mid-document in a 900 by 600 pixel editor in Chrome 152 on an Apple M4 Pro. Script and layout is the median script plus forced style and layout time. Paint is the paint phase of the frame that follows.
 
 | Document | Script and layout | Paint |
 |---|---|---|
@@ -49,9 +49,9 @@ Keystroke cost in Chrome 152 on an Apple M4 Pro, for a keystroke typed mid-docum
 
 A keystroke repaints the whole text node it lands in, with every highlight on it, so one long line is the slow case: the visible text repaints in one piece per token.
 
-Scrolling restyles once per editor height scrolled. On the 98k-character line that restyle costs about one and a half keystrokes, and on the multi-line documents less than one; scroll steps in between cost under 0.2 ms.
+Scrolling restyles once per editor height scrolled. In those measurements, restyling the 98k-character line cost about one and a half keystrokes and restyling the multi-line documents cost less than one. Scroll steps in between cost under 0.2 ms.
 
-The package is 10.9 KB minified and 4.7 KB gzipped (`esbuild --minify`), plus `@braccato/parsers/format`.
+The JavaScript entry is 13.7 kB minified and 6.2 kB gzipped (`esbuild dist/index.js --minify`), plus `@braccato/parsers/format`.
 
 It returns `{ wrap, layer, refresh, setFormat, destroy }`:
 
