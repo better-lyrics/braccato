@@ -93,11 +93,18 @@ impl Painted {
         place: impl Fn(&mut [Quad]),
     ) {
         if !parts || !self.paint_parts(layout, placement, &frame, &place) {
-            let Self { quads, under, blurs, .. } = self;
+            let Self { quads, under, blurs, fresh: (_, _, previous), .. } = self;
             quads.clear();
             under.clear();
+            std::mem::swap(previous, blurs);
             blurs.clear();
-            paint_line(quads, under, blurs, layout, placement, &frame);
+            let repaint = Repaint { parts: None, previous };
+            if frame.effects.is_some() {
+                draw_line::<true>(quads, under, blurs, layout, placement, &frame, repaint);
+            } else {
+                draw_line::<false>(quads, under, blurs, layout, placement, &frame, repaint);
+            }
+            previous.clear();
             place(quads);
             place(under);
             for blur in blurs {
@@ -119,22 +126,25 @@ impl Painted {
         quads.clear();
         under.clear();
         blurs.clear();
-        draw_line::<false>(quads, under, blurs, layout, placement, frame, Some(stale));
+        let repaint = Repaint { parts: Some(stale), previous: &mut self.blurs };
+        draw_line::<false>(quads, under, blurs, layout, placement, frame, repaint);
         // Every slot with ink is one quad, in order, but for the pill, which goes under them.
-        let owners = || {
-            let inked = layout.slots.iter().filter(|slot| slot.placement.crop.is_none_or(|bounds| bounds.w != 0.));
-            inked.map(|slot| slot.owner).filter(|owner| *owner != Owner::Pill)
-        };
-        let moved = |owner: Owner| matches!(owner, Owner::Part(part) if stale[part]);
-        if owners().count() != self.quads.len() || owners().filter(|owner| moved(*owner)).count() != quads.len() {
-            return false;
-        }
+        let mut owners = layout
+            .slots
+            .iter()
+            .filter(|slot| slot.owner != Owner::Pill && slot.placement.crop.is_none_or(|bounds| bounds.w != 0.));
         place(quads);
         let mut fresh = quads.iter();
-        for (quad, owner) in self.quads.iter_mut().zip(owners()) {
-            if moved(owner) {
-                *quad = *fresh.next().unwrap();
+        // A changed quad count falls back to painting the whole line, replacing any writes here.
+        for quad in &mut self.quads {
+            let Some(slot) = owners.next() else { return false };
+            if matches!(slot.owner, Owner::Part(part) if stale[part]) {
+                let Some(new) = fresh.next() else { return false };
+                *quad = *new;
             }
+        }
+        if owners.next().is_some() || fresh.next().is_some() {
+            return false;
         }
         self.blurs.retain(|blur| !blur.part.is_some_and(|part| stale[part]));
         for mut blur in blurs.drain(..) {

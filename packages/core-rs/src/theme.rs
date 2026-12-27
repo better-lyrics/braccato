@@ -313,6 +313,7 @@ mod numeric;
 pub(crate) fn extended(c: Rgba) -> bool {
     c[3] > 0. && c[..3].iter().any(|&v| v > 1.00001)
 }
+pub(crate) use numeric::Highlight;
 use numeric::Numeric;
 
 pub(crate) fn plate_origin(v: &str) -> Option<f32> {
@@ -1284,7 +1285,7 @@ impl Theme {
 
     /// The soft edge of the sweep, in word widths.
     pub fn swipe_fade(&self) -> f32 {
-        (self.swipe_end_to - self.swipe_start_to).max(1e-3)
+        self.highlight().swipe_fade()
     }
 }
 

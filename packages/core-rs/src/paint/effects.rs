@@ -17,7 +17,19 @@ impl PaintState {
 #[derive(Default)]
 pub(super) struct Effects {
     pub line: Paint,
-    pub slots: Vec<(Paint, Pose)>,
+    slots: Vec<(Paint, Pose)>,
+}
+
+impl Effects {
+    /// Empty slots mean all glyphs share the line's paint and have no row pose.
+    pub(super) fn slot(&self, index: usize) -> (&Paint, Pose) {
+        if self.slots.is_empty() {
+            (&self.line, Pose::REST)
+        } else {
+            let (paint, pose) = &self.slots[index];
+            (paint, *pose)
+        }
+    }
 }
 
 impl Frame<'_> {
@@ -40,6 +52,13 @@ impl Frame<'_> {
             line.apply_at(if m.distance < 0. { &tracks.before } else { &tracks.after }, focus, bounds)
         }
         line.apply_at(&tracks.line, clock, bounds);
+        // A hover plate is painted separately. When only the line has paint, every
+        // slot can borrow it, unless each slot has its own handover in progress.
+        let letters = tracks.letter.paints();
+        let parts = m.sync != SyncType::None && (letters || tracks.word.paints() || tracks.syllable.paints());
+        if !parts && !line.needs_blend() && tracks.rows.iter().all(|(target, _)| target == "line-hover") {
+            return Box::new(Effects { line, slots: Vec::new() });
+        }
         let mut slots = Vec::with_capacity(layout.slots.len());
         for slot in &layout.slots {
             let mut ink = line.clone();
@@ -59,7 +78,7 @@ impl Frame<'_> {
                 ink.apply(clips, clock);
                 pose = clips.resolve(clock, &layout.history, (4, slots.len(), 0), m.now_ms, Pose::REST);
             }
-            if m.sync != SyncType::None {
+            if parts {
                 if let Owner::Part(i) = slot.owner {
                     let part = &self.line.parts[i];
                     let mut local = part_clock(self.line, i, self.theme, m, self.weight);
@@ -74,11 +93,11 @@ impl Frame<'_> {
                         layout.groups.get(part.group).copied(),
                     );
                     ink.apply_at(&tracks.syllable, local, layout.parts[i].bounds);
-                    if let Some(index) = slot.glyph.letter {
+                    if let Some(index) = slot.glyph.letter.filter(|_| letters) {
                         local.index = index as usize;
                         let group = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
                         local.inputs.letter =
-                            letter_inputs(self.theme, &local.inputs, &slot.glyph, &layout.parts[i], group);
+                            letter_inputs(&self.highlight, &local.inputs, &slot.glyph, &layout.parts[i], group);
                         ink.apply(&tracks.letter, local);
                     }
                 }
@@ -162,7 +181,8 @@ pub(super) fn axes(layout: &mut LineLayout, effects: &Effects) -> bool {
             .collect();
     }
     let mut dirty = false;
-    for ((slot, (paint, _)), base) in layout.slots.iter_mut().zip(&effects.slots).zip(&state.original) {
+    for (index, (slot, base)) in layout.slots.iter_mut().zip(&state.original).enumerate() {
+        let (paint, _) = effects.slot(index);
         let Ink::Native(shape, ..) = &mut slot.ink else { continue };
         let mut next = base.clone();
         let Some(font) = swash::FontRef::from_index(shape.font.data.as_ref(), shape.font.index as usize) else {
@@ -203,4 +223,46 @@ fn warn_missing(tag: [u8; 4], font: u64) {
             web_sys::console::warn_1(&format!("[braccato] Font has no {} axis", String::from_utf8_lossy(&tag)).into());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{layout::native::Typesetter, model::Lyric, program::ThemeProgram};
+
+    #[test]
+    fn line_paint_is_shared_unless_a_part_changes_it_or_needs_a_handover() {
+        let lyric = Lyric { words: "alpha beta".into(), duration_ms: 5000., ..Default::default() };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &Default::default(), Default::default());
+        let line = &song.lines[0];
+        let moment = Moment {
+            lyric: 0.3,
+            now_ms: 300.,
+            distance: 0.,
+            empty_elapsed: None,
+            frame: Default::default(),
+            sync: SyncType::Richsync,
+            ring_motion: 0.,
+        };
+        let mut source = ThemeProgram::from_stylesheet(
+            "@keyframes turn { from, to { --paint-rotate: 10 } } @keyframes add { from, to { --paint-rotate: +5 } }",
+        );
+        source.values.insert("--blyrics-line-animation".into(), "turn 1s".into());
+        let mut engine = Typesetter::bundled();
+        let mut sample = |source: &ThemeProgram, shared, angle| {
+            let theme = source.theme(10.);
+            engine.measure(640., false, &song, &theme).unwrap();
+            let layout = engine.take_line(0, line, &theme).unwrap();
+            let effects = Frame::new(line, &layout, Phase::Live, moment, &theme).effects.unwrap();
+            assert_eq!(effects.slots.is_empty(), shared);
+            let index = layout.slots.iter().position(|s| matches!(s.owner, Owner::Part(_))).unwrap();
+            assert_eq!(effects.slot(index).0.get(Rotate), Some(angle));
+        };
+        sample(&source, true, 10.);
+        source.values.insert("--blyrics-line-layers".into(), "transform".into());
+        sample(&source, false, 10.);
+        source.values.remove("--blyrics-line-layers");
+        source.values.insert("--blyrics-word-animation".into(), "add 1s".into());
+        sample(&source, false, 15.);
+    }
 }

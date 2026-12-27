@@ -138,9 +138,11 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
     let whole = Spans::new(spans)?;
     let mut parts = vec![Vec::new(); line.parts.len()];
     let pulses = theme.pulse.weight != 0. || theme.pulse.width != 0. || !theme.numeric.pulse.fields.is_empty();
+    let default = theme.highlight();
     let layered = [&tracks.word, &tracks.syllable].into_iter().any(crate::animation::Clips::controls_motion);
     for (index, (part, style)) in line.parts.iter().zip(&layout.parts).enumerate() {
-        let (shared, theme) = (theme, layout.effects.get(index).unwrap_or(theme));
+        let shared = theme;
+        let (theme, highlight) = layout.part_theme(index).unwrap_or((theme, &default));
         let group = &line.groups[part.group];
         let mut push = |start, from, until| parts[index].extend(span(start, from, until));
         let d = part.duration_s;
@@ -150,23 +152,23 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
         let (word, word_d) = part_durations(line, index, &mut inputs);
         let start = part.start_s;
         let run = if d > 0. { d } else { line.duration_s };
-        push(start, 0., if swept(part) { sweep_span(theme, d) } else { theme.fade_in_s });
-        if style.past_opacity != theme.typography.active_opacity {
+        push(start, 0., if swept(part) { sweep_span(theme, highlight, d) } else { theme.fade_in_s });
+        if style.past_opacity != highlight.active_opacity {
             push(start, 0., d + theme.fade_out_s);
         }
         if style.rest != Motion::IDENTITY {
-            push(start, 0., rise_span(part, theme));
+            push(start, 0., rise_span(part, highlight));
         }
         if theme.animate_glow && style.glow[3] > 0. {
-            push(start, 0., glow_span(part, theme));
+            push(start, 0., glow_span(part, highlight));
         }
         if theme.animate_wobble && !group.long {
-            push(start, 0., wobble_span(d, theme));
-            push(word, 0., wobble_span(word_d, theme));
+            push(start, 0., wobble_span(d, highlight));
+            push(word, 0., wobble_span(word_d, highlight));
         }
         if layered && shared.animate_wobble && !group.long {
-            push(start, 0., wobble_span(d, shared));
-            push(word, 0., wobble_span(word_d, shared));
+            push(start, 0., wobble_span(d, &default));
+            push(word, 0., wobble_span(word_d, &default));
         }
         if part.expression.is_some() {
             push(start, 0., run);
@@ -203,7 +205,7 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
             let part = &line.parts[i];
             part_durations(line, i, &mut inputs);
             let group = layout.groups.get(part.group).copied().unwrap_or(slot.rect);
-            inputs.letter = letter_inputs(theme, &inputs, &slot.glyph, &layout.parts[i], group);
+            inputs.letter = letter_inputs(&default, &inputs, &slot.glyph, &layout.parts[i], group);
             let run = if part.duration_s > 0. { part.duration_s } else { line.duration_s };
             let (from, until) = tracks.letter.span(&inputs, run, letter as usize)?;
             parts[i].extend(span(part.start_s, from, until));
@@ -230,8 +232,8 @@ fn motions(line: &Line, layout: &LineLayout, theme: &Theme) -> Option<Motions> {
 }
 
 /// How long a sweep moves for, its trail with it.
-fn sweep_span(theme: &Theme, d: f32) -> f32 {
-    let end = ((theme.settings.swipe_duration_ratio - theme.settings.swipe_lead_ratio) * d).max(0.);
+fn sweep_span(theme: &Theme, highlight: &Highlight, d: f32) -> f32 {
+    let end = ((highlight.swipe_duration_ratio - highlight.swipe_lead_ratio) * d).max(0.);
     if theme.edge_color.is_some() {
         end + 12. * theme.edge_half_life_s
     } else {
@@ -301,7 +303,8 @@ mod tests {
         let fresh = measure(&mut engine, &song);
         assert_ne!(moved.schedule, before);
         assert_eq!(moved.schedule, fresh.schedule);
-        let wobbles = |layout: &LineLayout| layout.effects.iter().map(|theme| theme.wobble_s).collect::<Vec<_>>();
+        let wobbles =
+            |layout: &LineLayout| layout.effects.iter().map(|(_, highlight)| highlight.wobble_s).collect::<Vec<_>>();
         assert_eq!(wobbles(&moved), wobbles(&fresh));
     }
 
@@ -310,6 +313,15 @@ mod tests {
     /// says have moved, gives the very same quads as painting it all. Returns how many frames stood, and
     /// how many were painted in parts.
     fn holds(values: &[(&str, &str)], frames: &str, synced: bool) -> (usize, usize) {
+        holds_with(values, frames, synced, |_| {})
+    }
+
+    fn holds_with(
+        values: &[(&str, &str)],
+        frames: &str,
+        synced: bool,
+        prepare: impl FnOnce(&mut LineLayout),
+    ) -> (usize, usize) {
         let mut source = ThemeProgram::from_stylesheet(frames);
         for (name, value) in values {
             source.values.insert(format!("--blyrics-{name}"), (*value).into());
@@ -340,7 +352,8 @@ mod tests {
         let line = &song.lines[0];
         let mut engine = Typesetter::bundled();
         engine.measure(640., false, &song, &theme).unwrap();
-        let layout = engine.take_line(0, line, &theme).unwrap();
+        let mut layout = engine.take_line(0, line, &theme).unwrap();
+        prepare(&mut layout);
         // With its own memory of which animation had each letter last.
         let afresh = layout.clone();
         let (mut painted, mut at) = (Painted::default(), None);
@@ -392,7 +405,10 @@ mod tests {
         bytes(&a.quads) == bytes(&b.quads)
             && bytes(&a.under) == bytes(&b.under)
             && a.blurs.len() == b.blurs.len()
-            && a.blurs.iter().zip(&b.blurs).all(|(a, b)| a.sigma == b.sigma && bytes(&a.quads) == bytes(&b.quads))
+            && a.blurs
+                .iter()
+                .zip(&b.blurs)
+                .all(|(a, b)| a.part == b.part && a.sigma == b.sigma && bytes(&a.quads) == bytes(&b.quads))
     }
 
     #[test]
@@ -463,6 +479,19 @@ mod tests {
             }
         }
         assert!(partly >= 4, "only {partly} cases were painted in parts");
+    }
+
+    #[test]
+    fn a_partial_paint_keeps_cropped_and_blurred_letters_in_order() {
+        // While a letter is blurred its quad lives in a blur layer, so a partial
+        // replacement must fall back to the whole line when the count changes.
+        let frames = "@keyframes veil { from { blur: 2px; glow-radius: +4px } to { blur: 0px; glow-radius: +0px } }";
+        let values = [("letter-animation", "veil 600ms"), ("glow-color", "red")];
+        let (_, apart) = holds_with(&values, frames, false, |layout| {
+            let slot = &mut layout.slots[1];
+            slot.placement.crop = Some(Rect { w: 0., ..slot.rect });
+        });
+        assert!(apart > 100);
     }
 
     #[test]
