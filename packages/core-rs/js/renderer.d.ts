@@ -167,6 +167,8 @@ export interface LyricsRenderer {
 				root: number;
 				fullscreen: boolean;
 				stage_scale?: number;
+				/** The smallest font size, in px, `"pip-stage"` lyrics scale down to. */
+				stage_min_font?: number;
 				reduced_motion?: boolean;
 				stylized?: boolean;
 			};

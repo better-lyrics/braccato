@@ -7,6 +7,16 @@ pub const CSS: &str = r#"
   position: relative;
 }
 
+/* A theme's panel styles .brs-host. On the stage that is the whole overlay, not a panel. */
+.brs-host.brs-stage {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+
 .brs-host > canvas.brs-canvas {
   position: sticky;
   top: 0;

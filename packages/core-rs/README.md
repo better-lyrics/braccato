@@ -71,7 +71,7 @@ Interactive browsing, pointer hover and accessibility belong to the host.
 
 In a web view, pass `setTheme(pageCss, {rules, sync, playing, host})`. Each rule contains
 conditions, values, settings and keyframe tracks. The host provides the mode, root size,
-fullscreen state and optional stage scale. The renderer reads these inputs directly. Page
+fullscreen state, and optionally the floating stage's scale and the smallest font size it may reach. The renderer reads these inputs directly. Page
 stylesheets can style the host, and font declarations can provide assets to the loader.
 Calling `setTheme(css)` explicitly imports rules from that string. It does not consult the
 document cascade.
@@ -381,6 +381,8 @@ on every frame the lyrics move, where the renderer draws the fade as it draws th
 ```
 
 Both default to zero. Stage layouts disable the edge fade to keep the lowest line legible.
+They also leave out the panel: its background, border, shadow, spacing and backdrop. Styles a page
+sets on its own mount with a more specific selector still apply.
 
 For configurable weight sampling and direct rendering, see [Font weight quality](EXPRESSIVE.md#font-weight-quality). For distance-based line weight and horizontal scale, see [Word pulses and line focus](EXPRESSIVE.md#word-pulses-and-line-focus).
 

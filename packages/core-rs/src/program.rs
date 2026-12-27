@@ -27,11 +27,19 @@ pub struct Host {
     pub mode: LayoutMode,
     pub root: f32,
     pub page_width: Option<f32>,
+    /// Whether the window is tall enough for a Picture-in-Picture window's stacked layout. Without it
+    /// the lyrics' own box decides.
+    pub portrait: Option<bool>,
     pub fullscreen: bool,
     pub reduced_motion: bool,
     pub stage_scale: f32,
+    /// The smallest font size, in px, a floating window's stage scales down to.
+    pub stage_min_font: f32,
     pub stylized: bool,
     pub playing: bool,
+}
+pub(crate) fn is_portrait((width, height): (f32, f32)) -> bool {
+    width <= height * 0.8
 }
 impl Default for Host {
     fn default() -> Self {
@@ -39,11 +47,13 @@ impl Default for Host {
             mode: LayoutMode::Scroll,
             root: 10.,
             page_width: None,
+            portrait: None,
             fullscreen: false,
             reduced_motion: false,
             stylized: true,
             playing: true,
             stage_scale: 1.,
+            stage_min_font: 0.,
         }
     }
 }
@@ -89,6 +99,16 @@ impl Host {
         let size = |key: &str, default: f32| {
             length(&resolve(&program.values, key), Some(root), root, Some(page)).unwrap_or(default)
         };
+        let portrait = self.portrait.unwrap_or_else(|| is_portrait(viewport));
+        let mut stage_scale = self.stage_scale.clamp(0.1, 4.);
+        if self.mode == LayoutMode::PipStage {
+            let own = |mode| {
+                let value = resolve(&program.values, &format!("--blyrics-{mode}-font-size"));
+                length(&value, Some(root), root, Some(viewport))
+            };
+            let font = own("pip").or_else(|| own("stage")).unwrap_or_else(|| size("--blyrics-font-size", 3. * root));
+            stage_scale = stage_scale.max(self.stage_min_font / font.max(1.));
+        }
         let mut theme = Theme::resolve(
             program.settings.clone(),
             root,
@@ -137,11 +157,7 @@ impl Host {
                                 && matches!(suffix, "font-size" | "translated-font-size" | "padding")
                             {
                                 if let Some(n) = length(&v, Some(root), root, Some(viewport)) {
-                                    let scale = if self.mode.stage() && suffix != "padding" {
-                                        self.stage_scale.clamp(0.1, 4.)
-                                    } else {
-                                        1.
-                                    };
+                                    let scale = if self.mode.stage() && suffix != "padding" { stage_scale } else { 1. };
                                     return format!("{}px", n * scale);
                                 }
                             }
@@ -149,17 +165,48 @@ impl Host {
                         }
                     }
                 }
-                let value = match (self.mode, key) {
-                    (LayoutMode::Pip, "--blyrics-font-size") => (viewport.0 * 0.05).clamp(root, root * 2.4),
-                    (LayoutMode::Pip, "--blyrics-translated-font-size") => {
+                let pip_secondary = || {
+                    if portrait {
+                        (viewport.0 * 0.034).clamp(root * 0.8, root * 1.05)
+                    } else {
                         (viewport.0 * 0.025).clamp(root * 0.675, root * 1.5)
                     }
-                    (LayoutMode::Pip, "--blyrics-padding") => (viewport.0 * 0.02).clamp(root * 0.25, root * 0.5),
-                    (LayoutMode::PipStage, "--blyrics-font-size") => {
-                        size(key, 3. * root) * self.stage_scale.clamp(0.1, 4.)
+                };
+                let value = match (self.mode, key) {
+                    (LayoutMode::Pip, "--blyrics-font-size") if portrait => {
+                        (viewport.0 * 0.065).clamp(root * 1.2, root * 1.75)
                     }
-                    (LayoutMode::PipStage, "--blyrics-translated-font-size") => {
-                        size(key, 2. * root) * self.stage_scale.clamp(0.1, 4.)
+                    (LayoutMode::Pip, "--blyrics-font-size") => (viewport.0 * 0.05).clamp(root, root * 2.4),
+                    (LayoutMode::Pip, "--blyrics-translated-font-size") => pip_secondary(),
+                    (LayoutMode::Pip, "--blyrics-romanized-font-size") if !program.values.contains_key(key) => {
+                        let translated = resolve(&program.values, "--blyrics-pip-translated-font-size");
+                        length(&translated, Some(root), root, Some(viewport)).unwrap_or_else(pip_secondary)
+                    }
+                    (LayoutMode::Pip, "--blyrics-romanized-padding") if !program.values.contains_key(key) => {
+                        let [x, y, ..] = pill_padding(root * 0.125, root * 0.375);
+                        return format!("{y}px {x}px");
+                    }
+                    (LayoutMode::Pip, "--blyrics-romanized-border-radius") if !program.values.contains_key(key) => {
+                        root * 0.375
+                    }
+                    (LayoutMode::Pip, "--blyrics-padding") => (viewport.0 * 0.02).clamp(root * 0.25, root * 0.5),
+                    (LayoutMode::PipStage, "--blyrics-font-size") => size(key, 3. * root) * stage_scale,
+                    (LayoutMode::PipStage, "--blyrics-translated-font-size") => size(key, 2. * root) * stage_scale,
+                    (_, "--blyrics-backdrop" | "--blyrics-content-left" | "--blyrics-content-right")
+                        if self.mode.stage() =>
+                    {
+                        return String::new()
+                    }
+                    (LayoutMode::Pip | LayoutMode::Stage | LayoutMode::PipStage, "--blyrics-credits-font-weight")
+                        if !program.values.contains_key(key) =>
+                    {
+                        let own = |mode| resolve(&program.values, &format!("--blyrics-{mode}font-weight"));
+                        let modes: &[&str] = match self.mode {
+                            LayoutMode::PipStage => &["pip-", "stage-", ""],
+                            LayoutMode::Stage => &["stage-", ""],
+                            _ => &["pip-", ""],
+                        };
+                        return modes.iter().map(own).find(|v| !v.is_empty()).unwrap_or_else(|| "700".into());
                     }
                     (_, "--blyrics-letter-animation") if !self.stylized => return "initial".into(),
                     (_, "--blyrics-animate-highlight-glow" | "--blyrics-animate-word-wobble") if !self.stylized => {
@@ -218,10 +265,14 @@ impl Host {
                 }
             }
         }
+        let sets = |key: &str| !resolve(&program.values, key).is_empty();
+        theme.typography.romanization_rests = self.mode != LayoutMode::Scroll
+            && !sets("--blyrics-romanized-active-color")
+            && !sets("--blyrics-translated-active-color");
         if !self.mode.stage() {
             theme.typography.stage_box = None;
         } else if self.mode == LayoutMode::PipStage
-            && viewport.0 <= viewport.1 * 0.8
+            && portrait
             && resolve(&program.values, "--blyrics-line-stage-hide-portrait") == "true"
         {
             theme.typography.stage_box = Some(LineBox::default());
@@ -233,6 +284,11 @@ impl Host {
         }
         theme
     }
+}
+
+/// The room around romanization by default, its pill's 1px border included.
+fn pill_padding(block: f32, inline: f32) -> [f32; 4] {
+    [inline + 1., block + 1., inline + 1., block + 1.]
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -628,6 +684,8 @@ pub struct Typography {
     pub credit_color: Rgba,
     pub translation: DecorationStyle,
     pub romanization: DecorationStyle,
+    /// Untimed romanization keeps its colour while its line is sung.
+    pub romanization_rests: bool,
     pub pill: Rgba,
     pub pill_solid: bool,
     pub message_size: f32,
@@ -752,10 +810,7 @@ impl Typography {
                     .or_else(|| if roman { color("word-active-color") } else { None })
                     .map(fade),
                 margin: edges("margin", [0., 8., 0., 0.]),
-                padding: edges(
-                    "padding",
-                    if roman { [0.75 * root, 0.25 * root, 0.75 * root, 0.25 * root] } else { [0.; 4] },
-                ),
+                padding: edges("padding", if roman { pill_padding(0.25 * root, 0.75 * root) } else { [0.; 4] }),
             }
         };
         let panel = |name: &str, em: f32| LineBox {
@@ -879,7 +934,8 @@ impl Typography {
             },
             translation: decoration("translated", false),
             romanization: decoration("romanized", true),
-            pill: pill.unwrap_or([1., 1., 1., 0.05]),
+            romanization_rests: false,
+            pill: pill.unwrap_or([1., 1., 1., 0.145]),
             pill_solid: pill.is_some(),
             message_size,
             message_weight: num("message-weight", num("font-weight", 700.)).clamp(1., 1000.),
@@ -893,7 +949,7 @@ impl Typography {
             icon_gap: len("icon-gap", icon_size, 0.),
             credit_weight: num("credits-font-weight", 400.).clamp(1., 1000.),
             credit_spacing: len("credits-letter-spacing", size, spacing),
-            pill_radius: len("romanized-border-radius", secondary_size, secondary_size * 0.35).max(0.),
+            pill_radius: len("romanized-border-radius", secondary_size, root).max(0.),
             credit_size,
             credits_label: if label.is_empty() { "Written by".into() } else { label.trim_matches(['"', '\'']).into() },
         }
@@ -986,6 +1042,96 @@ mod tests {
         assert!(!resolve(LayoutMode::Stage).animate_decoration_entry);
         assert_eq!(resolve(LayoutMode::Pip).typography.size, 20.);
         assert_eq!(resolve(LayoutMode::PipStage).typography.spacing, -0.2);
+    }
+
+    #[test]
+    fn a_tall_picture_in_picture_window_has_its_own_sizes() {
+        let p = ThemeProgram::default();
+        let sizes = |portrait, view| {
+            let host = Host { mode: LayoutMode::Pip, root: 16., portrait, ..Default::default() };
+            let t = host.resolve(&p, view).typography;
+            (t.size, t.translation.size, t.romanization.size)
+        };
+        assert_eq!(sizes(None, (400., 800.)), (26., 13.6, 13.6));
+        assert_eq!(sizes(None, (400., 400.)), (20., 10.8, 10.8));
+        // The window decides, not the lyrics' own box.
+        assert_eq!(sizes(Some(false), (400., 800.)), sizes(None, (400., 400.)));
+    }
+
+    #[test]
+    fn regression_the_romanization_pill_keeps_its_border_and_corners() {
+        let sized =
+            |mode, root| Host { mode, root, ..Default::default() }.resolve(&ThemeProgram::default(), (640., 360.));
+        let t = sized(LayoutMode::Scroll, 10.).typography;
+        // A 10% border over a 5% fill, outside the padding.
+        assert_eq!((t.pill, t.pill_radius), ([1., 1., 1., 0.145], 10.));
+        assert_eq!(t.romanization.padding, [8.5, 3.5, 8.5, 3.5]);
+        let t = sized(LayoutMode::Pip, 16.).typography;
+        assert_eq!((t.romanization.padding, t.pill_radius), ([7., 3., 7., 3.], 6.));
+    }
+
+    #[test]
+    fn untimed_romanization_keeps_its_colour_on_the_stage_unless_the_theme_sets_a_sung_one() {
+        let mut p = ThemeProgram::default();
+        p.values.insert("--blyrics-word-active-color".into(), "#fff".into());
+        let rests = |p: &ThemeProgram, mode| {
+            Host { mode, ..Default::default() }.resolve(p, (400., 300.)).typography.romanization_rests
+        };
+        assert!(!rests(&p, LayoutMode::Scroll));
+        assert!(rests(&p, LayoutMode::Stage) && rests(&p, LayoutMode::Pip));
+        p.values.insert("--blyrics-romanized-active-color".into(), "#0f0".into());
+        assert!(!rests(&p, LayoutMode::Stage));
+    }
+
+    #[test]
+    fn regression_a_theme_in_px_or_cqw_stays_readable_on_a_small_floating_stage() {
+        let sizes = |theme: &[(&str, &str)]| {
+            let mut p = ThemeProgram::default();
+            p.values.extend(theme.iter().map(|(k, v)| (format!("--blyrics-{k}"), (*v).to_owned())));
+            let mode = LayoutMode::PipStage;
+            let host = Host { mode, root: 16., stage_scale: 0.375, stage_min_font: 17., ..Default::default() };
+            let t = host.resolve(&p, (400., 225.)).typography;
+            (t.size, t.translation.size)
+        };
+        assert_eq!(sizes(&[]), (18., 12.));
+        // Everything grows with the text, so its translation keeps its proportion.
+        assert_eq!(sizes(&[("font-size", "34px"), ("translated-font-size", "20px")]), (17., 10.));
+        assert_eq!(sizes(&[("pip-font-size", "5cqw")]).0, 17.);
+        assert_eq!(sizes(&[("font-size", "80px")]).0, 30.);
+    }
+
+    #[test]
+    fn credits_outside_the_panel_weigh_as_much_as_the_lines_unless_the_theme_says() {
+        let mut p = ThemeProgram::default();
+        let weight = |p: &ThemeProgram, mode| {
+            Host { mode, ..Default::default() }.resolve(p, (400., 300.)).typography.credit_weight
+        };
+        assert_eq!((weight(&p, LayoutMode::Scroll), weight(&p, LayoutMode::Pip)), (400., 700.));
+        p.values.insert("--blyrics-stage-font-weight".into(), "500".into());
+        assert_eq!(weight(&p, LayoutMode::PipStage), 500.);
+        // A size by formula is worked out again for each song.
+        p.values.insert("--blyrics-font-size".into(), "formula(value px 40 line.words add)".into());
+        let host = Host { mode: LayoutMode::Stage, ..Default::default() };
+        let theme = host.resolve(&p, (400., 300.));
+        let line = crate::model::Lyric { words: "Hello".into(), duration_ms: 1000., ..Default::default() };
+        let song = crate::song::build_song(&[line], &[], &Default::default(), &theme.settings, Default::default());
+        let relaid = theme.numeric.for_layout(&theme, &song.lines[0]).unwrap();
+        assert_eq!(relaid.typography.credit_weight, 500.);
+        p.values.insert("--blyrics-credits-font-weight".into(), "600".into());
+        assert_eq!(weight(&p, LayoutMode::Stage), 600.);
+    }
+
+    #[test]
+    fn regression_the_panels_backdrop_and_spacing_stay_off_the_stage() {
+        let mut p = ThemeProgram::default();
+        p.values.insert("--blyrics-content-left".into(), "80px".into());
+        p.values.insert("--blyrics-backdrop".into(), "linear-gradient(90deg, #000, transparent)".into());
+        let painted =
+            |mode| !Host { mode, ..Default::default() }.resolve(&p, (400., 300.)).typography.backdrop.is_empty();
+        assert!(painted(LayoutMode::Scroll) && painted(LayoutMode::Pip));
+        assert!(!painted(LayoutMode::Stage) && !painted(LayoutMode::PipStage));
+        let inset = |mode| Host { mode, ..Default::default() }.resolve(&p, (400., 300.)).typography.content_left;
+        assert_eq!((inset(LayoutMode::Scroll), inset(LayoutMode::Stage)), (80., 0.));
     }
 
     #[test]
