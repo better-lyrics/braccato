@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.42
+
+### Patch Changes
+
+- bf672a1: Keep the glow around sung words steady as its radius shrinks.
+
 ## 2.0.0-beta.41
 
 ### Patch Changes
