@@ -5,9 +5,10 @@ import type { WordTiming } from "./word-timing";
 
 // -- Types --------------------------------------------------------------------
 
-interface TaggedWord {
-	word: WordTiming;
-	isIncoming: boolean;
+interface WordUnit {
+	words: WordTiming[];
+	first: number;
+	last: number;
 }
 
 interface MergeOptions {
@@ -16,23 +17,6 @@ interface MergeOptions {
 }
 
 // -- Functions ----------------------------------------------------------------
-
-function beginsInGap(others: readonly WordTiming[], before: WordTiming, after: WordTiming): boolean {
-	return others.some((other) => other.begin >= before.end && other.begin < after.begin);
-}
-
-// A joined group moves as one unit so overlapping syllables stay together, but it breaks where one of
-// `others` begins in a gap between two of its syllables, so the track stays in time order.
-function joinedUnits(words: WordTiming[], isIncoming: boolean, others: readonly WordTiming[]): TaggedWord[][] {
-	const units: TaggedWord[][] = [];
-	words.forEach((word, index) => {
-		const previous = words[index - 1];
-		const sameUnit = index > 0 && previous.joinsNext && !beginsInGap(others, previous, word);
-		if (sameUnit) units[units.length - 1].push({ word, isIncoming });
-		else units.push([{ word, isIncoming }]);
-	});
-	return units;
-}
 
 // Merges incoming words into an existing word track in time order. Incoming words keep their own
 // internal structure, and every seam between existing and incoming content, or any join whose
@@ -46,24 +30,54 @@ function mergeWordsIntoTrack(
 ): WordTiming[] {
 	if (incoming.length === 0) return existing;
 
-	const freshIncoming = withFreeIds(incoming, [...existing, ...untimed]);
+	const freshIncoming = withFreeIds(incoming, untimed.length ? [...existing, ...untimed] : existing);
 	const successor = new Map<WordTiming, WordTiming>();
-	for (const words of [existing, freshIncoming]) words.forEach((word, i) => successor.set(word, words[i + 1]));
-	const existingUnits = keepWordsWhole
-		? joinedUnits(existing, false, [])
-		: existing.map((word): TaggedWord[] => [{ word, isIncoming: false }]);
-	const tagged = [...existingUnits, ...joinedUnits(freshIncoming, true, keepWordsWhole ? [] : existing)]
-		.sort((a, b) => a[0].word.begin - b[0].word.begin)
-		.flat();
+	const units: WordUnit[] = [];
 
-	const spaced = tagged.map((tag, index) => {
-		const next = tagged[index + 1];
-		if (!next) return tag.word;
-		const seam = next.isIncoming !== tag.isIncoming;
-		const brokenJoin = tag.word.joinsNext && successor.get(tag.word) !== next.word;
-		return seam || brokenJoin ? endedWord(tag.word) : tag.word;
-	});
+	// In time order, each gap starts its search where the last one stopped. Accept unordered imports too.
+	let cursor = 0;
+	let ordered: boolean | undefined;
+	function beginsInGap(before: WordTiming, after: WordTiming) {
+		if (!(before.end < after.begin)) return false;
+		ordered ??= existing.every((word, i) => i === 0 || existing[i - 1].begin <= word.begin);
+		if (!ordered) return existing.some((word) => word.begin >= before.end && word.begin < after.begin);
+		while (cursor > 0 && existing[cursor - 1].begin >= before.end) cursor--;
+		while (cursor < existing.length && existing[cursor].begin < before.end) cursor++;
+		return cursor < existing.length && existing[cursor].begin < after.begin;
+	}
 
+	// A joined group moves as one unit so overlapping syllables stay together, but it breaks where
+	// an existing word begins in a gap between two incoming syllables, so the track stays in time order.
+	function addUnits(words: WordTiming[]) {
+		let first = 0;
+		for (let i = 0; i < words.length; i++) {
+			const word = words[i];
+			const next = words[i + 1];
+			if (word.joinsNext) {
+				successor.set(word, next);
+				if (next && (keepWordsWhole || (words === freshIncoming && !beginsInGap(word, next)))) continue;
+			}
+			units.push({ words, first, last: i });
+			first = i + 1;
+		}
+	}
+
+	addUnits(existing);
+	addUnits(freshIncoming);
+	units.sort((a, b) => a.words[a.first].begin - b.words[b.first].begin);
+
+	const spaced: WordTiming[] = [];
+	let source: WordTiming[] | undefined;
+	for (const { words, first, last } of units) {
+		for (let i = first; i <= last; i++) {
+			const previous = spaced[spaced.length - 1];
+			if (previous && (source !== words || (previous.joinsNext && successor.get(previous) !== words[i]))) {
+				spaced[spaced.length - 1] = endedWord(previous);
+			}
+			spaced.push(words[i]);
+			source = words;
+		}
+	}
 	return trimTrailingSpaceFromLast(spaced);
 }
 

@@ -12,10 +12,13 @@ type Rename = ReadonlyMap<string, string>;
 
 // Every id the line holds: its own, its tracks' and its syllables'. Ids made from the line id (`<line id>:main`,
 // `<line id>:line`) follow the line they are on.
-function lineRename(line: LineContent, toLineId: string, renames: IdRenames): Rename {
+function renameId(line: LineContent, toLineId: string, renames: IdRenames) {
 	const prefix = `${line.id}:`;
-	const renamed = (id: string) =>
-		renames[id] ?? (id.startsWith(prefix) ? `${toLineId}:${id.slice(prefix.length)}` : id);
+	return (id: string) => renames[id] ?? (id.startsWith(prefix) ? `${toLineId}:${id.slice(prefix.length)}` : id);
+}
+
+function lineRename(line: LineContent, toLineId: string, renames: IdRenames): Rename {
+	const renamed = renameId(line, toLineId, renames);
 	const rename = new Map<string, string>([[line.id, toLineId]]);
 	for (const track of line.tracks) {
 		rename.set(track.id, renamed(track.id));
@@ -95,10 +98,10 @@ function withLineIds<T extends LineContent>(line: T, toLineId: string, renames: 
 // line id already pairs are left out.
 function pairedIds(from: LineContent, to: LineContent): Record<string, string> | null {
 	if (from.tracks.length !== to.tracks.length) return null;
-	const derived = lineRename(from, to.id, {});
+	const derived = renameId(from, to.id, {});
 	const pairs: Record<string, string> = {};
 	const pair = (fromId: string, toId: string) => {
-		if (derived.get(fromId) !== toId) pairs[fromId] = toId;
+		if (derived(fromId) !== toId) pairs[fromId] = toId;
 	};
 	for (const [index, track] of from.tracks.entries()) {
 		const other = to.tracks[index];

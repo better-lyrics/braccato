@@ -53,9 +53,12 @@ class XmlReadElement {
 	}
 
 	get textContent(): string {
-		return this.childNodes
-			.map((child) => (child.kind === "element" ? child.textContent : child.kind === "comment" ? "" : child.text))
-			.join("");
+		let text = "";
+		for (const child of this.childNodes) {
+			if (child.kind === "element") text += child.textContent;
+			else if (child.kind !== "comment") text += child.text;
+		}
+		return text;
 	}
 
 	// Descendants in document order, not the element itself.
@@ -121,16 +124,19 @@ function isIndentation(text: string): boolean {
 }
 
 function storedAttrs(element: XmlReadElement, keep: (attr: XmlReadAttr) => boolean = () => true): XmlAttr[] {
-	return element.attributes.flatMap((attr) => (keep(attr) ? [[attr.name, attr.value] as const] : []));
+	const attrs: XmlAttr[] = [];
+	for (const attr of element.attributes) if (keep(attr)) attrs.push([attr.name, attr.value]);
+	return attrs;
 }
 
 // Comments are not kept.
 function storedChildren(element: XmlReadElement): XmlChild[] {
-	return element.childNodes.flatMap((child): XmlChild[] => {
-		if (child.kind === "element") return [storedElement(child)];
-		if (child.kind === "comment") return [];
-		return isIndentation(child.text) ? [] : [{ text: child.text }];
-	});
+	const children: XmlChild[] = [];
+	for (const child of element.childNodes) {
+		if (child.kind === "element") children.push(storedElement(child));
+		else if (child.kind !== "comment" && !isIndentation(child.text)) children.push({ text: child.text });
+	}
+	return children;
 }
 
 function storedElement(element: XmlReadElement): XmlElement {

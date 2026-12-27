@@ -1,4 +1,4 @@
-const LANGUAGE_NAMES = new Intl.DisplayNames(["en"], { type: "language", fallback: "code" });
+let languageNames: Intl.DisplayNames | undefined;
 
 function normalizeLanguageTag(input: string): string | undefined {
 	const trimmed = input.trim();
@@ -16,7 +16,8 @@ function isValidLanguageTag(input: string): boolean {
 }
 
 function languageName(code: string): string {
-	return LANGUAGE_NAMES.of(code) ?? code;
+	languageNames ??= new Intl.DisplayNames(["en"], { type: "language", fallback: "code" });
+	return languageNames.of(code) ?? code;
 }
 
 export { isValidLanguageTag, languageName, normalizeLanguageTag };

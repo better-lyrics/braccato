@@ -16,6 +16,14 @@ describe("isStructurallyEqual", () => {
 			expect(isStructurallyEqual({ a: 1, b: undefined }, { a: 1 })).toBe(true);
 		});
 
+		it("checks keys only the second object supplies, even when counts match", () => {
+			const left = { a: undefined, b: 2 };
+			expect(isStructurallyEqual(left, { b: 2, c: undefined })).toBe(true);
+			expect(isStructurallyEqual(left, { b: 2, c: 3 })).toBe(false);
+			const hidden = Object.defineProperty(left, "c", { value: 1 });
+			expect(isStructurallyEqual(hidden, { b: 2, c: 3 })).toBe(false);
+		});
+
 		it("tells arrays of different lengths apart", () => {
 			expect(isStructurallyEqual([1, 2], [1, 2, 3])).toBe(false);
 		});

@@ -27,12 +27,15 @@ function trackIssue(
 	line: LyricLine,
 	lineIndex: number,
 	track: SyncGapTrack,
-	text: string,
-	words: readonly WordTiming[],
 	splitChar: string,
 ): ZeroLengthWordIssue | null {
-	const zeroLength = words.flatMap((timed, wordIndex) => (hasNoLengthInFile(timed) ? [wordIndex] : []));
+	const words = track === "main" ? timedSyllables(mainTrack(line)) : drawnSyllables(line, "bg", splitChar);
+	const zeroLength: number[] = [];
+	words.forEach((word, index) => {
+		if (hasNoLengthInFile(word)) zeroLength.push(index);
+	});
 	if (zeroLength.length === 0) return null;
+	const text = track === "main" ? lineText(line, splitChar) : (backgroundText(line, splitChar) ?? "");
 	const ranges = timedWordSlotRanges(text, words, splitChar);
 	const problemSlots = zeroLength.flatMap((wordIndex) => {
 		const range = ranges[wordIndex];
@@ -42,19 +45,14 @@ function trackIssue(
 }
 
 function zeroLengthWordIssues(lines: readonly LyricLine[], splitChar: string): ZeroLengthWordIssue[] {
-	return lines.flatMap((line, lineIndex) =>
-		[
-			trackIssue(line, lineIndex, "main", lineText(line, splitChar), timedSyllables(mainTrack(line)), splitChar),
-			trackIssue(
-				line,
-				lineIndex,
-				"background",
-				backgroundText(line, splitChar) ?? "",
-				drawnSyllables(line, "bg", splitChar),
-				splitChar,
-			),
-		].filter((issue) => issue !== null),
-	);
+	const issues: ZeroLengthWordIssue[] = [];
+	lines.forEach((line, lineIndex) => {
+		const main = trackIssue(line, lineIndex, "main", splitChar);
+		const background = trackIssue(line, lineIndex, "background", splitChar);
+		if (main) issues.push(main);
+		if (background) issues.push(background);
+	});
+	return issues;
 }
 
 // -- Exports -------------------------------------------------------------------

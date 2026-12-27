@@ -1,6 +1,5 @@
 import type { IdenticalMatchSource } from "../identical-word-matcher";
 import type { LineLanguages } from "../language";
-import type { LyricLine } from "../line";
 import { type TrackField, fieldWords } from "../line-track";
 import {
 	type ExplicitTarget,
@@ -25,44 +24,39 @@ interface WordWriteExtras {
 
 // -- Helpers ------------------------------------------------------------------
 
-function withWordWrite(
-	line: LyricLine,
-	field: WordField,
-	words: WordTiming[],
-	extras: WordWriteExtras,
-	splitChar: string,
-): LyricLine {
-	const written = withFieldWords(line, field, words, splitChar);
-	return "languages" in extras ? { ...written, languages: extras.languages } : written;
-}
-
-function wordWrite(
+function editFieldWords(
 	root: LyricRoot,
 	lineId: string,
-	newWords: WordTiming[],
 	field: WordField,
-	extras: WordWriteExtras,
 	splitChar: string,
+	edit: (words: WordTiming[]) => WordTiming[],
 ): Outcome {
-	if (!root.lines.some((line) => line.id === lineId)) return refused({ reason: "line-gone", lineId });
+	const target = root.lines.find((line) => line.id === lineId);
+	if (!target) return refused({ reason: "line-gone", lineId });
+	const words = fieldWords(target, field);
+	if (!words) return applied(root, []);
+	const edited = edit(words);
+	if (edited === words) return applied(root, []);
 	return withLines(
 		root,
-		root.lines.map((line) => (line.id === lineId ? withWordWrite(line, field, newWords, extras, splitChar) : line)),
+		root.lines.map((line) => (line.id === lineId ? withFieldWords(line, field, edited, splitChar) : line)),
 	);
 }
 
-function toggledExplicitWords(words: WordTiming[], wordIndices: readonly number[]): WordTiming[] | null {
-	const filtered = wordIndices.filter((i) => i >= 0 && i < words.length);
-	const expanded = expandSelectionToGroupmates(words, filtered).filter((i) => i < words.length);
-	const indexSet = new Set(expanded);
-	if (indexSet.size === 0) return null;
-	const nextExplicit = !Array.from(indexSet).every((i) => words[i].explicit === true);
-	return words.map((word, i) => {
-		if (!indexSet.has(i)) return word;
-		if (nextExplicit) return { ...word, explicit: true };
-		const { explicit: _explicit, ...rest } = word;
-		return rest;
-	});
+function toggledExplicitWords(words: WordTiming[], wordIndices: readonly number[]): WordTiming[] {
+	const expanded = expandSelectionToGroupmates(words, wordIndices.slice());
+	if (expanded.length === 0) return words;
+	const nextExplicit = !expanded.every((i) => words[i].explicit === true);
+	const edited = words.slice();
+	for (const i of expanded) {
+		if (!Number.isInteger(i)) continue;
+		if (nextExplicit) edited[i] = { ...words[i], explicit: true };
+		else {
+			const { explicit: _explicit, ...rest } = words[i];
+			edited[i] = rest;
+		}
+	}
+	return edited;
 }
 
 // -- Commands -----------------------------------------------------------------
@@ -73,13 +67,7 @@ function toggleWordExplicit(lineId: string, field: WordField, wordIndices: reado
 		copiesSharedTiming: true,
 		run: (root, ctx) => {
 			if (wordIndices.length === 0) return applied(root, []);
-			const target = root.lines.find((line) => line.id === lineId);
-			if (!target) return refused({ reason: "line-gone", lineId });
-			const currentWords = fieldWords(target, field);
-			if (!currentWords || currentWords.length === 0) return applied(root, []);
-			const newWords = toggledExplicitWords(currentWords, wordIndices);
-			if (!newWords) return applied(root, []);
-			return wordWrite(root, lineId, newWords, field, {}, ctx.splitChar);
+			return editFieldWords(root, lineId, field, ctx.splitChar, (words) => toggledExplicitWords(words, wordIndices));
 		},
 	};
 }
@@ -96,18 +84,7 @@ function snapSyllablesFlush(lineId: string, field: WordField): LyricCommand {
 	return {
 		note: { command: "snap syllables", args: [lineId, field] },
 		copiesSharedTiming: true,
-		run: (root, ctx) => {
-			const target = root.lines.find((line) => line.id === lineId);
-			if (!target) return refused({ reason: "line-gone", lineId });
-			const lineWords = fieldWords(target, field);
-			if (!lineWords) return applied(root, []);
-			const snapped = closeIntraGroupGaps(lineWords);
-			if (snapped === lineWords) return applied(root, []);
-			return withLines(
-				root,
-				root.lines.map((line) => (line.id === lineId ? withFieldWords(line, field, snapped, ctx.splitChar) : line)),
-			);
-		},
+		run: (root, ctx) => editFieldWords(root, lineId, field, ctx.splitChar, closeIntraGroupGaps),
 	};
 }
 

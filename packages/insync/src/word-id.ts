@@ -48,16 +48,22 @@ function withSplitIds(pieces: readonly WordTiming[]): WordTiming[] {
 
 // Words joining a track keep their ids; one the track already holds becomes a new word.
 function withFreeIds(incoming: WordTiming[], existing: readonly { id: string }[]): WordTiming[] {
-	const taken = new Set(existing.map((word) => word.id));
-	let changed = false;
-	const result = incoming.map((word) => {
-		const free = !taken.has(word.id);
-		const placed = free ? word : withNewId(word);
-		changed ||= !free;
-		taken.add(placed.id);
-		return placed;
-	});
-	return changed ? result : incoming;
+	if (incoming.length === 1) {
+		const word = incoming[0];
+		return existing.some(({ id }) => id === word.id) ? [withNewId(word)] : incoming;
+	}
+	const taken = new Set<string>();
+	for (const word of existing) taken.add(word.id);
+	let result = incoming;
+	for (let i = 0; i < incoming.length; i++) {
+		const word = incoming[i];
+		if (taken.has(word.id)) {
+			if (result === incoming) result = incoming.slice();
+			result[i] = withNewId(word);
+		}
+		taken.add(result[i].id);
+	}
+	return result;
 }
 
 // A copy into another line keeps that line's ids by position, so its words stay the same words; any other copy

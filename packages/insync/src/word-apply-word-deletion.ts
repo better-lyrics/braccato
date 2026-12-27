@@ -1,10 +1,10 @@
-import { getLinkScope, isLinkedSibling, unlinkLines } from "./group-linking";
+import { getLinkScope, unlinkLines } from "./group-linking";
 import { lineInstanceKey } from "./instance-key";
 import type { LyricLine } from "./line";
 import { withManualBackgroundWords, withSeededBackground } from "./line-background";
 import { drawnSyllables } from "./line-drawn-track";
 import { hasAnyTiming, isLineSynced } from "./line-predicates";
-import { mainTrack, roleWords } from "./line-track";
+import { isSpanTimed, mainTrack, roleWords, timedSyllables, trackOf } from "./line-track";
 import { withMainTrack, withTrackWords, withoutTrackTiming } from "./line-track-writes";
 import { selectionIndexesByLine } from "./selection-indexes-by-line";
 import { absorbDeletedSyllablesIntoNeighbors } from "./word-syllable-groups";
@@ -16,11 +16,14 @@ interface DeletionSelection {
 	wordIndex: number;
 }
 
-// -- Helpers ------------------------------------------------------------------
-
-function isLineFullyEmpty(line: LyricLine): boolean {
-	return !hasAnyTiming(line);
+interface DeletionIndexes {
+	mainIdxs: Set<number>;
+	bgIdxs: Set<number>;
 }
+
+type LinkedSlot = Partial<Record<keyof DeletionIndexes, Map<number, Set<number>>>>;
+
+// -- Helpers ------------------------------------------------------------------
 
 // The word left before deleted words takes the seam of the last of them only when that one ended a word, so the track reads as if they were never there.
 function remainingWords(words: readonly WordTiming[], deleted: ReadonlySet<number>): WordTiming[] {
@@ -37,34 +40,23 @@ function remainingWords(words: readonly WordTiming[], deleted: ReadonlySet<numbe
 	return remaining;
 }
 
-function trackLength(line: LyricLine, type: "word" | "bg", splitChar: string): number {
-	if (type === "bg") return drawnSyllables(line, "bg", splitChar).length;
-	return isLineSynced(line) ? 1 : (roleWords(line, "main")?.length ?? 0);
-}
-
 function deleteFromLines(
-	lines: LyricLine[],
-	selections: ReadonlyArray<DeletionSelection>,
+	linesById: Map<string, LyricLine>,
+	byLine: Map<string, DeletionIndexes>,
+	updatedById: Map<string, LyricLine>,
 	splitChar: string,
 	songEnd: number,
-): Map<string, LyricLine> {
-	const byLine = selectionIndexesByLine(selections);
-
-	const linesById = new Map<string, LyricLine>();
-	for (const l of lines) linesById.set(l.id, l);
-
-	const updatedById = new Map<string, LyricLine>();
-
+): void {
 	for (const [lineId, { mainIdxs, bgIdxs }] of byLine) {
 		const line = linesById.get(lineId);
 		if (!line) continue;
 
-		const mainWords = roleWords(line, "main") ?? [];
+		const mainWords = mainIdxs.size > 0 && roleWords(line, "main");
 		const main = mainTrack(line);
 		let updatedLine = line;
 		if (isLineSynced(line) && mainIdxs.has(0)) {
 			updatedLine = withMainTrack(line, withoutTrackTiming(main));
-		} else if (mainWords.length > 0 && mainIdxs.size > 0) {
+		} else if (mainWords) {
 			const nextMain = remainingWords(absorbDeletedSyllablesIntoNeighbors(mainWords, mainIdxs), mainIdxs);
 			updatedLine = withMainTrack(
 				line,
@@ -72,8 +64,8 @@ function deleteFromLines(
 			);
 		}
 
-		const bgWords = drawnSyllables(line, "bg", splitChar);
-		if (bgWords.length > 0 && bgIdxs.size > 0) {
+		const bgWords = bgIdxs.size > 0 && drawnSyllables(line, "bg", splitChar);
+		if (bgWords && bgWords.length > 0) {
 			const remaining = remainingWords(absorbDeletedSyllablesIntoNeighbors(bgWords, bgIdxs), bgIdxs);
 			updatedLine = withManualBackgroundWords(updatedLine, remaining, splitChar);
 			// A line-synced line's background is always timed, so lyrics left with no timed word are seeded again.
@@ -82,48 +74,81 @@ function deleteFromLines(
 
 		updatedById.set(lineId, updatedLine);
 	}
-
-	return updatedById;
 }
 
 function emptiedInstanceKeys(lines: LyricLine[], updatedById: Map<string, LyricLine>): Set<string> {
-	const touched = new Set<string>();
+	const emptied = new Set<string>();
 	for (const updated of updatedById.values()) {
 		const key = lineInstanceKey(updated);
-		if (key) touched.add(key);
+		if (key && !hasAnyTiming(updated)) emptied.add(key);
 	}
 
-	const emptied = new Set(touched);
 	for (const line of lines) {
+		if (!emptied.size) break;
 		const key = lineInstanceKey(line);
-		if (key && emptied.has(key) && !isLineFullyEmpty(updatedById.get(line.id) ?? line)) emptied.delete(key);
+		if (key && emptied.has(key) && hasAnyTiming(updatedById.get(line.id) ?? line)) emptied.delete(key);
 	}
 	return emptied;
 }
 
-// A partial delete is a structure edit, so it reaches every linked instance; emptying a whole instance clears only that one.
-function withLinkedSiblings(
-	lines: LyricLine[],
-	selections: ReadonlyArray<DeletionSelection>,
-	emptied: Set<string>,
-	splitChar: string,
-): DeletionSelection[] {
-	const linesById = new Map<string, LyricLine>();
-	for (const l of lines) linesById.set(l.id, l);
+function slotKey(line: LyricLine, emptied: Set<string>) {
+	const scope = getLinkScope(line);
+	if (!scope || Number.isNaN(scope.templateLineIdx)) return null;
+	if (emptied.size > 0 && emptied.has(lineInstanceKey(line) ?? "")) return null;
+	return `${scope.groupId}:${scope.templateLineIdx}`;
+}
 
-	const expanded = [...selections];
-	for (const sel of selections) {
-		const line = linesById.get(sel.lineId);
-		const scope = line ? getLinkScope(line) : null;
-		if (!line || !scope || emptied.has(lineInstanceKey(line) ?? "")) continue;
-		for (const sibling of lines) {
-			if (sibling.id === line.id || !isLinkedSibling(sibling, scope)) continue;
-			if (emptied.has(lineInstanceKey(sibling) ?? "")) continue;
-			if (trackLength(sibling, sel.type, splitChar) !== trackLength(line, sel.type, splitChar)) continue;
-			expanded.push({ lineId: sibling.id, type: sel.type, wordIndex: sel.wordIndex });
+function trackLength(line: LyricLine, field: keyof DeletionIndexes) {
+	const track = trackOf(line, field === "mainIdxs" ? "main" : "bg");
+	return track && isSpanTimed(track) ? 1 : timedSyllables(track).length;
+}
+
+// A partial delete reaches linked copies at the same slot and track length. Emptying an instance stays local.
+function linkedDeletes(
+	lines: LyricLine[],
+	linesById: Map<string, LyricLine>,
+	byLine: Map<string, DeletionIndexes>,
+	emptied: Set<string>,
+): Map<string, DeletionIndexes> {
+	const fields = ["mainIdxs", "bgIdxs"] as const;
+	const slots = new Map<string, LinkedSlot>();
+	for (const [id, selection] of byLine) {
+		const line = linesById.get(id);
+		if (!line) continue;
+		const key = slotKey(line, emptied);
+		if (!key) continue;
+		let slot = slots.get(key);
+		if (!slot) {
+			slot = {};
+			slots.set(key, slot);
+		}
+		for (const field of fields) {
+			if (!selection[field].size) continue;
+			slot[field] ??= new Map();
+			const length = trackLength(line, field);
+			const indices = slot[field].get(length);
+			if (indices) {
+				for (const index of selection[field]) indices.add(index);
+			} else slot[field].set(length, new Set(selection[field]));
 		}
 	}
-	return expanded;
+
+	const changed = new Map<string, DeletionIndexes>();
+	if (!slots.size) return changed;
+	for (const line of lines) {
+		const key = slotKey(line, emptied);
+		const slot = key && slots.get(key);
+		if (!slot) continue;
+		for (const field of fields) {
+			const indices = slot[field]?.get(trackLength(line, field));
+			if (!indices) continue;
+			const selection = changed.get(line.id) ?? byLine.get(line.id) ?? { mainIdxs: new Set(), bgIdxs: new Set() };
+			const before = selection[field].size;
+			for (const index of indices) selection[field].add(index);
+			if (selection[field].size > before) changed.set(line.id, selection);
+		}
+	}
+	return changed;
 }
 
 // -- Deletion -----------------------------------------------------------------
@@ -136,9 +161,14 @@ function applyWordDeletion(
 ): LyricLine[] {
 	if (selectedWords.length === 0) return lines;
 
-	const emptied = emptiedInstanceKeys(lines, deleteFromLines(lines, selectedWords, splitChar, songEnd));
-	const selections = withLinkedSiblings(lines, selectedWords, emptied, splitChar);
-	const updatedById = deleteFromLines(lines, selections, splitChar, songEnd);
+	const linesById = new Map<string, LyricLine>();
+	for (const line of lines) linesById.set(line.id, line);
+	const byLine = selectionIndexesByLine(selectedWords);
+	const updatedById = new Map<string, LyricLine>();
+	deleteFromLines(linesById, byLine, updatedById, splitChar, songEnd);
+	const emptied = emptiedInstanceKeys(lines, updatedById);
+	const copies = linkedDeletes(lines, linesById, byLine, emptied);
+	deleteFromLines(linesById, copies, updatedById, splitChar, songEnd);
 
 	const result = lines.map((line) => updatedById.get(line.id) ?? line);
 	if (emptied.size === 0) return result;

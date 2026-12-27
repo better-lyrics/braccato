@@ -11,6 +11,7 @@ import {
 describe("transliteration display format", () => {
 	it("preserves one and two spaces while capping wider runs", () => {
 		expect(normalizeTransliterationForEditing("  but eoissdeon   daeum ")).toBe("but eoissdeon  daeum");
+		expect(normalizeTransliterationForEditing("  ao\taka\n\rki\u3000 \tshiro  ")).toBe("ao aka  ki  shiro");
 	});
 
 	it("uses double spaces for romanized words and single spaces for pronunciation parts", () => {

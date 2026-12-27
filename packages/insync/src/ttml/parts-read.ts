@@ -4,7 +4,7 @@ import type { Part, PartSection } from "../part";
 import type { Passthrough } from "../passthrough";
 import { sectionAnchors } from "./anchors";
 import { capturedTimes, partEnvelope } from "./kept-times";
-import { ITUNES_NS } from "./modelled";
+import { ITUNES_NS, sectionParagraphs } from "./modelled";
 import { nodePassthrough } from "./passthrough-read";
 import type { XmlReadDocument, XmlReadElement } from "./xml-read-tree";
 
@@ -24,7 +24,7 @@ function divPassthrough(
 	return nodePassthrough("div", div, times ? { times } : {}, sectionAnchors(lineByParagraph));
 }
 
-const childSections = (div: XmlReadElement) => Array.from(div.children).filter((child) => child.tagName === "div");
+const childSections = (div: XmlReadElement) => div.children.filter((child) => child.tagName === "div");
 
 // A `<div>` and the sections nested in it, with the lines each holds; a `<div>` without lines makes none.
 function sectionFrom(
@@ -32,7 +32,7 @@ function sectionFrom(
 	lineByParagraph: ReadonlyMap<XmlReadElement, LyricLine>,
 	splitChar: string,
 ): PartSection | undefined {
-	const lines = Array.from(div.getElementsByTagName("p")).flatMap((p) => lineByParagraph.get(p) ?? []);
+	const lines = sectionParagraphs(div).flatMap((p) => lineByParagraph.get(p) ?? []);
 	if (lines.length === 0) return undefined;
 	const kind = songPartOf(div);
 	const passthrough = divPassthrough(div, lines, lineByParagraph, splitChar);
@@ -54,7 +54,7 @@ function partsFromDivs(
 	lineByParagraph: ReadonlyMap<XmlReadElement, LyricLine>,
 	splitChar: string,
 ): Part[] {
-	const body = Array.from(doc.documentElement.children).find((child) => child.tagName === "body");
+	const body = doc.documentElement.children.find((child) => child.tagName === "body");
 	return (body ? childSections(body) : []).flatMap((div) => {
 		const section = sectionFrom(div, lineByParagraph, splitChar);
 		if (!section || (section.kind === undefined && !section.passthrough && !section.sections)) return [];

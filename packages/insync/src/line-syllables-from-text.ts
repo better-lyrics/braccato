@@ -3,49 +3,42 @@ import { timedSyllables, untimedSyllable } from "./line-track";
 import { lcsPairs, wordKey } from "./word-alignment";
 import { newWordId } from "./word-id";
 import { remapWordTextsWithinLimit } from "./word-remap-text";
-import { textParts } from "./word-text-parts";
+import { type TextPart, textParts } from "./word-text-parts";
 import type { WordTiming } from "./word-timing";
 
 // -- Tokens -------------------------------------------------------------------
 
 // Text split the way Edit splits it, keeping each separator as typed.
 function textSyllables(text: string, splitChar: string): UntimedSyllable[] {
-	return textParts(text, splitChar).map((part) => ({ id: newWordId(), ...part }));
+	return untimedKeepingIds(textParts(text, splitChar), [], splitChar);
 }
 
 // -- Matching -----------------------------------------------------------------
 
-function matchedOldIndices(
-	old: readonly Syllable[],
-	next: readonly UntimedSyllable[],
-	splitChar: string,
-): (number | undefined)[] {
-	const oldIndexOf = new Array<number | undefined>(next.length);
-	const pairs = lcsPairs(
-		old.map((syllable) => wordKey(syllable.text, splitChar)),
-		next.map((syllable) => wordKey(syllable.text, splitChar)),
-	);
-	for (const [oldIndex, nextIndex] of pairs) oldIndexOf[nextIndex] = oldIndex;
-	return oldIndexOf;
-}
-
 function untimedKeepingIds(
-	next: readonly UntimedSyllable[],
+	parts: TextPart[],
 	old: readonly Syllable[],
-	oldIndexOf: readonly (number | undefined)[],
+	splitChar: string,
+	from = 0,
 ): UntimedSyllable[] {
-	return next.map((syllable, index) => {
-		const oldIndex = oldIndexOf[index];
-		return oldIndex === undefined ? syllable : { ...syllable, id: old[oldIndex].id };
-	});
+	const ids: string[] = [];
+	if (old.length) {
+		const key = (part: TextPart) => wordKey(part.text, splitChar);
+		for (const [before, after] of lcsPairs(old.map(key), parts.map(key))) ids[after] = old[before].id;
+	}
+	const tail = from ? parts.slice(from) : parts;
+	return tail.map((part, i) => ({ id: ids[from + i] ?? newWordId(), ...part }));
 }
 
 // A word placed after every timed word, with no time of its own, is what the timed words never reached.
-function timedLength(remapped: readonly WordTiming[], timedIds: ReadonlySet<string>): number {
+function timedLength(remapped: readonly WordTiming[], timed: readonly WordTiming[]): number {
 	let length = remapped.length;
+	let timedIds: Set<string> | undefined;
 	while (length > 0) {
 		const word = remapped[length - 1];
-		if (timedIds.has(word.id) || word.end > word.begin) break;
+		if (word.end > word.begin) break;
+		timedIds ??= new Set(timed.map((syllable) => syllable.id));
+		if (timedIds.has(word.id)) break;
 		length--;
 	}
 	return length;
@@ -61,19 +54,18 @@ function syllablesFromText(
 	splitChar: string,
 	limit = Number.POSITIVE_INFINITY,
 ): Syllable[] {
-	const next = textSyllables(text, splitChar);
 	const old = track?.syllables ?? [];
 	const timed = timedSyllables(track);
-	if (timed.length === 0) return untimedKeepingIds(next, old, matchedOldIndices(old, next, splitChar));
+	if (timed.length === 0) return untimedKeepingIds(textParts(text, splitChar), old, splitChar);
 	const { words: remapped, untimedFrom } = remapWordTextsWithinLimit(timed, text, splitChar, limit);
-	if (untimedFrom < remapped.length)
-		return [...remapped.slice(0, untimedFrom), ...remapped.slice(untimedFrom).map(untimedSyllable)];
-	const length = timedLength(remapped, new Set(timed.map((syllable) => syllable.id)));
+	const length = untimedFrom < remapped.length ? untimedFrom : timedLength(remapped, timed);
 	if (length === remapped.length) return remapped;
-	if (remapped.length !== next.length)
-		return [...remapped.slice(0, length), ...remapped.slice(length).map(untimedSyllable)];
-	const untimed = untimedKeepingIds(next, old, matchedOldIndices(old, next, splitChar));
-	return [...remapped.slice(0, length), ...untimed.slice(length)];
+	const next = untimedFrom < remapped.length ? undefined : textParts(text, splitChar);
+	const tail =
+		next?.length === remapped.length
+			? untimedKeepingIds(next, old, splitChar, length)
+			: remapped.slice(length).map(untimedSyllable);
+	return [...remapped.slice(0, length), ...tail];
 }
 
 // -- Exports ------------------------------------------------------------------

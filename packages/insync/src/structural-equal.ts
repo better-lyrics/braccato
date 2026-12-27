@@ -18,8 +18,15 @@ function isStructurallyEqual(a: unknown, b: unknown, sameNumber?: (a: number, b:
 		);
 	}
 	if (!isRecord(a) || !isRecord(b)) return false;
-	const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+	// Missing and undefined are equal, so check every key, including keys only b supplies.
+	const keys = Object.keys(a);
+	const otherKeys = Object.keys(b);
 	for (const key of keys) {
+		if (!isStructurallyEqual(a[key], b[key], sameNumber)) return false;
+	}
+	for (let index = 0; index < otherKeys.length; index++) {
+		const key = otherKeys[index];
+		if (keys[index] === key || Object.prototype.propertyIsEnumerable.call(a, key)) continue;
 		if (!isStructurallyEqual(a[key], b[key], sameNumber)) return false;
 	}
 	return true;

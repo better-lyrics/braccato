@@ -4,6 +4,7 @@ import { groupFieldsOf } from "./line-group-fields";
 import { textSyllables } from "./line-syllables-from-text";
 import { trackText } from "./line-text";
 import { backgroundTrack, isSpanTimed, mainTrack, timedSyllables } from "./line-track";
+import { spacedText } from "./word-spaced-words";
 import type { WordTiming } from "./word-timing";
 
 // -- Types --------------------------------------------------------------------
@@ -34,6 +35,8 @@ interface LineFields {
 const LETTER = /[\p{L}\p{N}\p{M}]/u;
 const TEXT_WORD = /\S+/g;
 
+const wordCount = (text: string) => text.match(TEXT_WORD)?.length ?? 0;
+
 const isLetter = (char: string | undefined) => char !== undefined && LETTER.test(char);
 
 const folded = (text: string) => text.normalize("NFC").toLocaleLowerCase();
@@ -52,53 +55,49 @@ function textAfterWords(text: string, count: number): string {
 // words as the text has leave only letters they did not spell, and words that do not spell the text keep the text
 // words after theirs.
 function untimedRest(text: string, words: readonly WordTiming[], splitChar: string): string {
-	const spelled = words.map((word) => word.text + word.sep).join("");
-	const covered = [...spelled.matchAll(TEXT_WORD)].length;
-	const coversEveryTextWord = [...text.matchAll(TEXT_WORD)].length <= covered;
-	const letters = folded(spelled.replace(/\s+/g, ""));
+	const spelled = spacedText(words);
+	const compact = spelled.replace(/\s+/g, "");
+	const letters = folded(compact);
+	// A matching spelling that needs no normalization or case folding already covers all the tokens.
+	if (spelled === text && letters === compact) return "";
 	let at = 0;
 	for (const { 0: original, index } of text.matchAll(TEXT_WORD)) {
 		const token = folded(original);
 		let offset = 0;
 		for (; offset < token.length && at < letters.length; offset++) {
 			const char = token[offset];
-			if (letters[at] === char) {
-				at++;
-				continue;
+			if (letters[at] !== char) {
+				if (!isLetter(char)) continue;
+				while (at < letters.length && !isLetter(letters[at])) at++;
+				if (letters[at] !== char) return textAfterWords(text, wordCount(spelled));
 			}
-			if (!isLetter(char)) continue;
-			while (at < letters.length && !isLetter(letters[at])) at++;
-			if (letters[at] === char) at++;
-			else return textAfterWords(text, covered);
+			at++;
 		}
 		if (at < letters.length) continue;
-		const rest = text.slice(index + original.length);
 		const remainder = original.normalize("NFC").slice(offset);
-		const untimed = remainder + rest;
-		const splitOff = remainder.startsWith(splitChar);
-		if (untimed.split(splitChar).join("").trim() === "") return "";
-		if (coversEveryTextWord && !splitOff && !LETTER.test(untimed)) return "";
+		const untimed = remainder + text.slice(index + original.length);
+		if (!untimed.split(splitChar).join("").trim()) return "";
+		if (!remainder.startsWith(splitChar) && !LETTER.test(untimed) && wordCount(text) <= wordCount(spelled)) return "";
 		return isLetter(remainder[0]) ? splitChar + untimed : untimed;
 	}
 	return "";
 }
 
-// A save cannot spell what joins the last timed word to the untimed rest, so the text decides it once on load.
-function withClosingJoint(words: readonly WordTiming[], rest: string, splitChar: string): WordTiming[] {
-	const last = words.length - 1;
-	const space = /^\s*/.exec(rest)?.[0] ?? "";
-	const joinsNext = space === "" && rest.startsWith(splitChar);
-	const sep = words[last].sep === "" ? space : words[last].sep;
-	const closing = words[last];
-	if (closing.sep === sep && closing.joinsNext === joinsNext) return [...words];
-	return words.with(last, { ...closing, sep, joinsNext });
-}
-
 function syllablesFromFields(text: string, words: readonly WordTiming[] | undefined, splitChar: string): Syllable[] {
 	if (!words?.length) return textSyllables(text, splitChar);
+	const syllables: Syllable[] = [...words];
 	const rest = untimedRest(text, words, splitChar);
-	if (rest === "") return [...words];
-	return [...withClosingJoint(words, rest, splitChar), ...textSyllables(rest, splitChar)];
+	if (!rest) return syllables;
+
+	// A save cannot spell what joins the last timed word to the untimed rest, so the text decides it once on load.
+	const last = words.length - 1;
+	const closing = words[last];
+	const space = rest.slice(0, rest.length - rest.trimStart().length);
+	const joinsNext = space === "" && rest.startsWith(splitChar);
+	const sep = closing.sep === "" ? space : closing.sep;
+	if (closing.sep !== sep || closing.joinsNext !== joinsNext) syllables[last] = { ...closing, sep, joinsNext };
+	for (const syllable of textSyllables(rest, splitChar)) syllables.push(syllable);
+	return syllables;
 }
 
 // -- Tracks -------------------------------------------------------------------
@@ -110,14 +109,10 @@ function trackTiming(
 	span: { begin?: number; end?: number },
 	splitChar: string,
 ): TrackTiming {
-	const syllables = syllablesFromFields(text, words, splitChar);
-	if (words?.length || span.begin === undefined || span.end === undefined) return { id, syllables };
-	return {
-		id,
-		syllables: syllables.map(({ begin: _b, end: _e, ...untimed }) => untimed),
-		begin: span.begin,
-		end: span.end,
-	};
+	if (!words?.length && span.begin !== undefined && span.end !== undefined) {
+		return { id, syllables: textSyllables(text, splitChar), begin: span.begin, end: span.end };
+	}
+	return { id, syllables: syllablesFromFields(text, words, splitChar) };
 }
 
 function mainTrackFromFields(fields: LineFields, splitChar: string): MainTrack {
@@ -132,12 +127,11 @@ function backgroundTrackFromFields(fields: LineFields, splitChar: string): Backg
 	}
 	const span = { begin: fields.backgroundBegin, end: fields.backgroundEnd };
 	const timing = trackTiming(`${fields.id}:bg`, backgroundText ?? "", backgroundWords, span, splitChar);
-	const track: BackgroundTrack = {
+	return {
 		...timing,
 		role: "bg",
 		...(backgroundTextSource && { source: backgroundTextSource }),
 	};
-	return track;
 }
 
 // -- Functions ----------------------------------------------------------------

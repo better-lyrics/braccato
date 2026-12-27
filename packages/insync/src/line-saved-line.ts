@@ -90,9 +90,10 @@ function syllablesFromSaved(saved: readonly SavedSyllable[]): Syllable[] {
 function trackTimingFromSaved(saved: SavedTrack, fallbackId: string): TrackTiming {
 	const id = saved.id ?? fallbackId;
 	const syllables = syllablesFromSaved(saved.syllables);
-	if (!saved.span || syllables.some(isTimedSyllable)) return { id, syllables };
-	const untimed = syllables.map(({ begin: _begin, end: _end, ...syllable }) => syllable);
-	return { id, syllables: untimed, begin: secondsFromMs(saved.span[0]), end: secondsFromMs(saved.span[1]) };
+	if (saved.span && syllables.every((syllable) => !isTimedSyllable(syllable))) {
+		return { id, syllables, begin: secondsFromMs(saved.span[0]), end: secondsFromMs(saved.span[1]) };
+	}
+	return { id, syllables };
 }
 
 function mainFromSaved(saved: SavedTrack | undefined, lineId: string): MainTrack {

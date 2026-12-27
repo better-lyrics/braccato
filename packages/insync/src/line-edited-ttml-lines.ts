@@ -222,7 +222,11 @@ function skippedLinesAfter(
 	let anchor: LyricLine | undefined;
 	for (const line of stored) {
 		if (kept.has(line)) anchor = line;
-		else if (!isSyncableLine(line, splitChar)) skippedAfter.set(anchor, [...(skippedAfter.get(anchor) ?? []), line]);
+		else if (!isSyncableLine(line, splitChar)) {
+			const skipped = skippedAfter.get(anchor);
+			if (skipped) skipped.push(line);
+			else skippedAfter.set(anchor, [line]);
+		}
 	}
 	return skippedAfter;
 }

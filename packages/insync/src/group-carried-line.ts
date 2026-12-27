@@ -53,11 +53,15 @@ function sameSharedContent(a: LyricLine, b: LyricLine): boolean {
 const sameIds = (a: readonly Syllable[], b: readonly Syllable[]) =>
 	a.length === b.length && a.every((syllable, index) => syllable.id === b[index].id);
 
-function shifted(syllables: readonly Syllable[], offset: number, counterpart: LineageCounterpart): Syllable[] {
+function mapped(
+	syllables: readonly Syllable[],
+	counterpart: LineageCounterpart,
+	at: (time: number) => number,
+): Syllable[] {
 	return syllables.map((syllable) => {
 		const id = targetId(counterpart, syllable.id);
 		return isTimedSyllable(syllable)
-			? { ...syllable, id, begin: syllable.begin + offset, end: syllable.end + offset }
+			? { ...syllable, id, begin: at(syllable.begin), end: at(syllable.end) }
 			: { ...syllable, id };
 	});
 }
@@ -87,12 +91,7 @@ function proportional(
 	}
 	const scale = (to[1] - to[0]) / (from[1] - from[0]);
 	const at = (time: number) => Math.round((to[0] + (time - from[0]) * scale) * 1e9) / 1e9;
-	return syllables.map((syllable) => {
-		const id = targetId(counterpart, syllable.id);
-		return isTimedSyllable(syllable)
-			? { ...syllable, id, begin: at(syllable.begin), end: at(syllable.end) }
-			: { ...syllable, id };
-	});
+	return mapped(syllables, counterpart, at);
 }
 
 // Every syllable that kept its text kept its place, so the rest only had letters changed.
@@ -136,27 +135,21 @@ function boundsOf(track: LineTrack | undefined): readonly [number, number] | und
 	return timed.length ? [timed[0].begin, timed[timed.length - 1].end] : undefined;
 }
 
-interface TrackCarry {
-	before: LineTrack | undefined;
-	after: LineTrack;
-	own: LineTrack | undefined;
-	offset: number | null;
-	counterpart: LineageCounterpart;
-	// Syllables the edit added before or after the instance's own stay in this room.
-	room: LineRoom;
-	splitChar: string;
-}
-
 // The edited track's content on the other instance's track: on the shared timing when the two share it, else on that
 // instance's own timing through the syllables' lineage. A line-synced track keeps its span.
-function carriedTrackTiming({ before, after, own, offset, counterpart, room, splitChar }: TrackCarry) {
+function carriedTrackTiming(
+	before: LineTrack | undefined,
+	after: LineTrack,
+	own: LineTrack | undefined,
+	{ offset, counterpart, room, splitChar }: LineCarry,
+) {
 	const untimedEdit = !boundsOf(before) && !boundsOf(after);
 	if (offset !== null && !(untimedEdit && own && timedSyllables(own).length > 0)) {
 		const span = isSpanTimed(after) ? ([after.begin + offset, after.end + offset] as const) : undefined;
-		return { syllables: shifted(after.syllables, offset, counterpart), span };
+		return { syllables: mapped(after.syllables, counterpart, (time) => time + offset), span };
 	}
 	const span = own && isSpanTimed(own) ? boundsOf(own) : undefined;
-	if (span) return { syllables: inPlace(after.syllables, counterpart).map(untimedSyllable), span };
+	if (span) return { syllables: inPlace(after.syllables, counterpart), span };
 	if (isSpanTimed(after)) {
 		const timed = own && timedSyllables(own).length > 0;
 		const syllables = timed
@@ -190,14 +183,18 @@ function withTiming<T extends LineTrack>(track: T, timing: ReturnType<typeof car
 // The edit's language fields when it changed them; each instance's own readings, regrouped the way its syllables
 // were, so a merge joins that instance's readings and a split keeps them on the syllables they were on.
 function carriedLanguages(before: LyricLine, after: LyricLine, own: LyricLine, tracks: LineTracks, splitChar: string) {
-	const fieldsChanged = !isStructurallyEqual(withOwnPieces(before.languages, own), withOwnPieces(after.languages, own));
-	let languages = fieldsChanged ? withOwnPieces(after.languages, own) : own.languages;
+	let languages = own.languages;
+	if (before.languages !== after.languages) {
+		const edited = withOwnPieces(after.languages, own);
+		if (!isStructurallyEqual(withOwnPieces(before.languages, own), edited)) languages = edited;
+	}
 	if (!languages) return undefined;
-	const aligned = withAlignedWords(own, splitChar);
+	let aligned: LyricLine | undefined;
 	for (const [index, track] of tracks.entries()) {
 		const was = timedSyllables(own.tracks[index]);
 		const now = timedSyllables(track);
 		if (sameIds(was, now)) continue;
+		aligned ??= withAlignedWords(own, splitChar);
 		languages = regroupedLanguages({ ...own, languages }, aligned, track.role, was, now);
 	}
 	return languages;
@@ -211,6 +208,7 @@ interface LineCarry {
 	own: LyricLine;
 	offset: number | null;
 	counterpart: LineageCounterpart;
+	// Syllables the edit added before or after the instance's own stay in this room.
 	room: LineRoom;
 	splitChar: string;
 	songEnd: number;
@@ -219,20 +217,13 @@ interface LineCarry {
 // Another instance's line after an edit to its template line: the edit's content, that instance's own timing and
 // ids, and its own background and readings unless the edit rewrote them. An instance on the shared timing also takes
 // the background timing the edit moved.
-function carriedLine({ before, after, own, offset, counterpart, room, splitChar, songEnd }: LineCarry): LyricLine {
+function carriedLine(edit: LineCarry): LyricLine {
+	const { before, after, own, offset, splitChar, songEnd } = edit;
 	const ownMain = mainTrack(own);
 	const afterMain = mainTrack(after);
 	const main: MainTrack = withTiming(
 		{ ...ownMain, agentId: afterMain.agentId },
-		carriedTrackTiming({
-			before: mainTrack(before),
-			after: afterMain,
-			own: ownMain,
-			offset,
-			counterpart,
-			room,
-			splitChar,
-		}),
+		carriedTrackTiming(mainTrack(before), afterMain, ownMain, edit),
 	);
 	const beforeBackground = backgroundTrack(before);
 	const afterBackground = backgroundTrack(after);
@@ -246,15 +237,7 @@ function carriedLine({ before, after, own, offset, counterpart, room, splitChar,
 		: afterBackground &&
 			withTiming(
 				afterBackground.source ? { ...backgroundBase, source: afterBackground.source } : backgroundBase,
-				carriedTrackTiming({
-					before: beforeBackground,
-					after: afterBackground,
-					own: ownBackground,
-					offset,
-					counterpart,
-					room,
-					splitChar,
-				}),
+				carriedTrackTiming(beforeBackground, afterBackground, ownBackground, edit),
 			);
 	const tracks: LineTracks = background ? [main, background] : [main];
 	const languages = carriedLanguages(before, after, own, tracks, splitChar);

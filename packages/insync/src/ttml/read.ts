@@ -13,7 +13,7 @@ import type { WordTiming } from "../word-timing";
 import { parseTtmlAlternates, withInlineAlternates } from "./alternates-read";
 import { COMPOSER_NAMESPACES } from "./composer-namespace";
 import { MAIN_BEGIN_ATTRIBUTE, MAIN_END_ATTRIBUTE, MAIN_UNTIMED_ATTRIBUTE } from "./main-span";
-import { paragraphKey } from "./modelled";
+import { backgroundOf, paragraphKey, ttmlElements, withTtmlIndex } from "./modelled";
 import { partsFromDivs } from "./parts-read";
 import { docPassthrough, withAgentCapture, withParagraphCapture } from "./passthrough-read";
 import { extractTimedWords, parseTtmlDocument } from "./read-helpers";
@@ -24,11 +24,10 @@ import {
 	lineSyncedBackground,
 	timedTrackText,
 	untimedBackgroundSpan,
-	untimedLyric,
 	untimedTrackAnchors,
 	withUntimedSpans,
 } from "./untimed-read";
-import type { XmlReadElement } from "./xml-read-tree";
+import type { XmlReadDocument, XmlReadElement } from "./xml-read-tree";
 
 // -- Helpers ------------------------------------------------------------------
 
@@ -63,38 +62,34 @@ function untimedMainSpan(p: XmlReadElement, begin: number, end: number): { begin
 // -- TTML Parser --------------------------------------------------------------
 
 function parseTtml(content: string, splitChar: string, _fallbackDuration?: number): ParseResult {
+	const parsed = parseTtmlDocument(content);
+	if (!parsed.ok) {
+		return { lines: [], metadata: {}, hasTimingData: false, issues: [{ line: 1, text: "", reason: "empty-document" }] };
+	}
+	return withTtmlIndex(parsed.doc, () => readTtml(parsed.doc, splitChar));
+}
+
+function readTtml(doc: XmlReadDocument, splitChar: string): ParseResult {
 	const metadata: Partial<ProjectMetadata> = {};
 	const lines: LyricLine[] = [];
 	const lineIndexByKey = new Map<string, number>();
 	const lineKeys: (string | undefined)[] = [];
 	const lineByParagraph = new Map<XmlReadElement, LyricLine>();
 
-	const parsed = parseTtmlDocument(content);
-	if (!parsed.ok) {
-		return { lines: [], metadata: {}, hasTimingData: false, issues: [{ line: 1, text: "", reason: "empty-document" }] };
-	}
-	const doc = parsed.doc;
-
-	// Extract metadata (use getElementsByTagName for namespace compatibility)
-	const titleEl = doc.getElementsByTagName("title")[0];
-	if (titleEl?.textContent) metadata.title = titleEl.textContent;
-
-	// Also check ttm:title for Apple Music format
-	const ttmTitleEl = doc.getElementsByTagName("ttm:title")[0];
-	if (ttmTitleEl?.textContent && !metadata.title) metadata.title = ttmTitleEl.textContent;
+	const { candidates, paragraphs } = ttmlElements(doc);
+	const named = (name: string) => candidates.filter((el) => el.tagName === name);
+	const composerElements = (name: string) =>
+		named(`composer:${name}`).concat(
+			COMPOSER_NAMESPACES.flatMap((ns) => candidates.filter((el) => el.localName === name && el.namespaceURI === ns)),
+		);
+	const title = named("title")[0]?.textContent || named("ttm:title")[0]?.textContent;
+	if (title) metadata.title = title;
 
 	const documentLanguage = normalizeLanguageTag(doc.documentElement.getAttribute("xml:lang") ?? "");
 	if (documentLanguage) metadata.language = documentLanguage;
 
-	const amllMetaEls = Array.from(doc.getElementsByTagName("amll:meta"));
-	const metaEls = Array.from(
-		new Set(
-			Array.from(doc.getElementsByTagName("composer:meta")).concat(
-				COMPOSER_NAMESPACES.flatMap((ns) => Array.from(doc.getElementsByTagNameNS(ns, "meta"))),
-				amllMetaEls,
-			),
-		),
-	);
+	const amllMetaEls = named("amll:meta");
+	const metaEls = [...new Set([...composerElements("meta"), ...amllMetaEls])];
 	Object.assign(
 		metadata,
 		fromComposerMeta(
@@ -102,19 +97,18 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 		),
 	);
 
-	const artistEl = doc.firstWithAttribute("type", "artist");
+	const artistEl = candidates.find((el) => el.getAttribute("type") === "artist");
 	if (!metadata.artists && artistEl?.textContent) metadata.artists = [artistEl.textContent];
 
-	const albumEl = doc.firstWithAttribute("type", "album");
+	const albumEl = candidates.find((el) => el.getAttribute("type") === "album");
 	if (!metadata.album && albumEl?.textContent) metadata.album = albumEl.textContent;
 
 	// Extract agents from metadata
 	const agents: Agent[] = [];
-	const agentEls = doc.getElementsByTagName("ttm:agent");
-	for (const el of agentEls) {
+	for (const el of named("ttm:agent")) {
 		const id = el.getAttribute("xml:id");
 		const type = (el.getAttribute("type") as AgentType) || "person";
-		const nameEl = Array.from(el.children).find((child) => child.tagName === "ttm:name");
+		const nameEl = el.children.find((child) => child.tagName === "ttm:name");
 		const name = nameEl?.textContent || placeholderAgentName(agents.length);
 		if (id) {
 			agents.push(withAgentCapture({ id, type, name }, el, nameEl));
@@ -123,11 +117,8 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 
 	// Parse composer:groups registry
 	const groups: LinkGroup[] = [];
-	const groupEls = Array.from(doc.getElementsByTagName("composer:group")).concat(
-		COMPOSER_NAMESPACES.flatMap((ns) => Array.from(doc.getElementsByTagNameNS(ns, "group"))),
-	);
 	const seenGroupIds = new Set<string>();
-	for (const el of groupEls) {
+	for (const el of composerElements("group")) {
 		const id = el.getAttribute("id");
 		if (!id || seenGroupIds.has(id)) continue;
 		seenGroupIds.add(id);
@@ -150,11 +141,7 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 		});
 	}
 
-	// Parse lyrics - look for <p> elements with timing
-	const paragraphs = doc.getElementsByTagName("p");
-
 	for (const p of paragraphs) {
-		const lineCountBefore = lines.length;
 		const begin = parseTtmlTimestamp(p.getAttribute("begin") ?? "");
 		const end = parseTtmlTimestamp(p.getAttribute("end") ?? "");
 		const agentId = p.getAttribute("ttm:agent")?.replace("#", "") ?? "v1";
@@ -165,37 +152,24 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 		if (rawGroupId && !knownGroupId) {
 			console.warn(`[Composer] TTML <p> references unknown groupId="${rawGroupId}"; treating line as standalone.`);
 		}
-		const instanceIdxStr = getComposerAttribute(p, "instanceIdx");
-		const templateLineIdxStr = getComposerAttribute(p, "templateLineIdx");
-		const detachedStr = getComposerAttribute(p, "detached");
-
 		const groupFields = knownGroupId
 			? {
 					groupId: knownGroupId,
-					instanceIdx: instanceIdxStr ? Number.parseInt(instanceIdxStr, 10) || 0 : 0,
-					templateLineIdx: templateLineIdxStr ? Number.parseInt(templateLineIdxStr, 10) || 0 : 0,
-					...(detachedStr === "true" ? { detached: true } : {}),
+					instanceIdx: Number.parseInt(getComposerAttribute(p, "instanceIdx") ?? "", 10) || 0,
+					templateLineIdx: Number.parseInt(getComposerAttribute(p, "templateLineIdx") ?? "", 10) || 0,
+					...(getComposerAttribute(p, "detached") === "true" ? { detached: true } : {}),
 				}
 			: {};
 
-		// Find background vocal container (x-bg role)
-		// Note: use getElementsByTagName for namespace compatibility
-		const allSpansInP = p.getElementsByTagName("span");
-		let bgContainer: XmlReadElement | null = null;
-		for (const span of allSpansInP) {
-			const role = span.getAttribute("ttm:role") || span.getAttributeNS("http://www.w3.org/ns/ttml#metadata", "role");
-			if (role === "x-bg") {
-				bgContainer = span;
-				break;
-			}
-		}
+		const bgContainer = backgroundOf(p) ?? null;
 
 		let backgroundText: string | undefined;
 		let backgroundWords: WordTiming[] | undefined;
 		let untimedBackground: UntimedLyric | undefined;
 		let backgroundSpan: BackgroundSpan = {};
-		const { words, text: timedText, rest } = timedTrackText(extractTimedWords(p, bgContainer), p, splitChar);
-		let untimedMain: UntimedLyric | undefined = rest;
+		// With no timed words the untimed rest is the whole track, including its kept spans.
+		const main = timedTrackText(extractTimedWords(p, bgContainer), p, splitChar);
+		const { words, rest: untimedMain } = main;
 
 		if (bgContainer) {
 			const timedBackground = timedTrackText(extractTimedWords(bgContainer, null), bgContainer, splitChar);
@@ -207,7 +181,7 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 			} else if (timedBackground.words.length > 0) {
 				({ text: backgroundText, rest: untimedBackground } = timedBackground);
 			} else {
-				untimedBackground = untimedLyric(bgContainer);
+				untimedBackground = timedBackground.rest;
 				backgroundText = untimedBackground.text || undefined;
 				backgroundSpan = untimedBackgroundSpan(bgContainer, begin, end, words.length === 0);
 			}
@@ -219,61 +193,33 @@ function parseTtml(content: string, splitChar: string, _fallbackDuration?: numbe
 		const backgroundTextSource: "manual" | undefined =
 			backgroundText || (backgroundWords && backgroundWords.length > 0) ? "manual" : undefined;
 
-		if (words.length > 0) {
-			lines.push(
-				lineFromFields(
-					{
-						id: generateLineId(),
-						text: timedText,
-						agentId,
-						words,
-						backgroundText,
-						backgroundWords,
-						backgroundTextSource,
-						...backgroundSpan,
-						...groupFields,
-					},
-					splitChar,
-				),
-			);
-		} else {
-			untimedMain = untimedLyric(p);
-			const { text } = untimedMain;
-
-			if (text) {
-				lines.push(
-					lineFromFields(
-						{
-							id: generateLineId(),
-							text,
-							agentId,
-							...untimedMainSpan(p, begin, end),
-							backgroundText,
-							backgroundWords,
-							backgroundTextSource,
-							...backgroundSpan,
-							...groupFields,
-						},
-						splitChar,
-					),
-				);
-			}
-		}
-		if (lines.length > lineCountBefore) {
-			const captured = withUntimedSpans(lines[lines.length - 1], untimedMain, untimedBackground, splitChar);
-			const anchors = untimedTrackAnchors(captured, untimedMain, untimedBackground, splitChar);
-			lines[lines.length - 1] = withInlineAlternates(
-				withParagraphCapture(captured, p, bgContainer, anchors),
-				p,
-				bgContainer,
-				splitChar,
-			);
-			lineByParagraph.set(p, lines[lines.length - 1]);
-			lineKeys.push(lineKey ?? undefined);
-		}
-		if (lineKey && lines.length > lineCountBefore && !lineIndexByKey.has(lineKey)) {
-			lineIndexByKey.set(lineKey, lines.length - 1);
-		}
+		if (words.length === 0 && !untimedMain.text) continue;
+		const line = lineFromFields(
+			{
+				id: generateLineId(),
+				text: words.length > 0 ? main.text : untimedMain.text,
+				agentId,
+				...(words.length > 0 ? { words } : untimedMainSpan(p, begin, end)),
+				backgroundText,
+				backgroundWords,
+				backgroundTextSource,
+				...backgroundSpan,
+				...groupFields,
+			},
+			splitChar,
+		);
+		const captured = withUntimedSpans(line, untimedMain, untimedBackground, splitChar);
+		const anchors = untimedTrackAnchors(captured, untimedMain, untimedBackground, splitChar);
+		const parsedLine = withInlineAlternates(
+			withParagraphCapture(captured, p, bgContainer, anchors),
+			p,
+			bgContainer,
+			splitChar,
+		);
+		lines.push(parsedLine);
+		lineByParagraph.set(p, parsedLine);
+		lineKeys.push(lineKey ?? undefined);
+		if (lineKey && !lineIndexByKey.has(lineKey)) lineIndexByKey.set(lineKey, lines.length - 1);
 	}
 
 	parseTtmlAlternates(doc, lines, lineIndexByKey, splitChar);

@@ -37,16 +37,16 @@ function withPiecesOn(
 	side: LanguageSide,
 	pieces: LanguagePieces | undefined,
 ): LineLanguages | undefined {
-	const track = languages?.transliteration;
+	if (!languages) return pieces ? { heldReadings: { [side]: pieces } } : undefined;
+	const { heldReadings, ...next } = languages;
+	const track = next.transliteration;
 	const onTrack = hasTrackSide(track, side);
-	const { [side]: _held, ...otherHeld } = languages?.heldReadings ?? {};
-	const held = !onTrack && pieces ? { ...otherHeld, [side]: pieces } : otherHeld;
-	const { heldReadings: _heldReadings, ...rest } = languages ?? {};
-	const next: LineLanguages = {
-		...rest,
-		...(onTrack && { transliteration: withTrackPieces(track, side, pieces) }),
-		...(Object.keys(held).length > 0 && { heldReadings: held }),
-	};
+	if (onTrack) next.transliteration = withTrackPieces(track, side, pieces);
+	if (heldReadings || (!onTrack && pieces)) {
+		const { [side]: _old, ...other } = heldReadings ?? {};
+		if (!onTrack && pieces) return { ...next, heldReadings: { ...other, [side]: pieces } };
+		if (Object.keys(other).length) return { ...next, heldReadings: other };
+	}
 	return Object.keys(next).length ? next : undefined;
 }
 

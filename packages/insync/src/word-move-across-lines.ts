@@ -31,19 +31,22 @@ type MoveRejectReason = "line-synced-target" | "line-synced-source" | "overlap";
 // `detachedIds` are group lines a move to or from another instance made their instance's own.
 type MoveResult = { ok: true; updates: LineUpdate[]; detachedIds: string[] } | { ok: false; reject: MoveRejectReason };
 
-interface SourceRemovals {
-	word: Set<number>;
-	bg: Set<number>;
+interface TrackMoves {
+	removed: Set<number>;
+	incoming: WordTiming[];
+	latestEnd: number;
+	source?: LyricLine;
+	ownPair?: BarePair<Syllable>;
+	sourcePairs?: Set<BarePair<Syllable>>;
 }
 
-interface TargetInserts {
-	word: WordTiming[];
-	bg: WordTiming[];
-}
+type LineMoves = Partial<Record<WordTrackKind, TrackMoves>>;
 
 // -- Validation ---------------------------------------------------------------
 
 function validateMoves(moves: WordMove[], linesById: Map<string, LyricLine>, splitChar: string): MoveResult | null {
+	let previous: WordTiming[] | undefined;
+	let latestEnd = Number.NEGATIVE_INFINITY;
 	for (const move of moves) {
 		const source = linesById.get(move.sourceLineId);
 		const target = linesById.get(move.targetLineId);
@@ -51,54 +54,19 @@ function validateMoves(moves: WordMove[], linesById: Map<string, LyricLine>, spl
 		if (move.targetTrack === "word" && isLineSynced(target) && target.id !== source.id) {
 			return { ok: false, reject: "line-synced-target" };
 		}
-		for (const existing of drawnSyllables(target, trackRole(move.targetTrack), splitChar)) {
+		const words = drawnSyllables(target, trackRole(move.targetTrack), splitChar);
+		if (previous === words && move.word.begin >= latestEnd) continue;
+		previous = words;
+		latestEnd = Number.NEGATIVE_INFINITY;
+		for (const existing of words) {
 			if (boundsOverlap(move.word, existing)) return { ok: false, reject: "overlap" };
-		}
-	}
-	return null;
-}
-
-function detectIncomingSelfOverlap(moves: WordMove[]): MoveResult | null {
-	const incomingByTarget = new Map<string, WordTiming[]>();
-	for (const move of moves) {
-		const key = `${move.targetLineId}:${move.targetTrack}`;
-		const arr = incomingByTarget.get(key) ?? [];
-		arr.push(move.word);
-		incomingByTarget.set(key, arr);
-	}
-	for (const arr of incomingByTarget.values()) {
-		for (let i = 0; i < arr.length; i++) {
-			for (let j = i + 1; j < arr.length; j++) {
-				if (boundsOverlap(arr[i], arr[j])) return { ok: false, reject: "overlap" };
-			}
+			if (existing.end > latestEnd) latestEnd = existing.end;
 		}
 	}
 	return null;
 }
 
 // -- Plan -> Updates ----------------------------------------------------------
-
-function planRemovals(moves: WordMove[]): Map<string, SourceRemovals> {
-	const removeByLine = new Map<string, SourceRemovals>();
-	for (const move of moves) {
-		const entry = removeByLine.get(move.sourceLineId) ?? { word: new Set<number>(), bg: new Set<number>() };
-		if (move.sourceTrack === "word") entry.word.add(move.sourceWordIndex);
-		else entry.bg.add(move.sourceWordIndex);
-		removeByLine.set(move.sourceLineId, entry);
-	}
-	return removeByLine;
-}
-
-function planInserts(moves: WordMove[]): Map<string, TargetInserts> {
-	const insertByLine = new Map<string, TargetInserts>();
-	for (const move of moves) {
-		const entry = insertByLine.get(move.targetLineId) ?? { word: [], bg: [] };
-		if (move.targetTrack === "word") entry.word.push(move.word);
-		else entry.bg.push(move.word);
-		insertByLine.set(move.targetLineId, entry);
-	}
-	return insertByLine;
-}
 
 // A lane that reads as one pair keeps the pair around the syllables it keeps, and its words move out bare.
 function framedTrack(
@@ -113,49 +81,55 @@ function framedTrack(
 	return barePair(track.syllables, separator);
 }
 
-function withBareWords(
-	moves: WordMove[],
+function planMoves(
+	moves: readonly WordMove[],
 	linesById: Map<string, LyricLine>,
 	splitChar: string,
 	separator: BackgroundSeparator,
-): WordMove[] {
-	return moves.map((move) => {
-		const source = linesById.get(move.sourceLineId);
-		const pair = source && framedTrack(source, trackRole(move.sourceTrack), splitChar, separator);
-		const sourceWord = pair?.syllables[move.sourceWordIndex];
-		return sourceWord ? { ...move, word: { ...move.word, text: sourceWord.text } } : move;
-	});
+): Map<string, LineMoves> | null {
+	const plans = new Map<string, LineMoves>();
+	function trackMoves(lineId: string, type: WordTrackKind): TrackMoves {
+		let line = plans.get(lineId);
+		if (!line) {
+			line = {};
+			plans.set(lineId, line);
+		}
+		line[type] ??= { removed: new Set(), incoming: [], latestEnd: Number.NEGATIVE_INFINITY };
+		return line[type];
+	}
+
+	for (const { sourceLineId, sourceTrack, sourceWordIndex, targetLineId, targetTrack, word } of moves) {
+		const to = trackMoves(targetLineId, targetTrack);
+		// A word beyond every earlier end cannot overlap. Keep insertion order even for out-of-order drags.
+		if (word.begin < to.latestEnd && to.incoming.some((other) => boundsOverlap(other, word))) return null;
+		if (word.end > to.latestEnd) to.latestEnd = word.end;
+
+		const from = trackMoves(sourceLineId, sourceTrack);
+		if (!from.removed.size) {
+			from.source = linesById.get(sourceLineId);
+			from.ownPair = from.source && framedTrack(from.source, trackRole(sourceTrack), splitChar, separator);
+		}
+		from.removed.add(sourceWordIndex);
+		const bare = from.ownPair?.syllables[sourceWordIndex];
+		to.incoming.push(bare ? { ...word, text: bare.text } : word);
+		if (targetTrack === "bg" && from.ownPair) {
+			to.sourcePairs ??= new Set();
+			to.sourcePairs.add(from.ownPair);
+		}
+	}
+	return plans;
 }
 
 // Framed background words landing on a line with no background keep one pair there, as extraction would write it.
-function incomingPairs(
-	moves: WordMove[],
-	linesById: Map<string, LyricLine>,
-	splitChar: string,
-	separator: BackgroundSeparator,
-): Map<string, BarePair<Syllable>> {
-	const sourcesByTarget = new Map<string, Map<string, WordMove>>();
-	for (const move of moves) {
-		if (move.targetTrack !== "bg") continue;
-		const sources = sourcesByTarget.get(move.targetLineId) ?? new Map<string, WordMove>();
-		sourcesByTarget.set(move.targetLineId, sources.set(`${move.sourceLineId}\u0000${move.sourceTrack}`, move));
-	}
-	const pairs = new Map<string, BarePair<Syllable>>();
-	for (const [targetId, sources] of sourcesByTarget) {
-		const sourcePairs = [...sources.values()].flatMap(({ sourceLineId, sourceTrack }) => {
-			const source = linesById.get(sourceLineId);
-			const pair = source && framedTrack(source, trackRole(sourceTrack), splitChar, separator);
-			return pair ? [pair] : [];
-		});
-		if (sourcePairs.length === 0) continue;
-		const sourceEnds =
-			separator === "comma" ? sourcePairs.slice(0, -1).flatMap((pair) => pair.syllables.at(-1)?.id ?? []) : [];
-		pairs.set(targetId, {
-			syllables: sourcePairs.flatMap((pair) => pair.syllables),
-			partEnds: new Set([...sourcePairs.flatMap((pair) => [...pair.partEnds]), ...sourceEnds]),
-		});
-	}
-	return pairs;
+function incomingPair(sources: Set<BarePair<Syllable>> | undefined, separator: BackgroundSeparator) {
+	if (!sources) return undefined;
+	const pairs = [...sources];
+	if (pairs.length === 1) return pairs[0];
+	const sourceEnds = separator === "comma" ? pairs.slice(0, -1).flatMap((pair) => pair.syllables.at(-1)?.id ?? []) : [];
+	return {
+		syllables: pairs.flatMap((pair) => pair.syllables),
+		partEnds: new Set([...pairs.flatMap((pair) => [...pair.partEnds]), ...sourceEnds]),
+	};
 }
 
 function withRoleSyllables(
@@ -172,66 +146,55 @@ function framedEdit(
 	updates: Partial<LyricLine>,
 	role: TrackRole,
 	pair: BarePair<Syllable>,
-	moved: ReadonlySet<string>,
+	incoming: WordTiming[] | undefined,
 ) {
 	if (!updates.tracks) return updates;
+	const moved = new Set(incoming?.map((word) => word.id));
 	const framed = withRoleSyllables({ ...line, ...updates }, role, (syllables) => framedPair(syllables, pair, moved));
 	return { ...updates, tracks: framed.tracks };
 }
 
-function nonEmpty(words: WordTiming[]): WordTiming[] | undefined {
-	return words.length > 0 ? words : undefined;
+// A missing result leaves the lane alone. An empty array removes its last timed word.
+function movedWords(
+	line: LyricLine,
+	role: TrackRole,
+	moves: TrackMoves | undefined,
+	rangeEnd: number,
+	splitChar: string,
+): WordTiming[] | undefined {
+	if (!moves) return undefined;
+	const { removed, incoming } = moves;
+	const words = drawnSyllables(line, role, splitChar);
+	const kept =
+		removed.size && words.length ? trimTrailingSpaceFromLast(words.filter((_, i) => !removed.has(i))) : words;
+	if (!incoming.length) return kept === words ? undefined : kept;
+	const merged = mergeWordsIntoTrack(kept, incoming, untimedSyllablesOf(line, role), { keepWordsWhole: true });
+	return resolveOverlapsForward(merged, rangeEnd);
 }
 
 function lineUpdateFor(
 	original: LyricLine,
-	removals: SourceRemovals | undefined,
-	inserts: TargetInserts | undefined,
+	moves: LineMoves,
 	rangeEnd: number,
 	splitChar: string,
-	pair: BarePair<Syllable> | undefined,
-	ownPair: boolean,
-	mainPair: BarePair<Syllable> | undefined,
+	separator: BackgroundSeparator,
 ): Partial<LyricLine> | null {
+	const ownPair = (lane: TrackMoves, role: TrackRole) =>
+		lane.source === original ? lane.ownPair : framedTrack(original, role, splitChar, separator);
+	const mainPair = moves.word?.removed.size ? ownPair(moves.word, "main") : undefined;
+	const ownBg = moves.bg && ownPair(moves.bg, "bg");
+	const pair =
+		ownBg ?? (backgroundTrack(original)?.syllables.length ? undefined : incomingPair(moves.bg?.sourcePairs, separator));
 	const bareMain = mainPair ? withRoleSyllables(original, "main", () => mainPair.syllables) : original;
-	const line = pair && ownPair ? withRoleSyllables(bareMain, "bg", () => pair.syllables) : bareMain;
-	let words = nonEmpty(drawnSyllables(line, "main", splitChar));
-	let backgroundWords = nonEmpty(drawnSyllables(line, "bg", splitChar));
-	let mainChanged = false;
-	let bgChanged = false;
-	if (removals?.word.size && words) {
-		words = trimTrailingSpaceFromLast(words.filter((_, i) => !removals.word.has(i)));
-		mainChanged = true;
-	}
-	if (removals?.bg.size && backgroundWords) {
-		backgroundWords = trimTrailingSpaceFromLast(backgroundWords.filter((_, i) => !removals.bg.has(i)));
-		bgChanged = true;
-	}
-	if (inserts?.word.length) {
-		words = resolveOverlapsForward(
-			mergeWordsIntoTrack(words ?? [], inserts.word, untimedSyllablesOf(line, "main"), { keepWordsWhole: true }),
-			rangeEnd,
-		);
-		mainChanged = true;
-	}
-	if (inserts?.bg.length) {
-		backgroundWords = resolveOverlapsForward(
-			mergeWordsIntoTrack(backgroundWords ?? [], inserts.bg, untimedSyllablesOf(line, "bg"), { keepWordsWhole: true }),
-			rangeEnd,
-		);
-		bgChanged = true;
-	}
+	const line = ownBg ? withRoleSyllables(bareMain, "bg", () => ownBg.syllables) : bareMain;
 
-	let updates: Partial<LyricLine> = {};
-	if (mainChanged) {
-		const mainEdit = mainTimingEdit(line, words ?? []);
-		if (!mainEdit) return null;
-		updates = mainEdit;
-	}
-	if (bgChanged) updates = manualBackgroundWordEdit(line, backgroundWords ?? [], splitChar, updates);
-	if (mainPair) updates = framedEdit(line, updates, "main", mainPair, new Set(inserts?.word.map((word) => word.id)));
-	const moved = new Set(inserts?.bg.map((word) => word.id));
-	return pair ? framedEdit(line, updates, "bg", pair, moved) : updates;
+	const words = movedWords(line, "main", moves.word, rangeEnd, splitChar);
+	const background = movedWords(line, "bg", moves.bg, rangeEnd, splitChar);
+	let updates = words ? mainTimingEdit(line, words) : {};
+	if (!updates) return null;
+	if (background) updates = manualBackgroundWordEdit(line, background, splitChar, updates);
+	if (mainPair) updates = framedEdit(line, updates, "main", mainPair, moves.word?.incoming);
+	return pair ? framedEdit(line, updates, "bg", pair, moves.bg?.incoming) : updates;
 }
 
 // -- Entry point --------------------------------------------------------------
@@ -250,31 +213,18 @@ function applyWordMoveAcrossLines(
 
 	const validation = validateMoves(moves, linesById, splitChar);
 	if (validation) return validation;
-	const selfOverlap = detectIncomingSelfOverlap(moves);
-	if (selfOverlap) return selfOverlap;
+	const plans = planMoves(moves, linesById, splitChar, separator);
+	if (!plans) return { ok: false, reject: "overlap" };
 
 	const leaving = linesLeavingTheirTemplate(lines, moves, linesById);
-	const removeByLine = planRemovals(moves);
-	const insertByLine = planInserts(withBareWords(moves, linesById, splitChar, separator));
-	const pairsByTarget = incomingPairs(moves, linesById, splitChar, separator);
-	const pairOf = (line: LyricLine, touchesBackground: boolean) => {
-		const own = touchesBackground ? framedTrack(line, "bg", splitChar, separator) : undefined;
-		if (own) return { pair: own, ownPair: true };
-		return { pair: backgroundTrack(line)?.syllables.length ? undefined : pairsByTarget.get(line.id), ownPair: false };
-	};
-
 	const updates: LineUpdate[] = [];
 	for (const line of lines) {
-		const removals = removeByLine.get(line.id);
-		const inserts = insertByLine.get(line.id);
-		if (!removals && !inserts) {
+		const plan = plans.get(line.id);
+		if (!plan) {
 			if (leaving.has(line.id)) updates.push({ id: line.id, updates: { detached: true } });
 			continue;
 		}
-		const { pair, ownPair } = pairOf(line, Boolean(removals?.bg.size || inserts?.bg.length));
-		const mainPair = removals?.word.size ? framedTrack(line, "main", splitChar, separator) : undefined;
-		const rangeEnd = rangeOf(line).max;
-		const lineUpdates = lineUpdateFor(line, removals, inserts, rangeEnd, splitChar, pair, ownPair, mainPair);
+		const lineUpdates = lineUpdateFor(line, plan, rangeOf(line).max, splitChar, separator);
 		if (!lineUpdates) return { ok: false, reject: "line-synced-source" };
 		if (Object.keys(lineUpdates).length === 0) continue;
 		updates.push({ id: line.id, updates: leaving.has(line.id) ? { ...lineUpdates, detached: true } : lineUpdates });

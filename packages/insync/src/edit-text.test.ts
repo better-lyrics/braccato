@@ -110,3 +110,9 @@ describe("shiftCaretPastRewrittenRows", () => {
 		expect(caretThroughRedraw("banana tide", "bnana tide", 4, "a")).toBeNull();
 	});
 });
+
+it("keeps a caret in the second occurrence when repeated groups change rows", () => {
+	const typed = "x (bb) y (bb) z";
+	const shown = "(bb) x\ny z (bb)";
+	expect(caretThroughRedraw(typed, shown, typed.lastIndexOf("bb") + 1, "|")).toBe(shown.lastIndexOf("bb") + 1);
+});

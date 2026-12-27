@@ -85,7 +85,7 @@ function backgroundSpan(line: LyricLine, writesWords: boolean, splitChar: string
 	const bgWords = timedSyllables(background);
 	const kept = background.passthrough;
 	const open = `<span ttm:role="x-bg"${keptTimesAttributes(kept?.times, () => backgroundEnvelope(line))}${keptAttributes(kept)}>`;
-	const order = trackOrder(background);
+	const order = kept?.elementsAfter ? trackOrder(background) : [];
 	if (writesWords && bgWords.length) {
 		return `${open}${keptAmongInline(syllablePieces(background, splitChar, keptElementAnchors(kept)), kept, order)}</span>`;
 	}
@@ -128,7 +128,8 @@ function paragraph(line: LyricLine, source: BodySource, indent: string, splitCha
 	const untimedMainAttr = mainBounds(line) ? "" : ` composer:${MAIN_UNTIMED_ATTRIBUTE}="true"`;
 	const background = backgroundSpan(line, source.writesWords, splitChar);
 	const units = background ? [...content, { out: background, anchors: [BACKGROUND_ANCHOR] }] : content;
-	const written = keptAmongInline(units, line.passthrough, [...trackOrder(main), BACKGROUND_ANCHOR]);
+	const order = line.passthrough?.elementsAfter ? [...trackOrder(main), BACKGROUND_ANCHOR] : [];
+	const written = keptAmongInline(units, line.passthrough, order);
 	return `${indent}<p begin="${escapeXmlAttribute(begin)}" end="${escapeXmlAttribute(end)}"${keyAttr}${agentAttr}${groupAttr}${mainSpanAttr}${untimedMainAttr}${keptAttributes(line.passthrough, isLineKeyName)}>${written}</p>`;
 }
 

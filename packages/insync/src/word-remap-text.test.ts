@@ -113,6 +113,16 @@ describe("remapWordTextsPreservingTiming", () => {
 	});
 
 	describe("edge cases", () => {
+		it("keeps the first words in an empty line untimed", () => {
+			const result = remapWordTextsWithinLimit([], "a|b c", DEFAULT_SPLIT_CHARACTER, 12);
+			expect(result.untimedFrom).toBe(0);
+			expect(result.words.map(({ text, begin, end, joinsNext }) => [text, begin, end, joinsNext])).toEqual([
+				["a", 0, 0, true],
+				["b", 0, 0, false],
+				["c", 0, 0, false],
+			]);
+		});
+
 		it("returns an empty array for empty text", () => {
 			expect(remapWordTextsPreservingTiming(flush, "", DEFAULT_SPLIT_CHARACTER)).toEqual([]);
 		});
@@ -424,4 +434,10 @@ describe("remapWordTextsPreservingTiming", () => {
 			expect(result).toHaveLength(6);
 		});
 	});
+});
+
+it("keeps valid earlier times when a typed run reaches a malformed end", () => {
+	const words = flush.with(2, { ...flush[2], end: Number.NaN });
+	const remapped = remapWordTextsWithinLimit(words, "I can't just wait", "|");
+	expect(remapped.words.slice(0, 2)).toEqual(flush.slice(0, 2));
 });

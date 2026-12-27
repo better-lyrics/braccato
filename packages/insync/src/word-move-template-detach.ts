@@ -1,5 +1,4 @@
 import { wouldDropCrossInstance } from "./cross-instance";
-import { instanceKey } from "./instance-key";
 import { type SlotLine, isLinked, isSlotLine } from "./instance-predicates";
 import type { LyricLine } from "./line";
 
@@ -7,27 +6,29 @@ import type { LyricLine } from "./line";
 
 // An instance takes a move between two of its template lines only whole, so where another instance follows the
 // template at just one of the two lines, that line becomes its instance's own instead of diverging from the template.
-function linesMissingTheirPair(lines: readonly LyricLine[], pairs: readonly SlotLine[][]): string[] {
-	if (pairs.length === 0) return [];
-	const slotKey = (groupId: string, instanceIdx: number, slot: number) =>
-		`${instanceKey(groupId, instanceIdx)}\u0000${slot}`;
-	const groupIds = new Set(pairs.map(([line]) => line.groupId));
-	const instancesByGroup = new Map<string, Set<number>>();
-	const attached = new Map<string, SlotLine>();
+function addUnpairedLines(lines: readonly LyricLine[], pairs: readonly SlotLine[][], leaving: Set<string>) {
+	if (!pairs.length) return;
+	const groups = new Map<string, Map<number, Map<number, SlotLine>>>();
+	for (const [source] of pairs) groups.set(source.groupId, new Map());
 	for (const line of lines) {
-		if (!isLinked(line) || !groupIds.has(line.groupId)) continue;
-		instancesByGroup.set(line.groupId, (instancesByGroup.get(line.groupId) ?? new Set()).add(line.instanceIdx));
-		if (isSlotLine(line)) attached.set(slotKey(line.groupId, line.instanceIdx, line.templateLineIdx), line);
+		if (!isLinked(line)) continue;
+		const instances = groups.get(line.groupId);
+		if (!instances) continue;
+		let slots = instances.get(line.instanceIdx);
+		if (!slots) {
+			slots = new Map();
+			instances.set(line.instanceIdx, slots);
+		}
+		if (isSlotLine(line)) slots.set(line.templateLineIdx, line);
 	}
-	return pairs.flatMap(([source, target]) =>
-		[...(instancesByGroup.get(source.groupId) ?? [])].flatMap((instanceIdx) => {
-			const [from, to] = [source, target].map((line) =>
-				attached.get(slotKey(line.groupId, instanceIdx, line.templateLineIdx)),
-			);
-			const lone = from && to ? undefined : (from ?? to);
-			return lone ? [lone.id] : [];
-		}),
-	);
+	for (const [source, target] of pairs) {
+		for (const slots of groups.get(source.groupId)?.values() ?? []) {
+			const from = slots.get(source.templateLineIdx);
+			const to = slots.get(target.templateLineIdx);
+			if (from && !to) leaving.add(from.id);
+			if (to && !from) leaving.add(to.id);
+		}
+	}
 }
 
 // Text moved between a group line and a line of any other instance, or of none, or a detached one, makes that group
@@ -39,7 +40,11 @@ function linesLeavingTheirTemplate(
 ): Set<string> {
 	const leaving = new Set<string>();
 	const pairs: SlotLine[][] = [];
+	let previous: (typeof moves)[number] | undefined;
 	for (const move of moves) {
+		// Consecutive words between the same two lines all detach the same slots.
+		if (move.sourceLineId === previous?.sourceLineId && move.targetLineId === previous.targetLineId) continue;
+		previous = move;
 		const source = linesById.get(move.sourceLineId);
 		const target = linesById.get(move.targetLineId);
 		if (!source || !target || source.id === target.id) continue;
@@ -49,7 +54,7 @@ function linesLeavingTheirTemplate(
 		}
 		for (const line of [source, target]) if (isLinked(line) && !line.detached) leaving.add(line.id);
 	}
-	for (const id of linesMissingTheirPair(lines, pairs)) leaving.add(id);
+	addUnpairedLines(lines, pairs, leaving);
 	return leaving;
 }
 

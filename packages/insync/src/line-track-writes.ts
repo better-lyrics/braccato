@@ -34,9 +34,11 @@ function joinedSyllables(track: LineTrack, words: readonly WordTiming[], untaken
 
 // Untimed syllables the words did not take stay after them; a span gives way to words that are none of its own.
 function withTrackWords<T extends LineTrack>(track: T, words: readonly WordTiming[]): T {
-	const own = new Set(track.syllables.map((syllable) => syllable.id));
-	if (isSpanTimed(track) && !words.some((word) => own.has(word.id))) return syllableTimed(track, withEndedTrack(words));
+	if (track.syllables.every(isTimedSyllable)) return syllableTimed(track, withEndedTrack(words));
 	const taken = new Set(words.map((word) => word.id));
+	if (isSpanTimed(track) && !track.syllables.some((word) => taken.has(word.id))) {
+		return syllableTimed(track, withEndedTrack(words));
+	}
 	const untaken = track.syllables.filter((syllable) => !isTimedSyllable(syllable) && !taken.has(syllable.id));
 	return syllableTimed(track, joinedSyllables(track, words, untaken));
 }
@@ -55,7 +57,8 @@ function withTrackSyllables<T extends LineTrack>(track: T, syllables: readonly S
 }
 
 function withTrackSpan<T extends LineTrack>(track: T, begin: number, end: number): T {
-	return { ...track, syllables: track.syllables.map(untimedSyllable), begin, end };
+	const syllables = isSpanTimed(track) ? track.syllables : track.syllables.map(untimedSyllable);
+	return { ...track, syllables, begin, end };
 }
 
 function withoutTrackTiming<T extends LineTrack>(track: T): T {

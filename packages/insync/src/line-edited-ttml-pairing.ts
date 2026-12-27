@@ -23,7 +23,10 @@ function mainExport(line: LyricLine, splitChar: string): string {
 function indexesByKey(editedKeys: readonly (string | undefined)[]): Map<string, number[]> {
 	const indexes = new Map<string, number[]>();
 	editedKeys.forEach((key, index) => {
-		if (key !== undefined) indexes.set(key, [...(indexes.get(key) ?? []), index]);
+		if (key === undefined) return;
+		const matches = indexes.get(key);
+		if (matches) matches.push(index);
+		else indexes.set(key, [index]);
 	});
 	return indexes;
 }
@@ -52,6 +55,11 @@ function pairEditedLines(
 		const partner = id === undefined ? undefined : storedById.get(id);
 		const [first] = indexes;
 		if (!partner || first === undefined) continue;
+		// Only a repeated key needs the exported content to break the tie.
+		if (indexes.length === 1) {
+			partners[first] = partner;
+			continue;
+		}
 		const form = mainExport(partner, splitChar);
 		const chosen = indexes.find((index) => {
 			const line = edited[index];

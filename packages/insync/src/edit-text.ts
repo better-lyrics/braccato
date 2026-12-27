@@ -35,6 +35,7 @@ function caretInRewrittenRow(typedRow: string, displayedRow: string, offset: num
 // -- Caret by content ----------------------------------------------------------
 
 interface Group {
+	text: string;
 	start: number;
 	end: number;
 }
@@ -48,7 +49,8 @@ function rowGroups(text: string): Group[] {
 		const char = text[index];
 		if (char === "\n") depth = 0;
 		else if (char === "(" && depth++ === 0) start = index;
-		else if (char === ")" && depth > 0 && --depth === 0) groups.push({ start, end: index + 1 });
+		else if (char === ")" && depth > 0 && --depth === 0)
+			groups.push({ text: text.slice(start, index + 1), start, end: index + 1 });
 	}
 	return groups;
 }
@@ -57,6 +59,7 @@ function rowGroups(text: string): Group[] {
 function contentOf(text: string, splitChar: string) {
 	const groups = rowGroups(text);
 	const positions: number[] = [];
+	let letters = "";
 	let next = 0;
 	for (let index = 0; index < text.length; index++) {
 		if (next < groups.length && index === groups[next].start) {
@@ -64,21 +67,14 @@ function contentOf(text: string, splitChar: string) {
 			continue;
 		}
 		const char = text[index];
-		if (char !== splitChar && char.trim()) positions.push(index);
+		if (char !== splitChar && char.trim()) {
+			positions.push(index);
+			letters += char;
+		}
 	}
-	const letters = positions.map((index) => text[index]).join("");
-	const groupTexts = groups.map((group) => text.slice(group.start, group.end));
-	const byStart = new Map(groups.map((group) => [group.start, group]));
-	// Each group's place among the groups showing the same text, and those groups by text, in order.
-	const sameText = new Map<string, Group[]>();
-	const ordinals = groups.map((group, index) => {
-		const same = sameText.get(groupTexts[index]) ?? [];
-		same.push(group);
-		sameText.set(groupTexts[index], same);
-		return same.length - 1;
-	});
-	const key = `${letters}\u0000${groupTexts.toSorted().join("\u0000")}`;
-	return { positions, groups, groupTexts, byStart, sameText, ordinals, key };
+	const groupTexts = groups.map((group) => group.text);
+	const key = `${letters}\u0000${groupTexts.sort().join("\u0000")}`;
+	return { positions, groups, key };
 }
 
 // Where the caret goes when a redraw only moved things around (bracket groups, spaces, split marks, row breaks): after
@@ -91,22 +87,27 @@ function caretThroughRedraw(typed: string, displayed: string, caret: number, spl
 	const before = contentOf(typed, splitChar);
 	const after = contentOf(displayed, splitChar);
 	if (before.key !== after.key) return null;
-	const inGroup = before.groups.findIndex((group) => group.start < caret && caret < group.end);
-	if (inGroup >= 0) {
-		const target = after.sameText.get(before.groupTexts[inGroup])?.[before.ordinals[inGroup]];
-		return target ? target.start + caret - before.groups[inGroup].start : null;
+	const inGroup = before.groups.find((group) => group.start < caret && caret < group.end);
+	if (inGroup) {
+		// Repeated groups follow their occurrence among the groups showing the same text.
+		const sameText = (group: Group) => group.text === inGroup.text;
+		const occurrence = before.groups.filter(sameText).indexOf(inGroup);
+		const target = after.groups.filter(sameText)[occurrence];
+		return target ? target.start + caret - inGroup.start : null;
 	}
-	const count = before.positions.filter((position) => position < caret).length;
+	let count = 0;
+	while (count < before.positions.length && before.positions[count] < caret) count++;
 	const typedFrom = count > 0 ? before.positions[count - 1] + 1 : 0;
 	let at = count > 0 ? after.positions[count - 1] + 1 : 0;
 	// The spaces and breaks after that letter come along; a group there comes along too when the redraw left it there.
+	let nextGroup = before.groups.findIndex((group) => group.start >= typedFrom);
 	for (let index = typedFrom; index < caret; index++) {
-		const group = before.byStart.get(index);
-		if (group) {
-			const text = typed.slice(group.start, group.end);
+		const group = before.groups[nextGroup];
+		if (group?.start === index) {
+			nextGroup++;
 			let next = at;
 			while (next < displayed.length && displayed[next] === " ") next++;
-			if (displayed.startsWith(text, next)) at = next + text.length;
+			if (displayed.startsWith(group.text, next)) at = next + group.text.length;
 			index = group.end - 1;
 			continue;
 		}

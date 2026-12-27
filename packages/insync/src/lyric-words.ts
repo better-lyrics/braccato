@@ -1,5 +1,5 @@
-import { wordsFromSpaced } from "./word-spaced-words";
-import { textParts } from "./word-text-parts";
+import { newWordId } from "./word-id";
+import { type TextPart, textParts } from "./word-text-parts";
 import type { WordTiming } from "./word-timing";
 
 // -- Constants ----------------------------------------------------------------
@@ -11,7 +11,8 @@ const SHORTEST_SEEDED_WORD = 0.001;
 // -- Functions ----------------------------------------------------------------
 
 function splitIntoWords(text: string, splitChar: string): string[] {
-	return splitIntoWordsWithMeta(text, splitChar).parts;
+	if (!text.includes(splitChar)) return text.match(/\S+/g) ?? [];
+	return textParts(text, splitChar).map((part) => part.text);
 }
 
 function splitIntoWordsWithMeta(text: string, splitChar: string): { parts: string[]; trailingSpace: boolean[] } {
@@ -22,41 +23,37 @@ function splitIntoWordsWithMeta(text: string, splitChar: string): { parts: strin
 	};
 }
 
+// Seeded words keep split joins, with one space between tokens and no trailing separator.
+function timedWord(parts: readonly TextPart[], index: number, begin: number, end: number): WordTiming {
+	const { text, sep, joinsNext } = parts[index];
+	const space = sep !== "" && index < parts.length - 1;
+	return { text, begin, end, id: newWordId(), sep: space ? " " : "", joinsNext };
+}
+
 // Evenly timed parts of a text, as a line-synced line's span becomes words.
 function evenlyTimedWords(text: string, begin: number, end: number, splitChar: string): WordTiming[] {
-	const { parts, trailingSpace } = splitIntoWordsWithMeta(text, splitChar);
+	const parts = textParts(text, splitChar);
 	const wordDuration = (end - begin) / parts.length;
-	return wordsFromSpaced(
-		parts.map((part, i) => ({
-			text: trailingSpace[i] ? `${part} ` : part,
-			begin: begin + i * wordDuration,
-			end: begin + (i + 1) * wordDuration,
-		})),
-	);
+	return parts.map((_, i) => timedWord(parts, i, begin + i * wordDuration, begin + (i + 1) * wordDuration));
 }
 
 // -- Word Distribution --------------------------------------------------------
 
-function distributeWordsInLine(text: string, begin: number, end: number, splitChar: string): WordTiming[] {
-	const { parts: words, trailingSpace } = splitIntoWordsWithMeta(text, splitChar);
-	if (words.length === 0) return [];
-
-	const totalChars = words.reduce((sum, w) => sum + w.length, 0);
+function distributeParts(parts: readonly TextPart[], begin: number, end: number): WordTiming[] {
+	if (parts.length === 0) return [];
+	const totalChars = parts.reduce((sum, part) => sum + part.text.length, 0);
 	const duration = end - begin;
-
 	let currentTime = begin;
-	return wordsFromSpaced(
-		words.map((word, i) => {
-			const wordDuration = (word.length / totalChars) * duration;
-			const wordTiming = {
-				text: trailingSpace[i] ? `${word} ` : word,
-				begin: currentTime,
-				end: currentTime + wordDuration,
-			};
-			currentTime += wordDuration;
-			return wordTiming;
-		}),
-	);
+	return parts.map((part, index) => {
+		const start = currentTime;
+		const wordDuration = (part.text.length / totalChars) * duration;
+		currentTime += wordDuration;
+		return timedWord(parts, index, start, currentTime);
+	});
+}
+
+function distributeWordsInLine(text: string, begin: number, end: number, splitChar: string): WordTiming[] {
+	return distributeParts(textParts(text, splitChar), begin, end);
 }
 
 // -- BG Word Creation ---------------------------------------------------------
@@ -68,11 +65,12 @@ function createInitialBgWords(
 	splitChar: string,
 	songEnd = Number.POSITIVE_INFINITY,
 ): WordTiming[] {
-	const wordCount = splitIntoWords(backgroundText, splitChar).length;
+	const parts = textParts(backgroundText, splitChar);
+	const wordCount = parts.length;
 	if (wordCount === 0) return [];
 	const resolvedEnd = Math.min(end ?? begin + wordCount * DEFAULT_BG_WORD_DURATION, songEnd);
 	if (resolvedEnd - begin < wordCount * SHORTEST_SEEDED_WORD) return [];
-	return distributeWordsInLine(backgroundText, begin, resolvedEnd, splitChar);
+	return distributeParts(parts, begin, resolvedEnd);
 }
 
 // A span for a background that must be timed: it ends by the song's end and starts early enough to last a millisecond.
@@ -94,7 +92,7 @@ function createInitialBgSpan(
 	splitChar: string,
 	songEnd = Number.POSITIVE_INFINITY,
 ): { begin: number; end: number } | null {
-	const wordCount = splitIntoWords(backgroundText, splitChar).length;
+	const wordCount = textParts(backgroundText, splitChar).length;
 	if (wordCount === 0) return null;
 	return spanWithRoom(begin, end ?? begin + wordCount * DEFAULT_BG_WORD_DURATION, songEnd);
 }

@@ -1,3 +1,4 @@
+import type { BackgroundLanguage, LanguageSide } from "./language";
 import { validateTransliterationAlignment } from "./language-align";
 import { lineTransliteration } from "./language-line-languages";
 import type { LyricLine } from "./line";
@@ -22,34 +23,26 @@ interface LanguageAlignmentErrorItem {
 function getLanguageAlignmentErrors(line: LyricLine, splitChar: string): LanguageAlignmentError[] {
 	const errors: LanguageAlignmentError[] = [];
 	const track = lineTransliteration(line);
-	const transliteration = validateTransliterationAlignment(
-		lineText(line, splitChar),
-		track?.main.text ?? "",
-		roleWords(line, "main"),
-		track?.main.pieces,
-	);
-	if (transliteration) errors.push({ field: "transliteration", message: transliteration });
-
+	if (track == null) return errors;
+	const check = (side: LanguageSide, text: string, reading: BackgroundLanguage) => {
+		const message = validateTransliterationAlignment(text, reading.text ?? "", roleWords(line, side), reading.pieces);
+		if (message) errors.push({ field: side === "main" ? "transliteration" : "background-transliteration", message });
+	};
+	check("main", lineText(line, splitChar), track.main);
 	const background = backgroundText(line, splitChar);
-	if (background) {
-		const backgroundError = validateTransliterationAlignment(
-			background,
-			track?.bg?.text ?? "",
-			roleWords(line, "bg"),
-			track?.bg?.pieces,
-		);
-		if (backgroundError) errors.push({ field: "background-transliteration", message: backgroundError });
-	}
+	if (background && track.bg) check("bg", background, track.bg);
 	return errors;
 }
 
 const cachedLanguageAlignmentErrors = memoBySplitCharacter(getLanguageAlignmentErrors);
 
 function getLanguageAlignmentErrorItems(lines: LyricLine[], splitChar: string): LanguageAlignmentErrorItem[] {
-	return lines.flatMap((line, lineIndex) => {
+	const items: LanguageAlignmentErrorItem[] = [];
+	lines.forEach((line, lineIndex) => {
 		const errors = cachedLanguageAlignmentErrors(line, splitChar);
-		return errors.length > 0 ? [{ lineId: line.id, lineIndex, text: lineText(line, splitChar), errors }] : [];
+		if (errors.length) items.push({ lineId: line.id, lineIndex, text: lineText(line, splitChar), errors });
 	});
+	return items;
 }
 
 export { getLanguageAlignmentErrorItems, getLanguageAlignmentErrors };

@@ -1,6 +1,6 @@
 import { type SpacedWord, wordsFromSpaced } from "../word-spaced-words";
 import type { WordTiming } from "../word-timing";
-import { LYRIC_ROLES, UNBOUND_NAMESPACE_PREFIX } from "./modelled";
+import { LYRIC_ROLES, UNBOUND_NAMESPACE_PREFIX, elementRole, isLyricTextElement } from "./modelled";
 import { syllableCapture } from "./passthrough-read";
 import { parseTtmlTimestamp } from "./timestamp";
 import { type XmlReadResult, readXmlDocument } from "./xml-read";
@@ -25,30 +25,24 @@ function declareMissingNamespaces(content: string): string {
 		declared.add(match[1]);
 	}
 
-	const used = new Set<string>();
-	for (const match of content.matchAll(ELEMENT_PREFIX_REGEX)) {
-		used.add(match[1]);
+	let additions = "";
+	for (const pattern of [ELEMENT_PREFIX_REGEX, ATTRIBUTE_PREFIX_REGEX]) {
+		for (const [, prefix] of content.matchAll(pattern)) {
+			if (declared.has(prefix)) continue;
+			declared.add(prefix);
+			additions += ` xmlns:${prefix}="${UNBOUND_NAMESPACE_PREFIX}${prefix}"`;
+		}
 	}
-	for (const match of content.matchAll(ATTRIBUTE_PREFIX_REGEX)) {
-		used.add(match[1]);
-	}
-
-	const missing: string[] = [];
-	for (const prefix of used) {
-		if (!declared.has(prefix)) missing.push(prefix);
-	}
-	if (missing.length === 0) return content;
-
-	const additions = missing.map((prefix) => ` xmlns:${prefix}="${UNBOUND_NAMESPACE_PREFIX}${prefix}"`).join("");
-	const patchedRootTag = rootTag.replace(/>$/, `${additions}>`);
-	return content.replace(rootTag, patchedRootTag);
+	if (!additions) return content;
+	return content.replace(rootTag, `${rootTag.slice(0, -1)}${additions}>`);
 }
 
 // The document the reader reads; one pasted with JSON escapes is unescaped only when it does not parse as written.
 function parseTtmlDocument(content: string): XmlReadResult {
 	const asWritten = readXmlDocument(declareMissingNamespaces(content));
 	if (asWritten.ok) return asWritten;
-	return readXmlDocument(declareMissingNamespaces(content.replace(/\\"/g, '"').replace(/\\n/g, "\n")));
+	const unescaped = content.replace(/\\"/g, '"').replace(/\\n/g, "\n");
+	return unescaped === content ? asWritten : readXmlDocument(declareMissingNamespaces(unescaped));
 }
 
 function readExplicitFlag(el: XmlReadElement): boolean {
@@ -56,8 +50,7 @@ function readExplicitFlag(el: XmlReadElement): boolean {
 		const local = (attr.localName ?? attr.name).toLowerCase();
 		if (local === "explicit" || local === "obscene") {
 			const raw = (attr.value ?? "").trim().toLowerCase();
-			if (raw === "" || raw === "true" || raw === "1" || raw === "yes") return true;
-			return false;
+			return raw === "" || raw === "true" || raw === "1" || raw === "yes";
 		}
 	}
 	return false;
@@ -65,36 +58,29 @@ function readExplicitFlag(el: XmlReadElement): boolean {
 
 function extractTimedWords(parent: XmlReadElement, excludeContainer?: XmlReadElement | null): WordTiming[] {
 	const words: SpacedWord[] = [];
+	let lastEnd = "";
+	let lastEndTime = 0;
 
 	for (const node of parent.childNodes) {
-		if (node.kind === "element") {
-			const el = node;
-			const role = el.getAttribute("ttm:role") || el.getAttributeNS("http://www.w3.org/ns/ttml#metadata", "role");
-
-			// Skip x-bg containers (handled separately), translations and romanization
-			if (LYRIC_ROLES.has(role ?? "") || excludeContainer?.contains(el)) continue;
-
-			// Handle span with timing
-			if (el.tagName.toLowerCase() === "span" && el.hasAttribute("begin")) {
-				const begin = parseTtmlTimestamp(el.getAttribute("begin") ?? "");
-				const end = parseTtmlTimestamp(el.getAttribute("end") ?? "");
-				const { text, passthrough } = syllableCapture(el);
-				if (text.trim()) {
-					const word: SpacedWord = { text, begin, end, ...(passthrough && { passthrough }) };
-					if (readExplicitFlag(el)) word.explicit = true;
-					words.push(word);
-				}
-			}
-		} else if (node.kind === "text") {
-			// Whitespace between spans - append to preceding word
-			const content = node.text;
-			if (/\s/.test(content) && words.length > 0) {
-				const lastWord = words[words.length - 1];
-				if (!lastWord.text.endsWith(" ")) {
-					lastWord.text += " ";
-				}
-			}
+		if (node.kind === "text") {
+			const last = words[words.length - 1];
+			if (last && /\s/.test(node.text) && !last.text.endsWith(" ")) last.text += " ";
+			continue;
 		}
+		if (node.kind !== "element" || !isLyricTextElement(node)) continue;
+		if (LYRIC_ROLES.has(elementRole(node) ?? "") || excludeContainer?.contains(node)) continue;
+
+		const start = node.getAttribute("begin");
+		if (start === null) continue;
+		const begin = start === lastEnd ? lastEndTime : parseTtmlTimestamp(start);
+		lastEnd = node.getAttribute("end") ?? "";
+		lastEndTime = parseTtmlTimestamp(lastEnd);
+		const { text, passthrough } = syllableCapture(node);
+		if (!text.trim()) continue;
+
+		const word: SpacedWord = { text, begin, end: lastEndTime, ...(passthrough && { passthrough }) };
+		if (readExplicitFlag(node)) word.explicit = true;
+		words.push(word);
 	}
 
 	return wordsFromSpaced(words);

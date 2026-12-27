@@ -3,6 +3,7 @@ import { sharesTiming } from "./group-shared-timing";
 import { isLinked } from "./instance-predicates";
 import type { LineUpdate, LyricLine } from "./line";
 import { backgroundText, lineText } from "./line-text";
+import { lineLookup } from "./selection-resolve";
 
 // -- Functions ----------------------------------------------------------------
 
@@ -14,11 +15,11 @@ function withReorderDetaches(
 	updates: readonly LineUpdate[],
 	splitChar: string,
 ): { updates: LineUpdate[]; detachedIds: string[] } {
-	const byId = new Map(lines.map((line) => [line.id, line]));
+	const byId = lineLookup(lines, updates.length);
 	const groupsById = new Map(groups.map((group) => [group.id, group]));
 	const detachedIds: string[] = [];
 	const detached = updates.map((update) => {
-		const line = byId.get(update.id);
+		const line = byId(update.id);
 		if (!line || !isLinked(line) || line.detached) return update;
 		if (sharesTiming(groupsById.get(line.groupId), line.instanceIdx)) return update;
 		const after = { ...line, ...update.updates };

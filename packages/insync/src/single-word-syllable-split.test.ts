@@ -137,3 +137,11 @@ describe("splitWordIntoSyllables", () => {
 		expect(result[1]).toMatchObject({ text: "bc", sep: "" });
 	});
 });
+
+it("ignores duplicate and out-of-range boundaries while preserving inner and outer separators", () => {
+	const piece = { text: "aa- bb", joinerAfter: "  " };
+	expect(splitSyllablePieces(piece, [6, 2, -1, 2, 0, 21], 2)).toEqual([
+		{ text: "aa", joinerAfter: "- " },
+		{ text: "bb", joinerAfter: "  " },
+	]);
+});

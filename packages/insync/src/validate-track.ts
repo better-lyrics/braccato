@@ -1,3 +1,4 @@
+import type { SavedSyllable } from "./saved-line";
 import type { SyllableTrack } from "./track";
 
 // -- Types --------------------------------------------------------------------
@@ -31,28 +32,49 @@ function isWarningRule(rule: string): boolean {
 
 // -- Validation ---------------------------------------------------------------
 
+// Ignore a non-finite time when checking the next syllable against its predecessor.
+function checkSpan(
+	begin: number,
+	end: number,
+	add: (rule: TrackRule) => void,
+	previousEnd?: number,
+	finite = Number.isFinite(begin) && Number.isFinite(end),
+): number | undefined {
+	if (!finite) {
+		add("non-finite-time");
+		return previousEnd;
+	}
+	if (begin < 0) add("negative-begin");
+	if (begin > end) add("begin-after-end");
+	if (previousEnd !== undefined && begin < previousEnd) add("overlaps-previous");
+	return end;
+}
+
+function checkSyllables(
+	track: SyllableTrack | readonly SavedSyllable[],
+	source: "saved" | "track",
+	report: (rule: TrackRule, index: number) => void,
+): void {
+	let previousEnd: number | undefined;
+	let index = 0;
+	const add = (rule: TrackRule) => report(rule, index);
+	for (; index < track.length; index++) {
+		if (!(index in track)) continue;
+		const { text, span, joinsNext } = track[index];
+		if (text === "") add("empty-text");
+		if (span) previousEnd = checkSpan(span[0], span[1], add, previousEnd, span.every(Number.isFinite));
+		if (index === track.length - 1 && (source === "saved" ? joinsNext === true : joinsNext)) add("last-joins-next");
+	}
+}
+
 function validateTrack(track: SyllableTrack): TrackReport {
 	const errors: TrackFinding[] = [];
 	const warnings: TrackFinding[] = [];
-	const report = (index: number, rule: TrackRule) => (isWarningRule(rule) ? warnings : errors).push({ index, rule });
-	let previousEnd: number | undefined;
-	track.forEach((syllable, index) => {
-		if (syllable.text === "") errors.push({ index, rule: "empty-text" });
-		if (syllable.span && !syllable.span.every(Number.isFinite)) {
-			errors.push({ index, rule: "non-finite-time" });
-		} else if (syllable.span) {
-			const [begin, end] = syllable.span;
-			if (begin < 0) errors.push({ index, rule: "negative-begin" });
-			if (begin > end) report(index, "begin-after-end");
-			if (previousEnd !== undefined && begin < previousEnd) report(index, "overlaps-previous");
-			previousEnd = end;
-		}
-		if (index === track.length - 1 && syllable.joinsNext) errors.push({ index, rule: "last-joins-next" });
-	});
+	checkSyllables(track, "track", (rule, index) => (isWarningRule(rule) ? warnings : errors).push({ index, rule }));
 	return { errors, warnings };
 }
 
 // -- Exports ------------------------------------------------------------------
 
-export { isWarningRule, validateTrack };
+export { checkSpan, checkSyllables, isWarningRule, validateTrack };
 export type { TrackRule };

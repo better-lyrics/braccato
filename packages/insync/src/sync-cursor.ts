@@ -116,10 +116,7 @@ function previousSlot(
 function slotBounds(lines: readonly LyricLine[], slot: SyncSlot): { begin: number; end: number } | null {
 	const line = lines[slot.lineIndex];
 	if (!line) return null;
-	if (slot.wordIndex === null) {
-		const bounds = mainBounds(line);
-		return bounds ? { begin: bounds.begin, end: bounds.end } : null;
-	}
+	if (slot.wordIndex === null) return mainBounds(line);
 	const word = timedSyllables(mainTrack(line))[slot.wordIndex];
 	return word ? { begin: word.begin, end: word.end } : null;
 }

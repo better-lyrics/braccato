@@ -45,14 +45,17 @@ interface JoinedText {
 // misread word to switch the load to ids.
 function groupIdsForJoins(words: readonly JoinedText[]): (string | undefined)[] {
 	const joins = words.map((word, index) => index < words.length - 1 && word.joinsNext);
-	const read = joinsFromWords(words.map(({ text }) => ({ text })));
+	const read = words.map((_, index) => joinsNextBySpace(words, index));
 	const misread = read.findIndex((joinsNext, index) => joinsNext !== joins[index]);
 	if (misread === -1) return words.map(() => undefined);
+	const anyJoined = joins.some(Boolean);
 	let run = 0;
-	const runOf = joins.map((_, index) => (index > 0 && !joins[index - 1] ? ++run : run));
-	const joined = joins.map((joinsNext, index) => joinsNext || (index > 0 && joins[index - 1]));
-	const anyJoined = joined.some(Boolean);
-	return runOf.map((r, index) => ((anyJoined ? joined[index] : index === misread) ? `w${r}` : undefined));
+	return joins.map((joinsNext, index) => {
+		const joinsPrevious = index > 0 && joins[index - 1];
+		if (index > 0 && !joinsPrevious) run++;
+		const needsId = anyJoined ? joinsNext || joinsPrevious : index === misread;
+		return needsId ? `w${run}` : undefined;
+	});
 }
 
 function syllablesFromWords(words: readonly WordsInput[]): SyllableTrack {

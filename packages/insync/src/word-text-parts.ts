@@ -17,11 +17,14 @@ const TOKEN_AND_SPACE = /(\S+)(\s*)/g;
 function textParts(text: string, splitChar: string): TextPart[] {
 	const parts: TextPart[] = [];
 	for (const [, token, space] of text.matchAll(TOKEN_AND_SPACE)) {
-		const pieces = token.split(splitChar).filter((piece) => piece.length > 0);
-		pieces.forEach((piece, index) => {
+		const pieces =
+			typeof splitChar === "string" && !token.includes(splitChar)
+				? [token]
+				: token.split(splitChar).filter((piece) => piece.length > 0);
+		for (let index = 0; index < pieces.length; index++) {
 			const endsToken = index === pieces.length - 1;
-			parts.push({ text: piece, sep: endsToken ? space : "", joinsNext: !endsToken });
-		});
+			parts.push({ text: pieces[index], sep: endsToken ? space : "", joinsNext: !endsToken });
+		}
 	}
 	return parts;
 }

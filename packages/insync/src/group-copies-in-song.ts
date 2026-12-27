@@ -4,14 +4,25 @@ import { isLinked } from "./instance-predicates";
 import type { LyricLine } from "./line";
 import { effectiveBounds } from "./line-bounds";
 import { isSpanTimed, timedSyllables } from "./line-track";
+import type { Bounds } from "./word-bounds";
 
 // -- Helpers ------------------------------------------------------------------
 
-function timesOf(line: LyricLine): number[] {
-	return line.tracks.flatMap((track) => [
-		...(isSpanTimed(track) ? [track.begin, track.end] : []),
-		...timedSyllables(track).flatMap((syllable) => [syllable.begin, syllable.end]),
-	]);
+// Imported spans can be reversed or out of order, so both ends contribute to both limits.
+function copyBounds(lines: readonly LyricLine[], indices: readonly number[]): Bounds | null {
+	let begin = Number.POSITIVE_INFINITY;
+	let end = Number.NEGATIVE_INFINITY;
+	const include = (span: Bounds) => {
+		begin = Math.min(begin, span.begin, span.end);
+		end = Math.max(end, span.begin, span.end);
+	};
+	for (const index of indices) {
+		lines[index].tracks.forEach((track) => {
+			if (isSpanTimed(track)) include(track);
+			timedSyllables(track).forEach(include);
+		});
+	}
+	return begin > end ? null : { begin, end };
 }
 
 // The least move that puts [first, last] inside the song; one longer than the song starts at zero.
@@ -41,15 +52,17 @@ function withCopiesInSong(lines: LyricLine[], copied: ReadonlySet<string>, songE
 	lines.forEach((line, index) => {
 		if (!isLinked(line) || line.detached) return;
 		const key = instanceKey(line.groupId, line.instanceIdx);
-		if (copied.has(key)) indicesByInstance.set(key, [...(indicesByInstance.get(key) ?? []), index]);
+		if (!copied.has(key)) return;
+		const indices = indicesByInstance.get(key);
+		if (indices) indices.push(index);
+		else indicesByInstance.set(key, [index]);
 	});
 	let fitted = lines;
 	const moved: { key: string; first: number; last: number }[] = [];
 	for (const [key, indices] of indicesByInstance) {
-		const times = indices.flatMap((index) => timesOf(lines[index]));
-		if (times.length === 0) continue;
-		const first = Math.min(...times);
-		const last = Math.max(...times);
+		const bounds = copyBounds(lines, indices);
+		if (!bounds) continue;
+		const { begin: first, end: last } = bounds;
 		const shift = shiftIntoSong(first, last, songEnd);
 		if (shift === 0) continue;
 		if (fitted === lines) fitted = [...lines];

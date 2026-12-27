@@ -106,6 +106,23 @@ describe("validateDoc", () => {
 		expect(validateDoc(late, { songEnd: 10 }).errors).toEqual([{ node: "instance chorus:1", rule: "out-of-song" }]);
 	});
 
+	it("checks a replacement's finite ends to the millisecond even when its last time is invalid", () => {
+		const original = doc();
+		const replacement = line("chorus-2", [syllable("a", "A", 9, 10.0004), syllable("b", "B", 10, Number.NaN)]);
+		const song = doc({
+			instances: {
+				...original.instances,
+				"chorus:1": { ...original.instances["chorus:1"], replaced: { 0: replacement } },
+			},
+		});
+		const invalid = { node: "instance chorus:1:0", rule: "non-finite-time" };
+		expect(validateDoc(song, { songEnd: 10 })).toEqual({ errors: [invalid], warnings: [] });
+		expect(validateDoc(song, { songEnd: 9.999 }).errors).toEqual([
+			invalid,
+			{ node: "instance chorus:1", rule: "out-of-song" },
+		]);
+	});
+
 	it("reports body slots that flatten to nothing or that an instance places twice", () => {
 		const verseTemplate: TemplateLine = { ...line("chorus-3", [syllable("w3", "Harbour", 0, 0.6)]), slot: 1 };
 		const report = validateDoc(
@@ -150,6 +167,25 @@ describe("validateDoc", () => {
 			{ songEnd: 10 },
 		);
 		expect(report.errors).toEqual([{ node: "instance chorus:0:0", rule: "negative-begin" }]);
+	});
+
+	it("checks template text once and compares placed syllables at millisecond precision", () => {
+		const template = {
+			...line("chorus-1", [
+				syllable("a", "", 0, 0.6),
+				syllable("b", "b", Number.NaN, 1),
+				syllable("c", "c", 0.5996, 0.8),
+			]),
+			slot: 0,
+		};
+		expect(validateDoc(doc({ templates: { chorus: [template] } }))).toEqual({
+			errors: [
+				{ node: "instance chorus:0:0", rule: "non-finite-time" },
+				{ node: "instance chorus:1:0", rule: "non-finite-time" },
+				{ node: "template chorus:0", rule: "empty-text" },
+			],
+			warnings: [],
+		});
 	});
 
 	it("checks the times an instance keeps itself", () => {

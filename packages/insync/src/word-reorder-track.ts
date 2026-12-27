@@ -16,17 +16,24 @@ function reorderWordTrack(
 	timeDelta: number,
 	range: TimeRange,
 ): WordTiming[] {
-	const moving = track.filter((_, index) => draggedIndices.has(index));
-	const earliest = Math.min(...moving.map((word) => word.begin));
-	const latest = Math.max(...moving.map((word) => word.end));
-	// The dragged words move as one block, so clamping never reorders them.
-	const delta = Math.max(range.min - earliest, Math.min(range.max - latest, timeDelta));
+	let earliest = Number.POSITIVE_INFINITY;
+	let latest = Number.NEGATIVE_INFINITY;
 	const dragged: WordTiming[] = [];
 	const rest: WordTiming[] = [];
 	track.forEach((word, index) => {
-		if (draggedIndices.has(index)) dragged.push({ ...word, begin: word.begin + delta, end: word.end + delta });
-		else rest.push({ ...word });
+		if (draggedIndices.has(index)) {
+			earliest = Math.min(earliest, word.begin);
+			latest = Math.max(latest, word.end);
+			dragged.push({ ...word });
+		} else rest.push({ ...word });
 	});
+
+	// The dragged words move as one block, so clamping never reorders them.
+	const delta = Math.max(range.min - earliest, Math.min(range.max - latest, timeDelta));
+	for (const word of dragged) {
+		word.begin += delta;
+		word.end += delta;
+	}
 	return resolveOverlapsForward(mergeWordsIntoTrack(rest, dragged, [], { keepWordsWhole: true }), range.max);
 }
 

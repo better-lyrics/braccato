@@ -1,5 +1,5 @@
 import type { LyricRoot, Refusal } from "./commands/outcome";
-import { GROUP_COLORS, pickNextGroupColor } from "./group-colors";
+import { pickNextGroupColor } from "./group-colors";
 import { initialGroupSharing } from "./group-initial-sharing";
 import type { SharingOutcome } from "./group-shared-placement";
 import { withEvenSyllableSplits } from "./group-syllable-splits";
@@ -61,28 +61,19 @@ function planRepeatingSections(
 	if (starts.length < 2 || length < 1 || !coversFreeLines(root, starts, length)) return UNCHANGED;
 
 	const groupId = nextGroupId(root);
-	const usedColors = root.groups.map((g) => g.color);
-	const groupColor = color ?? pickNextGroupColor(usedColors.length > 0 ? usedColors : GROUP_COLORS.slice(0, 0));
+	const groupColor = color ?? pickNextGroupColor(root.groups.map((group) => group.color));
 	const groupLabel = label ?? `Group ${root.groups.length + 1}`;
 
 	const sortedStarts = starts.toSorted((a, b) => a - b);
-	const startToInstanceIdx = new Map(sortedStarts.map((start, index) => [start, index]));
-
-	const evenedLines = withEvenSyllableSplits(root.lines, sortedStarts, length, splitChar);
-	if (!evenedLines) return { ...UNCHANGED, refusal: { reason: "uneven-syllable-splits" } };
-	const updatedLines = evenedLines.map((line, idx) => {
-		for (const start of sortedStarts) {
-			if (idx >= start && idx < start + length) {
-				return {
-					...line,
-					groupId,
-					instanceIdx: startToInstanceIdx.get(start) ?? 0,
-					templateLineIdx: idx - start,
-				};
-			}
+	const updatedLines = withEvenSyllableSplits(root.lines, sortedStarts, length, splitChar);
+	if (!updatedLines) return { ...UNCHANGED, refusal: { reason: "uneven-syllable-splits" } };
+	// The split planner returns a fresh array. Label just the selected, non-overlapping runs on it.
+	for (const [instanceIdx, start] of sortedStarts.entries()) {
+		for (let slot = 0; slot < length; slot++) {
+			const index = start + slot;
+			updatedLines[index] = { ...updatedLines[index], groupId, instanceIdx, templateLineIdx: slot };
 		}
-		return line;
-	});
+	}
 
 	const { group, lines, keptOwnTiming, replaced } = initialGroupSharing(
 		updatedLines,

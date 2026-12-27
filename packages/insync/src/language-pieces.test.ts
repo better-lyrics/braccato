@@ -6,8 +6,10 @@ import {
 	positionalPieces,
 	regroupedPieces,
 	trackPieces,
+	withOwnPieces,
 	withReadingsOf,
 } from "./language-pieces";
+import { languagesFromSaved, savedLanguages } from "./language-saved-languages";
 import { lineFromFields } from "./line-from-fields";
 import { DEFAULT_SPLIT_CHARACTER } from "./split-character-text";
 import { mergeWordRun } from "./word-merge-run";
@@ -25,6 +27,22 @@ const word = (id: string, text: string, sep: string, begin: number): WordTiming 
 const paperLanterns = () => [word("w1", "pa", "", 1), word("w2", "per", " ", 1.4), word("w3", "lanterns", "", 1.8)];
 
 describe("language pieces", () => {
+	it("round-trips gaps, empty joiners and background readings held separately", () => {
+		const syllables = { main: [{ id: "__proto__" }, { id: "gap" }, { id: "last" }], bg: [{ id: "b" }] };
+		const saved = {
+			transliteration: {
+				language: "ja-Latn",
+				origin: "manual" as const,
+				sourceFingerprint: "",
+				main: { text: "ao  sora", pieces: [{ text: "ao", joinerAfter: "" }, null, { text: "sora" }] },
+			},
+			heldReadings: { bg: [{ text: "uta" }] },
+		};
+		const languages = languagesFromSaved(saved, syllables) ?? {};
+		expect(Object.keys(languages.transliteration?.main.pieces ?? {})).toEqual(["__proto__", "last"]);
+		expect(savedLanguages(languages, syllables)).toStrictEqual(saved);
+	});
+
 	it("are keyed by syllable id and read back in syllable order", () => {
 		const words = paperLanterns();
 		const positional = [{ text: "pa", joinerAfter: "-" }, { text: "pe" }, undefined];
@@ -101,6 +119,18 @@ describe("language pieces", () => {
 		);
 		expect(trackPieces({ ...target, languages: withReadingsOf(target, source) }, "bg")).toEqual({
 			t1: { text: "sora" },
+		});
+		expect(withReadingsOf(source, target)).toBeUndefined();
+	});
+
+	it("holds a linked line's own readings when clearing the copied pieces removes the background", () => {
+		const heldReadings = { bg: { own: { text: "uta" } } };
+		const line = lineFromFields({ id: "a", agentId: "v1", text: "", languages: { heldReadings } }, "|");
+		const track = { language: "ja-Latn", origin: "manual" as const, sourceFingerprint: "", main: { text: "" } };
+		const bg = { pieces: { copied: { text: "kumo" } } };
+		expect(withOwnPieces({ transliteration: { ...track, bg } }, line)).toStrictEqual({
+			transliteration: track,
+			heldReadings,
 		});
 	});
 });

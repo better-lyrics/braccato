@@ -4,7 +4,6 @@ import { lineTransliteration } from "./language-line-languages";
 import { slicedPieces, trackPieces } from "./language-pieces";
 import { withConfirmedPieces } from "./language-review";
 import {
-	leadingUntimedSeparator,
 	normalizeTransliterationForEditing,
 	splitTransliterationAtBoundaries,
 } from "./language-transliteration-format";
@@ -17,22 +16,6 @@ import type { WordTiming } from "./word-timing";
 
 type SliceAlignment = { pieces: LanguagePieces | undefined } | { error: string };
 type LinePart = "main" | "background";
-
-// -- Helpers ------------------------------------------------------------------
-
-function contentPositions(value: string): number[] {
-	const positions: number[] = [];
-	for (let index = 0; index < value.length; index++) {
-		if (!leadingUntimedSeparator(value[index])) positions.push(index);
-	}
-	return positions;
-}
-
-function compact(value: string): string {
-	return contentPositions(value)
-		.map((index) => value[index])
-		.join("");
-}
 
 // -- Functions ----------------------------------------------------------------
 
@@ -51,7 +34,8 @@ function alignTransliterationToSlices(
 		return { error: `Expected ${words.length} slices, one per timed syllable, got ${slices.length}.` };
 	}
 	const text = normalizeTransliterationForEditing(rawText);
-	const positions = contentPositions(text);
+	const separators = /[-\u2010-\u2015\s]+/g;
+	const compact = (value: string) => value.replace(separators, "");
 	const compactSlices = slices.map(compact);
 	const emptyIndex = compactSlices.findIndex((slice) => !slice);
 	if (emptyIndex >= 0) {
@@ -61,10 +45,16 @@ function alignTransliterationToSlices(
 		return { error: `The slices must spell the reading "${text}" in order, ignoring spaces and dashes.` };
 	}
 	const boundaries: number[] = [];
-	let consumed = 0;
-	for (const slice of compactSlices.slice(0, -1)) {
-		consumed += slice.length;
-		boundaries.push(positions[consumed]);
+	// Move each boundary past the separators omitted from the compact slices.
+	let separator = separators.exec(text);
+	let position = 0;
+	for (let index = 0; index < compactSlices.length - 1; index++) {
+		position += compactSlices[index].length;
+		while (separator && separator.index <= position) {
+			position += separator[0].length;
+			separator = separators.exec(text);
+		}
+		boundaries.push(position);
 	}
 	return { pieces: slicedPieces(words, splitTransliterationAtBoundaries(text, boundaries), pieces) };
 }

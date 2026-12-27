@@ -9,33 +9,25 @@ import type { LyricLine } from "../line";
 import { backgroundText, lineText } from "../line-text";
 import { roleWords } from "../line-track";
 import type { WordTiming } from "../word-timing";
-import { ownLanguage, readInlineAlternates } from "./modelled";
+import { backgroundOf, elementRole, ownLanguage, readInlineAlternates, ttmlElements } from "./modelled";
 import { parseTtmlTimestamp } from "./timestamp";
 import type { XmlReadDocument, XmlReadElement } from "./xml-read-tree";
 
-const ITUNES_NS = "http://music.apple.com/lyric-ttml-internal";
-const TTM_NS = "http://www.w3.org/ns/ttml#metadata";
-
 const directChildren = (element: XmlReadElement, name: string) =>
-	Array.from(element.children).filter((child) => child.localName === name);
-const role = (element: XmlReadElement) => element.getAttribute("ttm:role") || element.getAttributeNS(TTM_NS, "role");
+	element.children.filter((child) => child.localName === name);
 const languageOf = (element: XmlReadElement, fallback: string) => ownLanguage(element) || fallback;
 
 function textWithoutBackground(element: XmlReadElement): string {
 	let text = "";
 	for (const node of element.childNodes) {
 		if (node.kind === "text") text += node.text;
-		else if (node.kind === "element" && role(node) !== "x-bg") text += node.textContent;
+		else if (node.kind === "element" && elementRole(node) !== "x-bg") text += node.textContent;
 	}
 	return text.trim();
 }
 
-function decodeTransliterationText(rawText: string): string {
-	return normalizeTransliterationForEditing(rawText);
-}
-
 function directTimedSpans(element: XmlReadElement): XmlReadElement[] {
-	return directChildren(element, "span").filter((span) => span.hasAttribute("begin"));
+	return element.children.filter((child) => child.localName === "span" && child.hasAttribute("begin"));
 }
 
 function mappedPiecesFromSpans(
@@ -91,9 +83,7 @@ function parseTranslations(
 			const index = key ? lineIndexByKey.get(key) : undefined;
 			if (index === undefined) continue;
 			const line = lines[index];
-			const sidecarBackground = Array.from(textElement.getElementsByTagName("span")).find(
-				(span) => role(span) === "x-bg",
-			);
+			const sidecarBackground = backgroundOf(textElement);
 			const translatedBackground = sidecarBackground?.textContent.trim() || undefined;
 			const translation: LineLanguage = {
 				language,
@@ -163,10 +153,11 @@ function parseTransliterations(
 			const key = textElement.getAttribute("for");
 			const index = key ? lineIndexByKey.get(key) : undefined;
 			if (index === undefined) continue;
-			const background =
-				Array.from(textElement.getElementsByTagName("span")).find((span) => role(span) === "x-bg") ?? null;
-			const text = decodeTransliterationText(textWithoutBackground(textElement));
-			const romanBackground = background ? decodeTransliterationText(background.textContent) || undefined : undefined;
+			const background = backgroundOf(textElement) ?? null;
+			const text = normalizeTransliterationForEditing(textWithoutBackground(textElement));
+			const romanBackground = background
+				? normalizeTransliterationForEditing(background.textContent) || undefined
+				: undefined;
 			lines[index] = withTransliteration(
 				lines[index],
 				language,
@@ -185,11 +176,11 @@ function parseTransliterations(
 // -- Inline -------------------------------------------------------------------
 
 // The text of each inline span of a role the reader takes from a container, by language.
-function inlineTexts(container: XmlReadElement | null, wantedRole: string): Map<string, string> {
+function inlineTexts(alternates: ReadonlyMap<XmlReadElement, string> | null, wantedRole: string): Map<string, string> {
 	const texts = new Map<string, string>();
-	for (const [span, language] of container ? readInlineAlternates(container) : []) {
+	for (const [span, language] of alternates ?? []) {
 		const text = span.textContent.trim();
-		if (role(span) === wantedRole && text) texts.set(language, text);
+		if (elementRole(span) === wantedRole && text) texts.set(language, text);
 	}
 	return texts;
 }
@@ -201,8 +192,11 @@ function withInlineAlternates(
 	background: XmlReadElement | null,
 	splitChar: string,
 ): LyricLine {
-	const main = inlineTexts(paragraph, "x-translation");
-	const bg = inlineTexts(background, "x-translation");
+	const mainSpans = readInlineAlternates(paragraph);
+	const bgSpans = background && readInlineAlternates(background);
+	if (!mainSpans.size && !bgSpans?.size) return line;
+	const main = inlineTexts(mainSpans, "x-translation");
+	const bg = inlineTexts(bgSpans, "x-translation");
 	const translations: LineTranslations = {};
 	for (const language of new Set([...main.keys(), ...bg.keys()])) {
 		const bgText = bg.get(language);
@@ -219,13 +213,13 @@ function withInlineAlternates(
 		};
 	}
 	const withTranslations = main.size + bg.size > 0 ? { ...line, ...withLanguages(line, { translations }) } : line;
-	const romanMain = inlineTexts(paragraph, "x-roman");
-	const romanBg = inlineTexts(background, "x-roman");
+	const romanMain = inlineTexts(mainSpans, "x-roman");
+	const romanBg = inlineTexts(bgSpans, "x-roman");
 	const [romanLanguage] = [...romanMain.keys(), ...romanBg.keys()];
 	if (romanLanguage === undefined) return withTranslations;
-	const text = decodeTransliterationText(romanMain.get(romanLanguage) ?? "");
+	const text = normalizeTransliterationForEditing(romanMain.get(romanLanguage) ?? "");
 	const romanBackground = romanBg.has(romanLanguage)
-		? decodeTransliterationText(romanBg.get(romanLanguage) ?? "") || undefined
+		? normalizeTransliterationForEditing(romanBg.get(romanLanguage) ?? "") || undefined
 		: undefined;
 	return withTransliteration(withTranslations, romanLanguage, text, romanBackground, { main: [], bg: [] }, splitChar);
 }
@@ -236,8 +230,7 @@ function parseTtmlAlternates(
 	lineIndexByKey: Map<string, number>,
 	splitChar: string,
 ): void {
-	const root =
-		doc.getElementsByTagName("iTunesMetadata")[0] ?? doc.getElementsByTagNameNS(ITUNES_NS, "iTunesMetadata")[0];
+	const root = ttmlElements(doc).iTunesMetadata;
 	if (!root) return;
 	parseTranslations(root, lines, lineIndexByKey, splitChar);
 	parseTransliterations(root, lines, lineIndexByKey, splitChar);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type LineageCounterpart, lineageByText, syllableLineage } from "./group-syllable-lineage";
+import { type LineageCounterpart, lineageByLetters, lineageByText, syllableLineage } from "./group-syllable-lineage";
 import type { Syllable } from "./line";
 
 const syllable = (id: string, text: string, begin?: number, end?: number): Syllable =>
@@ -182,4 +182,16 @@ describe("lineageByText", () => {
 		);
 		expect(tooShort[1]).toEqual(["I", 1, 1.001]);
 	});
+});
+
+it("maps split letters across a gap and stops at the first untimed edge", () => {
+	const own = [syllable("a", "a 🌟", 1, 3), syllable("b", "b", 5, 6), syllable("c", "c")];
+	const split = ["a", "🌟", "b", "c"].map((text) => syllable(text, text));
+	const carried = lineageByLetters(split, own, () => undefined);
+	expect(carried && spans(carried)).toEqual([
+		["a", 1, 2],
+		["🌟", 2, 3],
+		["b", 5, 6],
+		["c", undefined, undefined],
+	]);
 });

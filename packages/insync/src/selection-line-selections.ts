@@ -11,9 +11,11 @@ const TRACKS = ["word", "bg"] as const;
 // -- Functions ----------------------------------------------------------------
 
 function lineWordSelections(line: LyricLine, splitChar: string): SyllableAddress[] {
-	return TRACKS.flatMap((type) =>
-		drawnSyllables(line, trackRole(type), splitChar).map((word) => addressOf(line, type, word)),
-	);
+	const selections: SyllableAddress[] = [];
+	for (const type of TRACKS) {
+		for (const word of drawnSyllables(line, trackRole(type), splitChar)) selections.push(addressOf(line, type, word));
+	}
+	return selections;
 }
 
 // -- Exports ------------------------------------------------------------------

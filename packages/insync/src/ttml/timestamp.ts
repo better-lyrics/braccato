@@ -4,27 +4,24 @@ function parseTtmlTimestamp(timestamp: string): number {
 	// Format: HH:MM:SS.mmm or MM:SS.mmm or SS.mmm
 	if (!timestamp) return 0;
 
-	const parts = timestamp.split(":");
-	if (parts.length === 3) {
-		// HH:MM:SS.mmm
-		const hours = Number.parseInt(parts[0], 10);
-		const minutes = Number.parseInt(parts[1], 10);
-		const [secs, ms] = parts[2].split(".");
-		const seconds = Number.parseInt(secs, 10);
-		const millis = ms ? Number.parseInt(ms.padEnd(3, "0"), 10) : 0;
-		return hours * 3600 + minutes * 60 + seconds + millis / 1000;
+	// parseInt stops at the next separator, so a timed span needs no arrays of split fields.
+	let rest = timestamp;
+	let seconds = Number.parseInt(rest, 10);
+	const first = timestamp.indexOf(":");
+	if (first !== -1) {
+		const second = timestamp.indexOf(":", first + 1);
+		if (second === -1) {
+			rest = timestamp.slice(first + 1);
+			seconds = seconds * 60 + Number.parseInt(rest, 10);
+		} else if (timestamp.indexOf(":", second + 1) === -1) {
+			const minutes = Number.parseInt(timestamp.slice(first + 1), 10);
+			rest = timestamp.slice(second + 1);
+			seconds = seconds * 3600 + minutes * 60 + Number.parseInt(rest, 10);
+		}
 	}
-	if (parts.length === 2) {
-		// MM:SS.mmm
-		const minutes = Number.parseInt(parts[0], 10);
-		const [secs, ms] = parts[1].split(".");
-		const seconds = Number.parseInt(secs, 10);
-		const millis = ms ? Number.parseInt(ms.padEnd(3, "0"), 10) : 0;
-		return minutes * 60 + seconds + millis / 1000;
-	}
-	// SS.mmm
-	const [secs, ms] = timestamp.split(".");
-	const seconds = Number.parseInt(secs, 10);
+	const dot = rest.indexOf(".");
+	const nextDot = rest.indexOf(".", dot + 1);
+	const ms = dot === -1 ? "" : rest.slice(dot + 1, nextDot === -1 ? undefined : nextDot);
 	const millis = ms ? Number.parseInt(ms.padEnd(3, "0"), 10) : 0;
 	return seconds + millis / 1000;
 }
