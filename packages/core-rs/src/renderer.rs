@@ -566,6 +566,8 @@ pub struct View {
     host_checked_ms: f64,
     viewport: Viewport,
     canvas_size: (f32, f32),
+    /// The height over which the sticky canvas can follow the lyrics.
+    canvas_content_height: f32,
     bleed_left: f32,
     /// Seconds of playback the passive scroll has accumulated, and the frame it last advanced on.
     passive: (f64, Option<f64>),
@@ -697,6 +699,7 @@ impl View {
             host_checked_ms: 0.0,
             viewport: Viewport::default(),
             canvas_size: (0.0, 0.0),
+            canvas_content_height: 0.0,
             bleed_left: 0.0,
             passive: (0.0, None),
             dpr: 1.0,
@@ -1375,7 +1378,7 @@ impl View {
     /// Where the canvas's top is in the lyrics, for a scroll position: it sticks to the view's top,
     /// within the lyrics.
     fn canvas_top_at(&self, scroll_top: f32) -> f32 {
-        let content = self.outer_sizes[0].1 as f32;
+        let content = self.canvas_content_height;
         (scroll_top - self.host_top_in_scroll).clamp(0.0, (content - self.canvas_size.1).max(0.0))
     }
 
@@ -2024,11 +2027,15 @@ impl View {
             }
         };
         // An element that is its own scroller does not move with its scroll position.
-        let moves = if self.scrolls_itself() { 0.0 } else { scroll_top };
+        let self_scrolling = self.scrolls_itself();
+        let moves = if self_scrolling { 0.0 } else { scroll_top };
         self.host_top_in_scroll = host_rect.top() as f32 - self.host_translation() - view_top + moves;
         let (inset_top, inset_bottom) = self.environment.insets(view_height);
         let bounds = self.container.get_bounding_client_rect();
         let content = bounds.height() as f32;
+        // A self-scrolling host is only as tall as its viewport. Its container
+        // spans the lyrics, including the padding above and below the lines.
+        self.canvas_content_height = if self_scrolling { content } else { host_rect.height() as f32 };
         self.viewport = Viewport {
             height: view_height,
             inset_top,
