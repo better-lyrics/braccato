@@ -5,6 +5,7 @@ on:
     types: [opened, reopened, synchronize, edited]
 
 permissions:
+  contents: read
   pull-requests: write
 
 jobs:
@@ -15,6 +16,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # This runs with write access for fork PRs. Never check out or execute PR code.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -48,17 +53,59 @@ jobs:
             }
 
             const { data: pr } = await pulls.get(pull)
+            // Read both sides of the three-dot diff, even when GitHub omits a large patch.
+            // Only the helper from the trusted workflow revision is compiled.
+            const { execFileSync } = require("node:child_process")
+            const helper = ".github/rust-test-lines"
+            let base
+            let unsplit = 0
+            function rustTests(file) {
+              if (base === undefined) {
+                base = null
+                const shallow = execFileSync("git", ["rev-parse", "--is-shallow-repository"], { encoding: "utf8" }).trim()
+                const fetch = ["fetch", "--no-tags"]
+                if (shallow === "true") fetch.push("--unshallow")
+                execFileSync("git", [...fetch, "origin", pr.base.sha, pr.head.sha])
+                execFileSync("cargo", ["build", "--locked", "--manifest-path", helper + "/Cargo.toml"])
+                base = execFileSync("git", ["merge-base", pr.base.sha, pr.head.sha], { encoding: "utf8" }).trim()
+              }
+              if (!base) throw new Error("Rust helper unavailable")
+              const old = file.status === "added" ? "" : base + ":" + (file.previous_filename ?? file.filename)
+              const current = file.status === "removed" ? "" : pr.head.sha + ":" + file.filename
+              const output = execFileSync(helper + "/target/debug/rust-test-lines", [old, current], { encoding: "utf8" })
+              const [added, deleted] = output.trim().split(" ").map(Number)
+              if (!(added <= file.additions && deleted <= file.deletions)) throw new Error("Diff mismatch")
+              return { added, deleted }
+            }
+
             const groups = new Map()
+            function record(label, added, deleted) {
+              const counts = groups.get(label) ?? { files: 0, added: 0, deleted: 0 }
+              counts.files++
+              counts.added += added
+              counts.deleted += deleted
+              groups.set(label, counts)
+            }
             const total = { files: pr.changed_files, added: pr.additions, deleted: pr.deletions }
             const remaining = { ...total }
             for await (const { data } of github.paginate.iterator(pulls.listFiles, { ...pull, per_page: 100 })) {
-              for (const { filename, additions, deletions } of data) {
-                const label = category(filename.toLowerCase())
-                const counts = groups.get(label) ?? { files: 0, added: 0, deleted: 0 }
-                counts.files++
-                counts.added += additions
-                counts.deleted += deletions
-                groups.set(label, counts)
+              for (const file of data) {
+                const { filename, additions, deletions } = file
+                const path = filename.toLowerCase()
+                const label = category(path)
+                let tests = { added: 0, deleted: 0 }
+                if (label === "Code" && path.endsWith(".rs") && (additions || deletions)) {
+                  try {
+                    tests = rustTests(file)
+                  } catch {
+                    // Invalid Rust or unavailable blobs should not suppress the entire summary.
+                    unsplit++
+                  }
+                }
+                if (tests.added || tests.deleted) record("Tests", tests.added, tests.deleted)
+                if ((!additions && !deletions) || additions > tests.added || deletions > tests.deleted) {
+                  record(label, additions - tests.added, deletions - tests.deleted)
+                }
                 remaining.files--
                 remaining.added -= additions
                 remaining.deleted -= deletions
@@ -87,7 +134,14 @@ jobs:
             for (const [label, counts] of [...groups].sort()) row(label, counts)
             if (remaining.files > 0) row("Unlisted files", remaining)
             row("**Total**", total)
-            lines.push("", "Changed = additions + deletions. Categories are based on file paths.")
+            const note = base
+              ? "Inline Rust tests count as Tests. Mixed files appear in both rows and count once in the total."
+              : "Categories are based on file paths."
+            lines.push("", "Changed = additions + deletions. " + note)
+            if (unsplit) {
+              core.warning(`Could not classify inline tests in ${unsplit} Rust file(s).`)
+              lines.push(`Counted ${unsplit} Rust file(s) as Code because inline test analysis failed.`)
+            }
             const body = lines.join("\n")
 
             for await (const { data } of github.paginate.iterator(issues.listComments, { ...issue, per_page: 100 })) {
