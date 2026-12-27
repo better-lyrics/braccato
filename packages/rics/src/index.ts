@@ -1,7 +1,7 @@
-import { type AnimationBindings, animationCss } from "./animations.js";
-export type { AnimationBindings, LyricAnimation } from "./animations.js";
 import { type CompileError, compileWithDetails } from "rics";
 
+import { type AnimationBindings, animationCss } from "./animations.js";
+export type { AnimationBindings, LyricAnimation } from "./animations.js";
 export type { CompileError };
 
 export interface CompileOptions {
@@ -17,16 +17,14 @@ export interface CompileResult {
 	timedOut: boolean;
 }
 
-const DEFAULT_TIMEOUT = 3000;
-const DEFAULT_MAX_ITERATIONS = 10000;
-const DEFAULT_HARD_TIMEOUT = 5000;
+function failure(css: string, message: string, timedOut: boolean): CompileResult {
+	// Keep the numeric code for failures outside the RICS compiler.
+	const code = 0 as unknown as CompileError["code"];
+	return { css, errors: [{ type: "error", code, message }], timedOut };
+}
 
 export function compileRics(sourceCode: string, options: CompileOptions = {}): CompileResult {
-	const {
-		timeout = DEFAULT_TIMEOUT,
-		maxIterations = DEFAULT_MAX_ITERATIONS,
-		hardTimeout = DEFAULT_HARD_TIMEOUT,
-	} = options;
+	const { timeout = 3000, maxIterations = 10000, hardTimeout = 5000 } = options;
 
 	try {
 		const startTime = performance.now();
@@ -34,39 +32,16 @@ export function compileRics(sourceCode: string, options: CompileOptions = {}): C
 		const elapsed = performance.now() - startTime;
 
 		if (elapsed > hardTimeout) {
-			return {
-				css: sourceCode,
-				errors: [
-					{
-						type: "error",
-						code: 0 as any,
-						message: `Compilation timeout: took ${elapsed.toFixed(0)}ms (limit: ${hardTimeout}ms)`,
-					},
-				],
-				timedOut: true,
-			};
+			const message = `Compilation timeout: took ${elapsed.toFixed(0)}ms (limit: ${hardTimeout}ms)`;
+			return failure(sourceCode, message, true);
 		}
 
-		if (result.errors.length > 0) {
-			return {
-				css: sourceCode,
-				errors: result.errors,
-				timedOut: false,
-			};
-		}
-
-		return {
-			css: result.css + (options.animations ? animationCss(options.animations) : ""),
-			errors: [],
-			timedOut: false,
-		};
+		const css = result.errors.length
+			? sourceCode
+			: result.css + (options.animations ? animationCss(options.animations) : "");
+		return { css, errors: result.errors, timedOut: false };
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return {
-			css: sourceCode,
-			errors: [{ type: "error", code: 0 as any, message }],
-			timedOut: false,
-		};
+		return failure(sourceCode, error instanceof Error ? error.message : String(error), false);
 	}
 }
 
