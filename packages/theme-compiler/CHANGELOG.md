@@ -1,5 +1,11 @@
 # @braccato/theme-compiler
 
+## 0.1.0-beta.6
+
+### Patch Changes
+
+- 5df1ec0: Let a host supply a beat signal to animate background speed and zoom. Themes can tune artwork and video separately and opt into backgrounds on browse pages. Hosts can draw the animated background in SDR with WebGL2 when WebGPU is unavailable.
+
 ## 0.1.0-beta.5
 
 ### Patch Changes
