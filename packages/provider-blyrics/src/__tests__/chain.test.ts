@@ -54,6 +54,19 @@ describe("ProviderChain", () => {
 	});
 
 	describe("fetchLyrics", () => {
+		it("keeps fallback providers on the original song if the caller reuses its context", async () => {
+			const ctx = makeCtx();
+			const fallback = makeProvider("b", null);
+			vi.mocked(fallback.fetch).mockImplementation(async ({ song }) => makeResult(song));
+			chain.register(makeProvider("a", null));
+			chain.register(fallback);
+			const pending = chain.fetchLyrics(ctx);
+			ctx.song = "Other";
+			expect(await pending).toEqual(makeResult("Test Song"));
+			expect(await chain.fetchLyrics(makeCtx())).toEqual(makeResult("Test Song"));
+			expect(fallback.fetch).toHaveBeenCalledTimes(1);
+		});
+
 		it("returns first successful result", async () => {
 			chain.register(makeProvider("a", makeResult("From A")));
 			chain.register(makeProvider("b", makeResult("From B")));
@@ -157,6 +170,111 @@ describe("ProviderChain", () => {
 			await chain.fetchLyrics(makeCtx());
 
 			expect(provider.fetch).toHaveBeenCalledTimes(1);
+		});
+
+		it("keeps results and misses scoped to the exact song request", async () => {
+			const ctx = makeCtx();
+			const provider = makeProvider("a", null);
+			vi.mocked(provider.fetch).mockResolvedValueOnce(null).mockResolvedValue(makeResult());
+			chain.register(provider);
+			expect(await chain.fetchLyrics(ctx)).toBeNull();
+			for (const patch of [
+				{ song: "Other" },
+				{ artist: "Guest" },
+				{ duration: 201 },
+				{ videoId: "id" },
+				{ album: "Live" },
+			]) {
+				Object.assign(ctx, patch);
+				expect(await chain.fetchLyrics(ctx)).not.toBeNull();
+			}
+			expect(provider.fetch).toHaveBeenCalledTimes(6);
+		});
+
+		it("shares work for the same signal but validates each result independently", async () => {
+			const provider = makeProvider("a", makeResult());
+			chain.register(provider);
+			const ctx = makeCtx();
+			const accepted = chain.fetchLyrics(ctx);
+			const rejected = chain.fetchLyrics(ctx, { validate: () => false });
+			expect(await accepted).not.toBeNull();
+			expect(await rejected).toBeNull();
+			expect(provider.fetch).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not keep a cancelled result or evict another caller's lookup", async () => {
+			const controller = new AbortController();
+			const provider = makeProvider("a", makeResult("Current"));
+			vi.mocked(provider.fetch).mockResolvedValueOnce(makeResult("Abandoned"));
+			chain.register(provider);
+			const cancelled = chain.fetchLyrics(makeCtx({ signal: controller.signal }));
+			const current = chain.fetchLyrics(makeCtx());
+			controller.abort();
+			expect(await cancelled).toBeNull();
+			expect(await current).toEqual(makeResult("Current"));
+			expect(await chain.fetchLyrics(makeCtx())).toEqual(makeResult("Current"));
+			expect(provider.fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it("keeps a clear or replacement effective during a pending fetch", async () => {
+			const provider = makeProvider("a", makeResult());
+			chain.register(provider);
+			const old = chain.fetchLyrics(makeCtx());
+			chain.clearCache();
+			await old;
+			await chain.fetchLyrics(makeCtx());
+			expect(provider.fetch).toHaveBeenCalledTimes(2);
+			chain.register(makeProvider("a", makeResult("Replaced")));
+			expect(await chain.fetchLyrics(makeCtx())).toEqual(makeResult("Replaced"));
+		});
+
+		it("does not restore stale slots when a previous song finishes later", async () => {
+			const provider = makeProvider("a", makeResult("Current"));
+			let release!: (result: LyricSourceResult) => void;
+			vi.mocked(provider.fetch).mockReturnValueOnce(
+				new Promise((resolve) => {
+					release = resolve;
+				}),
+			);
+			chain.register(provider);
+			const old = chain.fetchLyrics(makeCtx({ song: "Old" }));
+			await chain.fetchLyrics(makeCtx());
+			release(makeResult("Old"));
+			await old;
+			expect(await chain.fetchLyrics(makeCtx())).toEqual(makeResult("Current"));
+			expect(provider.fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it("retries a failed provider on the next lookup", async () => {
+			const provider = makeProvider("a", makeResult());
+			vi.mocked(provider.fetch).mockRejectedValueOnce(new Error("Offline"));
+			chain.register(provider);
+			expect(await chain.fetchLyrics(makeCtx())).toBeNull();
+			expect(await chain.fetchLyrics(makeCtx())).toEqual(makeResult());
+		});
+
+		it("allows an immediate retry with the same signal from the error callback", async () => {
+			const provider = makeProvider("a", makeResult());
+			vi.mocked(provider.fetch).mockRejectedValueOnce(new Error("Offline"));
+			chain.register(provider);
+			const ctx = makeCtx();
+			let retry: Promise<LyricSourceResult | null> | undefined;
+			const result = await chain.fetchLyrics(ctx, {
+				onProviderError() {
+					retry = chain.fetchLyrics(ctx);
+				},
+			});
+			expect(result).toBeNull();
+			expect(await retry).toEqual(makeResult());
+			expect(provider.fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it("allows a provider to start a second lookup before returning its promise", async () => {
+			const provider = makeProvider("a", makeResult());
+			vi.mocked(provider.fetch).mockImplementationOnce((ctx) => chain.fetchLyrics(ctx));
+			chain.register(provider);
+			expect(await chain.fetchLyrics(makeCtx())).toEqual(makeResult());
+			expect(provider.fetch).toHaveBeenCalledTimes(2);
 		});
 
 		it("clearCache allows refetching", async () => {

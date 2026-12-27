@@ -3,18 +3,25 @@ export function stringSimilarity(str1: string, str2: string, substringLength = 2
 	const b = caseSensitive ? str2 : str2.toLowerCase();
 	if (a.length < substringLength || b.length < substringLength) return 0;
 
-	const map = new Map<string, number>();
+	if (substringLength === 2 && a === b) return 1;
+
+	// A pair of UTF-16 code units fits exactly in 32 bits, including surrogates.
+	const keyAt = (text: string, i: number) =>
+		substringLength === 2
+			? (text.charCodeAt(i) << 16) | text.charCodeAt(i + 1)
+			: text.substring(i, i + substringLength);
+	const map = new Map<string | number, number>();
 	for (let i = 0; i < a.length - (substringLength - 1); i++) {
-		const substr = a.substring(i, i + substringLength);
-		map.set(substr, (map.get(substr) ?? 0) + 1);
+		const key = keyAt(a, i);
+		map.set(key, (map.get(key) ?? 0) + 1);
 	}
 
 	let match = 0;
 	for (let j = 0; j < b.length - (substringLength - 1); j++) {
-		const substr = b.substring(j, j + substringLength);
-		const count = map.get(substr) ?? 0;
+		const key = keyAt(b, j);
+		const count = map.get(key) ?? 0;
 		if (count > 0) {
-			map.set(substr, count - 1);
+			map.set(key, count - 1);
 			match++;
 		}
 	}
