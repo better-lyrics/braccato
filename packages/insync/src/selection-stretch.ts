@@ -1,4 +1,4 @@
-import type { LyricLine } from "./line";
+import type { LineUpdate, LyricLine } from "./line";
 import { drawnSyllables } from "./line-drawn-track";
 import { mainWordsEdit, manualBackgroundWordEdit } from "./line-lane-word-edits";
 import { mainTrack, trackRole } from "./line-track";
@@ -34,33 +34,26 @@ function mapStretchTargets(
 
 	// Merge all track updates of one line into a single entry so
 	// the stretch command never receives duplicate ids.
-	const updatesByLine = new Map<string, { id: string; updates: Partial<LyricLine> }>();
-	const entryFor = (lineId: string) => {
-		let entry = updatesByLine.get(lineId);
-		if (!entry) {
-			entry = { id: lineId, updates: {} };
-			updatesByLine.set(lineId, entry);
-		}
-		return entry;
-	};
-
-	for (const track of targets.tracks.values()) {
-		const words = drawnSyllables(track.line, trackRole(track.type), splitChar);
+	const updatesByLine = new Map<string, LineUpdate>();
+	for (const { line, type, indices } of targets.tracks.values()) {
+		const words = drawnSyllables(line, trackRole(type), splitChar);
 		if (words.length === 0) continue;
-		const updatedWords = words.map((word, i) =>
-			track.indices.has(i) ? { ...word, begin: mapTime(word.begin), end: mapTime(word.end) } : word,
-		);
-		const entry = entryFor(track.line.id);
-		entry.updates =
-			track.type === "word"
-				? mainWordsEdit(track.line, updatedWords, entry.updates)
-				: manualBackgroundWordEdit(track.line, updatedWords, splitChar, entry.updates);
+		const updatedWords = words.slice();
+		for (const i of indices) {
+			const word = words[i];
+			if (word) updatedWords[i] = { ...word, begin: mapTime(word.begin), end: mapTime(word.end) };
+		}
+		const previous = updatesByLine.get(line.id)?.updates;
+		const updates =
+			type === "word"
+				? mainWordsEdit(line, updatedWords, previous)
+				: manualBackgroundWordEdit(line, updatedWords, splitChar, previous);
+		updatesByLine.set(line.id, { id: line.id, updates });
 	}
 	for (const target of targets.lineSynced) {
-		const entry = entryFor(target.id);
-		const line = { ...target.line, ...entry.updates };
+		const line = { ...target.line, ...updatesByLine.get(target.id)?.updates };
 		const span = withTrackSpan(mainTrack(line), mapTime(target.begin), mapTime(target.end));
-		entry.updates = { ...entry.updates, tracks: withMainTrack(line, span).tracks };
+		updatesByLine.set(target.id, { id: target.id, updates: { tracks: withMainTrack(line, span).tracks } });
 	}
 
 	return [...updatesByLine.values()];

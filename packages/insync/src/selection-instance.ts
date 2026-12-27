@@ -1,5 +1,6 @@
-import { isLinked } from "./instance-predicates";
+import { belongsToInstance, isLinked } from "./instance-predicates";
 import type { LyricLine } from "./line";
+import { lineLookup } from "./selection-resolve";
 
 // -- Functions ----------------------------------------------------------------
 
@@ -9,21 +10,15 @@ function currentInstanceFromSelection(
 	selectedWords: ReadonlyArray<{ lineId: string }>,
 ): { groupId: string; instanceIdx: number } | null {
 	if (selectedWords.length === 0) return null;
-	const linesById = new Map<string, LyricLine>();
-	for (const l of lines) linesById.set(l.id, l);
-	let groupId: string | null = null;
-	let instanceIdx: number | null = null;
-	for (const sel of selectedWords) {
-		const line = linesById.get(sel.lineId);
-		if (!line || !isLinked(line)) return null;
-		if (groupId === null) {
-			groupId = line.groupId;
-			instanceIdx = line.instanceIdx;
-		} else if (line.groupId !== groupId || line.instanceIdx !== instanceIdx) {
-			return null;
-		}
+	const selectedLine = lineLookup(lines, selectedWords.length);
+	const first = selectedLine(selectedWords[0].lineId);
+	if (!first || !isLinked(first)) return null;
+	const { groupId, instanceIdx } = first;
+	for (let i = 1; i < selectedWords.length; i++) {
+		if (selectedWords[i].lineId === selectedWords[i - 1].lineId) continue;
+		const line = selectedLine(selectedWords[i].lineId);
+		if (!line || !belongsToInstance(line, groupId, instanceIdx)) return null;
 	}
-	if (groupId === null || instanceIdx === null) return null;
 	return { groupId, instanceIdx };
 }
 

@@ -1,19 +1,19 @@
 import type { TimeRange } from "./group-shared-timing";
 import type { LyricLine } from "./line";
-import { mainBounds } from "./line-bounds";
 import { drawnSyllables } from "./line-drawn-track";
-import { isLineSynced, isWordSynced } from "./line-predicates";
-import { trackRole } from "./line-track";
+import { isWordSynced } from "./line-predicates";
+import { isSpanTimed, mainTrack, trackRole } from "./line-track";
+import { lineLookup } from "./selection-resolve";
+import type { Bounds } from "./word-bounds";
+import { expandSelectionToGroupmates } from "./word-syllable-groups";
 import type { WordTiming } from "./word-timing";
 
 // -- Types ---------------------------------------------------------------------
 
 // A line-synced row: its line and the span it is timed by.
-interface LineSpanTarget {
+interface LineSpanTarget extends Bounds {
 	line: LyricLine;
 	id: string;
-	begin: number;
-	end: number;
 }
 
 interface StretchSelectionRef {
@@ -33,16 +33,14 @@ interface StretchClampOptions {
 }
 
 // A track is one word array of one line: (lineId × "word" | "bg").
-interface StretchTrack {
+interface SelectedTrack {
 	line: LyricLine;
 	type: "word" | "bg";
 	indices: Set<number>;
 }
 
 interface StretchTargets {
-	tracks: Map<string, StretchTrack>;
-	// Narrowed by the isLineSynced guard during partitioning, so begin/end are
-	// plain numbers downstream — no `as number` assertions needed.
+	tracks: Map<string, SelectedTrack>;
 	lineSynced: LineSpanTarget[];
 }
 
@@ -55,68 +53,91 @@ const STRETCH_EPS = 1e-6;
 
 // -- Target resolution ---------------------------------------------------------
 
-// Unlike the nudge partitioner, syllable groups are NOT expanded: a stretch
-// range is exactly what the user selected. Expanding matters for CJK lines,
-// where the whole line forms one space-delimited group — expansion would force
-// every stretch to cover the entire sentence and make arbitrary contiguous
-// sub-ranges unstretchable.
+// Consecutive selections usually share a lane. Reuse its block list and index set until the lane changes.
+// Nudges collect joined words in selection order. Stretch grips keep the exact subrange, even within a joined CJK line.
+function selectedTracks(
+	lines: LyricLine[],
+	selections: readonly StretchSelectionRef[],
+	splitChar: string,
+	onSpan?: (selection: StretchSelectionRef, line: LyricLine, span: Bounds) => void,
+	joinedWords?: StretchSelectionRef[],
+): Map<string, SelectedTrack> {
+	const selectedLine = lineLookup(lines, selections.length);
+	const tracks = new Map<string, SelectedTrack>();
+	let spans: Set<string> | undefined;
+	let track: SelectedTrack | undefined;
+	let words: WordTiming[] = [];
+	const inRange = (words: WordTiming[], index: number) =>
+		joinedWords ? index >= 0 && index < words.length : words[index] !== undefined;
+	for (const selection of selections) {
+		const { lineId, type, wordIndex } = selection;
+		if (!track || track.line.id !== lineId || track.type !== type) {
+			const line = selectedLine(lineId);
+			if (!line) continue;
+			if (onSpan && type !== "bg" && !isWordSynced(line)) {
+				const main = mainTrack(line);
+				if (isSpanTimed(main) && !spans?.has(lineId)) {
+					spans ??= new Set();
+					spans.add(lineId);
+					onSpan(selection, line, main);
+				}
+				continue;
+			}
+			const drawn = drawnSyllables(line, trackRole(type), splitChar);
+			if (!inRange(drawn, wordIndex)) continue;
+			words = drawn;
+			const key = `${lineId}:${type}`;
+			track = tracks.get(key);
+			if (!track) {
+				track = { line, type, indices: new Set() };
+				tracks.set(key, track);
+			}
+		} else if (!inRange(words, wordIndex)) continue;
+		if (!joinedWords) {
+			track.indices.add(wordIndex);
+			continue;
+		}
+		if (track.indices.has(wordIndex)) continue;
+		if (!Number.isInteger(wordIndex)) {
+			for (const index of expandSelectionToGroupmates(words, [wordIndex])) {
+				if (track.indices.has(index)) continue;
+				track.indices.add(index);
+				joinedWords.push({ lineId, type, wordIndex: index });
+			}
+			continue;
+		}
+		let start = wordIndex;
+		while (start > 0 && words[start - 1].joinsNext) start--;
+		for (let i = start; i < words.length; i++) {
+			track.indices.add(i);
+			joinedWords.push({ lineId, type, wordIndex: i });
+			if (!words[i].joinsNext) break;
+		}
+	}
+	return tracks;
+}
+
 function resolveStretchTargets(
 	rawLines: LyricLine[],
 	selections: ReadonlyArray<StretchSelectionRef>,
 	splitChar: string,
 ): StretchTargets | null {
-	const linesById = new Map<string, LyricLine>();
-	for (const l of rawLines) linesById.set(l.id, l);
-
-	const tracks = new Map<string, StretchTrack>();
-	const seenWord = new Set<string>();
 	const lineSynced: LineSpanTarget[] = [];
-	const seenLineSynced = new Set<string>();
-
-	const pushWord = (sel: StretchSelectionRef, line: LyricLine) => {
-		const words = drawnSyllables(line, trackRole(sel.type), splitChar);
-		if (words[sel.wordIndex] === undefined) return;
-		const key = `${sel.lineId}:${sel.type}:${sel.wordIndex}`;
-		if (seenWord.has(key)) return;
-		seenWord.add(key);
-		const trackKey = `${sel.lineId}:${sel.type}`;
-		let track = tracks.get(trackKey);
-		if (!track) {
-			track = { line, type: sel.type, indices: new Set() };
-			tracks.set(trackKey, track);
-		}
-		track.indices.add(sel.wordIndex);
-	};
-
-	for (const sel of selections) {
-		const line = linesById.get(sel.lineId);
-		if (!line) continue;
-		// bg words ride along whatever timing shape the line has (same routing as
-		// the nudge partitioner).
-		if (sel.type === "bg" || isWordSynced(line)) {
-			pushWord(sel, line);
-		} else if (isLineSynced(line)) {
-			const span = mainBounds(line);
-			if (!span || seenLineSynced.has(sel.lineId)) continue;
-			seenLineSynced.add(sel.lineId);
-			lineSynced.push({ line, id: line.id, begin: span.begin, end: span.end });
-		}
-	}
-
-	if (tracks.size === 0 && lineSynced.length === 0) return null;
-	return { tracks, lineSynced };
+	const tracks = selectedTracks(rawLines, selections, splitChar, (_, line, { begin, end }) => {
+		lineSynced.push({ line, id: line.id, begin, end });
+	});
+	return tracks.size || lineSynced.length ? { tracks, lineSynced } : null;
 }
 
 function isFiniteWord(word: WordTiming | undefined): word is WordTiming {
 	return !!word && Number.isFinite(word.begin) && Number.isFinite(word.end);
 }
 
-// One owner for the "walk the finite selected word blocks across every track"
-// traversal shared by selectionExtremes, deriveBounds and selectionGripEdges.
+// Iterate finite selected words in selection order for the Timeline grips.
 function* selectedFiniteWords(
 	targets: StretchTargets,
 	splitChar: string,
-): Generator<{ track: StretchTrack; words: WordTiming[]; idx: number; word: WordTiming }> {
+): Generator<{ track: SelectedTrack; words: WordTiming[]; idx: number; word: WordTiming }> {
 	for (const track of targets.tracks.values()) {
 		const words = drawnSyllables(track.line, trackRole(track.type), splitChar);
 		for (const idx of track.indices) {
@@ -143,10 +164,16 @@ function selectionExtremes(
 	let t0 = Number.POSITIVE_INFINITY;
 	let t1 = Number.NEGATIVE_INFINITY;
 	let count = 0;
-	for (const { word } of selectedFiniteWords(targets, splitChar)) {
-		count++;
-		if (word.begin < t0) t0 = word.begin;
-		if (word.end > t1) t1 = word.end;
+	// Avoid allocating a generator result and grip metadata for each selected word.
+	for (const { line, type, indices } of targets.tracks.values()) {
+		const words = drawnSyllables(line, trackRole(type), splitChar);
+		for (const index of indices) {
+			const word = words[index];
+			if (!isFiniteWord(word)) continue;
+			count++;
+			if (word.begin < t0) t0 = word.begin;
+			if (word.end > t1) t1 = word.end;
+		}
 	}
 	const hasWords = count > 0;
 	if (!hasWords) {
@@ -177,15 +204,14 @@ interface FactorBounds {
 	kHi: number;
 }
 
-interface StretchItem {
-	begin: number;
-	end: number;
-	leftLimit: number;
-	rightLimit: number;
-}
-
-function limitFactor(bounds: FactorBounds, anchorTime: number, minWordDuration: number, item: StretchItem): void {
-	const { begin: b, end: e, leftLimit: left, rightLimit: right } = item;
+function limitFactor(
+	bounds: FactorBounds,
+	anchorTime: number,
+	minWordDuration: number,
+	{ begin: b, end: e }: Bounds,
+	left: number,
+	right: number,
+): void {
 	if (e - b > STRETCH_EPS) bounds.kLo = Math.max(bounds.kLo, minWordDuration / (e - b));
 	if (b > anchorTime + STRETCH_EPS && left > anchorTime + STRETCH_EPS) {
 		bounds.kLo = Math.max(bounds.kLo, (left - anchorTime) / (b - anchorTime));
@@ -214,45 +240,32 @@ function deriveBounds(
 
 	const bounds: FactorBounds = { kLo: 0, kHi: Number.POSITIVE_INFINITY };
 
-	for (const { track, words, idx, word } of selectedFiniteWords(targets, splitChar)) {
+	// Each contiguous run shares both unselected neighbours. Find them once per run.
+	for (const track of targets.tracks.values()) {
+		const words = drawnSyllables(track.line, trackRole(track.type), splitChar);
 		const range = options.rangeOf(track.line);
-		if (!Number.isFinite(range.max)) return null;
-		// Nearest non-selected neighbours, skipping selected indices.
-		let leftLimit = range.min;
-		for (let i = idx - 1; i >= 0; i--) {
-			if (!track.indices.has(i)) {
-				leftLimit = words[i].end;
-				break;
+		for (const start of track.indices) {
+			if (track.indices.has(start - 1)) continue;
+			let after = start + 1;
+			while (after < words.length && track.indices.has(after)) after++;
+			const leftLimit = words[start - 1]?.end ?? range.min;
+			const rightLimit = words[after]?.begin ?? range.max;
+			for (let index = start; index < after; index++) {
+				const word = words[index];
+				if (!isFiniteWord(word)) continue;
+				if (!Number.isFinite(range.max)) return null;
+				limitFactor(bounds, anchorTime, options.minWordDuration, word, leftLimit, rightLimit);
 			}
 		}
-		let rightLimit = range.max;
-		for (let i = idx + 1; i < words.length; i++) {
-			if (!track.indices.has(i)) {
-				rightLimit = words[i].begin;
-				break;
-			}
-		}
-		limitFactor(bounds, anchorTime, options.minWordDuration, {
-			begin: word.begin,
-			end: word.end,
-			leftLimit,
-			rightLimit,
-		});
 	}
 
 	// Line-synced rows: same affine map on begin/end. Rows may overlap in time,
-	// so only min-duration and the row's time range apply (mirrors
-	// shiftLineSyncedRows in utils.ts).
+	// so only min-duration and the row's time range apply.
 	for (const line of targets.lineSynced) {
 		if (!Number.isFinite(line.begin) || !Number.isFinite(line.end)) continue;
 		const range = options.rangeOf(line.line);
 		if (!Number.isFinite(range.max)) return null;
-		limitFactor(bounds, anchorTime, options.minWordDuration, {
-			begin: line.begin,
-			end: line.end,
-			leftLimit: range.min,
-			rightLimit: range.max,
-		});
+		limitFactor(bounds, anchorTime, options.minWordDuration, line, range.min, range.max);
 	}
 
 	if (bounds.kLo > bounds.kHi + STRETCH_EPS) return null;
@@ -261,5 +274,13 @@ function deriveBounds(
 
 // -- Exports -------------------------------------------------------------------
 
-export { deriveBounds, isFiniteWord, resolveStretchTargets, selectedFiniteWords, selectionExtremes, STRETCH_EPS };
-export type { StretchAnchor, StretchClampOptions, StretchSelectionRef, StretchTargets };
+export {
+	deriveBounds,
+	isFiniteWord,
+	resolveStretchTargets,
+	selectedFiniteWords,
+	selectedTracks,
+	selectionExtremes,
+	STRETCH_EPS,
+};
+export type { SelectedTrack, StretchAnchor, StretchClampOptions, StretchSelectionRef, StretchTargets };

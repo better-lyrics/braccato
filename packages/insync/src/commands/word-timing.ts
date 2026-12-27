@@ -159,12 +159,15 @@ function nudgeSelection(
 			const rangeOf = timeRangeResolver(root.lines, root.groups, duration);
 			const result = shiftSelectionsTogether(root.lines, partitioned, delta, rangeOf, ctx.splitChar);
 			const { appliedDelta } = result;
-			const wholeSong = () => wholeSongRange(duration);
-			const sharedCopyLimited =
-				Math.abs(appliedDelta) < Math.abs(delta) &&
-				Math.abs(shiftSelectionsTogether(root.lines, partitioned, delta, wholeSong, ctx.splitChar).appliedDelta) >
-					Math.abs(appliedDelta);
-			report?.({ appliedDelta, moved: result.updates.length > 0, sharedCopyLimited });
+			if (report) {
+				const wholeSong = () => wholeSongRange(duration);
+				const sharedCopyLimited =
+					root.groups.length > 0 &&
+					Math.abs(appliedDelta) < Math.abs(delta) &&
+					Math.abs(shiftSelectionsTogether(root.lines, partitioned, delta, wholeSong, ctx.splitChar).appliedDelta) >
+						Math.abs(appliedDelta);
+				report({ appliedDelta, moved: result.updates.length > 0, sharedCopyLimited });
+			}
 			return result.updates;
 		},
 	);

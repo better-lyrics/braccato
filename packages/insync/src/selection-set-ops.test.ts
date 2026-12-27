@@ -59,4 +59,15 @@ describe("mergeAddresses", () => {
 			sel({ wordIndex: 1 }),
 		]);
 	});
+
+	it("keeps existing duplicates and the first incoming item per line and track for large selections", () => {
+		const existing = sel();
+		const other = sel({ lineId: "other" });
+		const bg = sel({ type: "bg" });
+		const incoming = Array.from({ length: 100 }, () => sel());
+		const merged = mergeAddresses([existing, existing], [bg, other, ...incoming, { ...bg }, { ...other }]);
+		expect(merged).toEqual([existing, existing, bg, other]);
+		expect(merged[2]).toBe(bg);
+		expect(merged[3]).toBe(other);
+	});
 });
