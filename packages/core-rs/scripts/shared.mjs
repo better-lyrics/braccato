@@ -31,3 +31,4 @@ writeFileSync(
 	`${to}background.js`,
 	background.replace('"__BACKGROUND_WGSL__"', () => JSON.stringify(wgsl)),
 );
+cpSync(new URL("../js/background-gl.js", import.meta.url), `${to}background-gl.js`);

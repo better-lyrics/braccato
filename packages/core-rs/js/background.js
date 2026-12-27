@@ -24,7 +24,7 @@ const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
 // All of Kawarp's blur passes as one matrix for each axis. Pass i samples halfway
 // between the texels i and i + 1 to either side of 128, where the edges repeat. The
 // more passes, the smoother the picture, and the fewer texels carry it.
-function blurKernel(passes) {
+export function blurKernel(passes) {
 	const n = 128;
 	const cells = passes < 5 ? n : passes < 8 ? 64 : 32;
 	const size = passes < 8 ? n : 64;
@@ -86,6 +86,25 @@ function blurKernel(passes) {
 		data.push(first, ...row.subarray(first, first + taps));
 	});
 	return { cells, size, data: new Float32Array(data) };
+}
+
+// Both renderers advance the same clock and use a centered texture transform for beat zoom.
+export function backgroundMotion(beat) {
+	return {
+		clock: 0,
+		zoom: 0,
+		advance(config, now, dt, animate, reduced) {
+			const reactive = animate && config.reactive && beat;
+			const pulse = reactive ? clamp(beat(now) || 0, 0, 1) : 0;
+			const speed = config.speed * (1 + pulse * (config.beatSpeed - 1));
+			if (animate) this.clock += (dt * speed) / 1000;
+			if (reactive) {
+				const rate = pulse > this.zoom ? config.attack : config.release;
+				this.zoom += (pulse - this.zoom) * (1 - (1 - rate) ** (dt * 0.06));
+			} else if (reduced) this.zoom = 0;
+			return speed;
+		},
+	};
 }
 
 // Accept flat settings and versioned presets. Never copy arbitrary
@@ -480,13 +499,12 @@ function start(
 	let lastPalette = Number.NEGATIVE_INFINITY;
 	let published = false;
 	let drawing = false;
-	let zoom = 0;
+	const motionState = backgroundMotion(beat);
 	let resetLight = true;
 	let dimUntil = 0;
 	let position = -1;
 	// The time of the video's current frame within it, once known.
 	let moment;
-	let clock = 0;
 	let fadeStart = 0;
 	let faded = 1;
 	function resetAnalysis() {
@@ -641,7 +659,7 @@ function start(
 		video = source?.tagName === "VIDEO";
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
-		zoom = 0;
+		motionState.zoom = 0;
 		resetAnalysis();
 		if (drawing) configureBlur(config.passes);
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
@@ -721,20 +739,14 @@ function start(
 			last = now;
 			const still = reduced.matches || paused();
 			const animate = drawing && !still;
-			const reactive = animate && config.reactive && beat;
-			const pulse = reactive ? clamp(beat(now) || 0, 0, 1) : 0;
-			const speed = config.speed * (1 + pulse * (config.beatSpeed - 1));
-			if (animate) clock += (dt * speed) / 1000;
-			if (reactive) {
-				const rate = pulse > zoom ? config.attack : config.release;
-				zoom += (pulse - zoom) * (1 - (1 - rate) ** (dt * 0.06));
-			} else if (reduced.matches) zoom = 0;
+			const speed = motionState.advance(config, now, dt, animate, reduced.matches);
 			if (video && !source.requestVideoFrameCallback && position !== source.currentTime) dirty = true;
 			// Bound both the warp and captures for this canvas. Lyric colors
 			// can still sample a new video frame between presentations.
 			const period = config.drawRate ? 1000 / config.drawRate : 0;
 			const due = !period || still || !haveMap || now + 0.5 >= nextDraw;
-			const motion = animate && ((speed && (config.warp || config.dither)) || (reactive && config.beatZoom));
+			const motion =
+				animate && ((speed && (config.warp || config.dither)) || (config.reactive && beat && config.beatZoom));
 			// With refreshes to spare, take in the cover on one that doesn't paint. After a
 			// repaint that is the next one, unless the canvas changes on every refresh.
 			const wait = !waited && due && haveMap && motion && dt > 0 && period > 1.5 * dt;
@@ -867,9 +879,9 @@ function start(
 			// A picture stays for a whole period, so paint the moment in the middle of it.
 			const ahead = animate && dt ? (Math.max(period - dt, 0) * speed) / 2000 : 0;
 			// Zoom about the center in the existing GPU texture transform.
-			const scale = (blurred?.scale ?? 1) / (1 + zoom * config.beatZoom);
+			const scale = (blurred?.scale ?? 1) / (1 + motionState.zoom * config.beatZoom);
 			data.set([
-				clock + ahead,
+				motionState.clock + ahead,
 				config.warp,
 				config.saturation,
 				config.dither * (extended ? config.hdrDither : 1),

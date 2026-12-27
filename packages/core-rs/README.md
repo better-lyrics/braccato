@@ -26,6 +26,8 @@ Views without a shared WebGPU device use the theme fallback. Hosts can supply al
 
 A host may serve `dist/background.js` as a separate browser module. After loading core, call `await createBackground(load.acquireBackground, canvas, options)` from that module, then `setSource(imageOrVideo)`. Call `destroy()` when the background unmounts. Each WebGPU surface owns its attachments and shares the compatible device in that Wasm instance. Separate browser worlds and WebGL contexts can share album colors through the host.
 
+When WebGPU or external video textures are unavailable, serve `dist/background-gl.js` beside `dist/background.js`. Import `createWebGLBackground` from the former and call `createWebGLBackground(canvas, options)` on a fresh canvas. It accepts the same settings, overrides, beat callback and source changes. WebGL2 draws in SDR and keeps dimming, blur and motion on the GPU. It cannot provide the shared lyric palette.
+
 The two surfaces normally schedule independently. For profiling, pass `batch: true` to `createBackground` to let the common WebGPU lyric pass submit a ready background command buffer alongside its own. Either surface can continue presenting on its own. A hidden document cancels frame and idle callbacks until it is visible again. Visibility follows each renderer’s own document, so a Picture-in-Picture window can keep playing. Where it can, it takes in a cover frame on a refresh that doesn’t paint, so that no refresh has all of the work. The background limits queued work to four unconfirmed submissions and waits for a completion before drawing again when full.
 
 ## Render a PNG without a browser
