@@ -39,9 +39,17 @@ describe("compileRics", () => {
 	it("returns source on compilation error", () => {
 		const input = "this is {{ not valid css at all %%";
 		const result = compileRics(input);
+		expect(result.css).toBe(input);
+		expect(result.errors.length).toBeGreaterThan(0);
+		expect(result.timedOut).toBe(false);
+	});
 
-		// Should return something (either compiled or fallback)
-		expect(result.css).toBeTruthy();
+	it("returns the source and a distinct error when the hard timeout is exceeded", () => {
+		const input = "body { color: red; }";
+		const result = compileRics(input, { hardTimeout: -1 });
+		expect(result.css).toBe(input);
+		expect(result.errors[0]).toMatchObject({ type: "error", code: 0 });
+		expect(result.timedOut).toBe(true);
 	});
 
 	it("respects timeout options", () => {
