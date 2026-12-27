@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changedRange, lineText, sameTokens, splitLines } from "../lines.js";
+import { changedRange, lineText, sameRanges, splitLines } from "../lines.js";
 import { tokenize } from "../tokenize.js";
 import type { Token } from "../types.js";
 
@@ -52,56 +52,46 @@ describe("splitLines", () => {
 });
 
 describe("changedRange", () => {
-	const lines = (...rows: string[]) => rows.map((text) => [{ type: "text" as const, text }]);
-
 	it("finds a single changed line", () => {
-		expect(changedRange(lines("a", "b", "c"), lines("a", "B", "c"))).toEqual({ start: 1, prevEnd: 2, nextEnd: 2 });
+		expect(changedRange(["a", "b", "c"], ["a", "B", "c"])).toEqual({ start: 1, prevEnd: 2, nextEnd: 2 });
 	});
 
 	it("finds inserted and removed lines", () => {
-		expect(changedRange(lines("a", "c"), lines("a", "b", "c"))).toEqual({ start: 1, prevEnd: 1, nextEnd: 2 });
-		expect(changedRange(lines("a", "b", "c"), lines("a", "c"))).toEqual({ start: 1, prevEnd: 2, nextEnd: 1 });
+		expect(changedRange(["a", "c"], ["a", "b", "c"])).toEqual({ start: 1, prevEnd: 1, nextEnd: 2 });
+		expect(changedRange(["a", "b", "c"], ["a", "c"])).toEqual({ start: 1, prevEnd: 2, nextEnd: 1 });
 	});
 
-	it("compares types as well as text", () => {
-		const prev = [[{ type: "text" as const, text: "a" }]];
-		const next = [[{ type: "bgText" as const, text: "a" }]];
-		expect(changedRange(prev, next)).toEqual({ start: 0, prevEnd: 1, nextEnd: 1 });
+	it("includes the previous last row when a newline is appended", () => {
+		expect(changedRange(["a"], ["a\n", " "])).toEqual({ start: 0, prevEnd: 1, nextEnd: 2 });
 	});
 
 	describe("edge cases", () => {
 		it("reports nothing changed for equal lines", () => {
-			expect(changedRange(lines("a", "b"), lines("a", "b"))).toEqual({ start: 2, prevEnd: 2, nextEnd: 2 });
+			expect(changedRange(["a", "b"], ["a", "b"])).toEqual({ start: 2, prevEnd: 2, nextEnd: 2 });
 		});
 
 		it("never lets prefix and suffix overlap on repeated lines", () => {
-			expect(changedRange(lines("a", "a"), lines("a", "a", "a"))).toEqual({ start: 2, prevEnd: 2, nextEnd: 3 });
-			expect(changedRange(lines("a", "a", "a"), lines("a"))).toEqual({ start: 1, prevEnd: 3, nextEnd: 1 });
+			expect(changedRange(["a", "a"], ["a", "a", "a"])).toEqual({ start: 2, prevEnd: 2, nextEnd: 3 });
+			expect(changedRange(["a", "a", "a"], ["a"])).toEqual({ start: 1, prevEnd: 3, nextEnd: 1 });
 		});
 
 		it("handles empty sides", () => {
-			expect(changedRange([], lines("a"))).toEqual({ start: 0, prevEnd: 0, nextEnd: 1 });
-			expect(changedRange(lines("a"), [])).toEqual({ start: 0, prevEnd: 1, nextEnd: 0 });
+			expect(changedRange([], ["a"])).toEqual({ start: 0, prevEnd: 0, nextEnd: 1 });
+			expect(changedRange(["a"], [])).toEqual({ start: 0, prevEnd: 1, nextEnd: 0 });
 		});
 
-		it("splits lines at different token boundaries as different", () => {
-			const prev = [
-				[
-					{ type: "text" as const, text: "a" },
-					{ type: "text" as const, text: "b" },
-				],
-			];
-			expect(changedRange(prev, lines("ab"))).toEqual({ start: 0, prevEnd: 1, nextEnd: 1 });
+		it("distinguishes joined rows from the same text split across rows", () => {
+			expect(changedRange(["a\n", "b"], ["ab"])).toEqual({ start: 0, prevEnd: 2, nextEnd: 1 });
 		});
 	});
 
 	describe("performance", () => {
 		it("stays linear on a 1 MB document", () => {
 			const src = '<p begin="00:01.000" end="00:02.000"><span begin="1" end="2">word</span></p>\n'.repeat(13_000);
-			const prev = splitLines(tokenize(src, "ttml"));
+			const prev = src.split("\n");
 			const edited = `${src.slice(0, src.length / 2)}x${src.slice(src.length / 2)}`;
 			const started = performance.now();
-			const range = changedRange(prev, splitLines(tokenize(edited, "ttml")));
+			const range = changedRange(prev, edited.split("\n"));
 			expect(performance.now() - started).toBeLessThan(1000);
 			expect(range.nextEnd - range.start).toBe(1);
 		});
@@ -124,22 +114,23 @@ describe("lineText", () => {
 	});
 });
 
-describe("sameTokens", () => {
+describe("sameRanges", () => {
 	const t = (type: Token["type"], text: string): Token => ({ type, text });
 
-	it("compares types as well as text", () => {
-		expect(sameTokens([t("text", "a")], [t("text", "a")])).toBe(true);
-		expect(sameTokens([t("text", "a")], [t("bgText", "a")])).toBe(false);
-		expect(sameTokens([t("text", "a")], [t("text", "b")])).toBe(false);
+	it("compares types and offsets, allowing changes to the text at the same offsets", () => {
+		expect(sameRanges([t("timestamp", "1s")], [t("timestamp", "2s")])).toBe(true);
+		expect(sameRanges([t("text", "a")], [t("bgText", "a")])).toBe(false);
+		expect(sameRanges([t("timestamp", "1s")], [t("timestamp", "20s")])).toBe(false);
+		expect(sameRanges([t("text", "a")], [t("text", "longer")])).toBe(true);
 	});
 
 	describe("edge cases", () => {
 		it("tells lines that split the same text differently apart", () => {
-			expect(sameTokens([t("text", "ab")], [t("text", "a"), t("text", "b")])).toBe(false);
+			expect(sameRanges([t("text", "ab")], [t("text", "a"), t("text", "b")])).toBe(false);
 		});
 
 		it("treats two empty lines as the same", () => {
-			expect(sameTokens([], [])).toBe(true);
+			expect(sameRanges([], [])).toBe(true);
 		});
 	});
 });

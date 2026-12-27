@@ -1,7 +1,6 @@
 import { detectFormat } from "@braccato/parsers/format";
+import type { StyleWindow } from "./styleWindow.js";
 import type { LyricFormat, Token, TokenType } from "./types.js";
-
-type LineTokenizer = (line: string, out: Token[]) => void;
 
 /** Appends text to `out`, extending the last token when it has the same type, so no two neighbours share a type. */
 export function pushToken(out: Token[], type: TokenType, text: string): void {
@@ -15,16 +14,7 @@ export function pushToken(out: Token[], type: TokenType, text: string): void {
 
 const LINE_BREAK = /(\r\n|\n|\r)/;
 
-function tokenizeLines(src: string, line: LineTokenizer): Token[] {
-	const out: Token[] = [];
-	src.split(LINE_BREAK).forEach((part, index) => {
-		if (index % 2 === 1) pushToken(out, "text", part);
-		else line(part, out);
-	});
-	return out;
-}
-
-const META_LINE = /^(\s*)\[([a-zA-Z#]+)(:)(.*)(\])(\s*)$/;
+const META_LINE = /^(\s*)\[([a-zA-Z#]+):(.*)\](\s*)$/;
 
 function metaLine(line: string, out: Token[]): boolean {
 	const m = META_LINE.exec(line);
@@ -33,62 +23,51 @@ function metaLine(line: string, out: Token[]): boolean {
 	pushToken(out, "punct", "[");
 	pushToken(out, "meta", m[2]);
 	pushToken(out, "punct", ":");
-	pushToken(out, "value", m[4]);
+	pushToken(out, "value", m[3]);
 	pushToken(out, "punct", "]");
-	pushToken(out, "text", m[6]);
+	pushToken(out, "text", m[4]);
 	return true;
 }
 
-// A single capture group puts every stamp at an odd index of split(), whatever the text around it looks like.
-function wordStamps(rest: string, stamp: RegExp, open: string, close: string, out: Token[]): void {
-	rest.split(stamp).forEach((piece, index) => {
-		if (index % 2 === 0) {
-			pushToken(out, "text", piece);
-			return;
-		}
-		pushToken(out, "punct", open);
-		pushToken(out, "wordTime", piece.slice(open.length, -close.length));
-		pushToken(out, "punct", close);
-	});
-}
-
 const LRC_LINE_STAMP = /^\[(\d+:\d+(?:[.:]\d+)?)\]/;
-const LRC_WORD_STAMP = /(<\d+:\d+(?:[.:]\d+)?>)/;
-const VOICE = /^(\s*)(v\d+|bg)(:)/;
+const QRC_LINE_STAMP = /^\[(\d+,\d+)\]/;
+const LRC_WORD_STAMP = /<(\d+:\d+(?:[.:]\d+)?)>/g;
+const QRC_WORD_STAMP = /\((\d+,\d+)\)/g;
+const VOICE = /^(\s*)(v\d+|bg):/;
 
-function lrcLine(line: string, out: Token[]): void {
+function timedLine(line: string, out: Token[], lrc: boolean, end: number, window?: StyleWindow): void {
 	if (metaLine(line, out)) return;
+	const lead = lrc ? LRC_LINE_STAMP : QRC_LINE_STAMP;
 	let rest = line;
-	for (let m = LRC_LINE_STAMP.exec(rest); m; m = LRC_LINE_STAMP.exec(rest)) {
+	for (let m = lead.exec(rest); m; m = lead.exec(rest)) {
 		pushToken(out, "punct", "[");
 		pushToken(out, "timestamp", m[1]);
 		pushToken(out, "punct", "]");
 		rest = rest.slice(m[0].length);
+		if (!lrc) break;
 	}
-	const voice = VOICE.exec(rest);
+	const voice = lrc && VOICE.exec(rest);
 	if (voice) {
 		pushToken(out, "text", voice[1]);
 		pushToken(out, "agent", voice[2]);
 		pushToken(out, "punct", ":");
 		rest = rest.slice(voice[0].length);
 	}
-	wordStamps(rest, LRC_WORD_STAMP, "<", ">", out);
-}
-
-const QRC_LINE_STAMP = /^\[(\d+,\d+)\]/;
-const QRC_WORD_STAMP = /(\(\d+,\d+\))/;
-
-function qrcLine(line: string, out: Token[]): void {
-	if (metaLine(line, out)) return;
-	let rest = line;
-	const lead = QRC_LINE_STAMP.exec(rest);
-	if (lead) {
-		pushToken(out, "punct", "[");
-		pushToken(out, "timestamp", lead[1]);
-		pushToken(out, "punct", "]");
-		rest = rest.slice(lead[0].length);
+	const stamp = lrc ? LRC_WORD_STAMP : QRC_WORD_STAMP;
+	const start = end - rest.length;
+	// A stamp touching the window can begin before it. Include a stamp at the
+	// right edge too, since two adjacent stamps share their punctuation token.
+	stamp.lastIndex =
+		window && window.from > start ? Math.max(0, rest.lastIndexOf(lrc ? "<" : "(", window.from - start - 1)) : 0;
+	let at = 0;
+	for (let m = stamp.exec(rest); m && (!window || m.index + start <= window.to); m = stamp.exec(rest)) {
+		pushToken(out, "text", rest.slice(at, m.index));
+		pushToken(out, "punct", lrc ? "<" : "(");
+		pushToken(out, "wordTime", m[1]);
+		pushToken(out, "punct", lrc ? ">" : ")");
+		at = stamp.lastIndex;
 	}
-	wordStamps(rest, QRC_WORD_STAMP, "(", ")", out);
+	pushToken(out, "text", rest.slice(at));
 }
 
 const SRT_CUE = /^(\s*)(\d{2}:\d{2}:\d{2}[,.]\d{3})(\s*-->\s*)(\d{2}:\d{2}:\d{2}[,.]\d{3})(.*)$/;
@@ -109,27 +88,56 @@ function srtLine(line: string, out: Token[]): void {
 
 const TIME_ATTRS = new Set(["begin", "end", "dur"]);
 const AGENT_ATTRS = new Set(["ttm:agent", "ttm:role", "xml:id"]);
-const TAG_HEAD = /^<(\/?)([\w:.-]*)/;
 const HEAD_TAGS = new Set(["head", "tt:head"]);
 
+// Keep source offsets in checkpoints. Sliced names can retain one whole old
+// textarea value per edit, especially in documents with long namespace prefixes.
 interface OpenElement {
-	name: string;
+	from: number;
+	to: number;
 	isBg: boolean;
 }
 
-function lastOpenIndex(open: OpenElement[], name: string): number {
-	for (let k = open.length - 1; k >= 0; k--) if (open[k].name === name) return k;
-	return -1;
+/** Open TTML elements at the start of a text run or a named tag. */
+export interface XmlCheckpoint {
+	at: number;
+	open: OpenElement[];
 }
 
-function tokenizeXml(src: string): Token[] {
+export function tokenizeXml(
+	src: string,
+	start?: XmlCheckpoint,
+	to = src.length,
+	checkpoints?: XmlCheckpoint[],
+): Token[] {
 	const out: Token[] = [];
 	const open: OpenElement[] = [];
 	const openCount = new Map<string, number>();
+	// Match directly in the document. Quotes never consume the next tag's delimiter,
+	// even while a user is editing an incomplete value.
+	const tagHead = /<(\/?)([\w:.-]*)/y;
+	const attr = /(\s+)([\w:.-]+)(?:\s*=\s*)?("[^">]*"|'[^'>]*')?/y;
 	let bgDepth = 0;
 	let headDepth = 0;
-	let i = 0;
+	const elementName = ({ from, to }: OpenElement) => src.slice(from, to);
+	const enter = (element: OpenElement, name = elementName(element)) => {
+		open.push(element);
+		openCount.set(name, (openCount.get(name) ?? 0) + 1);
+		if (element.isBg) bgDepth++;
+		if (HEAD_TAGS.has(name)) headDepth++;
+	};
+	if (start) for (const element of start.open) enter(element);
+	let i = start?.at ?? 0;
+	const last = checkpoints?.at(-1);
+	let resume = (last ? last.at + last.open.length : 0) + 1024;
 	while (i < src.length) {
+		// Finish a token that crosses the right edge, including delimiters shared by neighbouring tags.
+		if (i >= to && (src[i] !== "<" || i - (out.at(-1)?.text.length ?? 0) >= to)) break;
+		if (checkpoints && i >= resume && (src[i] !== "<" || /^<\/?[\w:.-]/.test(src.slice(i, i + 3)))) {
+			checkpoints.push({ at: i, open: open.slice() });
+			// Space snapshots in proportion to their size for deeply nested input.
+			resume = i + 1024 + open.length;
+		}
 		if (src.startsWith("<!--", i) || src.startsWith("<?", i)) {
 			const close = src.startsWith("<!--", i) ? "-->" : "?>";
 			const end = src.indexOf(close, i);
@@ -141,45 +149,45 @@ function tokenizeXml(src: string): Token[] {
 		if (src[i] === "<") {
 			const end = src.indexOf(">", i);
 			const j = end < 0 ? src.length : end + 1;
-			const tag = src.slice(i, j);
-			const head = TAG_HEAD.exec(tag) as RegExpExecArray;
+			tagHead.lastIndex = i;
+			const head = tagHead.exec(src) as RegExpExecArray;
 			const closing = head[1] === "/";
 			const name = head[2];
-			pushToken(out, "punct", `<${head[1]}`);
+			pushToken(out, "punct", closing ? "</" : "<");
 			pushToken(out, "tag", name);
-			// A sticky regex resets lastIndex to 0 when exec fails, so track the position separately:
-			// reading lastIndex after the loop re-emitted every attribute as punctuation.
-			const attr = /(\s+)([\w:.-]+)(\s*=\s*)?("[^"]*"|'[^']*')?/y;
-			let pos = head[0].length;
-			attr.lastIndex = pos;
+			let pos = tagHead.lastIndex;
+			// Include adjacent equals signs, quotes and tag delimiters in one slice.
+			let punctuation = pos;
 			let isBg = false;
-			for (let m = attr.exec(tag); m; m = attr.exec(tag)) {
+			while (pos < j && src[pos] !== ">") {
+				attr.lastIndex = pos;
+				const m = attr.exec(src);
+				if (!m) break;
+				pushToken(out, "punct", src.slice(punctuation, pos));
+				out.push({ type: "text", text: m[1] }, { type: "attr", text: m[2] });
+				punctuation = pos + m[1].length + m[2].length;
 				pos = attr.lastIndex;
-				pushToken(out, "text", m[1]);
-				pushToken(out, "attr", m[2]);
-				if (m[3]) pushToken(out, "punct", m[3]);
-				if (m[4]) {
-					const inner = m[4].slice(1, -1);
+				const value = m[3];
+				if (value && value.length > 2) {
+					const inner = value.slice(1, -1);
 					const type: TokenType = TIME_ATTRS.has(m[2]) ? "timestamp" : AGENT_ATTRS.has(m[2]) ? "agent" : "value";
-					pushToken(out, "punct", m[4][0]);
-					pushToken(out, type, inner);
-					pushToken(out, "punct", m[4][0]);
+					out.push({ type: "punct", text: src.slice(punctuation, pos - value.length + 1) }, { type, text: inner });
+					punctuation = pos - 1;
 					if (m[2] === "ttm:role" && inner === "x-bg") isBg = true;
 				}
 			}
-			pushToken(out, "punct", tag.slice(pos));
-			if (!closing && !tag.endsWith("/>")) {
-				open.push({ name, isBg });
-				openCount.set(name, (openCount.get(name) ?? 0) + 1);
-				if (isBg) bgDepth++;
-				if (HEAD_TAGS.has(name)) headDepth++;
-			} else if (closing) {
+			pushToken(out, "punct", src.slice(punctuation, j));
+			if (!closing && (end < 0 || src[end - 1] !== "/")) {
+				enter({ from: i + 1, to: tagHead.lastIndex, isBg }, name);
+			} else if (closing && openCount.get(name)) {
 				// Unmatched close tags are ignored; a matching one also closes anything still open inside it.
-				const at = openCount.get(name) ? lastOpenIndex(open, name) : -1;
-				for (const closed of at < 0 ? [] : open.splice(at)) {
-					openCount.set(closed.name, (openCount.get(closed.name) ?? 1) - 1);
+				while (open.length) {
+					const closed = open.pop()!;
+					const closedName = elementName(closed);
+					openCount.set(closedName, (openCount.get(closedName) ?? 1) - 1);
 					if (closed.isBg) bgDepth--;
-					if (HEAD_TAGS.has(closed.name)) headDepth--;
+					if (HEAD_TAGS.has(closedName)) headDepth--;
+					if (closedName === name) break;
 				}
 			}
 			i = j;
@@ -203,27 +211,25 @@ const BYTE_ORDER_MARK = "\uFEFF";
  * `text`) to reproduce `highlightInto` exactly. Without `format`, it is detected with `detectFormat`.
  */
 export function tokenize(src: string, format: LyricFormat = detectFormat(src)): Token[] {
-	let marks = 0;
-	while (src.startsWith(BYTE_ORDER_MARK, marks)) marks += BYTE_ORDER_MARK.length;
-	if (marks === 0) return tokenizeBody(src, format);
-	const body = tokenizeBody(src.slice(marks), format);
-	const marksText = src.slice(0, marks);
-	if (body[0]?.type === "text") body[0].text = marksText + body[0].text;
-	else body.unshift({ type: "text", text: marksText });
-	return body;
+	return format === "ttml" ? tokenizeXml(src) : tokenizeLines(src, format, 0);
 }
 
-function tokenizeBody(src: string, format: LyricFormat): Token[] {
-	switch (format) {
-		case "ttml":
-			return tokenizeXml(src);
-		case "lrc":
-			return tokenizeLines(src, lrcLine);
-		case "qrc":
-			return tokenizeLines(src, qrcLine);
-		case "srt":
-			return tokenizeLines(src, srtLine);
-		default:
-			return src ? [{ type: "text", text: src }] : [];
-	}
+export function tokenizeLines(src: string, format: LyricFormat, start: number, window?: StyleWindow): Token[] {
+	if (format !== "srt" && format !== "lrc" && format !== "qrc") return src ? [{ type: "text", text: src }] : [];
+	// Only a byte order mark at the very start of the document may precede a stamp.
+	let marks = 0;
+	if (!start) while (src.startsWith(BYTE_ORDER_MARK, marks)) marks++;
+	const out: Token[] = [];
+	pushToken(out, "text", src.slice(0, marks));
+	let end = start + marks;
+	src
+		.slice(marks)
+		.split(LINE_BREAK)
+		.forEach((part, index) => {
+			end += part.length;
+			if (index % 2) pushToken(out, "text", part);
+			else if (format === "srt") srtLine(part, out);
+			else timedLine(part, out, format === "lrc", end, window);
+		});
+	return out;
 }
