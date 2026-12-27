@@ -21,7 +21,7 @@ runReport(`
       });
       view.setLyrics(lines, {});
       view.setTime(41, false);
-      for (let i=0; i<120 && !view.stats().drawnFrames; i++) await wait(1);
+      await firstFrame(() => view);
       await wait(24);
       const results = {};
       results["the karaoke plate hugs the centered text"] =
