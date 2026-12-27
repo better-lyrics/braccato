@@ -31,30 +31,40 @@ function positionalPieces(words: readonly Keyed[], pieces: LanguagePieces | unde
 	return words.map((word) => pieceOf(pieces, word));
 }
 
-function keyedPieces(words: readonly Keyed[], positional: PositionalPieces): LanguagePieces | undefined {
-	const entries = words.flatMap((word, index) => {
-		const piece = positional[index];
-		return piece ? [[word.id, piece] as const] : [];
+function mappedPieces<T extends Keyed>(
+	words: readonly T[],
+	read: (word: T, index: number) => LanguagePiece | undefined,
+): LanguagePieces | undefined {
+	const entries: [string, LanguagePiece][] = [];
+	words.forEach((word, index) => {
+		const piece = read(word, index);
+		if (piece) entries.push([word.id, piece]);
 	});
 	return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
-function hasReadings(pieces: LanguagePieces | undefined): boolean {
-	return pieces !== undefined && Object.values(pieces).some((piece) => piece.text !== undefined);
+function keyedPieces(words: readonly Keyed[], positional: PositionalPieces): LanguagePieces | undefined {
+	return mappedPieces(words, (_, index) => positional[index]);
 }
 
-function legacyJoiner(words: readonly Syllable[], pieces: LanguagePieces | undefined, index: number): string {
-	return pieceOf(pieces, words[index])?.joinerAfter ?? (hasLexicalBoundaryAfter(words, index) ? "  " : " ");
+function hasReadings(pieces: LanguagePieces | undefined): boolean {
+	for (const id in pieces) {
+		if (Object.hasOwn(pieces, id) && pieces[id].text !== undefined) return true;
+	}
+	return false;
 }
 
 function mappedTransliteration(words: readonly Syllable[], pieces: LanguagePieces | undefined): string | null {
-	if (!words.length || words.some((word) => pieceOf(pieces, word)?.text === undefined)) return null;
-	return words
-		.map(
-			(word, index) =>
-				`${pieceOf(pieces, word)?.text}${index < words.length - 1 ? legacyJoiner(words, pieces, index) : ""}`,
-		)
-		.join("");
+	if (!words.length) return null;
+	let text = "";
+	for (let index = 0; index < words.length; index++) {
+		if (!(index in words)) continue;
+		const piece = pieceOf(pieces, words[index]);
+		if (piece?.text === undefined) return null;
+		text += piece.text;
+		if (index < words.length - 1) text += piece.joinerAfter ?? (hasLexicalBoundaryAfter(words, index) ? "  " : " ");
+	}
+	return text;
 }
 
 // -- Writes -------------------------------------------------------------------
@@ -65,26 +75,24 @@ function slicedPieces(
 	slices: readonly TransliterationSlice[],
 	pieces: LanguagePieces | undefined,
 ): LanguagePieces | undefined {
-	return keyedPieces(
-		words,
-		words.map((word, index) => {
-			if (index < words.length - 1)
-				return { text: slices[index]?.text ?? "", joinerAfter: slices[index]?.joinerAfter ?? "" };
-			const outer = pieceOf(pieces, word)?.joinerAfter;
-			return { text: slices[index]?.text ?? "", ...(outer !== undefined && { joinerAfter: outer }) };
-		}),
-	);
+	return mappedPieces(words, (word, index) => {
+		if (index < words.length - 1)
+			return { text: slices[index]?.text ?? "", joinerAfter: slices[index]?.joinerAfter ?? "" };
+		const outer = pieceOf(pieces, word)?.joinerAfter;
+		return { text: slices[index]?.text ?? "", ...(outer !== undefined && { joinerAfter: outer }) };
+	});
 }
 
 function mergedPieceText(run: readonly WordTiming[], pieces: LanguagePieces | undefined): string | undefined {
-	const parts: string[] = [];
+	let text = "";
 	for (let index = 0; index < run.length; index++) {
-		const part = pieceOf(pieces, run[index])?.text?.trim();
+		const piece = pieceOf(pieces, run[index]);
+		const part = piece?.text?.trim();
 		if (!part) return undefined;
-		if (index > 0) parts.push(pieceOf(pieces, run[index - 1])?.joinerAfter ?? " ");
-		parts.push(part);
+		text += part;
+		if (index < run.length - 1) text += piece?.joinerAfter ?? " ";
 	}
-	return parts.join("");
+	return text;
 }
 
 function mergedPiece(run: readonly WordTiming[], pieces: LanguagePieces | undefined): LanguagePiece | undefined {
@@ -102,17 +110,16 @@ function regroupedPieces(
 	pieces: LanguagePieces | undefined,
 ): LanguagePieces | undefined {
 	if (!pieces) return undefined;
-	const indexById = new Map(before.map((word, index) => [word.id, index]));
-	return keyedPieces(
-		after,
-		after.map((word, index) => {
-			const start = indexById.get(word.id);
-			if (start === undefined) return undefined;
-			const next = index + 1 < after.length ? indexById.get(after[index + 1].id) : before.length;
-			const run = next !== undefined && next > start ? before.slice(start, next) : [before[start]];
-			return run.length === 1 ? pieceOf(pieces, run[0]) : mergedPiece(run, pieces);
-		}),
-	);
+	const indexById = new Map<string, number>();
+	before.forEach((word, index) => indexById.set(word.id, index));
+	return mappedPieces(after, (word, index) => {
+		const start = indexById.get(word.id);
+		if (start === undefined) return undefined;
+		const next = index + 1 < after.length ? indexById.get(after[index + 1].id) : before.length;
+		return next !== undefined && next > start + 1
+			? mergedPiece(before.slice(start, next), pieces)
+			: pieceOf(pieces, before[start]);
+	});
 }
 
 function regroupedLanguages(
@@ -132,16 +139,20 @@ function withKeptSyllablePieces(
 	before: readonly WordTiming[],
 	after: readonly WordTiming[],
 ): LineLanguages | undefined {
-	const kept = new Set(before);
 	const pieces = trackPieces(line, side);
-	const positional = after.map((word) => (kept.has(word) ? pieceOf(pieces, word) : undefined));
-	return withPiecesOn(line.languages, side, keyedPieces(after, positional));
+	if (!pieces) return withPiecesOn(line.languages, side, undefined);
+	const kept = new Set(before);
+	const remaining = mappedPieces(after, (word) => (kept.has(word) ? pieceOf(pieces, word) : undefined));
+	return withPiecesOn(line.languages, side, remaining);
 }
 
 // Languages copied to a linked line keep that line's own pieces: they are keyed to its own syllables.
 function withOwnPieces(languages: LineLanguages | undefined, line: LyricLine): LineLanguages | undefined {
-	const main = withPiecesOn(withPiecesOn(languages, "main", undefined), "main", trackPieces(line, "main"));
-	return withPiecesOn(withPiecesOn(main, "bg", undefined), "bg", trackPieces(line, "bg"));
+	const main = withPiecesOn(languages, "main", trackPieces(line, "main"));
+	// Removing a background's last field moves any new readings to heldReadings.
+	const cleared = withPiecesOn(main, "bg", undefined);
+	const bg = trackPieces(line, "bg");
+	return bg ? withPiecesOn(cleared, "bg", bg) : cleared;
 }
 
 function withAddedPieces(
@@ -155,13 +166,15 @@ function withAddedPieces(
 
 // A line given another line's syllables takes that line's readings too, by position.
 function withReadingsOf(line: LyricLine, source: LyricLine): LineLanguages | undefined {
-	const copied = (
-		side: LanguageSide,
-		words: readonly WordTiming[] | undefined,
-		from: readonly WordTiming[] | undefined,
-	) => keyedPieces(words ?? [], positionalPieces(from ?? [], trackPieces(source, side)));
-	const main = withPiecesOn(line.languages, "main", copied("main", roleWords(line, "main"), roleWords(source, "main")));
-	return withPiecesOn(main, "bg", copied("bg", roleWords(line, "bg"), roleWords(source, "bg")));
+	const copied = (side: LanguageSide) => {
+		const pieces = trackPieces(source, side);
+		if (!pieces) return undefined;
+		const words = roleWords(line, side);
+		const from = roleWords(source, side);
+		return words && from && mappedPieces(words, (_, index) => from[index] && pieceOf(pieces, from[index]));
+	};
+	const main = withPiecesOn(line.languages, "main", copied("main"));
+	return withPiecesOn(main, "bg", copied("bg"));
 }
 
 // -- Orphans ------------------------------------------------------------------
@@ -171,10 +184,11 @@ function ownedPieces(
 	words: readonly Syllable[] | undefined,
 ): LanguagePieces | undefined {
 	if (!pieces) return undefined;
-	const ids = new Set(words?.map((word) => word.id));
 	const keys = Object.keys(pieces);
-	if (keys.every((id) => ids.has(id))) return pieces;
+	if (keys.every((id, index) => words?.[index]?.id === id)) return pieces;
+	const ids = new Set(words?.map((word) => word.id));
 	const kept = keys.filter((id) => ids.has(id));
+	if (kept.length === keys.length) return pieces;
 	return kept.length ? Object.fromEntries(kept.map((id) => [id, pieces[id]])) : undefined;
 }
 

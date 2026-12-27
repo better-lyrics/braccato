@@ -4,6 +4,7 @@ import { lineTranslations, lineTransliteration, withLanguages } from "./language
 import { withTrackPieces } from "./language-side-pieces";
 import type { LyricLine } from "./line";
 import { backgroundText, lineText } from "./line-text";
+import { fieldRole } from "./line-track";
 import { memoBySplitCharacter } from "./memo-by-identity";
 
 type LanguageReviewReason = "source-changed" | "alignment";
@@ -11,16 +12,21 @@ type LanguageReviewTrack = ({ kind: "transliteration" } | { kind: "translation";
 	reasons: LanguageReviewReason[];
 };
 
-function fieldSide(field: "words" | "backgroundWords"): LanguageSide {
-	return field === "words" ? "main" : "bg";
+function fingerprintOf(line: LyricLine, splitChar: string): string {
+	return languageSourceFingerprint(splitChar, lineText(line, splitChar), backgroundText(line, splitChar));
+}
+
+function staleSide(track: LineLanguage, side: LanguageSide, fingerprint: string): boolean {
+	const reading = track[side];
+	return (
+		!!reading?.text && track.sourceFingerprint !== fingerprint && reading.reviewedSourceFingerprint !== fingerprint
+	);
 }
 
 function isTransliterationSourceStale(line: LyricLine, field: "words" | "backgroundWords", splitChar: string): boolean {
 	const track = lineTransliteration(line);
-	const side = track?.[fieldSide(field)];
-	if (!track || !side?.text) return false;
-	const fingerprint = languageSourceFingerprint(splitChar, lineText(line, splitChar), backgroundText(line, splitChar));
-	return track.sourceFingerprint !== fingerprint && side.reviewedSourceFingerprint !== fingerprint;
+	const side = fieldRole(field);
+	return !!track?.[side]?.text && staleSide(track, side, fingerprintOf(line, splitChar));
 }
 
 function confirmTransliterationAlignment(
@@ -30,26 +36,21 @@ function confirmTransliterationAlignment(
 ): LineLanguage | undefined {
 	const current = lineTransliteration(line);
 	if (!current) return undefined;
-	const fingerprint = languageSourceFingerprint(splitChar, lineText(line, splitChar), backgroundText(line, splitChar));
-	const side = fieldSide(field);
+	const fingerprint = fingerprintOf(line, splitChar);
+	const side = fieldRole(field);
 	const track: LineLanguage = {
 		...current,
 		[side]: { ...current[side], alignmentStatus: "confirmed", reviewedSourceFingerprint: fingerprint },
 	};
-	const reviewedLine = { ...line, ...withLanguages(line, { transliteration: track }) };
-	if (
-		!isTransliterationSourceStale(reviewedLine, "words", splitChar) &&
-		!isTransliterationSourceStale(reviewedLine, "backgroundWords", splitChar)
-	) {
-		return {
-			...track,
-			sourceFingerprint: fingerprint,
-			stale: undefined,
-			main: { ...track.main, reviewedSourceFingerprint: undefined },
-			...(track.bg && { bg: { ...track.bg, reviewedSourceFingerprint: undefined } }),
-		};
-	}
-	return track;
+	// The confirmed side now acknowledges this fingerprint. Only the opposite side can still be stale.
+	if (staleSide(track, side === "main" ? "bg" : "main", fingerprint)) return track;
+	return {
+		...track,
+		sourceFingerprint: fingerprint,
+		stale: undefined,
+		main: { ...track.main, reviewedSourceFingerprint: undefined },
+		...(track.bg && { bg: { ...track.bg, reviewedSourceFingerprint: undefined } }),
+	};
 }
 
 // One side's pieces saved and confirmed, as the Align dialog saves them.
@@ -60,7 +61,7 @@ function withConfirmedPieces(
 	splitChar: string,
 ): Pick<LyricLine, "languages"> {
 	const confirmed = confirmTransliterationAlignment(line, field, splitChar);
-	return withLanguages(line, { transliteration: confirmed && withTrackPieces(confirmed, fieldSide(field), pieces) });
+	return withLanguages(line, { transliteration: confirmed && withTrackPieces(confirmed, fieldRole(field), pieces) });
 }
 
 interface LanguageReviewItem {
@@ -76,16 +77,14 @@ function alignmentNeedsReview(track: LineLanguage | undefined, part: "main" | "b
 }
 
 function getLanguageReviewTracks(line: LyricLine, splitChar: string): LanguageReviewTrack[] {
-	const fingerprint = languageSourceFingerprint(splitChar, lineText(line, splitChar), backgroundText(line, splitChar));
 	const tracks: LanguageReviewTrack[] = [];
-
 	const transliteration = lineTransliteration(line);
+	const translations = lineTranslations(line);
+	if (!transliteration && !translations) return tracks;
+	const fingerprint = fingerprintOf(line, splitChar);
 	if (transliteration) {
 		const reasons: LanguageReviewReason[] = [];
-		if (
-			isTransliterationSourceStale(line, "words", splitChar) ||
-			isTransliterationSourceStale(line, "backgroundWords", splitChar)
-		) {
+		if (staleSide(transliteration, "main", fingerprint) || staleSide(transliteration, "bg", fingerprint)) {
 			reasons.push("source-changed");
 		}
 		if (alignmentNeedsReview(transliteration, "main") || alignmentNeedsReview(transliteration, "background")) {
@@ -93,7 +92,8 @@ function getLanguageReviewTracks(line: LyricLine, splitChar: string): LanguageRe
 		}
 		if (reasons.length > 0) tracks.push({ kind: "transliteration", reasons });
 	}
-	for (const [language, translation] of Object.entries(lineTranslations(line) ?? {})) {
+	if (!translations) return tracks;
+	for (const [language, translation] of Object.entries(translations)) {
 		if (translation.sourceFingerprint !== fingerprint) {
 			tracks.push({ kind: "translation", language, reasons: ["source-changed"] });
 		}
@@ -105,10 +105,12 @@ function getLanguageReviewTracks(line: LyricLine, splitChar: string): LanguageRe
 const cachedLanguageReviewTracks = memoBySplitCharacter(getLanguageReviewTracks);
 
 function getLanguageReviewItems(lines: LyricLine[], splitChar: string): LanguageReviewItem[] {
-	return lines.flatMap((line, lineIndex) => {
+	const items: LanguageReviewItem[] = [];
+	lines.forEach((line, lineIndex) => {
 		const tracks = cachedLanguageReviewTracks(line, splitChar);
-		return tracks.length > 0 ? [{ lineId: line.id, lineIndex, text: lineText(line, splitChar), tracks }] : [];
+		if (tracks.length) items.push({ lineId: line.id, lineIndex, text: lineText(line, splitChar), tracks });
 	});
+	return items;
 }
 
 function languageLineAnchorId(lineId: string): string {

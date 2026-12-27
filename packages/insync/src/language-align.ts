@@ -33,62 +33,67 @@ interface TextRegion {
 	end: number;
 }
 
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+let graphemeSegmenter: Intl.Segmenter | undefined;
 
-function graphemeBoundaries(value: string): number[] {
-	return [...GRAPHEME_SEGMENTER.segment(value)].map((item) => item.index).slice(1);
-}
+function visibleGraphemeBoundaries(value: string, separators: TextRegion[]): number[] {
+	const candidates: number[] = [];
+	let run = 0;
+	const add = (index: number) => {
+		while (run < separators.length && separators[run].end <= index) run++;
+		if (run === separators.length || index <= separators[run].start) candidates.push(index);
+	};
 
-function separatorRuns(value: string): TextRegion[] {
-	return [...value.matchAll(/[-\u2010-\u2015\s]+/g)].map((match) => ({
-		start: match.index,
-		end: match.index + match[0].length,
-	}));
-}
-
-function visibleGraphemeBoundaries(value: string): number[] {
-	const separators = separatorRuns(value);
-	return graphemeBoundaries(value).filter(
-		(boundary) => !separators.some((separator) => boundary > separator.start && boundary < separator.end),
-	);
+	// Each printable Latin-1 character is a separate grapheme.
+	if (/^[\x20-\x7e\xa0-\xff]+$/u.test(value)) {
+		for (let index = 1; index < value.length; index++) add(index);
+	} else {
+		graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+		for (const { index } of graphemeSegmenter.segment(value)) {
+			if (index > 0) add(index);
+		}
+	}
+	return candidates;
 }
 
 function inferredBoundaries(value: string, slotWeights: number[]): { boundaries: number[]; exact: boolean } | null {
 	if (slotWeights.length <= 1) return { boundaries: [], exact: true };
-	const separators = separatorRuns(value).filter((run) => run.start > 0 && run.end < value.length);
+	const runs: TextRegion[] = [];
+	for (const match of value.matchAll(/[-\u2010-\u2015\s]+/g)) {
+		runs.push({ start: match.index, end: match.index + match[0].length });
+	}
+	const separators = runs.filter((run) => run.start > 0 && run.end < value.length);
 	if (separators.length === slotWeights.length - 1) {
 		return { boundaries: separators.map((run) => run.end), exact: true };
 	}
 
-	const candidates = visibleGraphemeBoundaries(value);
+	const candidates = visibleGraphemeBoundaries(value, runs);
 	if (candidates.length < slotWeights.length - 1) return null;
 	const totalWeight = slotWeights.reduce((sum, weight) => sum + Math.max(1, weight), 0);
 	let consumedWeight = 0;
-	let previous = 0;
+	let next = 0;
+	let run = 0;
 	const boundaries: number[] = [];
 	for (let index = 0; index < slotWeights.length - 1; index++) {
+		if (next === candidates.length) return null;
 		consumedWeight += Math.max(1, slotWeights[index]);
 		const ideal = Math.round((consumedWeight / totalWeight) * value.length);
-		const available = candidates.filter((candidate) => candidate > previous);
-		if (available.length === 0) return null;
 		const remaining = slotWeights.length - index - 2;
-		const usable = available.slice(0, Math.max(1, available.length - remaining));
-		let selected = usable.reduce((best, candidate) =>
-			Math.abs(candidate - ideal) < Math.abs(best - ideal) ? candidate : best,
-		);
-		const adjacentSeparator = separators.find((separator) => separator.start <= selected && separator.end >= selected);
-		if (adjacentSeparator) selected = adjacentSeparator.end;
+		// Leave a boundary per remaining slot. On ties, keep the earlier candidate.
+		const last = candidates.length - remaining - 1;
+		while (next < last && Math.abs(candidates[next + 1] - ideal) < Math.abs(candidates[next] - ideal)) next++;
+		let selected = candidates[next++];
+		while (run < separators.length && separators[run].end < selected) run++;
+		if (run < separators.length && separators[run].start <= selected) {
+			selected = separators[run].end;
+			while (next < candidates.length && candidates[next] <= selected) next++;
+		}
 		boundaries.push(selected);
-		previous = selected;
 	}
 	return { boundaries, exact: false };
 }
 
-function groupRegions(
-	text: string,
-	groupCount: number,
-	weights: number[],
-): { regions: TextRegion[]; exact: boolean } | null {
+function groupRegions(text: string, slotWeights: number[][]): { regions: TextRegion[]; exact: boolean } | null {
+	const groupCount = slotWeights.length;
 	if (groupCount === 1) return { regions: [{ start: 0, end: text.length }], exact: true };
 	const wordSeparators = twoSpaceSeparatorRegions(text);
 	if (wordSeparators.length === groupCount - 1) {
@@ -102,7 +107,8 @@ function groupRegions(
 		return { regions, exact: true };
 	}
 
-	const inferred = inferredBoundaries(text, weights);
+	const groupWeights = slotWeights.map((group) => group.reduce((sum, weight) => sum + weight, 0));
+	const inferred = inferredBoundaries(text, groupWeights);
 	if (!inferred || inferred.boundaries.length !== groupCount - 1) return null;
 	const slices = splitTransliterationAtBoundaries(text, inferred.boundaries);
 	const regions: TextRegion[] = [];
@@ -138,9 +144,8 @@ function planTransliterationAlignment(
 	}
 	if (previousStatus === "needs-review" && hasReadings(pieces)) return { pieces, status: "needs-review" };
 
-	const lexicalGroups = timingLexicalWordGroups(words);
-	const groupWeights = lexicalGroups.map((group) => group.words.reduce((sum, word) => sum + [...word.text].length, 0));
-	const grouped = groupRegions(text, lexicalGroups.length, groupWeights);
+	const slotWeights = timingLexicalWordGroups(words).map((group) => group.words.map((word) => [...word.text].length));
+	const grouped = groupRegions(text, slotWeights);
 	if (!grouped) {
 		return {
 			pieces,
@@ -151,14 +156,9 @@ function planTransliterationAlignment(
 
 	const allBoundaries: number[] = [];
 	let exact = grouped.exact;
-	for (let groupIndex = 0; groupIndex < lexicalGroups.length; groupIndex++) {
-		const group = lexicalGroups[groupIndex];
-		const region = grouped.regions[groupIndex];
-		const localText = text.slice(region.start, region.end);
-		const local = inferredBoundaries(
-			localText,
-			group.words.map((word) => [...word.text].length),
-		);
+	for (let groupIndex = 0; groupIndex < slotWeights.length; groupIndex++) {
+		const { start, end } = grouped.regions[groupIndex];
+		const local = inferredBoundaries(text.slice(start, end), slotWeights[groupIndex]);
 		if (!local) {
 			return {
 				pieces,
@@ -167,8 +167,8 @@ function planTransliterationAlignment(
 			};
 		}
 		exact &&= local.exact;
-		allBoundaries.push(...local.boundaries.map((boundary) => region.start + boundary));
-		if (groupIndex < lexicalGroups.length - 1) allBoundaries.push(grouped.regions[groupIndex + 1].start);
+		for (const boundary of local.boundaries) allBoundaries.push(start + boundary);
+		if (groupIndex < slotWeights.length - 1) allBoundaries.push(grouped.regions[groupIndex + 1].start);
 	}
 
 	const slices = splitTransliterationAtBoundaries(text, allBoundaries);

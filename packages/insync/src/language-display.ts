@@ -11,9 +11,9 @@ import type { LyricLine } from "./line";
 import { backgroundText, lineText } from "./line-text";
 import { roleWords } from "./line-track";
 import { withRoleWords } from "./line-track-writes";
-import { splitIntoWordsWithMeta } from "./lyric-words";
 import { withoutSplitCharacter } from "./split-character-text";
-import { spacedText, wordsFromSpaced } from "./word-spaced-words";
+import { spacedText } from "./word-spaced-words";
+import { textParts } from "./word-text-parts";
 import type { WordTiming } from "./word-timing";
 
 type LanguageTextVariant = "original" | "transliteration";
@@ -35,15 +35,16 @@ interface LanguageDisplayLine {
 
 // Scratch slots for labels only; they never reach the store, so they need no fresh ids.
 function sourceSlots(text: string, splitChar: string): WordTiming[] {
-	const { parts, trailingSpace } = splitIntoWordsWithMeta(text, splitChar);
-	return wordsFromSpaced(
-		parts.map((part, index) => ({
-			id: `slot-${index}`,
-			text: trailingSpace[index] ? `${part} ` : part,
-			begin: index,
-			end: index + 1,
-		})),
-	);
+	const parts = textParts(text, splitChar);
+	return parts.map(({ text, sep, joinsNext }, index) => ({
+		id: `slot-${index}`,
+		text,
+		begin: index,
+		end: index + 1,
+		// Labels use a single space between words, even when the original separator is wider.
+		sep: sep && index < parts.length - 1 ? " " : "",
+		joinsNext,
+	}));
 }
 
 function comparableText(value: string, splitChar: string): string {
@@ -76,38 +77,31 @@ function displayAlignedText({ words, pieces }: PiecedWords, index: number, fallb
 }
 
 function piecedWords(line: LyricLine, side: "main" | "bg"): PiecedWords | undefined {
-	const words = side === "main" ? roleWords(line, "main") : roleWords(line, "bg");
+	const words = roleWords(line, side);
 	return words && { words, pieces: trackPieces(line, side) };
 }
 
 function displayTrackTexts(
 	originalText: string,
 	aligned: PiecedWords | undefined,
-	alignedSourceSlots: PiecedWords | undefined,
+	readSource: () => PiecedWords | undefined,
 	splitChar: string,
 ): string[] {
-	const sourceTexts = alignedSourceSlots?.words.map((_, index) => displayText(alignedSourceSlots, index)) ?? [];
+	const timedText = aligned ? spacedText(aligned.words) : "";
+	const coversFullTrack = comparableText(timedText, splitChar) === comparableText(originalText, splitChar);
+	// Fully mapped tracks already have every label. Only align scratch slots for a fallback or an untimed suffix.
+	const hasLabels =
+		coversFullTrack && aligned?.pieces && aligned.words.every((word) => pieceOf(aligned.pieces, word)?.text != null);
+	const source = hasLabels ? undefined : readSource();
+	const sourceTexts = source?.words.map((_, index) => displayText(source, index)) ?? [];
 	if (!aligned?.words.length) return sourceTexts;
-	const alignedWords = aligned.words;
 
-	const coversFullTrack =
-		comparableText(spacedText(alignedWords), splitChar) === comparableText(originalText, splitChar);
-	if (coversFullTrack) {
-		const canUseSourceFallbackByIndex = alignedWords.length === sourceTexts.length;
-		return alignedWords.map((word, index) =>
-			displayAlignedText(aligned, index, canUseSourceFallbackByIndex ? sourceTexts[index] : word.text),
-		);
-	}
-
-	// A partially synced line still needs labels for its untimed suffix. Render
-	// every canonical timing slot first (including syllable splits), then append
-	// the synthetic labels for source words that have not been timed yet.
-	const coveredSourceSlots = Math.min(sourceWordCount(spacedText(alignedWords)), sourceTexts.length);
-	const canUseSourceFallbackByIndex = alignedWords.length === coveredSourceSlots;
-	const timedTexts = alignedWords.map((word, index) =>
-		displayAlignedText(aligned, index, canUseSourceFallbackByIndex ? sourceTexts[index] : word.text),
+	const covered = coversFullTrack ? sourceTexts.length : Math.min(sourceWordCount(timedText), sourceTexts.length);
+	const useSourceFallback = aligned.words.length === covered;
+	const timedTexts = aligned.words.map((word, index) =>
+		displayAlignedText(aligned, index, useSourceFallback ? sourceTexts[index] : word.text),
 	);
-	return [...timedTexts, ...sourceTexts.slice(coveredSourceSlots)];
+	return coversFullTrack ? timedTexts : [...timedTexts, ...sourceTexts.slice(covered)];
 }
 
 function getLanguageDisplayLine(line: LyricLine, variant: LanguageTextVariant, splitChar: string): LanguageDisplayLine {
@@ -124,16 +118,15 @@ function getLanguageDisplayLine(line: LyricLine, variant: LanguageTextVariant, s
 	const alignedLine = withAlignedTransliteration(line, splitChar);
 	const text = lineText(line, splitChar);
 	const background = backgroundText(line, splitChar);
-	const sourceLine = withAlignedTransliteration(
-		background
-			? withRoleWords(
-					withRoleWords(line, "main", sourceSlots(text, splitChar)),
-					"bg",
-					sourceSlots(background, splitChar),
-				)
-			: withRoleWords(line, "main", sourceSlots(text, splitChar)),
-		splitChar,
-	);
+	let sourceLine: LyricLine | undefined;
+	const sourceWords = (side: "main" | "bg") => {
+		if (!sourceLine) {
+			const main = withRoleWords(line, "main", sourceSlots(text, splitChar));
+			const full = background ? withRoleWords(main, "bg", sourceSlots(background, splitChar)) : main;
+			sourceLine = withAlignedTransliteration(full, splitChar);
+		}
+		return piecedWords(sourceLine, side);
+	};
 
 	return {
 		text: transliteration.main.text ? normalizeTransliterationForEditing(transliteration.main.text) : text,
@@ -142,11 +135,11 @@ function getLanguageDisplayLine(line: LyricLine, variant: LanguageTextVariant, s
 		backgroundWords: roleWords(alignedLine, "bg"),
 		languages: alignedLine.languages,
 		wordTexts: transliteration.main.text
-			? displayTrackTexts(text, piecedWords(alignedLine, "main"), piecedWords(sourceLine, "main"), splitChar)
+			? displayTrackTexts(text, piecedWords(alignedLine, "main"), () => sourceWords("main"), splitChar)
 			: undefined,
 		backgroundWordTexts:
 			background && transliteration.bg?.text
-				? displayTrackTexts(background, piecedWords(alignedLine, "bg"), piecedWords(sourceLine, "bg"), splitChar)
+				? displayTrackTexts(background, piecedWords(alignedLine, "bg"), () => sourceWords("bg"), splitChar)
 				: undefined,
 	};
 }

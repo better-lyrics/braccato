@@ -23,36 +23,32 @@ interface SeparatorRegion {
 	end: number;
 }
 
-function normalizeSpaceRun(run: string): string {
-	return [...run].length > 1 ? "  " : " ";
-}
-
 /** Preserve Composer's visible one-space/two-space reading convention. */
 function normalizeTransliterationForEditing(value: string): string {
-	return value.replace(/\s+/g, normalizeSpaceRun).trim();
+	return value
+		.replace(/[^\S ]/g, " ")
+		.replace(/ {3,}/g, "  ")
+		.trim();
 }
 
 /** Double spaces delimit romanized words; single spaces remain inside them. */
 function transliterationWordGroups(value: string): string[] {
 	const normalized = normalizeTransliterationForEditing(value);
-	return normalized ? normalized.split(twoSpaceSeparatorPattern()).filter(Boolean) : [];
-}
-
-function twoSpaceSeparatorPattern(): RegExp {
-	return / {2}/g;
+	return normalized ? normalized.split(/ {2}/) : [];
 }
 
 function twoSpaceSeparatorRegions(value: string): SeparatorRegion[] {
-	return [...value.matchAll(twoSpaceSeparatorPattern())].map((match) => ({
-		start: match.index,
-		end: match.index + match[0].length,
-	}));
+	const regions: SeparatorRegion[] = [];
+	for (let start = value.indexOf("  "); start !== -1; start = value.indexOf("  ", start + 2)) {
+		regions.push({ start, end: start + 2 });
+	}
+	return regions;
 }
 
 /** Visible pronunciation units. These are hints, never timing boundaries. */
 function transliterationPronunciationParts(value: string): string[] {
 	const normalized = normalizeTransliterationForEditing(value);
-	return normalized ? normalized.split(/ +/).filter(Boolean) : [];
+	return normalized ? normalized.split(/ +/) : [];
 }
 
 /** Source spaces are the canonical lexical boundaries, independent of group IDs. */
@@ -67,12 +63,8 @@ function timingLexicalWordGroups(words: WordTiming[]): TimingWordGroup[] {
 	return result;
 }
 
-function sourceWordGroups(originalText: string): string[] {
-	return originalText.trim().split(/\s+/).filter(Boolean);
-}
-
 function sourceWordCount(originalText: string): number {
-	return sourceWordGroups(originalText).length;
+	return originalText.match(/\S+/g)?.length ?? 0;
 }
 
 function leadingUntimedSeparator(value: string): string {
@@ -80,13 +72,15 @@ function leadingUntimedSeparator(value: string): string {
 }
 
 function trailingUntimedSeparator(value: string): string {
-	return value.match(/[-\u2010-\u2015\s]+$/)?.[0] ?? "";
+	let start = value.length;
+	while (start > 0 && /[-\u2010-\u2015\s]/.test(value[start - 1])) start--;
+	return value.slice(start);
 }
 
 function withoutEdgeUntimedSeparators(value: string): string {
 	const leading = leadingUntimedSeparator(value);
 	const trailing = trailingUntimedSeparator(value.slice(leading.length));
-	return value.slice(leading.length, trailing.length > 0 ? value.length - trailing.length : value.length);
+	return value.slice(leading.length, value.length - trailing.length);
 }
 
 /**
@@ -99,31 +93,25 @@ function splitTransliterationAtBoundaries(
 	{ preserveEdgeDashes = false }: { preserveEdgeDashes?: boolean } = {},
 ): TransliterationSlice[] {
 	const points = boundaries.toSorted((a, b) => a - b);
-	const raw: string[] = [];
+	const slices: TransliterationSlice[] = [];
 	let start = 0;
-	for (const point of points) {
+	for (let index = 0; index <= points.length; index++) {
+		const last = index === points.length;
+		const point = last ? value.length : points[index];
 		if (point < start || point > value.length) continue;
-		raw.push(value.slice(start, point));
+		const part = value.slice(start, point);
 		start = point;
-	}
-	raw.push(value.slice(start));
-
-	return raw.map((part, index) => {
+		const first = slices.length === 0;
 		const leading = leadingUntimedSeparator(part);
 		const trailing = trailingUntimedSeparator(part);
-		const contentEnd = trailing.length > 0 ? part.length - trailing.length : part.length;
-		// The alignment editor works on already-visible text, including dashes
-		// imported inside timed spans. Keep those edges without changing preprocessing.
-		const prefix = preserveEdgeDashes && index === 0 ? leading.trimStart() : "";
-		const suffix =
-			preserveEdgeDashes && index === raw.length - 1 && !(index === 0 && leading.length === part.length)
-				? trailing.trimEnd()
-				: "";
-		const text = prefix + part.slice(leading.length, contentEnd) + suffix;
-		if (index === raw.length - 1) return { text };
-		const nextLeading = leadingUntimedSeparator(raw[index + 1]);
-		return { text, joinerAfter: trailing + nextLeading };
-	});
+		// The alignment editor keeps visible edge dashes, including a reading consisting only of dashes.
+		const prefix = preserveEdgeDashes && first ? leading.trimStart() : "";
+		const suffix = preserveEdgeDashes && last && !(first && leading.length === part.length) ? trailing.trimEnd() : "";
+		const text = prefix + part.slice(leading.length, part.length - trailing.length) + suffix;
+		if (!first && leading) slices[slices.length - 1].joinerAfter += leading;
+		slices.push(last ? { text } : { text, joinerAfter: trailing });
+	}
+	return slices;
 }
 
 function hasLexicalBoundaryAfter(words: readonly Pick<WordTiming, "sep">[], index: number): boolean {

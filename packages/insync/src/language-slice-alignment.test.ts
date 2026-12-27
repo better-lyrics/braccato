@@ -24,6 +24,18 @@ describe("alignTransliterationToSlices", () => {
 		expect(pieces.slice(0, -1).map((piece) => piece?.joinerAfter)).toEqual(["  ", "  ", ""]);
 	});
 
+	it("restores internal and boundary separators when compact slices span mixed scripts", () => {
+		const result = alignTransliterationToSlices(WORDS, "–ni— ha–o  色🙂 -aa", ["n-i", "ha o", "色🙂", "aa"]);
+		expect(result).toEqual({
+			pieces: {
+				w1: { text: "ni", joinerAfter: "— " },
+				w2: { text: "ha–o", joinerAfter: "  " },
+				w3: { text: "色🙂", joinerAfter: " -" },
+				w4: { text: "aa" },
+			},
+		});
+	});
+
 	it("refuses slices that do not spell the reading or do not match the syllable count", () => {
 		expect(
 			alignTransliterationToSlices(WORDS, "Mizu tamari ni ashi o tsukkonde", ["Mizu tamari ni", "ashi o", "tsukkonde"]),

@@ -9,7 +9,7 @@ import type {
 	TransliterationAlignmentStatus,
 	TransliterationSegment,
 } from "./language";
-import { type PositionalPieces, keyedPieces, positionalPieces } from "./language-pieces";
+import { type PositionalPieces, keyedPieces, pieceOf } from "./language-pieces";
 import { sidePieces, withPiecesOn } from "./language-side-pieces";
 import type { WordTiming } from "./word-timing";
 
@@ -63,13 +63,6 @@ function pieceFromV3({ transliteration, transliterationJoinerAfter }: V3Piece): 
 	};
 }
 
-function v3Piece(piece: LanguagePiece | undefined): V3Piece {
-	return {
-		...(piece?.text !== undefined && { transliteration: piece.text }),
-		...(piece?.joinerAfter !== undefined && { transliterationJoinerAfter: piece.joinerAfter }),
-	};
-}
-
 function withoutV3Piece<T extends V3Piece>({
 	transliteration: _text,
 	transliterationJoinerAfter: _joiner,
@@ -87,7 +80,14 @@ function v3WordPieces(
 	languages: LineLanguages | undefined,
 	side: LanguageSide,
 ): V3Piece[] | undefined {
-	return words && positionalPieces(words, sidePieces(languages, side)).map(v3Piece);
+	const pieces = sidePieces(languages, side);
+	return words?.map((word) => {
+		const piece = pieceOf(pieces, word);
+		const result: V3Piece = {};
+		if (piece?.text !== undefined) result.transliteration = piece.text;
+		if (piece?.joinerAfter !== undefined) result.transliterationJoinerAfter = piece.joinerAfter;
+		return result;
+	});
 }
 
 // -- Tracks -------------------------------------------------------------------

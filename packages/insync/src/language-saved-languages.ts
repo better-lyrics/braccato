@@ -1,6 +1,6 @@
-import type { LanguagePieces, LineLanguage, LineLanguages } from "./language";
-import { keyedPieces, positionalPieces } from "./language-pieces";
-import type { SavedLanguages, SavedLineLanguage, SavedPieces } from "./saved-line";
+import type { BackgroundLanguage, LanguagePieces, LineLanguage, LineLanguages } from "./language";
+import { keyedPieces } from "./language-pieces";
+import type { SavedLanguages, SavedPieces } from "./saved-line";
 
 // -- Types --------------------------------------------------------------------
 
@@ -15,79 +15,62 @@ interface SideSyllables {
 
 // Format 4 saves a reading by syllable position, since links carry no syllable ids.
 function savedPieces(pieces: LanguagePieces | undefined, syllables: Keyed): SavedPieces | undefined {
-	const positional = positionalPieces(syllables, pieces).map((piece) => piece ?? null);
+	if (!pieces) return undefined;
+	const positional = syllables.map((word) => pieces[word.id] ?? null);
 	return positional.some((piece) => piece !== null) ? positional : undefined;
 }
 
 function piecesFromSaved(pieces: SavedPieces | undefined, syllables: Keyed): LanguagePieces | undefined {
-	return (
-		pieces &&
-		keyedPieces(
-			syllables,
-			pieces.map((piece) => piece ?? undefined),
-		)
-	);
+	if (!pieces) return undefined;
+	const positional = pieces.every((piece) => piece !== null) ? pieces : pieces.map((piece) => piece ?? undefined);
+	return keyedPieces(syllables, positional);
 }
 
-function savedSide<T extends { pieces?: LanguagePieces }>({ pieces, ...side }: T, syllables: Keyed) {
-	const saved = savedPieces(pieces, syllables);
-	return saved ? { ...side, pieces: saved } : side;
+// Saving and opening differ only in how each side's syllable readings are keyed.
+type Side<P> = Omit<BackgroundLanguage, "pieces"> & { pieces?: P };
+type Track<P> = Omit<LineLanguage, "main" | "bg"> & { main: Side<P> & { text: string }; bg?: Side<P> };
+interface Languages<P> {
+	translations?: Record<string, Track<P>>;
+	transliteration?: Track<P>;
+	heldReadings?: { main?: P; bg?: P };
 }
 
-function sideFromSaved<T extends { pieces?: SavedPieces }>({ pieces, ...side }: T, syllables: Keyed) {
-	const keyed = piecesFromSaved(pieces, syllables);
-	return keyed ? { ...side, pieces: keyed } : side;
-}
-
-// -- Languages ----------------------------------------------------------------
-
-function savedLineLanguage({ main, bg, ...language }: LineLanguage, syllables: SideSyllables): SavedLineLanguage {
-	return { ...language, main: savedSide(main, syllables.main), ...(bg && { bg: savedSide(bg, syllables.bg) }) };
-}
-
-function lineLanguageFromSaved({ main, bg, ...language }: SavedLineLanguage, syllables: SideSyllables): LineLanguage {
-	return {
-		...language,
-		main: sideFromSaved(main, syllables.main),
-		...(bg && { bg: sideFromSaved(bg, syllables.bg) }),
+function mapLanguages<P, U>(
+	{ translations, transliteration, heldReadings, ...rest }: Languages<P>,
+	syllables: SideSyllables,
+	convert: (pieces: P | undefined, words: Keyed) => U | undefined,
+): Languages<U> | undefined {
+	const side = <T extends Side<P>>({ pieces, ...fields }: T, words: Keyed) => {
+		const mapped: Omit<T, "pieces"> & { pieces?: U } = fields;
+		const value = convert(pieces, words);
+		if (value) mapped.pieces = value;
+		return mapped;
 	};
-}
+	const track = ({ main, bg, ...fields }: Track<P>): Track<U> => {
+		const mapped: Track<U> = { ...fields, main: side(main, syllables.main) };
+		if (bg) mapped.bg = side(bg, syllables.bg);
+		return mapped;
+	};
 
-function mapValues<T, U>(record: Record<string, T>, map: (value: T) => U): Record<string, U> {
-	return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, map(value)]));
+	const result: Languages<U> = rest;
+	if (translations) {
+		result.translations = Object.fromEntries(Object.keys(translations).map((key) => [key, track(translations[key])]));
+	}
+	if (transliteration) result.transliteration = track(transliteration);
+	if (heldReadings) {
+		const main = convert(heldReadings.main, syllables.main);
+		const bg = convert(heldReadings.bg, syllables.bg);
+		if (main || bg) result.heldReadings = { ...(main && { main }), ...(bg && { bg }) };
+	}
+	return Object.keys(result).length ? result : undefined;
 }
 
 function savedLanguages(languages: LineLanguages, syllables: SideSyllables): SavedLanguages | undefined {
-	const { translations, transliteration, heldReadings, ...rest } = languages;
-	const held =
-		heldReadings &&
-		bothSides(savedPieces(heldReadings.main, syllables.main), savedPieces(heldReadings.bg, syllables.bg));
-	const saved: SavedLanguages = {
-		...rest,
-		...(translations && { translations: mapValues(translations, (track) => savedLineLanguage(track, syllables)) }),
-		...(transliteration && { transliteration: savedLineLanguage(transliteration, syllables) }),
-		...(held && { heldReadings: held }),
-	};
-	return Object.keys(saved).length ? saved : undefined;
+	return mapLanguages(languages, syllables, savedPieces);
 }
 
 function languagesFromSaved(saved: SavedLanguages, syllables: SideSyllables): LineLanguages | undefined {
-	const { translations, transliteration, heldReadings, ...rest } = saved;
-	const held =
-		heldReadings &&
-		bothSides(piecesFromSaved(heldReadings.main, syllables.main), piecesFromSaved(heldReadings.bg, syllables.bg));
-	const languages: LineLanguages = {
-		...rest,
-		...(translations && { translations: mapValues(translations, (track) => lineLanguageFromSaved(track, syllables)) }),
-		...(transliteration && { transliteration: lineLanguageFromSaved(transliteration, syllables) }),
-		...(held && { heldReadings: held }),
-	};
-	return Object.keys(languages).length ? languages : undefined;
-}
-
-function bothSides<T>(main: T | undefined, bg: T | undefined): { main?: T; bg?: T } | undefined {
-	if (main === undefined && bg === undefined) return undefined;
-	return { ...(main !== undefined && { main }), ...(bg !== undefined && { bg }) };
+	return mapLanguages(saved, syllables, piecesFromSaved);
 }
 
 // -- Exports ------------------------------------------------------------------
