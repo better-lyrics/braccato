@@ -520,12 +520,20 @@ impl Style {
                     );
                 }
                 let setting = match name {
-                    "auto-dim" | "enabled" | "scene-cut" if matches!(v, "true" | "false") => {
+                    "auto-dim"
+                    | "enabled"
+                    | "scene-cut"
+                    | "audio-reactive"
+                    | "show-on-browse-pages"
+                        if matches!(v, "true" | "false") =>
+                    {
                         v.to_owned()
                     }
-                    "auto-dim" | "enabled" | "scene-cut" => {
-                        return Err(f.invalid("Use true or false."))
-                    }
+                    "auto-dim"
+                    | "enabled"
+                    | "scene-cut"
+                    | "audio-reactive"
+                    | "show-on-browse-pages" => return Err(f.invalid("Use true or false.")),
                     "brightness" => lyrics_values::ratio(v)
                         .filter(|n| (0.0..=1.).contains(n))
                         .ok_or_else(|| f.invalid("Use 0 to 1 or 0% to 100%."))?
@@ -570,6 +578,10 @@ impl Style {
                         }
                         n.to_string()
                     }
+                    "beat-threshold" => f.number(0.01, 1.5)?.to_string(),
+                    "beat-speed" => f.number(1., 8.)?.to_string(),
+                    "beat-zoom" => f.number(0., 10.)?.to_string(),
+                    "zoom-attack" | "zoom-release" => f.number(0.01, 1.)?.to_string(),
                     "saturation" => f.number(0., 3.)?.to_string(),
                     "animation-speed" => f.number(0., 4.)?.to_string(),
                     "highlight-gain" => f.number(1., 2.)?.to_string(),

@@ -166,6 +166,9 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             ("framerate", Setting("backgroundFrameRate")),
             ("highlight-gain", Setting("highlightGain")),
             ("auto-dim", Setting("autoDimBrightArtwork")),
+            ("audio-reactive", Setting("audioResponsive")),
+            ("beat-threshold", Setting("audioBeatThreshold")),
+            ("show-on-browse-pages", Setting("showOnBrowsePages")),
         ],
         "media" => &[("video", Nested)],
         "media video" => &[
@@ -176,6 +179,11 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ],
         "background video" => &[
             ("enabled", Setting("videoEnabled")),
+            ("audio-reactive", Setting("videoAudioResponsive")),
+            ("beat-speed", Setting("videoBeatSpeedMultiplier")),
+            ("beat-zoom", Setting("videoBeatZoom")),
+            ("zoom-attack", Setting("videoZoomAttack")),
+            ("zoom-release", Setting("videoZoomRelease")),
             (
                 "brightness-sample-size",
                 Setting("videoBrightnessSampleSize"),
@@ -201,6 +209,8 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         ],
         "background artwork" => &[
             ("transition", Setting("kawarpTransitionDuration")),
+            ("beat-speed", Setting("audioSpeedMultiplier")),
+            ("beat-zoom", Setting("kawarpAudioScaleBoost")),
             ("blur-passes", Setting("kawarpBlurPasses")),
             ("saturation", Setting("kawarpSaturation")),
             ("warp-intensity", Setting("kawarpWarpIntensity")),
@@ -780,6 +790,12 @@ pub const PROPERTIES: &[Guide] = guides! {
     "brightness-transition", "Time · 0–2000 ms", "Ease changes in background brightness.", "150ms";
     "brightness-interval", "Time · 0–1000 ms", "Minimum time between dimming samples. Zero measures each capture.", "100ms";
     "brightness-sample-size", "Integer · 8–64", "Override the video color and brightness grid with a square of this size.", "32";
+    "audio-reactive", "Boolean", "Respond to beats in the playing track. In video, this also requires the main background switch for beats.", "true";
+    "beat-threshold", "Number · 0.01–1.5", "Raise the threshold to respond only to stronger bass onsets.", "0.75";
+    "show-on-browse-pages", "Boolean", "Extend the player background to browse and search pages.", "true";
+    "beat-speed", "Number · 1–8", "Multiply animation speed at the peak of a beat.", "4";
+    "beat-zoom", "Number · 0–10", "Zoom in by this percentage on each beat.", "2";
+    "zoom-attack zoom-release", "Number · 0.01–1", "Control how quickly video zoom rises or settles. Higher values respond faster.", "0.5";
     "auto-dim", "Boolean", "Dim bright frames and covers.", "true";
     "highlight-gain", "Number · 1–2", "Boost highlights on an HDR background.", "1.2";
     "blur-passes", "Integer · 0–40", "Number of blur passes per capture.", "8";
