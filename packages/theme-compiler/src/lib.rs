@@ -110,8 +110,9 @@ fn candidates(doc: &parser::Document, token: &str) -> Vec<&'static str> {
         if let Some((key, _)) = doc.pending.split_once(':') {
             let key = key.trim();
             let section = path.join(" ");
-            if (section == "background" && key == "auto-dim")
-                || (section == "background video" && key == "enabled")
+            if (section == "background"
+                && matches!(key, "auto-dim" | "audio-reactive" | "show-on-browse-pages"))
+                || (section == "background video" && matches!(key, "enabled" | "audio-reactive"))
             {
                 return vec!["true", "false"];
             }
@@ -717,6 +718,22 @@ mod tests {
         assert!(!compile("@lyrics { word { scale: album.primary; } }")
             .errors
             .is_empty());
+    }
+
+    #[test]
+    fn background_beats() {
+        let result = compile("@lyrics { background { audio-reactive: true; beat-threshold: 0.75; show-on-browse-pages: true; artwork { beat-speed: 3; beat-zoom: 2; } video { audio-reactive: false; beat-speed: 5; beat-zoom: 4; zoom-attack: 0.5; zoom-release: 0.12; } } }");
+        assert!(result.errors.is_empty());
+        let settings = &result.rules[0].settings;
+        assert_eq!(settings["blyrics-shader-audioResponsive"], "true");
+        assert_eq!(settings["blyrics-shader-videoAudioResponsive"], "false");
+        assert_eq!(settings["blyrics-shader-audioSpeedMultiplier"], "3");
+        assert_eq!(settings["blyrics-shader-videoBeatSpeedMultiplier"], "5");
+        assert!(
+            !compile("@lyrics { background { video { zoom-release: 0; } } }")
+                .errors
+                .is_empty()
+        );
     }
 
     #[test]
