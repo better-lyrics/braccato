@@ -2,8 +2,8 @@
 //! visual clusters happens after wrapping and bidi resolution, including RTL digits.
 #[cfg(target_arch = "wasm32")]
 mod dictionaries;
+mod wrapping;
 use super::*;
-use crate::text::is_hangul;
 use parley::{
     Alignment, FontContext, FontData, FontFamily, FontFamilyName, FontWeight, LayoutContext, LineHeight, OverflowWrap,
     TextStyle,
@@ -323,15 +323,6 @@ impl Typesetter {
                 FontFamily::Source(format!("{family},{}", self.families).into())
             };
             let mut b = self.context.style_run_builder(&mut self.fonts, 1., true);
-            // Prefer spaces in Korean, including words like 3초를 and TV를. Keep ICU's
-            // rules elsewhere and allow emergency breaks when a word cannot fit.
-            if p.text.chars().any(is_hangul) {
-                b.set_line_break_override(Some(&|pair| {
-                    ((is_hangul(pair.before) && pair.after.is_alphanumeric())
-                        || (is_hangul(pair.after) && pair.before.is_alphanumeric()))
-                    .then_some(false)
-                }));
-            }
             #[cfg(target_arch = "wasm32")]
             if self.dictionaries.covers(p.text) {
                 b.set_dictionary_provider(Some(&self.dictionaries));
@@ -355,7 +346,7 @@ impl Typesetter {
                 },
                 None,
             );
-            b.push_style_run(style, ..);
+            wrapping::apply(&mut b, style, p.text, p.lang);
             b.build(p.text)
         };
         let shift = reflow(&mut layout);
@@ -935,8 +926,8 @@ impl Typesetter {
             let mut ranges = Vec::with_capacity(if row.is_some() { line.parts.len() } else { 0 });
             if let Some(row) = row.map(|i| &line.rows[i]) {
                 let mut start = 0;
-                for (g, &index) in row.groups.iter().enumerate() {
-                    start += usize::from(row.spaced_before[g]);
+                for &index in &row.groups {
+                    start += line.groups[index].space_before.map_or(0, char::len_utf8);
                     for &i in &line.groups[index].parts {
                         let text = &line.parts[i].text;
                         if !text.is_ascii() {
@@ -1295,14 +1286,14 @@ mod tests {
     }
 
     #[test]
-    fn wrap_hangul_at_spaces_unless_the_word_cannot_fit() {
+    fn wrap_at_natural_boundaries_without_balancing() {
         let mut engine = Typesetter::bundled();
         engine.select_family("sans-serif");
-        let paragraph = |text, width| Paragraph {
+        let paragraph = |text, lang, width| Paragraph {
             text,
             families: "sans-serif",
             variations: "",
-            lang: "en",
+            lang,
             width,
             size: 28.,
             weight: 400.,
@@ -1312,16 +1303,55 @@ mod tests {
             balance: false,
             align: Align::Left,
         };
-        // Leave room for just the first syllable, even when the row is tagged as another language.
-        let width = engine.shape(paragraph("Celebrate it, 초", 1000.)).1.width + 0.5;
-        let mut first_line = |text: &'static str, width| {
-            let (RowInk::Cached(row), _) = engine.shape(paragraph(text, width)) else { unreachable!() };
+        // Give each row exactly enough space to break at the suspect boundary.
+        let mut first_line = |lang, text: &'static str, prefix| {
+            let width = engine.shape(paragraph(prefix, lang, 1000.)).1.width + 0.5;
+            let (RowInk::Cached(row), _) = engine.shape(paragraph(text, lang, width)) else { unreachable!() };
             let range = row.layout.lines().next().unwrap().text_range();
             text[range].trim_end()
         };
-        assert_eq!(first_line("Celebrate it, 초를 불어", width), "Celebrate it,");
-        assert_eq!(first_line("Celebrate it, 3초를 불어", width), "Celebrate it,");
-        assert_eq!(first_line("초를", 1.), "초");
+        assert_eq!(first_line("en", "Celebrate it, 초를 불어", "Celebrate it, 초"), "Celebrate it,");
+        assert_eq!(first_line("ko", "Celebrate it, 3초를 불어", "Celebrate it, 3"), "Celebrate it,");
+        assert_eq!(first_line("ko", "Celebrate it, 100%를", "Celebrate it, 100%"), "Celebrate it,");
+        assert_eq!(first_line("ko", "Celebrate it, 30°를", "Celebrate it, 30°"), "Celebrate it,");
+        assert_eq!(first_line("ko", "Celebrate it, 사랑해~", "Celebrate it, 사랑해"), "Celebrate it,");
+        assert_eq!(first_line("ko", "초를", "초"), "초"); // Emergency break
+        assert_eq!(first_line("cs-CZ", "Jednou v Praze", "Jednou v"), "Jednou");
+        assert_eq!(first_line("sk", "Jednou v noci", "Jednou v"), "Jednou");
+        assert_eq!(first_line("pl", "Jestem w domu", "Jestem w"), "Jestem");
+        assert_eq!(first_line("en", "Jestem w domu", "Jestem w"), "Jestem w");
+        assert_eq!(first_line("en", "Another 10 km", "Another 10"), "Another");
+        assert_eq!(first_line("en", "Another 10 km/h", "Another 10 km/"), "Another");
+        assert_eq!(first_line("en", "Another 10–20 km", "Another 10–20"), "Another");
+        assert_eq!(first_line("en", "Another 10 in the morning", "Another 10"), "Another 10");
+        assert_eq!(first_line("fr", "Encore « ici »", "Encore «"), "Encore");
+        assert_eq!(first_line("ja", "あいうーえ", "あいう"), "あい");
+        assert_eq!(first_line("zh", "一二三四", "一二"), "一二");
+    }
+
+    #[test]
+    fn nonbreaking_spaces_preserve_timed_glyph_offsets() {
+        use crate::model::{Lyric, LyricPart};
+        let theme = crate::program::ThemeProgram::default().theme(10.);
+        let parts = ["A\u{a0}", "B\u{202f}", "C", "D"];
+        let lyric = Lyric {
+            words: parts.concat(),
+            parts: Some(
+                parts
+                    .iter()
+                    .map(|s| LyricPart { words: s.to_string(), duration_ms: 100., ..Default::default() })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let song = crate::song::build_song(&[lyric], &[], &Default::default(), &theme.settings, Default::default());
+        let line = &song.lines[0];
+        assert_eq!(line.rows[0].text, parts.concat());
+        let mut engine = Typesetter::bundled();
+        engine.measure(640., false, &song, &theme).unwrap();
+        let layout = engine.take_line(0, line, &theme).unwrap();
+        let owners: Vec<_> = layout.slots.iter().map(|s| s.owner).collect();
+        assert_eq!(owners, [Owner::Part(0), Owner::Part(1), Owner::Part(2), Owner::Part(3)]);
     }
 
     #[test]

@@ -59,16 +59,15 @@ pub struct Group {
     pub background: bool,
     /// Longer than twice the wrap threshold: flows inline and may break between letters.
     pub long: bool,
-    /// Preceded by a space in its row.
-    pub spaced: bool,
+    /// Whitespace collapses to one separator, preserving explicit no-break spaces.
+    pub space_before: Option<char>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub kind: RowKind,
-    /// Groups in order, each preceded by a space when `spaced` says so.
+    /// Indices into `Line::groups` in logical order.
     pub groups: Vec<usize>,
-    pub spaced_before: Vec<bool>,
     pub text: String,
     pub rtl: bool,
     /// Holds a right-to-left character, so its words flow as ordinary bidi text.
@@ -413,14 +412,7 @@ impl<'s> RowBuilder<'s> {
         if let Some(index) = line.rows.iter().position(|row| row.kind == kind) {
             return index;
         }
-        line.rows.push(Row {
-            kind,
-            groups: Vec::new(),
-            spaced_before: Vec::new(),
-            text: String::new(),
-            rtl: false,
-            bidi_sensitive: false,
-        });
+        line.rows.push(Row { kind, groups: Vec::new(), text: String::new(), rtl: false, bidi_sensitive: false });
         line.rows.len() - 1
     }
 
@@ -446,13 +438,11 @@ impl<'s> RowBuilder<'s> {
         }
         for row in line.rows.iter_mut() {
             row.groups.clear();
-            row.spaced_before.clear();
         }
         // Rebuild each row's group list from the groups, which kept their order and spacing.
         for (index, group) in line.groups.iter().enumerate() {
             let row = &mut line.rows[group.row];
             row.groups.push(index);
-            row.spaced_before.push(group.spaced);
         }
         for part in &mut line.parts {
             part.row = line.groups[part.group].row;
@@ -473,17 +463,24 @@ impl<'s> RowBuilder<'s> {
     fn fill_rows(&self, line: &mut Line, parts: &[LyricPart], kind_of: impl Fn(&Token) -> RowKind) {
         // A space is pending separately for every row, and only lands before a group in a row that
         // already holds something, so leading and trailing whitespace is dropped.
-        let mut pending_space: Vec<(RowKind, bool)> = Vec::new();
+        let mut pending_space: Vec<Option<char>> = Vec::new();
         let mut open_group: Option<(usize, RowKind, bool, u32)> = None;
         for part in parts {
             for token in tokens_of(part) {
                 if token.space {
                     open_group = None;
-                    for kind in [RowKind::Main, RowKind::Romanization, RowKind::Background(token.background_group)] {
-                        set_pending(&mut pending_space, kind, true);
-                    }
-                    for row in &line.rows {
-                        set_pending(&mut pending_space, row.kind, true);
+                    let separator = token.text.chars().find(|c| matches!(c, '\u{a0}' | '\u{202f}' | '\u{2007}'));
+                    let source = kind_of(&token);
+                    pending_space.resize(line.rows.len(), None);
+                    for (row, pending) in line.rows.iter().zip(&mut pending_space) {
+                        // A gap also separates the other voices, but it only binds words in its own row.
+                        if !row.groups.is_empty() {
+                            if row.kind == source && separator.is_some() {
+                                *pending = separator;
+                            } else {
+                                pending.get_or_insert(' ');
+                            }
+                        }
                     }
                     continue;
                 }
@@ -495,7 +492,7 @@ impl<'s> RowBuilder<'s> {
                 let group = if continues {
                     open_group.unwrap().0
                 } else {
-                    let spaced = take_pending(&mut pending_space, kind) && !line.rows[row].groups.is_empty();
+                    let space_before = pending_space.get_mut(row).and_then(Option::take);
                     line.groups.push(Group {
                         joining: false,
                         row,
@@ -503,11 +500,10 @@ impl<'s> RowBuilder<'s> {
                         parts: Vec::new(),
                         background: token.background,
                         long: false,
-                        spaced,
+                        space_before,
                     });
                     let group = line.groups.len() - 1;
                     line.rows[row].groups.push(group);
-                    line.rows[row].spaced_before.push(spaced);
                     open_group = Some((group, kind, token.background, token.background_group));
                     group
                 };
@@ -539,9 +535,9 @@ impl<'s> RowBuilder<'s> {
     fn finish_rows(&self, line: &mut Line) {
         for row in &mut line.rows {
             let mut text = String::new();
-            for (i, group) in row.groups.iter().enumerate() {
-                if row.spaced_before[i] {
-                    text.push(' ');
+            for group in &row.groups {
+                if let Some(space) = line.groups[*group].space_before {
+                    text.push(space);
                 }
                 for &part in &line.groups[*group].parts {
                     text.push_str(&line.parts[part].text);
@@ -583,20 +579,6 @@ impl<'s> RowBuilder<'s> {
                 line.parts[p].structure.word_letters = offset;
             }
         }
-    }
-}
-
-fn set_pending(pending: &mut Vec<(RowKind, bool)>, kind: RowKind, value: bool) {
-    match pending.iter_mut().find(|(k, _)| *k == kind) {
-        Some(entry) => entry.1 = value,
-        None => pending.push((kind, value)),
-    }
-}
-
-fn take_pending(pending: &mut [(RowKind, bool)], kind: RowKind) -> bool {
-    match pending.iter_mut().find(|(k, _)| *k == kind) {
-        Some(entry) => std::mem::replace(&mut entry.1, false),
-        None => false,
     }
 }
 
@@ -705,7 +687,7 @@ mod tests {
         assert_eq!(line.parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["The", "ket", "tle", "starts"]);
         assert_eq!(line.groups.len(), 3);
         assert_eq!(line.groups[1].parts, vec![1, 2]);
-        assert_eq!(line.rows[0].spaced_before, vec![false, true, true]);
+        assert_eq!(line.rows[0].text, "The kettle starts");
     }
 
     #[test]
