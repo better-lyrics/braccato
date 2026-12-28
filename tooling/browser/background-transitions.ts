@@ -122,6 +122,13 @@ runReport(`
     expect("brightness blends between artwork and video", smooth(seen) && seen[0][0] > 240 && seen.at(-1)[0] < 140, seen);
     view.end();
 
+    view = await show(cover("red"));
+    seen = await during(view.canvas, 400, () => view.background.setOverrides({ kawarpBrightness: 1, autoDimBrightArtwork: false }));
+    expect("other settings apply to the same canvas", seen.at(-1)[0] > 240 && view.canvas.style.opacity === "1", seen);
+    view.background.setOverrides({ enabled: false });
+    expect("turning it off hides the canvas", view.canvas.style.opacity === "0");
+    view.end();
+
     const dimming = { autoDimBrightArtwork: true, kawarpBrightness: 1, autoDimStrength: 1 };
     const canvas = document.createElement("canvas");
     mount.append(canvas);

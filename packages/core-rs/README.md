@@ -26,7 +26,7 @@ Views without a shared WebGPU device use the theme fallback. Hosts can supply al
 
 A host may serve `dist/background.js` as a separate browser module. After loading core, call `await createBackground(load.acquireBackground, canvas, options)` from that module, then `setSource(imageOrVideo)`. Call `destroy()` when the background unmounts. Each WebGPU surface owns its attachments and shares the compatible device in that Wasm instance. Separate browser worlds and WebGL contexts can share album colors through the host.
 
-A new source blends in over the picture on screen for `kawarpTransitionDuration` (1000 ms), as does another file in the same video element. A seek blends over `videoColorResponse`. Clearing the source with `setSource(null)` hides the canvas, so go straight from one source to the next.
+A new source blends in over the picture on screen for `kawarpTransitionDuration` (1000 ms), as does another file in the same video element. A seek blends over `videoColorResponse`. Clearing the source with `setSource(null)` hides the canvas, so go straight from one source to the next. `setOverrides(overrides)` applies other settings to the canvas there is; only the size of the samples needs a new one.
 
 When WebGPU or external video textures are unavailable, serve `dist/background-gl.js` beside `dist/background.js`. Import `createWebGLBackground` from the former and call `createWebGLBackground(canvas, options)` on a fresh canvas. It accepts the same settings, overrides, beat callback and source changes. WebGL2 draws in SDR and keeps dimming, blur and motion on the GPU. It cannot provide the shared lyric palette.
 

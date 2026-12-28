@@ -448,6 +448,23 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 		watchFrame();
 		schedule();
 	}
+	/** Takes other overrides without a new canvas. Only the size of the samples stays. */
+	function setOverrides(next) {
+		if (disposed) return;
+		overrides = next;
+		if (!source) return;
+		const was = config;
+		config = { ...backgroundSettings(settings, video, overrides), width: was.width, height: was.height };
+		if (!config.enabled) {
+			setSource(null);
+			return;
+		}
+		configure();
+		if (!transition) look = config;
+		dirty = true;
+		last = undefined;
+		schedule();
+	}
 	function destroy() {
 		if (disposed) return;
 		disposed = true;
@@ -469,5 +486,5 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 	doc.addEventListener("visibilitychange", wake);
 	reduced.addEventListener("change", wake);
 	canvas.addEventListener("webglcontextlost", fail);
-	return { setSource, destroy, resize: schedule };
+	return { setSource, setOverrides, destroy, resize: schedule };
 }

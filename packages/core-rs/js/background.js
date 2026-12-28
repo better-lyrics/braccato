@@ -760,6 +760,26 @@ function start(
 		}
 		schedule();
 	}
+	/** Takes other overrides without a new canvas. Only the size of the samples stays. */
+	function setOverrides(next) {
+		if (disposed) return;
+		overrides = next;
+		if (!source) return;
+		const was = config;
+		config = backgroundSettings(settings, video, overrides);
+		// Turned on or off, or with nothing drawn yet: start over with the same source.
+		if (config.enabled !== was.enabled) {
+			const [again, player] = [source, playback];
+			setSource(null);
+			setSource(again, player);
+			return;
+		}
+		if (drawing) configureBlur(config.passes);
+		lastDim = Number.NEGATIVE_INFINITY;
+		nextDraw = nextCapture = 0;
+		dirty = true;
+		schedule();
+	}
 	// The queries of a pass that this submission didn't run hold an earlier time.
 	async function record(capture, present) {
 		await timer.result.mapAsync(GPUMapMode.READ);
@@ -890,8 +910,10 @@ function start(
 				// A fade goes on without new frames. Only a new one tells what time it is from.
 				dirty = faded < 1;
 				if (dirty) moment = undefined;
-			} else if (capture && video) {
-				response = haveMap && config.response ? 1 - Math.exp(-Math.min(elapsed, longest) / config.response) : 1;
+			} else if (capture) {
+				dirty = false;
+				if (video)
+					response = haveMap && config.response ? 1 - Math.exp(-Math.min(elapsed, longest) / config.response) : 1;
 			}
 			look = mixLook(lookBefore, config, faded);
 			const dim =
@@ -1088,5 +1110,5 @@ function start(
 	high.addEventListener("change", display);
 	reduced.addEventListener("change", visibility);
 	canvas.ownerDocument.addEventListener("visibilitychange", visibility);
-	return { setSource, destroy, metrics, resize: display };
+	return { setSource, setOverrides, destroy, metrics, resize: display };
 }
