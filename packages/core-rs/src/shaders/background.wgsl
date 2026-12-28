@@ -13,6 +13,7 @@ struct Params {
     picture: vec2f, // scale and offset to a place in the blurred picture
     bend: vec2f,    // the same for the displacement, whose outer texels lie on the edges
     zoom: f32,      // of the finished picture, under a vignette that stays
+    first: f32,     // whether nothing was on screen before
 }
 @group(0) @binding(0) var linearSampler: sampler;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -253,7 +254,7 @@ fn reduce(lane:u32) {
         let gain = min(1., (1. - 0.8 * params.timing.z) / max(0.001,light));
         if result.dim.w == 0. || gain != result.dim.y {
             // The first picture starts out dimmed. Any other eases on from where it was.
-            let first = result.dim.w == 0. && params.light.x == 1.;
+            let first = params.first != 0.;
             result.dim = vec4f(select(gainAt(result.dim),gain,first), gain, params.timing.x, 1.);
         }
     }

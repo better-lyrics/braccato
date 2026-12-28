@@ -739,7 +739,7 @@ function start(
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
 		resetAnalysis();
-		if (!drawing) pendingPresentation = false;
+		if (!drawing) haveMap = pendingPresentation = false;
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
 		if (!source || (!drawing && !palette)) {
 			source = null;
@@ -867,6 +867,7 @@ function start(
 				late = drawing && !capture;
 				dirty = late && faded < 1;
 			}
+			const hadMap = haveMap;
 			const again = video && (capture || publish) ? kept() : undefined;
 			const external = video && (capture || publish) && !again ? importFrame() : undefined;
 			const taking = again || external;
@@ -910,7 +911,8 @@ function start(
 			}
 			if (taking) {
 				position = source.currentTime;
-				dirty = false;
+				// Colors for the lyrics alone do not bring a fade any further.
+				dirty = drawing && !capture && faded < 1;
 			}
 			const longest = Math.max(LONGEST_STEP_MS, 1.5 * capturePeriod);
 			if (capture && faded < 1) {
@@ -934,6 +936,7 @@ function start(
 				(config.strength > 0 || dimmed) &&
 				(now - lastDim >= config.interval - 1 || ((!video || paused()) && !dirty));
 			const duration = config.dimMs;
+			const cleared = resetLight;
 			if (resetLight) {
 				encoder.clearBuffer(analysis);
 				resetLight = false;
@@ -1019,6 +1022,7 @@ function start(
 				(WARP_GRID - 1) / WARP_GRID,
 				0.5 / WARP_GRID,
 				1 + motionState.zoom * look.beatZoom,
+				Number(!hadMap),
 			]);
 			// An import for the palette alone must not skip a place for the map.
 			if (external && (capture || !drawing)) turn = (turn + 1) % 4;
@@ -1059,7 +1063,16 @@ function start(
 				// discarded background must be recaptured before publication.
 				if (batch && !batch.submitted) {
 					drop(added);
-					if (generation === token) invalidate();
+					if (generation !== token) return;
+					if (!hadMap) return invalidate();
+					// The map before this one still holds the picture.
+					if (capture) index = 1 - index;
+					resetLight ||= cleared;
+					lastDim = lastPalette = Number.NEGATIVE_INFINITY;
+					nextDraw = nextCapture = 0;
+					pendingPresentation = drawing;
+					dirty = true;
+					schedule();
 					return;
 				}
 				if (batch) metrics.joined++;

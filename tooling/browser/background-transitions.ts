@@ -65,6 +65,7 @@ runReport(`
       const canvas = document.createElement("canvas");
       mount.append(canvas);
       const background = await create(canvas, {
+        palette: overrides.palette,
         overrides: { kawarpAnimationSpeed: 0, videoAnimationSpeed: 0, kawarpDithering: 0, videoDithering: 0,
           kawarpTransitionDuration: 700, autoDimBrightArtwork: false, ...overrides },
         onError: e => { error = e; },
@@ -154,6 +155,35 @@ runReport(`
     await sleep(100);
     seen = await during(view.canvas, 900, () => view.background.setSource(cover("#fe0000")));
     expect("another sample size leaves the picture", seen.every(c => is(c, 0)), seen);
+    view.end();
+
+    view = await show(cover("red"), { palette: true, videoEnabled: false });
+    view.background.setSource(waits());
+    await sleep(50);
+    seen = await during(view.canvas, 300, () => view.background.setSource(cover("blue")));
+    expect("a cover from before the background was off does not come back", seen.every(c => is(c, 2)), seen);
+    view.end();
+
+    view = await show(cover("red"), { backgroundFrameRate: 10 });
+    seen = await during(view.canvas, 1100, () => view.background.setSource(cover("blue")));
+    expect("a low frame rate does not slow a blend down", is(seen.at(-1), 2), seen);
+    view.end();
+
+    view = await show(cover("white"), { kawarpBrightness: 1 });
+    seen = await during(view.canvas, 500, () => view.background.setOverrides({ kawarpAnimationSpeed: 0, kawarpDithering: 0,
+      kawarpBrightness: 1, autoDimBrightArtwork: true, autoDimStrength: 1, videoBrightnessTransition: 400 }));
+    expect("turning on dimming eases in", smooth(seen, 90) && seen[0][0] > 150 && seen.at(-1)[0] < 70, seen);
+    view.end();
+
+    const halves = cover("red");
+    halves.getContext("2d").fillStyle = "blue";
+    halves.getContext("2d").fillRect(0, 0, 24, 64);
+    const moving = { kawarpAnimationSpeed: 4, kawarpDithering: 0, kawarpBlurPasses: 2 };
+    view = await show(halves, moving);
+    const drag = setInterval(() => view.background.setOverrides(moving), 8);
+    seen = await during(view.canvas, 1200);
+    clearInterval(drag);
+    expect("motion goes on while settings change", new Set(seen.map(String)).size > 5, seen);
     view.end();
 
     const bright = cover("white");

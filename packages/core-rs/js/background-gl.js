@@ -343,7 +343,11 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 			if (frame === undefined) watchFrame();
 		}
 		let amount = 1;
-		const elapsed = Math.min(now - imported, Math.max(LONGEST_STEP_MS, config.rate ? 1500 / config.rate : 0));
+		const slowest = Math.min(
+			config.drawRate || Number.POSITIVE_INFINITY,
+			(video && config.rate) || Number.POSITIVE_INFINITY,
+		);
+		const elapsed = Math.min(now - imported, Math.max(LONGEST_STEP_MS, 1500 / slowest));
 		if (transition) {
 			transition.time = waiting() ? 0 : transition.time + elapsed;
 			const progress = Math.min(1, transition.time / transition.ms);
@@ -381,7 +385,8 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 		try {
 			const moving = !reduced.matches && !paused();
 			const dt = last === undefined ? 0 : now - last;
-			if (!dirty && last !== undefined && config.drawRate && dt + 0.5 < 1000 / config.drawRate) return schedule();
+			if (!(dirty && !unread()) && last !== undefined && config.drawRate && dt + 0.5 < 1000 / config.drawRate)
+				return schedule();
 			last = now;
 			const speed = motion.advance(config, now, Math.min(dt, 100), moving, reduced.matches);
 			const fresh =
@@ -473,7 +478,7 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 			soften();
 		}
 		dirty = true;
-		last = undefined;
+		if (!raf) last = undefined;
 		schedule();
 	}
 	function destroy() {
