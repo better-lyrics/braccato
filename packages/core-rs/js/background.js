@@ -19,7 +19,7 @@ const KEPT_BYTES = 64 << 20;
 const LONGEST_LOOP_S = 60;
 const shader = "__BACKGROUND_WGSL__";
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
-const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
+export const cosine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
 
 // All of Kawarp's blur passes as one matrix for each axis. Pass i samples halfway
 // between the texels i and i + 1 to either side of 128, where the edges repeat. The
@@ -88,24 +88,50 @@ export function blurKernel(passes) {
 	return { cells, size, data: new Float32Array(data) };
 }
 
-// Both renderers advance the same clock and use a centered texture transform for beat zoom.
+// How much of the way to a pause or back to full speed the motion glides in a 60th of a second.
+const PACE_DOWN = 0.03;
+const PACE_UP = 0.05;
+const approach = (from, to, rate, dt) => {
+	const next = from + (to - from) * (1 - (1 - rate) ** (dt * 0.06));
+	return Math.abs(to - next) < 0.002 ? to : next;
+};
+
+// Both renderers advance the same clock and zoom the finished picture about its center.
 export function backgroundMotion(beat) {
+	let pace;
 	return {
 		clock: 0,
 		zoom: 0,
 		advance(config, now, dt, animate, reduced) {
 			const reactive = animate && config.reactive && beat;
-			const pulse = reactive ? clamp(beat(now) || 0, 0, 1) : 0;
-			const speed = config.speed * (1 + pulse * (config.beatSpeed - 1));
-			if (animate) this.clock += (dt * speed) / 1000;
-			if (reactive) {
-				const rate = pulse > this.zoom ? config.attack : config.release;
-				this.zoom += (pulse - this.zoom) * (1 - (1 - rate) ** (dt * 0.06));
-			} else if (reduced) this.zoom = 0;
+			const hit = reactive ? beat(now) : 0;
+			const pulse = (kind) => clamp((typeof hit === "object" ? hit?.[kind] : hit) || 0, 0, 1);
+			if (reduced) pace = this.zoom = 0;
+			else {
+				pace = approach(pace ?? Number(animate), Number(animate), animate ? PACE_UP : PACE_DOWN, dt);
+				const zoom = pulse("zoom");
+				this.zoom = approach(this.zoom, zoom, zoom > this.zoom ? config.attack : config.release, dt);
+			}
+			const speed = config.speed * pace * (1 + pulse("speed") * (config.beatSpeed - 1));
+			this.clock += (dt * speed) / 1000;
 			return speed;
 		},
 	};
 }
+
+// Artwork and video can have different settings, so a fade between them takes these along.
+export const mixLook = (from, to, t) =>
+	Object.fromEntries(
+		["warp", "saturation", "dither", "brightness"].map((key) => [key, from[key] + (to[key] - from[key]) * t]),
+	);
+
+// A page is often busy while it changes songs. Blends slow down for that instead of jumping ahead.
+export const LONGEST_STEP_MS = 50;
+
+// A video that loops says that it seeks, but its picture just goes on.
+const LOOP_START_S = 0.5;
+export const loopsOver = (video, position) =>
+	video.loop && video.currentTime < position && video.currentTime < LOOP_START_S;
 
 // Accept flat settings and versioned presets. Never copy arbitrary
 // fields onto a GPU descriptor or apply an imported preset to user storage.
@@ -132,8 +158,8 @@ export function backgroundSettings(input, video, overrides = {}) {
 		reactive: config.audioResponsive === true && (!video || config.videoAudioResponsive !== false),
 		beatSpeed: number(video ? "videoBeatSpeedMultiplier" : "audioSpeedMultiplier", 4, 1, 8),
 		beatZoom: number(video ? "videoBeatZoom" : "kawarpAudioScaleBoost", 2, 0, 10) / 100,
-		attack: video ? number("videoZoomAttack", 0.5, 0.01, 1) : 1,
-		release: video ? number("videoZoomRelease", 0.12, 0.01, 1) : 1,
+		attack: video ? number("videoZoomAttack", 0.5, 0.01, 1) : 0.5,
+		release: video ? number("videoZoomRelease", 0.12, 0.01, 1) : 0.12,
 		saturation: mode("Saturation", 1.5, 0, 3),
 		dither: mode("Dithering", 0.008, 0, 0.1),
 		hdrDither: number("videoHdrDitheringScale", 1, 0, 2),
@@ -289,8 +315,8 @@ function start(
 	const high = win.matchMedia("(dynamic-range: high)");
 	const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
 	const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-	const uniforms = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-	const data = new Float32Array(32);
+	const uniforms = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+	const data = new Float32Array(36);
 	const metrics = {
 		imports: 0,
 		importMs: 0,
@@ -501,19 +527,32 @@ function start(
 	let drawing = false;
 	const motionState = backgroundMotion(beat);
 	let resetLight = true;
+	/** The analysis may hold a dimming. */
+	let dimmed = false;
 	let dimUntil = 0;
 	let position = -1;
 	// The time of the video's current frame within it, once known.
 	let moment;
-	let fadeStart = 0;
+	// A change of picture fades over this long, from the first frame of the next one on.
+	let fadeMs = 0;
+	let fadeTime;
 	let faded = 1;
+	let look = options;
+	let lookBefore = options;
+	let looping = false;
+	/** Whatever is taken in next fades in over the picture there is. */
+	function fade(ms) {
+		fadeMs = ms;
+		fadeTime = undefined;
+		faded = 0;
+		lookBefore = look;
+	}
 	function resetAnalysis() {
 		nextDraw = nextCapture = 0;
 		pendingPresentation = false;
 		if (published) surface.publishPalette(false);
 		published = false;
 		late = false;
-		resetLight = true;
 		dimUntil = 0;
 		lastDim = lastPalette = Number.NEGATIVE_INFINITY;
 	}
@@ -583,17 +622,41 @@ function start(
 		destroy();
 		onError?.(error);
 	}
-	function invalidate() {
+	/** Undefined while there is none to read, as before a video outside the page has played. */
+	function importFrame() {
+		const start = performance.now();
+		try {
+			return device.importExternalTexture({ source, colorSpace: "srgb" });
+		} catch (error) {
+			if (error.name !== "OperationError") throw error;
+		} finally {
+			metrics.importMs += performance.now() - start;
+			metrics.imports++;
+		}
+	}
+	/** The next frame has nothing to do with the last one. */
+	function restart(ms) {
 		generation++;
 		imported = Number.NEGATIVE_INFINITY;
 		resetAnalysis();
 		position = -1;
 		moment = undefined;
 		dirty = true;
-		haveMap = false;
-		// Without a map to fade from, the cover needs its full weight again.
-		faded = 0;
+		fade(ms);
 		schedule();
+	}
+	/** What was last taken in is missing. */
+	function invalidate() {
+		haveMap = false;
+		resetLight = true;
+		restart(0);
+	}
+	/** Goes on to the frame that the video is on, which nothing else tells about while it is paused. */
+	function catchUp() {
+		if (!video || position === source.currentTime) return;
+		dirty = true;
+		moment = undefined;
+		if (faded === 1) fade(config.response);
 	}
 	// What the browser refuses takes the whole submission along, the lyrics' commands or these.
 	function refused({ error }) {
@@ -603,7 +666,7 @@ function start(
 		stopFrame();
 		last = -1;
 		nextDraw = 0;
-		if (video && !canvas.ownerDocument.hidden && position !== source.currentTime) dirty = true;
+		if (!canvas.ownerDocument.hidden) catchUp();
 		schedule();
 	}
 	function display() {
@@ -619,7 +682,7 @@ function start(
 		nextDraw = 0;
 		if (paused()) {
 			stopFrame();
-			if (!dirty && !late && !pendingPresentation && !dimUntil) return;
+			catchUp();
 		}
 		schedule();
 	}
@@ -636,11 +699,16 @@ function start(
 		setPlayback(null);
 		if (video)
 			for (const event of ["seeking", "seeked", "emptied", "loadeddata"]) source.removeEventListener(event, changed);
+		looping = false;
 		art?.release();
 		art = artGroups = undefined;
 	}
 	function changed(e) {
-		if (e.type === "seeking" || e.type === "emptied" || e.type === "seeked") invalidate();
+		if (e.type === "emptied") restart(config.transition);
+		else if (e.type === "seeking") {
+			looping = loopsOver(source, position);
+			if (!looping) restart(config.response);
+		} else if (e.type === "seeked" && !looping) restart(config.response);
 		else schedule();
 	}
 	// Song mode paints a still cover, but its animation follows the player.
@@ -649,6 +717,7 @@ function start(
 		if (next === source) {
 			if (next && playback !== player) {
 				setPlayback(player);
+				catchUp();
 				playbackChanged();
 			}
 			return;
@@ -659,14 +728,13 @@ function start(
 		video = source?.tagName === "VIDEO";
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
-		motionState.zoom = 0;
 		resetAnalysis();
 		if (drawing) configureBlur(config.passes);
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
 		if (!source || (!drawing && !palette)) {
 			source = null;
-			video = false;
-			haveMap = false;
+			video = haveMap = dimmed = false;
+			resetLight = true;
 			return;
 		}
 		setPlayback(player);
@@ -675,8 +743,8 @@ function start(
 		imported = Number.NEGATIVE_INFINITY;
 		position = -1;
 		dirty = true;
+		fade(config.transition);
 		if (video) {
-			haveMap = false;
 			for (const event of ["seeking", "seeked", "emptied", "loadeddata"]) source.addEventListener(event, changed);
 		} else {
 			const width = source.naturalWidth || source.width;
@@ -689,8 +757,6 @@ function start(
 			allocateMaps();
 			artGroups = capturesOf(art.view);
 			mapGroups ??= maps.map(analysisGroup);
-			fadeStart = win.performance.now();
-			faded = 0;
 		}
 		schedule();
 	}
@@ -734,46 +800,52 @@ function start(
 				// While the display changes, the output for its new range may still be on its way.
 				configure(outputFor(canvasFormat(win, wanted())).p ? wanted() : extended);
 			}
-			if (video && (source.readyState < 2 || source.seeking || !source.videoWidth)) return;
+			// Until the video has a frame, the picture before it stays and moves on.
+			const unread = video && (source.readyState < 2 || source.seeking || !source.videoWidth);
+			if (unread && !haveMap) return;
 			const dt = last < 0 ? 0 : clamp(now - last, 0, 100);
 			last = now;
-			const still = reduced.matches || paused();
-			const animate = drawing && !still;
+			const animate = drawing && !reduced.matches && !paused();
 			const speed = motionState.advance(config, now, dt, animate, reduced.matches);
 			if (video && !source.requestVideoFrameCallback && position !== source.currentTime) dirty = true;
 			// Bound both the warp and captures for this canvas. Lyric colors
 			// can still sample a new video frame between presentations.
 			const period = config.drawRate ? 1000 / config.drawRate : 0;
-			const due = !period || still || !haveMap || now + 0.5 >= nextDraw;
+			const due = !period || !haveMap || now + 0.5 >= nextDraw;
 			const motion =
-				animate && ((speed && (config.warp || config.dither)) || (config.reactive && beat && config.beatZoom));
+				drawing &&
+				((((animate && config.speed) || speed) && (config.warp || config.dither)) ||
+					(config.beatZoom && ((animate && config.reactive && beat) || motionState.zoom)));
 			// With refreshes to spare, take in the cover on one that doesn't paint. After a
 			// repaint that is the next one, unless the canvas changes on every refresh.
 			const wait = !waited && due && haveMap && motion && dt > 0 && period > 1.5 * dt;
 			waited = wait && dirty;
-			const fresh = dirty && !wait;
+			const fresh = dirty && !wait && !unread;
 			const elapsed = now - imported;
 			// Capture alongside palette analysis, even between display ticks.
 			// Keep the filtered map until presentation instead of importing twice.
 			const capturePeriod = Math.max(period, video && config.rate ? 1000 / config.rate : 0);
 			// Newer frames replace one that came too early. If none do, the video stays on it.
-			const overdue = late && !dirty && elapsed >= 2 * capturePeriod;
+			const overdue = late && !dirty && !unread && elapsed >= 2 * capturePeriod;
 			// A frame almost a refresh early is on time: the next chance may be much too late.
 			const ready = now + Math.max(0.5, 0.9 * dt) >= nextCapture;
-			const capture = (fresh || overdue) && (drawing ? ready : palette && !video);
+			let capture = (fresh || overdue) && (drawing ? ready : palette && !video);
 			const age = now - lastPalette;
-			const publish = palette && fresh && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
+			let publish = palette && fresh && (video ? !config.mediaRate || age >= 1000 / config.mediaRate - 1 : capture);
 			if (video && (fresh || overdue)) {
 				late = drawing && !capture;
-				dirty = false;
+				dirty = late && faded < 1;
 			}
+			const again = video && (capture || publish) ? kept() : undefined;
+			const external = video && (capture || publish) && !again ? importFrame() : undefined;
+			const taking = again || external;
+			if (video && !taking) capture = publish = false;
 			const present =
 				drawing && due && output.p && (capture || (haveMap && (pendingPresentation || motion || dimUntil)));
 			function continueAnimation() {
 				watchVideo();
 				if (
-					dirty ||
-					late ||
+					((dirty || late) && !unread) ||
 					pendingPresentation ||
 					motion ||
 					dimUntil ||
@@ -793,17 +865,10 @@ function start(
 			let response = 1;
 			let frame;
 			let added;
-			const taking = video && (capture || publish);
-			const again = taking ? kept() : undefined;
-			const importing = taking && !again;
 			// Keep video imports in their own command buffer, submitted alongside the lyrics.
-			const own = importing || !sharedEncoder;
+			const own = external || !sharedEncoder;
 			const encoder = own ? device.createCommandEncoder() : sharedEncoder;
-			if (importing) {
-				const start = performance.now();
-				const external = device.importExternalTexture({ source, colorSpace: "srgb" });
-				metrics.importMs += performance.now() - start;
-				metrics.imports++;
+			if (external) {
 				frame = bind(capture ? videoCapture : videoPick, {
 					[SAMPLER]: sampler,
 					[PARAMS]: { buffer: uniforms },
@@ -816,19 +881,25 @@ function start(
 				position = source.currentTime;
 				dirty = false;
 			}
-			if (capture && video) {
-				response = haveMap && config.response ? 1 - Math.exp(-elapsed / config.response) : 1;
-			} else if (capture) {
-				const next =
-					drawing && haveMap && config.transition && !still ? cosine((now - fadeStart) / config.transition) : 1;
-				response = (next - faded) / Math.max(1 - faded, 1e-8);
+			const longest = Math.max(LONGEST_STEP_MS, 1.5 * capturePeriod);
+			if (capture && faded < 1) {
+				fadeTime = fadeTime === undefined ? 0 : fadeTime + clamp(elapsed, 0, longest);
+				const next = drawing && haveMap && fadeMs ? cosine(fadeTime / fadeMs) : 1;
+				response = (next - faded) / (1 - faded);
 				faded = next;
+				// A fade goes on without new frames. Only a new one tells what time it is from.
 				dirty = faded < 1;
+				if (dirty) moment = undefined;
+			} else if (capture && video) {
+				response = haveMap && config.response ? 1 - Math.exp(-Math.min(elapsed, longest) / config.response) : 1;
 			}
+			look = mixLook(lookBefore, config, faded);
 			const dim =
-				drawing && capture && config.strength > 0 && (now - lastDim >= config.interval - 1 || (!video && !dirty));
-			const duration = still ? 0 : config.dimMs;
-			if (still) dimUntil = 0;
+				drawing &&
+				capture &&
+				(config.strength > 0 || dimmed) &&
+				(now - lastDim >= config.interval - 1 || (!video && !dirty));
+			const duration = config.dimMs;
 			if (resetLight) {
 				encoder.clearBuffer(analysis);
 				resetLight = false;
@@ -844,7 +915,7 @@ function start(
 			if (capture || publish) {
 				p = encoder.beginComputePass({ timestampWrites: capture ? stamp(0, 1) : undefined });
 				const [width, height] = [options.width / 8, options.height / 8];
-				if (importing) {
+				if (external) {
 					run(capture ? videoCapture : videoPick, frame, width, height);
 					added = keep(run);
 				} else if (capture) run(artCapture, (again?.captures ?? artGroups)[index], width, height);
@@ -868,6 +939,7 @@ function start(
 			}
 			if (dim) {
 				lastDim = now;
+				dimmed = config.strength > 0;
 				dimUntil = duration ? now + duration : 0;
 			}
 			const blend = !video || !published || !config.mediaResponse ? 1 : 1 - Math.exp(-age / config.mediaResponse);
@@ -877,14 +949,13 @@ function start(
 			const gridHeight = wide ? (fullMap ? options.height : 36) : config.grid;
 			const samples = gridWidth * gridHeight;
 			// A picture stays for a whole period, so paint the moment in the middle of it.
-			const ahead = animate && dt ? (Math.max(period - dt, 0) * speed) / 2000 : 0;
-			// Zoom about the center in the existing GPU texture transform.
-			const scale = (blurred?.scale ?? 1) / (1 + motionState.zoom * config.beatZoom);
+			const ahead = dt ? (Math.max(period - dt, 0) * speed) / 2000 : 0;
+			const scale = blurred?.scale ?? 1;
 			data.set([
 				motionState.clock + ahead,
-				config.warp,
-				config.saturation,
-				config.dither * (extended ? config.hdrDither : 1),
+				look.warp,
+				look.saturation,
+				look.dither * (extended ? config.hdrDither : 1),
 				response,
 				Number(video),
 				extended ? config.gain : 1,
@@ -905,7 +976,7 @@ function start(
 				video && published ? config.stability : 0,
 				Number(video && published && config.sceneCut),
 				video ? (palette ? 4 : 1) + (source.loop ? 4 : 0) : -1,
-				config.brightness,
+				look.brightness,
 				Number(whole),
 				(turn % 2 ? -0.25 : 0.25) / options.width,
 				(turn % 3 ? -0.25 : 0.25) / options.height,
@@ -913,9 +984,10 @@ function start(
 				0.5 * (1 - scale),
 				(WARP_GRID - 1) / WARP_GRID,
 				0.5 / WARP_GRID,
+				1 + motionState.zoom * config.beatZoom,
 			]);
 			// An import for the palette alone must not skip a place for the map.
-			if (importing && (capture || !drawing)) turn = (turn + 1) % 4;
+			if (external && (capture || !drawing)) turn = (turn + 1) % 4;
 			device.queue.writeBuffer(uniforms, 0, data);
 			if (present) {
 				p = encoder.beginComputePass({ timestampWrites: stamp(2) });

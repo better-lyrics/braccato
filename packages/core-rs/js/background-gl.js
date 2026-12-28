@@ -1,6 +1,14 @@
 // SDR fallback for hosts without WebGPU video textures. Each pass draws into a
 // small texture. Only presentation runs at canvas resolution.
-import { backgroundMotion, backgroundSettings, blurKernel } from "./background.js";
+import {
+	LONGEST_STEP_MS,
+	backgroundMotion,
+	backgroundSettings,
+	blurKernel,
+	cosine,
+	loopsOver,
+	mixLook,
+} from "./background.js";
 
 const vertex = `#version 300 es
 out vec2 uv;
@@ -105,11 +113,12 @@ void main(){
 }`;
 const output = `
 uniform sampler2D lighting;
-uniform vec3 light;
+uniform vec4 light;
 void main(){
-    vec2 center=uv-.5;
-    vec2 shift=texture(aux,(uv*39.+.5)/40.).rg*2.-1.;
-    vec2 warped=center+shift*p.y*(1.-smoothstep(0.,.7,length(center)));
+    // The finished picture zooms under a vignette that stays.
+    vec2 center=uv-.5, near=center/light.w;
+    vec2 shift=texture(aux,((near+.5)*39.+.5)/40.).rg*2.-1.;
+    vec2 warped=near+shift*p.y*(1.-smoothstep(0.,.7,length(near)));
     vec3 c=texture(picture,warped*light.z+.5).rgb*(1.-dot(center,center)*.3);
     float gray=dot(c,vec3(.299,.587,.114));
     vec3 r=fract(vec3(floor(gl_FragCoord.xy),floor(p.x*60.))*.1031);
@@ -203,7 +212,7 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 			gl.uniform4f(p, x, y, z, w);
 			if (light) {
 				bind(2, dim.tex);
-				gl.uniform3f(light, fade, config.brightness, scale / (1 + motion.zoom * config.beatZoom));
+				gl.uniform4f(light, dimmed(last), look.brightness, scale, 1 + motion.zoom * config.beatZoom);
 			}
 			gl.drawArrays(gl.TRIANGLES, 0, 3);
 		};
@@ -253,15 +262,11 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 	let position;
 	let frame;
 	let ready = false;
+	let looping = false;
+	const paused = () => !!(playback?.paused || playback?.ended);
+	const unread = () => video && (source.readyState < 2 || source.seeking || !source.videoWidth);
 	function watchFrame() {
-		if (
-			video &&
-			source.requestVideoFrameCallback &&
-			!doc.hidden &&
-			!reduced.matches &&
-			!playback?.paused &&
-			!playback?.ended
-		) {
+		if (video && source.requestVideoFrameCallback && !doc.hidden && !reduced.matches && !paused()) {
 			frame = source.requestVideoFrameCallback(() => {
 				frame = undefined;
 				ready = true;
@@ -276,9 +281,37 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 	}
 	let imported;
 	let measured;
+	let dims = false;
+	// What is on screen stays in `previous` while the next picture fades in over it.
 	let transition;
-	let fade;
+	let cut = true;
+	let look;
+	let lookBefore;
+	/** The next picture has yet to come, so what is on screen is in `previous`, not in `map`. */
+	const waiting = () => transition && transition.time === undefined;
+	function fade(ms) {
+		dirty = true;
+		if (!haveMap || !ms) {
+			transition = undefined;
+			cut = true;
+			return;
+		}
+		if (!waiting()) {
+			[map, previous] = [previous, map];
+			lookBefore = look;
+		}
+		transition = { ms };
+	}
+	/** Goes on to the frame that the video is on, which nothing else tells about while it is paused. */
+	function catchUp() {
+		if (!video || !source || position === source.currentTime) return;
+		if (transition) dirty = true;
+		else fade(config.response);
+	}
+	/** How far the dimming is on its way to the last brightness found. */
+	const dimmed = (now) => (config.dimMs ? Math.min(1, (now - measured) / config.dimMs) : 1);
 	function configure() {
+		for (const t of [map, previous]) t.resize(config.width, config.height);
 		if (config.passes === passes) return;
 		passes = config.passes;
 		const { cells, size, data } = blurKernel(passes);
@@ -289,6 +322,12 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 		tinted.resize(cells);
 		across.resize(size, cells);
 		blurred.resize(size);
+		if (haveMap) soften();
+	}
+	function soften() {
+		color(tinted, (waiting() ? previous : map).tex, columns, stride);
+		gather(across, tinted.tex, kernel, 1, 0);
+		gather(blurred, across.tex, kernel, 0, 1);
 	}
 	function update(now, fresh) {
 		if (fresh) {
@@ -299,26 +338,32 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 			if (frame === undefined) watchFrame();
 		}
 		let amount = 1;
-		if (haveMap && !dirty && video && config.response) amount = 1 - Math.exp(-(now - imported) / config.response);
-		if (transition !== undefined) {
-			const progress = Math.min(1, (now - transition) / config.transition);
-			// Keep the previous cover in the other texture throughout the fade.
-			amount = 0.5 - 0.5 * Math.cos(progress * Math.PI);
+		const elapsed = Math.min(now - imported, Math.max(LONGEST_STEP_MS, config.rate ? 1500 / config.rate : 0));
+		if (transition) {
+			transition.time = waiting() ? 0 : transition.time + elapsed;
+			const progress = Math.min(1, transition.time / transition.ms);
+			amount = cosine(progress);
+			look = mixLook(lookBefore, config, amount);
 			if (progress === 1) transition = undefined;
 		} else {
+			look = config;
+			if (!cut && video && config.response) amount = 1 - Math.exp(-elapsed / config.response);
 			[map, previous] = [previous, map];
 		}
 		sample(map, upload, previous.tex, amount, 1 / map.width, 1 / map.height);
 		imported = now;
 		haveMap = true;
-		dirty = false;
-		color(tinted, map.tex, columns, stride);
-		gather(across, tinted.tex, kernel, 1, 0);
-		gather(blurred, across.tex, kernel, 0, 1);
-		if (measured === undefined || (config.strength && (!video || now - measured >= config.interval))) {
+		dirty = cut = false;
+		soften();
+		if (
+			measured === undefined ||
+			((config.strength || dims) && (now - measured >= config.interval || (!video && !transition)))
+		) {
 			[dim, oldDim] = [oldDim, dim];
-			measure(dim, map.tex, oldDim.tex, config.grid, config.strength, fade, Number(video && measured !== undefined));
+			const known = measured !== undefined;
+			measure(dim, map.tex, oldDim.tex, config.grid, config.strength, known ? dimmed(now) : 1, Number(known));
 			measured = now;
+			dims = config.strength > 0;
 		}
 	}
 	function schedule() {
@@ -326,37 +371,31 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 	}
 	function draw(now) {
 		raf = 0;
-		if (disposed || !source || doc.hidden || (video && (source.readyState < 2 || source.seeking || !source.videoWidth)))
-			return;
+		// Until a video has a frame, the picture before it stays and moves on.
+		if (disposed || !source || doc.hidden || (unread() && !haveMap)) return;
 		try {
-			const moving = !reduced.matches && !playback?.paused && !playback?.ended;
+			const moving = !reduced.matches && !paused();
 			const dt = last === undefined ? 0 : now - last;
-			if (!dirty && moving && config.drawRate && dt + 0.5 < 1000 / config.drawRate) return schedule();
-			if (!moving && transition !== undefined) dirty = true;
+			if (!dirty && last !== undefined && config.drawRate && dt + 0.5 < 1000 / config.drawRate) return schedule();
 			last = now;
-			motion.advance(config, now, Math.min(dt, 100), moving, reduced.matches);
+			const speed = motion.advance(config, now, Math.min(dt, 100), moving, reduced.matches);
 			const fresh =
-				dirty ||
-				(video &&
-					moving &&
-					(source.requestVideoFrameCallback ? ready : position !== source.currentTime) &&
-					(!config.rate || now - imported + 0.5 >= 1000 / config.rate));
-			if (!moving) transition = undefined;
-			const dimProgress = () =>
-				moving && video && config.dimMs && measured !== undefined ? Math.min(1, (now - measured) / config.dimMs) : 1;
-			fade = dimProgress();
-			if (fresh || transition !== undefined) update(now, fresh);
-			fade = dimProgress();
-			if (config.warp) bend(shifts, upload, null, motion.clock);
-			paint(null, blurred.tex, shifts.tex, motion.clock, config.warp, config.saturation, config.dither);
+				!unread() &&
+				(dirty ||
+					(video &&
+						moving &&
+						(source.requestVideoFrameCallback ? ready : position !== source.currentTime) &&
+						(!config.rate || now - imported + 0.5 >= 1000 / config.rate)));
+			if (fresh || (transition && !waiting())) update(now, fresh);
+			if (look.warp) bend(shifts, upload, null, motion.clock);
+			paint(null, blurred.tex, shifts.tex, motion.clock, look.warp, look.saturation, look.dither);
 			opacity(config.opacity);
 			if (
-				transition !== undefined ||
-				fade < 1 ||
-				(moving &&
-					((video && (ready || !source.requestVideoFrameCallback)) ||
-						(config.speed && (config.warp || config.dither)) ||
-						(config.reactive && beat && config.beatZoom)))
+				(transition && !waiting()) ||
+				dimmed(now) < 1 ||
+				(moving && video && (ready || !source.requestVideoFrameCallback)) ||
+				(((moving && config.speed) || speed) && (config.warp || config.dither)) ||
+				(config.beatZoom && ((moving && config.reactive && beat) || motion.zoom))
 			)
 				schedule();
 		} catch (error) {
@@ -367,17 +406,23 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 		canvas.style.opacity = String(value);
 		canvas.toggleAttribute("data-opaque", value === 1);
 	}
-	function wake(event) {
+	function wake({ type }) {
 		stopFrame();
-		if (event.type === "seeked" || event.type === "loadeddata" || (video && position !== source.currentTime))
-			dirty = true;
+		if (type === "emptied") fade(config.transition);
+		else if (type === "seeking") looping = loopsOver(source, position);
+		else if (type === "seeked") {
+			if (looping) dirty = true;
+			else fade(config.response);
+		} else if (type === "loadeddata") dirty = true;
+		else if (type !== "playing" && type !== "play") catchUp();
 		watchFrame();
 		last = undefined;
 		schedule();
 	}
 	function listen(method) {
 		for (const event of ["playing", "play", "pause", "ended"]) playback?.[method](event, wake);
-		if (video) for (const event of ["loadeddata", "seeked", "playing"]) source[method](event, wake);
+		if (video)
+			for (const event of ["loadeddata", "seeking", "seeked", "emptied", "playing"]) source[method](event, wake);
 	}
 	function setSource(next, player = next?.tagName === "VIDEO" ? next : null) {
 		if (disposed || (source === next && player === playback)) return;
@@ -386,27 +431,19 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 		playback = player;
 		last = undefined;
 		if (source !== next) {
-			const still = haveMap && !video;
 			source = next;
 			video = source?.tagName === "VIDEO";
 			config = backgroundSettings(settings, video, overrides);
-			transition = undefined;
-			measured = undefined;
-			motion.zoom = 0;
 			if (!source || !config.enabled) {
 				source = null;
-				haveMap = false;
+				haveMap = video = false;
+				measured = transition = undefined;
 				opacity(0);
 				return;
 			}
 			configure();
-			for (const t of [map, previous]) t.resize(video ? config.width : 128, video ? config.height : 128);
-			if (still && !video && config.transition && !reduced.matches) {
-				[map, previous] = [previous, map];
-				transition = win.performance.now();
-			}
-			dirty = true;
-		}
+			fade(config.transition);
+		} else catchUp();
 		listen("addEventListener");
 		watchFrame();
 		schedule();

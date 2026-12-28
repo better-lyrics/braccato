@@ -12,6 +12,7 @@ struct Params {
     corner: vec2f, // from the middle of a map texel to the place this frame samples
     picture: vec2f, // scale and offset to a place in the blurred picture
     bend: vec2f,    // the same for the displacement, whose outer texels lie on the edges
+    zoom: f32,      // of the finished picture, under a vignette that stays
 }
 @group(0) @binding(0) var linearSampler: sampler;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -251,7 +252,9 @@ fn reduce(lane:u32) {
     if params.timing.z >= 0. {
         let gain = min(1., (1. - 0.8 * params.timing.z) / max(0.001,light));
         if result.dim.w == 0. || gain != result.dim.y {
-            result.dim = vec4f(gainAt(result.dim), gain, params.timing.x, 1.);
+            // The first picture starts out dimmed. Any other eases on from where it was.
+            let first = result.dim.w == 0. && params.light.x == 1.;
+            result.dim = vec4f(select(gainAt(result.dim),gain,first), gain, params.timing.x, 1.);
         }
     }
     if params.timing.w >= 0. {
@@ -378,13 +381,14 @@ fn scaleLight(c:vec3f,linear:f32,encoded:f32) -> vec3f {
     return select(max(toe,curve),min(toe,curve),linear>1.);
 }
 @fragment fn output(v:Canvas) -> @location(0) vec4f {
-    let uv = v.uv;
-    let center = uv-0.5;
+    let center = v.uv-0.5;
+    let near = center/params.zoom;
+    let uv = near+0.5;
     let shift = textureSampleLevel(shifts,linearSampler,uv*params.bend.x+params.bend.y,0.).xy;
-    let warped = uv+shift*(1.-smoothstep(0.,0.7,length(center)));
+    let warped = uv+shift*(1.-smoothstep(0.,0.7,length(near)));
     let c = sampleAt(vec2f(warped.x,1.-warped.y)*params.picture.x+params.picture.y)*(1.-dot(center,center)*0.3);
     let gray = dot(c,vec3f(0.299,0.587,0.114));
-    let p = fract(vec3f(floor(uv/params.map.zw),floor(params.motion.x*60.))*0.1031);
+    let p = fract(vec3f(floor(v.uv/params.map.zw),floor(params.motion.x*60.))*0.1031);
     let q = p+dot(p,p.zyx+31.32);
     let grain = (fract((q.x+q.y)*q.z)-0.5)*params.motion.w;
     let rgb = mix(vec3f(gray),c,params.motion.z)+grain;
