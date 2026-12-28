@@ -3,6 +3,7 @@
 #[cfg(target_arch = "wasm32")]
 mod dictionaries;
 use super::*;
+use crate::text::is_hangul;
 use parley::{
     Alignment, FontContext, FontData, FontFamily, FontFamilyName, FontWeight, LayoutContext, LineHeight, OverflowWrap,
     TextStyle,
@@ -322,6 +323,15 @@ impl Typesetter {
                 FontFamily::Source(format!("{family},{}", self.families).into())
             };
             let mut b = self.context.style_run_builder(&mut self.fonts, 1., true);
+            // Prefer spaces in Korean, including words like 3초를 and TV를. Keep ICU's
+            // rules elsewhere and allow emergency breaks when a word cannot fit.
+            if p.text.chars().any(is_hangul) {
+                b.set_line_break_override(Some(&|pair| {
+                    ((is_hangul(pair.before) && pair.after.is_alphanumeric())
+                        || (is_hangul(pair.after) && pair.before.is_alphanumeric()))
+                    .then_some(false)
+                }));
+            }
             #[cfg(target_arch = "wasm32")]
             if self.dictionaries.covers(p.text) {
                 b.set_dictionary_provider(Some(&self.dictionaries));
@@ -1282,6 +1292,36 @@ mod tests {
         assert!(centered.slots[0].rect.x > left.slots[0].rect.x);
         assert!(centered.slots[0].rect.x < right.slots[0].rect.x);
         assert_eq!(engine.cache["office"].len(), 1);
+    }
+
+    #[test]
+    fn wrap_hangul_at_spaces_unless_the_word_cannot_fit() {
+        let mut engine = Typesetter::bundled();
+        engine.select_family("sans-serif");
+        let paragraph = |text, width| Paragraph {
+            text,
+            families: "sans-serif",
+            variations: "",
+            lang: "en",
+            width,
+            size: 28.,
+            weight: 400.,
+            leading: 1.2,
+            spacing: 0.,
+            word_spacing: 0.,
+            balance: false,
+            align: Align::Left,
+        };
+        // Leave room for just the first syllable, even when the row is tagged as another language.
+        let width = engine.shape(paragraph("Celebrate it, 초", 1000.)).1.width + 0.5;
+        let mut first_line = |text: &'static str, width| {
+            let (RowInk::Cached(row), _) = engine.shape(paragraph(text, width)) else { unreachable!() };
+            let range = row.layout.lines().next().unwrap().text_range();
+            text[range].trim_end()
+        };
+        assert_eq!(first_line("Celebrate it, 초를 불어", width), "Celebrate it,");
+        assert_eq!(first_line("Celebrate it, 3초를 불어", width), "Celebrate it,");
+        assert_eq!(first_line("초를", 1.), "초");
     }
 
     #[test]

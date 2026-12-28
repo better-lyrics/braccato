@@ -629,11 +629,9 @@ fn resolve_languages(lyrics: &[Lyric], source: Option<&str>) -> Vec<String> {
             return None;
         }
         let kana = lyric.words.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF));
-        let hangul =
-            lyric.words.chars().any(|c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F));
         if kana {
             Some("ja")
-        } else if hangul {
+        } else if lyric.words.chars().any(text::is_hangul) {
             Some("ko")
         } else {
             None
