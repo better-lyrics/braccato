@@ -120,10 +120,16 @@ export function backgroundMotion(beat) {
 }
 
 // Artwork and video can have different settings, so a fade between them takes these along.
-export const mixLook = (from, to, t) =>
-	Object.fromEntries(
-		["warp", "saturation", "dither", "brightness"].map((key) => [key, from[key] + (to[key] - from[key]) * t]),
+export function mixLook(from, to, t) {
+	const mixed = Object.fromEntries(
+		["warp", "saturation", "dither", "brightness", "opacity", "beatZoom", "passes"].map((key) => [
+			key,
+			t === 1 ? to[key] : from[key] + (to[key] - from[key]) * t,
+		]),
 	);
+	mixed.passes = Math.round(mixed.passes);
+	return mixed;
+}
 
 // A page is often busy while it changes songs. Blends slow down for that instead of jumping ahead.
 export const LONGEST_STEP_MS = 50;
@@ -131,7 +137,7 @@ export const LONGEST_STEP_MS = 50;
 // A video that loops says that it seeks, but its picture just goes on.
 const LOOP_START_S = 0.5;
 export const loopsOver = (video, position) =>
-	video.loop && video.currentTime < position && video.currentTime < LOOP_START_S;
+	video.loop && !video.paused && video.currentTime < position && video.currentTime < LOOP_START_S;
 
 // Accept flat settings and versioned presets. Never copy arbitrary
 // fields onto a GPU descriptor or apply an imported preset to user storage.
@@ -405,14 +411,16 @@ function start(
 	// their maps are kept, until another loop comes: the next song on an album has the same cover.
 	const loop = new Map();
 	let loopSrc;
-	const kept = () => (loopSrc === source.currentSrc ? loop.get(moment) : undefined);
+	// Next to its colors, a map holds the brightness that the analysis needs, at the places it looks at.
+	const loopKey = () => [config.grid, config.squareGrid, source.currentSrc].join(" ");
+	const kept = () => (loopSrc === loopKey() ? loop.get(moment) : undefined);
 	/** Stores the map of the frame just taken in, and returns the time it is under. */
 	function keep(run) {
 		const bytes = 4 * raw.width * raw.height;
 		if (moment === undefined || !source.loop || !(source.duration < LONGEST_LOOP_S)) return;
-		if (loopSrc !== source.currentSrc) {
+		if (loopSrc !== loopKey()) {
 			for (const time of loop.keys()) drop(time);
-			loopSrc = source.currentSrc;
+			loopSrc = loopKey();
 		}
 		if ((loop.size + 1) * bytes > KEPT_BYTES) return;
 		const map = texture(raw.width, raw.height, "rgba8unorm", GPUTextureUsage.STORAGE_BINDING, ["rgba8unorm-srgb"]);
@@ -495,6 +503,8 @@ function start(
 	let extended = false;
 	let size = "";
 	let source;
+	/** What the host asked for, also while the settings turn it off. */
+	let asked = [null, null];
 	let playback;
 	const paused = () => playback && (playback.paused || playback.ended);
 	let art;
@@ -540,16 +550,15 @@ function start(
 	let look = options;
 	let lookBefore = options;
 	let looping = false;
-	/** Whatever is taken in next fades in over the picture there is. */
+	/** Whatever is taken in next fades in over the picture there is, but no sooner than a fade that is under way. */
 	function fade(ms) {
-		fadeMs = ms;
+		fadeMs = Math.max(ms, faded < 1 ? fadeMs - (fadeTime ?? 0) : 0);
 		fadeTime = undefined;
 		faded = 0;
 		lookBefore = look;
 	}
 	function resetAnalysis() {
 		nextDraw = nextCapture = 0;
-		pendingPresentation = false;
 		if (published) surface.publishPalette(false);
 		published = false;
 		late = false;
@@ -647,7 +656,7 @@ function start(
 	}
 	/** What was last taken in is missing. */
 	function invalidate() {
-		haveMap = false;
+		haveMap = pendingPresentation = false;
 		resetLight = true;
 		restart(0);
 	}
@@ -714,6 +723,7 @@ function start(
 	// Song mode paints a still cover, but its animation follows the player.
 	function setSource(next, player = next?.tagName === "VIDEO" ? next : null) {
 		if (disposed) return;
+		asked = [next, player];
 		if (next === source) {
 			if (next && playback !== player) {
 				setPlayback(player);
@@ -729,7 +739,7 @@ function start(
 		config = backgroundSettings(settings, video, overrides);
 		drawing = render && config.enabled;
 		resetAnalysis();
-		if (drawing) configureBlur(config.passes);
+		if (!drawing) pendingPresentation = false;
 		if ((!source || !drawing) && visibleOpacity) setOpacity(0);
 		if (!source || (!drawing && !palette)) {
 			source = null;
@@ -764,17 +774,18 @@ function start(
 	function setOverrides(next) {
 		if (disposed) return;
 		overrides = next;
-		if (!source) return;
+		const [again, player] = asked;
+		if (!source) return setSource(again, player);
 		const was = config;
 		config = backgroundSettings(settings, video, overrides);
 		// Turned on or off, or with nothing drawn yet: start over with the same source.
 		if (config.enabled !== was.enabled) {
-			const [again, player] = [source, playback];
 			setSource(null);
 			setSource(again, player);
 			return;
 		}
-		if (drawing) configureBlur(config.passes);
+		look = mixLook(lookBefore, config, faded);
+		if (drawing) configureBlur(look.passes);
 		lastDim = Number.NEGATIVE_INFINITY;
 		nextDraw = nextCapture = 0;
 		dirty = true;
@@ -916,11 +927,12 @@ function start(
 					response = haveMap && config.response ? 1 - Math.exp(-Math.min(elapsed, longest) / config.response) : 1;
 			}
 			look = mixLook(lookBefore, config, faded);
+			if (drawing) configureBlur(look.passes);
 			const dim =
 				drawing &&
 				capture &&
 				(config.strength > 0 || dimmed) &&
-				(now - lastDim >= config.interval - 1 || (!video && !dirty));
+				(now - lastDim >= config.interval - 1 || ((!video || paused()) && !dirty));
 			const duration = config.dimMs;
 			if (resetLight) {
 				encoder.clearBuffer(analysis);
@@ -1006,7 +1018,7 @@ function start(
 				0.5 * (1 - scale),
 				(WARP_GRID - 1) / WARP_GRID,
 				0.5 / WARP_GRID,
-				1 + motionState.zoom * config.beatZoom,
+				1 + motionState.zoom * look.beatZoom,
 			]);
 			// An import for the palette alone must not skip a place for the map.
 			if (external && (capture || !drawing)) turn = (turn + 1) % 4;
@@ -1070,7 +1082,7 @@ function start(
 				}
 				if (timed) record(capture, present).catch(fail);
 				if (generation !== token || !source) return;
-				if (present && config.opacity !== visibleOpacity) setOpacity(config.opacity);
+				if (present && look.opacity !== visibleOpacity) setOpacity(look.opacity);
 				continueAnimation();
 			}
 			// Publish only once the combined submission has reached the queue.

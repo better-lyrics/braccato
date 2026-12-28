@@ -50,7 +50,8 @@ runReport(`
       drawn = () => {
         const middle = 4 * (canvas.width / 2);
         const [r, g, b, a] = row(canvas).slice(middle, middle + 4);
-        if (a && r + g + b) seen.push([r, g, b]);
+        // WebGL2 reads as opaque black where nothing was drawn.
+        if (kind === "WebGPU" ? a : r + g + b) seen.push([r, g, b]);
       };
       act?.();
       await sleep(ms);
@@ -127,6 +128,56 @@ runReport(`
     expect("other settings apply to the same canvas", seen.at(-1)[0] > 240 && view.canvas.style.opacity === "1", seen);
     view.background.setOverrides({ enabled: false });
     expect("turning it off hides the canvas", view.canvas.style.opacity === "0");
+    view.background.setOverrides({});
+    await sleep(200);
+    expect("turning it on again shows the same source", view.canvas.style.opacity === "1");
+    view.end();
+
+    const waits = () => document.createElement("video");
+    view = await show(cover("red"), { kawarpBlurPasses: 30, videoBlurPasses: 4, videoOpacity: 0.3, kawarpAnimationSpeed: 1, videoAnimationSpeed: 1 });
+    seen = await during(view.canvas, 300, () => { view.background.setSource(waits()); view.background.setSource(waits()); });
+    expect("other blur and opacity wait for the video's first frame", seen.every(c => is(c, 0)) && view.canvas.style.opacity === "1", seen);
+    view.end();
+
+    video = await clip(0.7);
+    view = await show(cover("red"), { videoColorResponse: 0 });
+    seen = await during(view.canvas, 1200, () => { video.currentTime = 0.9; view.background.setSource(video); });
+    expect("a cover blends into a video that is seeking", smooth(seen) && is(seen.at(-1), 2), seen);
+    video.loop = true;
+    seen = await during(view.canvas, 1000, () => { video.currentTime = 0.1; });
+    seen = await during(view.canvas, 100, () => { view.canvas.width -= 2; view.background.resize?.(); view.background.setOverrides({}); });
+    expect("a paused loop follows a seek to its start", is(seen.at(-1), 0), seen);
+    view.end();
+
+    view = await show(cover("red"));
+    view.background.setOverrides({ videoSampleWidth: 100, kawarpAnimationSpeed: 0, kawarpDithering: 0, kawarpTransitionDuration: 700, autoDimBrightArtwork: false });
+    await sleep(100);
+    seen = await during(view.canvas, 900, () => view.background.setSource(cover("#fe0000")));
+    expect("another sample size leaves the picture", seen.every(c => is(c, 0)), seen);
+    view.end();
+
+    const bright = cover("white");
+    const film = waits();
+    film.muted = true;
+    film.srcObject = bright.captureStream(24);
+    const playing = film.play();
+    bright.getContext("2d").fillRect(0, 0, 64, 64);
+    await playing;
+    await sleep(200);
+    film.pause();
+    const dims = videoDimStrength => ({ videoAnimationSpeed: 0, videoDithering: 0, videoBrightness: 1, autoDimBrightArtwork: true, videoDimStrength });
+    view = await show(film, dims(1));
+    await sleep(700);
+    const settled = (await during(view.canvas, 100, () => view.background.setOverrides(dims(1)))).at(-1);
+    view.background.setOverrides(dims(0.1));
+    await sleep(500);
+    for (const strength of [0.2, 0.4, 0.6, 0.8, 1]) {
+      view.background.setOverrides(dims(strength));
+      await sleep(30);
+    }
+    await sleep(500);
+    seen = await during(view.canvas, 100, () => view.background.setOverrides(dims(1)));
+    expect("dimming follows a slider while the video is paused (" + settled + ")", Math.abs(seen[0][0] - settled[0]) < 6 && settled[0] < 150, seen);
     view.end();
 
     const dimming = { autoDimBrightArtwork: true, kawarpBrightness: 1, autoDimStrength: 1 };
