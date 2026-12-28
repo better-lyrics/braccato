@@ -937,6 +937,7 @@ function start(
 				(now - lastDim >= config.interval - 1 || ((!video || paused()) && !dirty));
 			const duration = config.dimMs;
 			const cleared = resetLight;
+			const wasDimmed = dimmed;
 			if (resetLight) {
 				encoder.clearBuffer(analysis);
 				resetLight = false;
@@ -1068,6 +1069,7 @@ function start(
 					// The map before this one still holds the picture.
 					if (capture) index = 1 - index;
 					resetLight ||= cleared;
+					dimmed = wasDimmed;
 					lastDim = lastPalette = Number.NEGATIVE_INFINITY;
 					nextDraw = nextCapture = 0;
 					pendingPresentation = drawing;
