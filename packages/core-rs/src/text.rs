@@ -9,6 +9,12 @@ pub enum Direction {
     Rtl,
 }
 
+/// Hangul syllables and jamo, including compatibility, extended and halfwidth forms.
+pub(crate) fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3131..=0x318E
+        | 0xA960..=0xA97C | 0xD7B0..=0xD7C6 | 0xD7CB..=0xD7FB | 0xFFA0..=0xFFDC)
+}
+
 /// Strong direction of one character, or `None` for neutrals (digits, punctuation, spaces, marks).
 pub fn char_direction(c: char) -> Option<Direction> {
     let code = c as u32;
