@@ -93,7 +93,7 @@ Keep `pkg/dictionaries/` alongside the Wasm modules. The renderer loads the ICU4
 Read `renderer.backend` for `"webgpu"`, `"webgl2"`, or `null` while disconnected.
 The mount emits `braccato:backend` with `event.detail.backend` when a device becomes ready.
 Listen on the mount for `braccato:error` with `event.detail.phase === "gpu"` to show a message
-if the browser cannot provide a device, or none starts within ten seconds. The renderer retries after device loss.
+if the browser cannot provide a device. A backend that has not started after ten seconds counts as unavailable. The renderer retries after device loss.
 
 ### As 1.x's renderer
 

@@ -9,8 +9,24 @@ use wasm_bindgen::prelude::*;
 type Listeners = Rc<RefCell<Vec<Weak<dyn Fn()>>>>;
 type Slot = Rc<Mutex<Weak<Owner>>>;
 thread_local! {
-    static LOW: Slot = Default::default();
-    static HIGH: Slot = Default::default();
+    static LOW: RefCell<Slot> = Default::default();
+    static HIGH: RefCell<Slot> = Default::default();
+}
+
+fn pool(preference: wgpu::PowerPreference) -> &'static std::thread::LocalKey<RefCell<Slot>> {
+    if preference == wgpu::PowerPreference::HighPerformance {
+        &HIGH
+    } else {
+        &LOW
+    }
+}
+
+pub(super) fn abandon_stalled(preference: wgpu::PowerPreference) {
+    pool(preference).with_borrow_mut(|slot| {
+        if slot.try_lock().is_none() {
+            *slot = Default::default();
+        }
+    });
 }
 
 pub(super) struct Owner {
@@ -109,8 +125,7 @@ pub(super) async fn request_device(
     let (owner, surface) = if backends == wgpu::Backends::GL {
         Owner::create(canvas, preference, backends).await?
     } else {
-        let pool = if preference == wgpu::PowerPreference::HighPerformance { &HIGH } else { &LOW };
-        let slot = pool.with(Clone::clone);
+        let slot = pool(preference).with_borrow(Clone::clone);
         let mut stored = slot.lock().await;
         if let Some(owner) = stored.upgrade().filter(|o| o.fault.get().is_none()) {
             (owner, None)

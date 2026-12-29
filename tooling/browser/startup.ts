@@ -55,4 +55,36 @@ runCheck(async check => {
   })()`);
   check.expect("A slow start is given time", !stalled.early);
   check.expect("A start that never finishes reports one GPU error", stalled.phases.join() === "gpu");
+
+  if (!(await check.evaluate<boolean>("Boolean(navigator.gpu)"))) return;
+  const backends = await check.evaluate<{ stalled: string; next: string; blocked: string }>(`(async () => {
+    const core = await import("/js/renderer.js");
+    const waitFor = ${waitFor};
+    const mount = document.getElementById("mount");
+    const adapter = GPU.prototype.requestAdapter;
+    const show = async block => {
+      const view = core.createLyricsRenderer({ document, window, mount });
+      view.setLyrics(${song});
+      view.tick(1, { isPlaying: false });
+      const start = realNow();
+      while (realNow() - start < block);
+      await waitFor(() => view.renderer.stats().drawnFrames > 0, 15000);
+      const backend = view.renderer.backend;
+      view.destroy();
+      return backend;
+    };
+    try {
+      GPU.prototype.requestAdapter = () => new Promise(() => {});
+      const stalled = await show(0);
+      GPU.prototype.requestAdapter = adapter;
+      const next = await show(0);
+      const blocked = await show(10500);
+      return { stalled, next, blocked };
+    } finally {
+      GPU.prototype.requestAdapter = adapter;
+    }
+  })()`);
+  check.expect("A stalled WebGPU start moves on to WebGL2", backends.stalled === "webgl2");
+  check.expect("The next view does not wait for the stalled one", backends.next === "webgpu");
+  check.expect("Time the page was blocked is not held against the start", backends.blocked === "webgpu");
 });
