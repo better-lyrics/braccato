@@ -12,7 +12,7 @@
 // Turbo does not cache these (see turbo.json): a run that skipped would be replayed as a success
 // once Rust is installed, and Cargo already rebuilds only what changed.
 
-import { cpSync } from "node:fs";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
 import { runRust } from "../../../scripts/rust.mjs";
 
 const WASM_PACK = ["wasm-pack", "build", "--target", "web", "--no-pack", "--out-dir"];
@@ -62,9 +62,18 @@ const STEPS = {
 	},
 };
 
+// wgpu panics on a WebGL2 context from another window, whose class is not this window's.
+function allowForeignContexts(path) {
+	const check = "arg0 instanceof WebGL2RenderingContext";
+	const parts = readFileSync(path, "utf8").split(check);
+	if (parts.length !== 2) throw new Error(`${path}: expected one "${check}", found ${parts.length - 1}`);
+	writeFileSync(path, parts.join('Object.prototype.toString.call(arg0) === "[object WebGL2RenderingContext]"'));
+}
+
 runRust(STEPS);
 
 if (process.argv[2].startsWith("build")) {
+	allowForeignContexts("pkg/webgl/braccato_gl.js");
 	cpSync("target/dictionaries", "pkg/dictionaries", { recursive: true });
 	cpSync("fonts/UNICODE-LICENSE.txt", "pkg/dictionaries/UNICODE-LICENSE.txt");
 }

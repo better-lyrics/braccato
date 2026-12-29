@@ -268,6 +268,9 @@ use send_wrapper::SendWrapper;
 #[cfg(target_arch = "wasm32")]
 type Slot<T> = Rc<RefCell<Option<Result<T, String>>>>;
 
+#[cfg(target_arch = "wasm32")]
+const START_LIMIT_MS: i32 = 10_000;
+
 pub struct Gpu {
     pub drawn: u64,
     pub(crate) uploads: u64,
@@ -1347,9 +1350,18 @@ impl Gpu {
 
     #[cfg(target_arch = "wasm32")]
     fn connect(&mut self) {
+        use wasm_bindgen::{prelude::Closure, JsCast};
         let Some(wake) = self.wake.clone() else { return };
         let slot = Slot::default();
         self.connecting = Some(slot.clone());
+        let (waiting, late) = (Rc::downgrade(&slot), wake.clone());
+        let expire = Closure::once_into_js(move || {
+            let Some(slot) = waiting.upgrade().filter(|slot| slot.borrow().is_none()) else { return };
+            *slot.borrow_mut() = Some(Err("the GPU did not start in time".into()));
+            late();
+        });
+        let _ = crate::dom::win_of(&self.canvas)
+            .set_timeout_with_callback_and_timeout_and_arguments_0(expire.unchecked_ref(), START_LIMIT_MS);
         let canvas = self.canvas.clone();
         let preference = self.preference;
         let wanted = self.wanted.clone();

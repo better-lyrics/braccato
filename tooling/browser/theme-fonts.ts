@@ -113,10 +113,12 @@ runReport(`
     next.destroy();
     let resolveSlice;
     const slice = new Promise(resolve => { resolveSlice = resolve; });
+    let resolveStuck;
+    const stuck = new Promise(resolve => { resolveStuck = resolve; });
     await core.load(undefined, {
       fonts: [{url: "test:default"}],
-      subsets: text => text.includes("missing") ? ["missing"] : text.includes("second") ? ["slow"] : [],
-      readSubset: id => id === "slow" ? slice : Promise.reject(new Error("offline")),
+      subsets: text => text.includes("missing") ? ["missing"] : text.includes("second") ? ["slow"] : text.includes("third") ? ["stuck"] : [],
+      readSubset: id => id === "slow" ? slice : id === "stuck" ? stuck : Promise.reject(new Error("offline")),
     });
     const changing = make();
     changing.setLyrics(song);
@@ -137,6 +139,12 @@ runReport(`
     changing.setLyrics(song);
     await wait(8);
     checks.fresh = !fallback() && player.fontCount === 1;
+    changing.setLyrics([{...song[0], words: "third"}]);
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    checks.unanswered = fallback();
+    resolveStuck(bytes);
+    await wait(8);
+    checks.answered = !fallback() && player.fontCount === 2 && getComputedStyle(player.canvas).visibility === "visible";
     changing.destroy();
     window.fetch = request;
     return checks;

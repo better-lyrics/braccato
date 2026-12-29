@@ -52,6 +52,8 @@ function songText(lyrics, decorations) {
 	return parts.join(" ");
 }
 
+const FONT_WAIT_MS = 1000;
+
 const dictionaries = new Map();
 
 function loadDictionary(renderer, name, options, current) {
@@ -87,11 +89,14 @@ function automatic(renderer, faces, options, inspect, subset) {
 	let language;
 	const additions = new Set();
 	let theme = {};
+	let usable = [];
+	let hold;
 	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
 
 	function apply(next) {
 		// Reading renderer.canvas opts into a single output surface. The
 		// transcript is a stable sibling of every presentation canvas.
+		clearTimeout(hold);
 		if (options.readSubset) renderer.container.removeAttribute("data-fonts-pending");
 		if (next.length && same(installed, next)) return;
 		try {
@@ -170,6 +175,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 				return;
 			}
 			const fallback = [...local, ...selected];
+			usable = fallback;
 			if (!theme.remote || (!installed.length && fallback.length)) apply(fallback);
 			const remote = await external;
 			if (ticket !== generation) return;
@@ -189,7 +195,13 @@ function automatic(renderer, faces, options, inspect, subset) {
 			language = lang;
 			additions.clear();
 			source = noLyrics ? " " : songText(lyrics, decorations);
-			if (options.readSubset) renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
+			usable = [];
+			clearTimeout(hold);
+			if (options.readSubset) {
+				const holding = !!(installed.length && source);
+				renderer.container.toggleAttribute("data-fonts-pending", holding);
+				if (holding) hold = setTimeout(() => apply(usable), FONT_WAIT_MS);
+			}
 			dictionariesFor(source);
 			void update();
 		},
@@ -226,6 +238,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 		},
 		stop() {
 			window.removeEventListener("online", update);
+			clearTimeout(hold);
 			++songId;
 			++generation;
 			additions.clear();
