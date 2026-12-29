@@ -1,5 +1,11 @@
 # @braccato/theme-compiler
 
+## 0.1.0-beta.8
+
+### Patch Changes
+
+- 6b17f02: The example value for `beat-zoom` is 2.5, the new default for artwork.
+
 ## 0.1.0-beta.7
 
 ### Minor Changes
