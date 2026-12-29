@@ -177,6 +177,8 @@ Use `axis-wdth`, `axis-ROND`, `axis-opsz`, `axis-slnt` or a custom four-characte
 
 Backing, translation, romanization, credits and instrumental clips use the line clock. On a line, animate background, border, radius and solid backdrop color. On hover, drive plate scale, origin, bands, polygon or accent and tail colors from plate progress. Themes without paint tracks retain the ordinary glyph pipeline and instance format.
 
+On `instrumental`, a fixed `scale`, `scale-x` or `scale-y` also applies before and after the break. For example, `instrumental { icon: dots; scale: 2; pulse-scale: 1.08; }` doubles the dots without changing the row height. During the break the pulse adds up to 8% to that size. The whole line still follows its focus settings.
+
 Keyframe `width` and `letter-spacing` shift neighbors in visual order, anchor the alignment edge or center and compress a full row to fit without rewrapping. Use `scale-x` to stretch glyphs in place.
 
 For direct CSS, `--blyrics-line-weight` and `--blyrics-line-scale-x` use the distance, side, step and easing controls of `--blyrics-line-opacity`. A pulse adds weight to the focused or active weight within the 100–900 range.
