@@ -15,6 +15,34 @@ const CASES = [
 ];
 
 runCheck(async check => {
+  // A provider can replace timed lines with plain ones before better timings arrive.
+  const { positions, retained } = await check.evaluate<{ positions: number[]; retained: boolean }>(`(async () => {
+    // Freeze mid-line before GPU startup can advance playback into a scroll.
+    const ready = start({ at: 32.8 }, true);
+    freeze();
+    await ready;
+    snapshot();
+    const scroller = document.getElementById("scroller");
+    const positions = [scroller.scrollTop];
+    const row = scroller.querySelector('.blyrics--line[data-line-number="20"]');
+    for (const step of [${STEP_S * 1000}, 0, 0, ${STEP_S * 1000}]) {
+      swapLyrics(Array.from({ length: 40 }, (_, i) => ({
+        startTimeMs: i * step, durationMs: step, words: "line number " + i + " of version " + positions.length
+      })));
+      positions.push(scroller.scrollTop);
+      await new Promise(requestAnimationFrame);
+      snapshot();
+      positions.push(scroller.scrollTop);
+    }
+    thaw();
+    return { positions, retained: row?.isConnected };
+  })()`);
+  check.expect("a theme update before a replacement keeps the same row after paint", retained);
+  check.expect(
+    "replacements stay at the playing line through unsynced lyrics",
+    positions[0] > 500 && positions.every(top => Math.abs(top - positions[0]) < 5),
+    positions.join(", ")
+  );
   for (const { clear, slide, reset } of CASES) {
     const name = `${reset ? "clock reset, " : ""}${clear ? "cleared, then " : ""}another song${slide ? ", slid in" : ""}`;
     // Well into the old song, so its time and scroll are far from the new song's start.
