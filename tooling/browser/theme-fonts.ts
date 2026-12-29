@@ -46,7 +46,9 @@ runReport(`
     };
     const transcript = mount.querySelector(".blyrics--line");
     const checks = { grace: transcript.textContent === "office" && !visible() };
-    await new Promise(resolve => setTimeout(resolve, 450));
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    checks.patient = !visible();
+    await new Promise(resolve => setTimeout(resolve, 9000));
     checks.waiting = bare.fontCount === 0 && !bare.stats().drawnFrames && visible();
     bare.setFonts([window.fixtureFont]);
     await drawn(bare);
@@ -54,7 +56,7 @@ runReport(`
     bare.setLayout("stage");
     bare.setFonts([]);
     checks.paused = !visible();
-    await new Promise(resolve => setTimeout(resolve, 450));
+    bare.setFonts([], false, true);
     checks.cleared = bare.fontCount === 0 && visible();
     bare.setFonts([window.fixtureFont]);
     await wait(8);
@@ -112,13 +114,17 @@ runReport(`
     checks.shared = next.renderer.fontCount===2 && requests.length === 6;
     next.destroy();
     let resolveSlice;
+    let flaky = 0;
     const slice = new Promise(resolve => { resolveSlice = resolve; });
-    let resolveStuck;
-    const stuck = new Promise(resolve => { resolveStuck = resolve; });
     await core.load(undefined, {
       fonts: [{url: "test:default"}],
-      subsets: text => text.includes("missing") ? ["missing"] : text.includes("second") ? ["slow"] : text.includes("third") ? ["stuck"] : [],
-      readSubset: id => id === "slow" ? slice : id === "stuck" ? stuck : Promise.reject(new Error("offline")),
+      subsets: text => ["missing", "flaky", "stuck"].filter(id => text.includes(id)).concat(text.includes("second") ? ["slow"] : []),
+      readSubset: async id => {
+        if (id === "slow") return slice;
+        if (id === "stuck") return new Promise(() => {});
+        if (id === "flaky" && flaky++) return bytes;
+        throw new Error("offline");
+      },
     });
     const changing = make();
     changing.setLyrics(song);
@@ -135,17 +141,64 @@ runReport(`
     checks.replaced = getComputedStyle(player.canvas).visibility === "visible" && player.fontCount === 2 && !fallback() && player.stats().drawnFrames > before;
     changing.setLyrics([{...song[0], words: "missing"}]);
     await wait(2);
+    checks.retrying = !fallback();
+    await new Promise(resolve => setTimeout(resolve, 4500));
     checks.failure = fallback();
     changing.setLyrics(song);
     await wait(8);
     checks.fresh = !fallback() && player.fontCount === 1;
-    changing.setLyrics([{...song[0], words: "third"}]);
-    await new Promise(resolve => setTimeout(resolve, 1200));
-    checks.unanswered = fallback();
-    resolveStuck(bytes);
+    let sawText = false;
+    const watcher = new MutationObserver(() => { sawText ||= fallback(); });
+    watcher.observe(player.container, { attributeFilter: ["data-waiting-for-fonts"] });
+    changing.setLyrics([{...song[0], words: "flaky"}]);
+    await new Promise(resolve => setTimeout(resolve, 900));
+    checks.recovered = !sawText && player.fontCount === 2 && getComputedStyle(player.canvas).visibility === "visible";
+    changing.setLyrics(song);
     await wait(8);
-    checks.answered = !fallback() && player.fontCount === 2 && getComputedStyle(player.canvas).visibility === "visible";
+    core.injectTranslation(document, changing.lines[0].lyricElement, "missing", "ja");
+    await new Promise(resolve => setTimeout(resolve, 4500));
+    checks.translationFailed = !sawText && getComputedStyle(player.canvas).visibility === "visible";
+    changing.setLyrics([{...song[0], words: "stuck"}]);
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    checks.stuckWaits = !sawText;
+    await new Promise(resolve => setTimeout(resolve, 5500));
+    checks.stuckEnds = fallback();
+    watcher.disconnect();
     changing.destroy();
+    let resolveTheme;
+    const late = new Promise(resolve => { resolveTheme = resolve; });
+    await core.load(undefined, {
+      fonts: [{url: "test:default"}],
+      subsets: () => [],
+      readSubset: () => Promise.reject(new Error("offline")),
+      themeFonts: {fontOrigins: [cdn]},
+      readThemeFont: async url => {
+        if (url === cdn + "/late") return late;
+        if (url === cdn + "/damaged") return new Uint8Array([0, 1, 0, 0, ...new Array(60).fill(7)]);
+        throw new Error("offline");
+      },
+    });
+    const themed = make();
+    const bundled = count => themed.renderer.fontCount === count &&
+      !themed.renderer.container.hasAttribute("data-waiting-for-fonts") &&
+      getComputedStyle(themed.renderer.canvas).visibility === "visible";
+    themed.setTheme(face("gone") + family);
+    themed.setLyrics(song);
+    await drawn(themed.renderer);
+    themed.setLyrics([{...song[0], words: "second"}]);
+    await wait(8);
+    checks.themeFailed = bundled(1);
+    themed.setTheme(face("damaged") + family);
+    await wait(8);
+    checks.themeDamaged = bundled(1);
+    themed.setTheme(face("late") + family);
+    themed.setLyrics([{...song[0], words: "third"}]);
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    checks.themeSlow = bundled(1);
+    resolveTheme(bytes);
+    await wait(8);
+    checks.themeArrived = bundled(2);
+    themed.destroy();
     window.fetch = request;
     return checks;
 `);

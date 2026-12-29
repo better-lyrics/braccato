@@ -52,7 +52,9 @@ function songText(lyrics, decorations) {
 	return parts.join(" ");
 }
 
-const FONT_WAIT_MS = 1000;
+const THEME_FONT_WAIT_MS = 1000;
+const FONT_LIMIT_MS = 10000;
+const FONT_RETRY_MS = [500, 1000, 2000];
 
 const dictionaries = new Map();
 
@@ -89,14 +91,15 @@ function automatic(renderer, faces, options, inspect, subset) {
 	let language;
 	const additions = new Set();
 	let theme = {};
-	let usable = [];
-	let hold;
+	let retries = 0;
+	let limit;
+	const undrawn = () => !installed.length || renderer.container.hasAttribute("data-fonts-pending");
 	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
 
-	function apply(next) {
+	function apply(next, backup = []) {
 		// Reading renderer.canvas opts into a single output surface. The
 		// transcript is a stable sibling of every presentation canvas.
-		clearTimeout(hold);
+		clearTimeout(limit);
 		if (options.readSubset) renderer.container.removeAttribute("data-fonts-pending");
 		if (next.length && same(installed, next)) return;
 		try {
@@ -108,15 +111,16 @@ function automatic(renderer, faces, options, inspect, subset) {
 			installed = next;
 		} catch (error) {
 			// A damaged file must never prevent the host from setting lyrics.
+			options.onError?.(error);
+			if (backup.length && !same(next, backup)) return apply(backup);
 			renderer.setFonts([], false, true);
 			installed = [];
-			options.onError?.(error);
 		}
 	}
 
 	// The generation belongs to both requests of a web font (stylesheet and
 	// binary). Never apply an old theme or touch a destroyed renderer.
-	async function update(retry = true) {
+	async function update() {
 		window.removeEventListener("online", update);
 		const ticket = ++generation;
 		if (!source || !subset) return;
@@ -153,7 +157,6 @@ function automatic(renderer, faces, options, inspect, subset) {
 					if (!options.readSubset) return failed(error);
 					if (ticket === generation) {
 						window.addEventListener("online", update, { once: true });
-						apply([]);
 						options.onError?.(error);
 					}
 					return null;
@@ -167,23 +170,26 @@ function automatic(renderer, faces, options, inspect, subset) {
 			const selected = await subsets;
 			if (ticket !== generation) return;
 			if (!selected) {
-				if (retry && navigator.onLine) {
+				if (navigator.onLine && retries < FONT_RETRY_MS.length) {
 					setTimeout(() => {
-						if (ticket === generation) void update(false);
-					}, 500);
-				}
+						if (ticket === generation) void update();
+					}, FONT_RETRY_MS[retries++]);
+				} else if (undrawn()) apply([]);
 				return;
 			}
 			const fallback = [...local, ...selected];
-			usable = fallback;
 			if (!theme.remote || (!installed.length && fallback.length)) apply(fallback);
+			const late = setTimeout(() => {
+				if (ticket === generation && undrawn() && fallback.length) apply(fallback);
+			}, THEME_FONT_WAIT_MS);
 			const remote = await external;
+			clearTimeout(late);
 			if (ticket !== generation) return;
 			if (theme.remote && !remote.length) window.addEventListener("online", update, { once: true });
-			apply([...remote, ...fallback]);
+			apply([...remote, ...fallback], fallback);
 		} catch (error) {
 			if (ticket !== generation) return;
-			apply([]);
+			if (undrawn()) apply([]);
 			options.onError?.(error);
 		}
 	}
@@ -195,12 +201,12 @@ function automatic(renderer, faces, options, inspect, subset) {
 			language = lang;
 			additions.clear();
 			source = noLyrics ? " " : songText(lyrics, decorations);
-			usable = [];
-			clearTimeout(hold);
+			retries = 0;
+			clearTimeout(limit);
 			if (options.readSubset) {
-				const holding = !!(installed.length && source);
-				renderer.container.toggleAttribute("data-fonts-pending", holding);
-				if (holding) hold = setTimeout(() => apply(usable), FONT_WAIT_MS);
+				const hidden = !!(installed.length && source);
+				renderer.container.toggleAttribute("data-fonts-pending", hidden);
+				if (hidden) limit = setTimeout(() => apply([]), FONT_LIMIT_MS);
 			}
 			dictionariesFor(source);
 			void update();
@@ -238,7 +244,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 		},
 		stop() {
 			window.removeEventListener("online", update);
-			clearTimeout(hold);
+			clearTimeout(limit);
 			renderer.container.removeAttribute("data-fonts-pending");
 			++songId;
 			++generation;

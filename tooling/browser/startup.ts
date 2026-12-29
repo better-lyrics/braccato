@@ -13,7 +13,7 @@ runCheck(async check => {
     const core = await import("/js/renderer.js");
     const waitFor = ${waitFor};
     const frame = document.body.appendChild(document.createElement("iframe"));
-    frame.style.cssText = "width:600px;height:400px";
+    frame.style.cssText = "position:fixed;inset:0;width:600px;height:400px";
     const mount = frame.contentDocument.body.appendChild(frame.contentDocument.createElement("div"));
     const view = core.createLyricsRenderer({ document: frame.contentDocument, window: frame.contentWindow, mount });
     view.setLyrics(${song});

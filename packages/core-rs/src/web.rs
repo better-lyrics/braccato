@@ -83,6 +83,8 @@ fn listen(
     Listener { target: target.clone(), name, closure }
 }
 
+const FONT_LIMIT_MS: i32 = 10_000;
+
 impl Shared {
     fn wait_for_fonts(self: &Rc<Self>, failed: bool) {
         let ticket = self.font_wait.get().wrapping_add(1);
@@ -105,7 +107,7 @@ impl Shared {
                 }
             }
         });
-        let _ = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(reveal.unchecked_ref(), 400);
+        let _ = self.win.set_timeout_with_callback_and_timeout_and_arguments_0(reveal.unchecked_ref(), FONT_LIMIT_MS);
     }
 
     fn request_frame(self: &Rc<Self>) {
