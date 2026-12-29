@@ -88,11 +88,14 @@ export function blurKernel(passes) {
 	return { cells, size, data: new Float32Array(data) };
 }
 
-// Both renderers advance the same clock and use a centered texture transform for beat zoom.
+// Both renderers ease toward the beat at the same rate regardless of frame cadence.
 export function backgroundMotion(beat) {
 	return {
 		clock: 0,
 		zoom: 0,
+		inverseZoom(config) {
+			return 1 / (1 + this.zoom * config.beatZoom);
+		},
 		advance(config, now, dt, animate, reduced) {
 			const reactive = animate && config.reactive && beat;
 			const pulse = reactive ? clamp(beat(now) || 0, 0, 1) : 0;
@@ -132,8 +135,8 @@ export function backgroundSettings(input, video, overrides = {}) {
 		reactive: config.audioResponsive === true && (!video || config.videoAudioResponsive !== false),
 		beatSpeed: number(video ? "videoBeatSpeedMultiplier" : "audioSpeedMultiplier", 4, 1, 8),
 		beatZoom: number(video ? "videoBeatZoom" : "kawarpAudioScaleBoost", 2, 0, 10) / 100,
-		attack: video ? number("videoZoomAttack", 0.5, 0.01, 1) : 1,
-		release: video ? number("videoZoomRelease", 0.12, 0.01, 1) : 1,
+		attack: video ? number("videoZoomAttack", 0.5, 0.01, 1) : 0.5,
+		release: video ? number("videoZoomRelease", 0.12, 0.01, 1) : 0.12,
 		saturation: mode("Saturation", 1.5, 0, 3),
 		dither: mode("Dithering", 0.008, 0, 0.1),
 		hdrDither: number("videoHdrDitheringScale", 1, 0, 2),
@@ -878,8 +881,6 @@ function start(
 			const samples = gridWidth * gridHeight;
 			// A picture stays for a whole period, so paint the moment in the middle of it.
 			const ahead = animate && dt ? (Math.max(period - dt, 0) * speed) / 2000 : 0;
-			// Zoom about the center in the existing GPU texture transform.
-			const scale = (blurred?.scale ?? 1) / (1 + motionState.zoom * config.beatZoom);
 			data.set([
 				motionState.clock + ahead,
 				config.warp,
@@ -909,8 +910,8 @@ function start(
 				Number(whole),
 				(turn % 2 ? -0.25 : 0.25) / options.width,
 				(turn % 3 ? -0.25 : 0.25) / options.height,
-				scale,
-				0.5 * (1 - scale),
+				blurred?.scale ?? 1,
+				motionState.inverseZoom(config),
 				(WARP_GRID - 1) / WARP_GRID,
 				0.5 / WARP_GRID,
 			]);

@@ -105,11 +105,12 @@ void main(){
 }`;
 const output = `
 uniform sampler2D lighting;
-uniform vec3 light;
+uniform vec4 light;
 void main(){
     vec2 center=uv-.5;
-    vec2 shift=texture(aux,(uv*39.+.5)/40.).rg*2.-1.;
-    vec2 warped=center+shift*p.y*(1.-smoothstep(0.,.7,length(center)));
+    vec2 scene=center*light.w;
+    vec2 shift=texture(aux,scene*(39./40.)+.5).rg*2.-1.;
+    vec2 warped=scene+shift*p.y*(1.-smoothstep(0.,.7,length(scene)));
     vec3 c=texture(picture,warped*light.z+.5).rgb*(1.-dot(center,center)*.3);
     float gray=dot(c,vec3(.299,.587,.114));
     vec3 r=fract(vec3(floor(gl_FragCoord.xy),floor(p.x*60.))*.1031);
@@ -203,7 +204,7 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 			gl.uniform4f(p, x, y, z, w);
 			if (light) {
 				bind(2, dim.tex);
-				gl.uniform3f(light, fade, config.brightness, scale / (1 + motion.zoom * config.beatZoom));
+				gl.uniform4f(light, fade, config.brightness, scale, motion.inverseZoom(config));
 			}
 			gl.drawArrays(gl.TRIANGLES, 0, 3);
 		};

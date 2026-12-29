@@ -10,8 +10,9 @@ struct Params {
     brightness: f32, // fixed linear gain, independent of automatic dimming
     whole: f32, // whether a map texel takes all four of its places
     corner: vec2f, // from the middle of a map texel to the place this frame samples
-    picture: vec2f, // scale and offset to a place in the blurred picture
-    bend: vec2f,    // the same for the displacement, whose outer texels lie on the edges
+    pictureScale: f32, // centered coordinates in the blurred picture
+    inverseZoom: f32,
+    bend: vec2f, // scale and offset to the displacement, whose outer texels lie on the edges
 }
 @group(0) @binding(0) var linearSampler: sampler;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -380,9 +381,11 @@ fn scaleLight(c:vec3f,linear:f32,encoded:f32) -> vec3f {
 @fragment fn output(v:Canvas) -> @location(0) vec4f {
     let uv = v.uv;
     let center = uv-0.5;
-    let shift = textureSampleLevel(shifts,linearSampler,uv*params.bend.x+params.bend.y,0.).xy;
-    let warped = uv+shift*(1.-smoothstep(0.,0.7,length(center)));
-    let c = sampleAt(vec2f(warped.x,1.-warped.y)*params.picture.x+params.picture.y)*(1.-dot(center,center)*0.3);
+    // Sample the warped scene at the zoomed point. Vignette and grain stay in screen space.
+    let scene = center*params.inverseZoom;
+    let shift = textureSampleLevel(shifts,linearSampler,(scene+0.5)*params.bend.x+params.bend.y,0.).xy;
+    let warped = scene+shift*(1.-smoothstep(0.,0.7,length(scene)));
+    let c = sampleAt(vec2f(warped.x,-warped.y)*params.pictureScale+0.5)*(1.-dot(center,center)*0.3);
     let gray = dot(c,vec3f(0.299,0.587,0.114));
     let p = fract(vec3f(floor(uv/params.map.zw),floor(params.motion.x*60.))*0.1031);
     let q = p+dot(p,p.zyx+31.32);
