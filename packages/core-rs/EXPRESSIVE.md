@@ -6,8 +6,9 @@ The web package prefers WebGPU in a secure context and falls back to WebGL2.
 ## Fonts
 
 The web renderer starts with no fonts. The transcript is always available to screen readers.
-It becomes visible in system fonts after 400 ms without fonts or immediately on a required
-subset failure. Passing an empty font array starts a new wait. Native and
+It becomes visible only when no font at all has loaded after the retries or about ten seconds.
+If some fonts load, lyrics keep their styling and missing characters use system glyphs.
+Passing an empty font array starts a new wait. Native and
 offscreen rendering still support the bundled Latin face.
 
 Supply ordered SFNT byte arrays through `element.fonts` or `createLyricsRenderer({ fonts, ... })`.

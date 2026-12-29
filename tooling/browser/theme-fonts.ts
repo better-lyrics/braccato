@@ -15,6 +15,7 @@ runReport(`
     const requests = [], errors = [];
     let anonymous = true;
     window.fetch = async (url, options) => {
+      if (url === "test:gone") return new Response("", { status: 404 });
       if (url === "test:default") return new Response(bytes);
       if (!String(url).includes(".invalid")) return request(url, options);
       requests.push(url);
@@ -144,7 +145,7 @@ runReport(`
     await wait(2);
     checks.retrying = !fallback();
     await new Promise(resolve => setTimeout(resolve, 4500));
-    checks.failure = fallback();
+    checks.failure = !fallback() && player.fontCount === 1 && getComputedStyle(player.canvas).visibility === "visible";
     changing.setLyrics(song);
     await wait(8);
     checks.fresh = !fallback() && player.fontCount === 1;
@@ -173,22 +174,17 @@ runReport(`
     await new Promise(resolve => setTimeout(resolve, 700));
     checks.offlineWaits = !sawText;
     Object.defineProperty(Navigator.prototype, "onLine", online);
-    changing.setLyrics([{...song[0], words: "missing one word"}]);
-    await new Promise(resolve => setTimeout(resolve, 4500));
-    checks.mostlyLatin = shown();
     changing.setLyrics([{...song[0], words: "stuck 歌詞歌詞歌詞歌詞"}]);
-    await new Promise(resolve => setTimeout(resolve, 5000));
-    checks.stuckWaits = !sawText;
-    await new Promise(resolve => setTimeout(resolve, 5500));
-    checks.stuckEnds = fallback();
+    await new Promise(resolve => setTimeout(resolve, 3300));
+    checks.stuck = shown();
     watcher.disconnect();
     changing.destroy();
     let resolveTheme;
     const late = new Promise(resolve => { resolveTheme = resolve; });
     await core.load(undefined, {
       fonts: [{url: "test:default"}],
-      subsets: () => [],
-      readSubset: () => Promise.reject(new Error("offline")),
+      subsets: text => text.includes("壊") ? ["damaged"] : [],
+      readSubset: async () => new Uint8Array(64),
       themeFonts: {fontOrigins: [cdn]},
       readThemeFont: async url => {
         if (url === cdn + "/late") return late;
@@ -216,7 +212,50 @@ runReport(`
     resolveTheme(bytes);
     await wait(8);
     checks.themeArrived = bundled(2);
+    core.injectTranslation(document, themed.lines[0].lyricElement, "壊", "ja");
+    await wait(8);
+    checks.themeKept = bundled(2);
     themed.destroy();
+    await core.load(undefined, {
+      fonts: [{url: "test:default"}, {url: "test:gone", family: "Wave"}],
+      subsets: () => [],
+      readSubset: () => Promise.reject(new Error("offline")),
+    });
+    const catalog = make();
+    catalog.setTheme(family);
+    catalog.setLyrics(song);
+    await new Promise(resolve => setTimeout(resolve, 1300));
+    checks.familyFailed = catalog.renderer.fontCount === 1 && catalog.renderer.stats().drawnFrames > 0;
+    catalog.destroy();
+    const bareHost = readSubset => ({
+      fonts: [],
+      subsets: text => ["good", "missing", "stuck"].filter(id => text.includes(id)).map(id => readSubset ? id : id === "good" ? "test:default" : "test:gone"),
+      readSubset,
+    });
+    await core.load(undefined, bareHost());
+    const partial = make();
+    partial.setLyrics([{...song[0], words: "good missing"}]);
+    await new Promise(resolve => setTimeout(resolve, 1300));
+    checks.partial = partial.renderer.fontCount === 1 && partial.renderer.stats().drawnFrames > 0;
+    partial.destroy();
+    await core.load(undefined, bareHost(async id => {
+      if (id === "good") return bytes;
+      if (id === "stuck") return new Promise(() => {});
+      throw new Error("offline");
+    }));
+    const empty = make();
+    const text = () => empty.renderer.container.hasAttribute("data-waiting-for-fonts");
+    empty.setLyrics([{...song[0], words: "good"}]);
+    await drawn(empty.renderer);
+    empty.setLyrics([{...song[0], words: "missing"}]);
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    checks.noFontWaits = !text();
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    checks.noFont = text();
+    empty.setLyrics([{...song[0], words: "stuck"}]);
+    await wait(8);
+    checks.oldSongHidden = !text() && getComputedStyle(empty.renderer.canvas).visibility === "hidden";
+    empty.destroy();
     window.fetch = request;
     return checks;
 `);
