@@ -182,11 +182,14 @@ function automatic(renderer, faces, options, inspect, subset) {
 				if (current()) void update();
 			}, FONT_RETRY_MS[retries++]);
 		};
-		if (!options.readSubset && !installed.length && packaged.length && packaged.every((face) => face.bytes)) draw();
+		const eager = () => !options.readSubset && !installed.length && family.every((face) => face.bytes);
+		if (eager() && packaged.length && packaged.every((face) => face.bytes)) draw();
+		const familyLoad = load(family);
 		const external = (async () => {
 			try {
-				themed = [...family, ...((await remote?.(text)) ?? [])];
-				await load(themed);
+				const remoteFaces = (await remote?.(text)) ?? [];
+				themed = [...family, ...remoteFaces];
+				await Promise.all([familyLoad, load(remoteFaces)]);
 			} catch (error) {
 				failed(error);
 			}
@@ -194,7 +197,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 		const chosen = Promise.all([choose(song), choose(decorations)]);
 		await load(packaged);
 		if (!current()) return;
-		if (!options.readSubset && !installed.length && loaded(packaged).length) draw();
+		if (eager() && loaded(packaged).length) draw();
 		[needed, extra] = await chosen;
 		if (!current()) return;
 		const additional = load(extra ?? []);
@@ -202,14 +205,15 @@ function automatic(renderer, faces, options, inspect, subset) {
 		if (!current()) return;
 		const complete = !!needed && [...packaged, ...needed].every((face) => face.bytes);
 		if (!complete) retry();
-		const optional = Promise.all([additional, installed.length ? external : undefined]);
+		const optional = Promise.all([additional, installed.length ? external : familyLoad]);
 		const wait = Math.max(0, songStart + EXTRA_FONT_WAIT_MS - performance.now());
 		await Promise.race([optional, new Promise((resolve) => setTimeout(resolve, wait))]);
 		if (!current()) return;
-		if ((complete || !options.readSubset) && undrawn()) draw();
+		const outdated = loaded(needed ?? []).some((face) => !installed.includes(face));
+		if ((complete || !options.readSubset) && (undrawn() || outdated)) draw();
 		await Promise.all([additional, external]);
 		if (!current()) return;
-		if (complete || !undrawn()) draw();
+		if (complete || transcript || !undrawn()) draw();
 		if (remote && !loaded(themed).length) window.addEventListener("online", update, { once: true });
 		if (complete && !extra?.every((face) => face.bytes)) retry();
 	}

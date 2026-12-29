@@ -15,6 +15,10 @@ runReport(`
     const requests = [], errors = [];
     let anonymous = true;
     window.fetch = async (url, options) => {
+      if (url === "test:family") {
+        await new Promise(resolve => setTimeout(resolve, 120));
+        return new Response(bytes);
+      }
       if (url === "test:gone") return new Response("", { status: 404 });
       if (url === "test:default") return new Response(bytes);
       if (!String(url).includes(".invalid")) return request(url, options);
@@ -256,6 +260,52 @@ runReport(`
     await wait(8);
     checks.oldSongHidden = !text() && getComputedStyle(empty.renderer.canvas).visibility === "hidden";
     empty.destroy();
+    await core.load(undefined, {
+      fonts: [{url: "test:default"}],
+      subsets: text => text.includes("訳") ? ["stuck"] : text.includes("late") ? ["late"] : [],
+      readSubset: async id => {
+        await new Promise(resolve => setTimeout(resolve, id === "late" ? 3600 : 60000));
+        return bytes;
+      },
+    });
+    const upgraded = make();
+    upgraded.setLyrics([{...song[0], words: "late"}]);
+    core.injectTranslation(document, upgraded.lines[0].lyricElement, "訳", "ja");
+    await new Promise(resolve => setTimeout(resolve, 3300));
+    const early = upgraded.renderer.fontCount;
+    await new Promise(resolve => setTimeout(resolve, 900));
+    checks.songFontArrives = early === 1 && upgraded.renderer.fontCount === 2;
+    upgraded.destroy();
+    let resolveRescue;
+    const rescue = new Promise(resolve => { resolveRescue = resolve; });
+    await core.load(undefined, {
+      fonts: [{url: "test:gone"}],
+      readSubset: () => Promise.reject(new Error("offline")),
+      themeFonts: {fontOrigins: [cdn]},
+      readThemeFont: () => rescue,
+    });
+    const rescued = make();
+    rescued.setTheme(face("rescue") + family);
+    rescued.setLyrics(song);
+    await new Promise(resolve => setTimeout(resolve, 4500));
+    const sawTranscript = rescued.renderer.container.hasAttribute("data-waiting-for-fonts");
+    resolveRescue(bytes);
+    await wait(8);
+    checks.themeRescues = sawTranscript && rescued.renderer.fontCount === 1 && !rescued.renderer.container.hasAttribute("data-waiting-for-fonts");
+    rescued.destroy();
+    for (const readSubset of [undefined, () => Promise.reject(new Error("offline"))]) {
+      await core.load(undefined, { fonts: [{url: "test:default"}, {url: "test:family", family: "Wave"}], subsets: () => [], readSubset });
+      const direct = make();
+      const counts = [];
+      direct.setTheme(family);
+      const proto = Renderer.prototype, original = proto.setFonts;
+      proto.setFonts = function(files, ...rest) { counts.push(files.length); return original.call(this, files, ...rest); };
+      direct.setLyrics(song);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      proto.setFonts = original;
+      checks["noFlash" + (readSubset ? " readSubset" : "")] = counts.join() === "2";
+      direct.destroy();
+    }
     window.fetch = request;
     return checks;
 `);
