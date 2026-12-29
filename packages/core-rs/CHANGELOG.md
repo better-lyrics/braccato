@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.44
+
+### Patch Changes
+
+- ca1cc56: Keep the visible line in place when a new version of the same song's lyrics arrives without timing. Unsynced scrolling continues from that line.
+
 ## 2.0.0-beta.43
 
 ### Patch Changes
