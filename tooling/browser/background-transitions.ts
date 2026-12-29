@@ -74,6 +74,14 @@ runReport(`
       await sleep(300);
       return { canvas, background, end: () => { background.destroy(); canvas.remove(); } };
     };
+    {
+      const { canvas, background, end } = await show(cover("lime"), { kawarpTransitionDuration: 1100, videoFrameRate: 24 });
+      const video = await clip();
+      const seen = await during(canvas, 950, () => { background.setSource(video); video.play(); });
+      const [r, , b] = seen.at(-1);
+      report[kind + ": a video with a frame rate limit plays on while it fades in (" + summary(seen) + ")"] = b > r;
+      end();
+    }
     // A blend mixes light, so its first steps are the largest on screen: below 50 of 188 for one of
     // 700 ms at 30 frames a second, and below 90 for a seek's 250 ms. A cut is all 188.
     const smooth = (seen, most = 70) => seen.length > 4 && jump(seen) < most;

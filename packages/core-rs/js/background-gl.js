@@ -284,6 +284,7 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 		ready = false;
 	}
 	let imported;
+	let uploaded;
 	let measured;
 	let dims = false;
 	// What is on screen stays in `previous` while the next picture fades in over it.
@@ -339,6 +340,7 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 			bind(0, upload);
 			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
 			position = source.currentTime;
+			uploaded = now;
 			ready = false;
 			if (frame === undefined) watchFrame();
 		}
@@ -395,7 +397,7 @@ export function createWebGLBackground(canvas, { settings, overrides, beat, onErr
 					(video &&
 						moving &&
 						(source.requestVideoFrameCallback ? ready : position !== source.currentTime) &&
-						(!config.rate || now - imported + 0.5 >= 1000 / config.rate)));
+						(!config.rate || now - uploaded + 0.5 >= 1000 / config.rate)));
 			if (fresh || (transition && !waiting())) update(now, fresh);
 			if (look.warp) bend(shifts, upload, null, motion.clock);
 			paint(null, blurred.tex, shifts.tex, motion.clock, look.warp, look.saturation, look.dither);
