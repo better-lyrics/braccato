@@ -801,7 +801,7 @@ pub const PROPERTIES: &[Guide] = guides! {
     "beat-threshold", "Number · 0.01–1.5", "Raise the threshold to respond only to stronger bass onsets.", "0.75";
     "show-on-browse-pages", "Boolean", "Extend the player background to browse and search pages.", "true";
     "beat-speed", "Number · 1–8", "Multiply animation speed at the peak of a beat.", "4";
-    "beat-zoom", "Number · 0–10", "Zoom in by this percentage on each beat.", "2";
+    "beat-zoom", "Number · 0–10", "Zoom in by this percentage on each beat.", "2.5";
     "zoom-attack zoom-release", "Number · 0.01–1", "Control how quickly video zoom rises or settles. Higher values respond faster.", "0.5";
     "auto-dim", "Boolean", "Dim bright frames and covers.", "true";
     "highlight-gain", "Number · 1–2", "Boost highlights on an HDR background.", "1.2";
