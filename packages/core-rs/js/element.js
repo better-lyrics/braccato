@@ -177,7 +177,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 		this.#applyLyrics();
 	}
 
-	/** `{ noLyrics?, language?, songwriters?, songKey? }`, read by the next `lyrics` write. */
+	/** `{ noLyrics?, language?, songwriters?, songKey?, slide? }`, read by the next `lyrics` write. */
 	get lyricsOptions() {
 		return this.#lyricsOptions;
 	}

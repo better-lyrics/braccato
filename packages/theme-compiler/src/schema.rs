@@ -312,6 +312,7 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
             ("active", Nested),
             ("above", Nested),
             ("below", Nested),
+            ("song-switch", Nested),
         ],
         "scroll active" => &[
             ("duration", Setting("line-scroll-active-duration")),
@@ -324,6 +325,11 @@ fn base_fields(path: &str) -> &'static [(&'static str, Output)] {
         "scroll below" => &[
             ("duration", Setting("line-scroll-below-duration")),
             ("easing", Setting("line-scroll-below-start-easing")),
+        ],
+        "scroll song-switch" => &[
+            ("enabled", Variable("animate-song-switch")),
+            ("duration", Variable("song-switch-duration")),
+            ("easing", Variable("song-switch-easing")),
         ],
         "empty" => &[("animation", Special)],
         "line" => properties!("line-",
@@ -735,6 +741,7 @@ pub const SECTIONS: &[Guide] = guides! {
     "empty", "State", "Animate the message shown when lyrics are missing.", "empty { animation: reveal 250ms; }";
     "scroll", "Motion", "Position the lead line and control movement between lines.", "scroll { target: 0.4; }";
     "active", "Scroll", "Override scroll timing for the lead line.", "active { duration: 320ms; }";
+    "song-switch", "Scroll", "Control the slide between songs independently of line timing.", "song-switch { duration: 600ms; easing: ease-out; }";
     "above below", "Scroll", "Override travel time on this side of the lead line.", "duration: 400ms;";
     "line", "Target", "Style a whole lyric line, including wrapped rows.", "line { font-size: 32px; }";
     "line:active", "State", "Override a line while it is sung.", "line:active { color: white; }";

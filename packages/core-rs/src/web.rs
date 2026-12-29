@@ -441,22 +441,38 @@ impl Renderer {
         Ok(renderer)
     }
 
-    /// The song. `lyrics` is a `Lyric[]`, `options` a `{ noLyrics?, language?, songwriters?, songKey? }`.
+    #[wasm_bindgen(js_name = prepareLyrics)]
+    pub fn prepare_lyrics(
+        &self,
+        input: js_sys::Array,
+        language: Option<String>,
+        deadline: &web_sys::IdleDeadline,
+    ) -> Result<bool, JsValue> {
+        self.shared.view.borrow_mut().prepare_lyrics(input, language, deadline)
+    }
+
+    #[wasm_bindgen(js_name = cancelPreparation)]
+    pub fn cancel_preparation(&self) {
+        self.shared.view.borrow_mut().cancel_preparation();
+    }
+
+    /// The song. `lyrics` is a `Lyric[]`, `options` a `{ noLyrics?, language?, songwriters?, songKey?, slide? }`.
     /// Returns whether it is another song rather than lyrics swapped into the one on screen, so a
     /// caller whose last snapshot was the old song's can forget it with `resetClock`.
     #[wasm_bindgen(js_name = setLyrics)]
     pub fn set_lyrics(&self, lyrics: JsValue, options: JsValue) -> Result<bool, JsValue> {
-        let lyrics: Vec<model::Lyric> = if lyrics.is_null() || lyrics.is_undefined() {
-            Vec::new()
-        } else {
-            serde_wasm_bindgen::from_value(lyrics)?
-        };
         let options: model::LyricsOptions = if options.is_null() || options.is_undefined() {
             Default::default()
         } else {
             serde_wasm_bindgen::from_value(options)?
         };
-        let other_song = self.shared.view.borrow_mut().set_lyrics(lyrics, options);
+        let prepared = self.shared.view.borrow_mut().take_prepared(&lyrics, &options);
+        let (lyrics, song) = match prepared {
+            Some(ready) => ready,
+            None if lyrics.is_null() || lyrics.is_undefined() => (Vec::new(), None),
+            None => (serde_wasm_bindgen::from_value(lyrics)?, None),
+        };
+        let other_song = self.shared.view.borrow_mut().set_lyrics(lyrics, options, song);
         self.shared.wait_for_fonts(false);
         self.observe_after_change();
         Ok(other_song)

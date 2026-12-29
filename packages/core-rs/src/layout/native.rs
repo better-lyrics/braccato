@@ -464,6 +464,22 @@ impl Typesetter {
         RowClusters { atoms, runs }
     }
 
+    /// Populate only the bounded paragraph cache. Dropping the speculative row leaves the
+    /// active song's pending ink, geometry and presentation intact. Normal measurement checks
+    /// all typography keys and rewraps if the available width changes.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn warm_line(&mut self, width: f32, line: &Line, theme: &Theme) {
+        if self.no_lyrics || !self.has_fonts() || self.paragraphs >= 512 || self.text_bytes >= 65536 {
+            return;
+        }
+        let text = &theme.typography;
+        let width = width - text.content_left.min(width * 0.45) - text.content_right.min(width * 0.45);
+        let resolved = theme.numeric.for_layout(theme, line);
+        let theme = resolved.as_deref().unwrap_or(theme);
+        let margin = theme.typography.margin_inline.clamp(-width * 0.45, width * 0.45);
+        let _ = self.line(line, None, 0., 0., width - 2. * margin, theme);
+    }
+
     pub fn measure(&mut self, width: f32, stage: bool, song: &Song, theme: &Theme) -> Option<Measured> {
         let text = &theme.typography;
         let left = text.content_left.min(width * 0.45);

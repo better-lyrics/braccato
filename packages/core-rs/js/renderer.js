@@ -267,6 +267,7 @@ export function createLyricsRenderer(rendererOptions) {
 	const edits = new Map();
 	const recover = recoverGpu((Fallback) => {
 		if (destroyed) return;
+		cancelPreparation();
 		Backend = Fallback;
 		automatic?.stop();
 		rust.destroy();
@@ -516,6 +517,39 @@ export function createLyricsRenderer(rendererOptions) {
 		return "ok";
 	}
 
+	// Only the next song may use idle time. Never force speculative work onto a
+	// busy frame with a timeout. setLyrics can consume a partially prepared song.
+	let pending = null;
+	function cancelPreparation() {
+		if (!pending) return;
+		if (pending.id !== null) win.cancelIdleCallback(pending.id);
+		pending = null;
+		rust.cancelPreparation();
+	}
+
+	function prepareLyrics(lyrics, language) {
+		cancelPreparation();
+		if (!rust || !attached || !lyrics.length || !win.requestIdleCallback) return noop;
+		const job = { id: null };
+		pending = job;
+		const run = (deadline) => {
+			if (pending !== job) return;
+			job.id = null;
+			try {
+				if (!rust.prepareLyrics(lyrics, normalizeLanguage(language) || undefined, deadline)) {
+					job.id = win.requestIdleCallback(run);
+				}
+			} catch (error) {
+				cancelPreparation();
+				host.log("Could not prepare upcoming lyrics", error);
+			}
+		};
+		job.id = win.requestIdleCallback(run);
+		return () => {
+			if (pending === job) cancelPreparation();
+		};
+	}
+
 	function applySong() {
 		const { lyrics, options } = song;
 		rust.container.dataset.loaderVisible = String(options.loaderVisible ?? false);
@@ -525,10 +559,12 @@ export function createLyricsRenderer(rendererOptions) {
 			language: normalizeLanguage(options.language) || undefined,
 			songwriters: options.songwriters ? [...options.songwriters] : undefined,
 			songKey: options.songKey,
+			slide: options.slide ?? false,
 		});
 	}
 
 	return {
+		prepareLyrics,
 		setLyrics(lyrics, options = {}) {
 			if (destroyed) {
 				host.log("Lyrics were handed to a renderer that has been destroyed; nothing was built");
@@ -542,6 +578,7 @@ export function createLyricsRenderer(rendererOptions) {
 			song = { lyrics, options };
 			edits.clear();
 			const otherSong = applySong();
+			cancelPreparation();
 			// The last snapshot was the old song's. Carried forward, or held by a stop at zero (the
 			// player between songs), it would scroll the new song to wherever the old one had got to.
 			if (otherSong) view.resetClock();
@@ -564,6 +601,7 @@ export function createLyricsRenderer(rendererOptions) {
 			if (!destroyed) rust?.relayout(false);
 		},
 		clear() {
+			cancelPreparation();
 			if (destroyed || !rust) return;
 			automatic?.stop();
 			song = null;
@@ -574,6 +612,7 @@ export function createLyricsRenderer(rendererOptions) {
 			syncRecords();
 		},
 		destroy() {
+			cancelPreparation();
 			if (destroyed) return;
 			destroyed = true;
 			song = null;
@@ -601,6 +640,7 @@ export function createLyricsRenderer(rendererOptions) {
 			return !rust || !attached || rust.covers(left, top, right, bottom);
 		},
 		clearOnScreenLyrics() {
+			cancelPreparation();
 			if (destroyed || !rust || !attached) return false;
 			automatic?.stop();
 			song = null;

@@ -96,6 +96,8 @@ pub struct LyricsOptions {
     /// it rather than built anew.
     #[serde(default)]
     pub song_key: Option<String>,
+    #[serde(default)]
+    pub slide: bool,
 }
 
 /// Picks the sync type the way the DOM renderer did: richsync when any sung line has a part with a

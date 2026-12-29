@@ -199,6 +199,15 @@ pub(crate) struct Compositor {
 }
 
 impl Compositor {
+    /// Translate the whole incoming window, including the composites of blurred words.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn translate(&mut self, dy: f32) {
+        shift(&mut self.quads, dy);
+        for job in self.still.jobs.iter_mut().chain(&mut self.moving.jobs) {
+            job.dy += dy;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.quads.clear();
         self.still.clear();

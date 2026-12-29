@@ -112,7 +112,7 @@ pub struct Song {
 }
 
 /// What decorations the view shows from the lyrics' own fields, decided by the host.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Decorations {
     pub translations: bool,
     pub romanizations: bool,
@@ -141,13 +141,23 @@ pub fn build_song(
     let sync = crate::model::detect_sync_type(lyrics, settings.disable_richsync);
     let langs = resolve_languages(lyrics, options.language.as_deref());
     let none = Hung::default();
-    let mut lines: Vec<Line> = lyrics
+    let lines = lyrics
         .iter()
         .enumerate()
         .map(|(index, lyric)| {
             build_line(lyric, hung.get(index).unwrap_or(&none), &langs[index], sync, settings, decorations)
         })
         .collect();
+    finish_song(lyrics, lines, sync, options, settings)
+}
+
+pub(crate) fn finish_song(
+    lyrics: &[Lyric],
+    mut lines: Vec<Line>,
+    sync: SyncType,
+    options: &LyricsOptions,
+    settings: &CommentSettings,
+) -> Song {
     inherit_instrumental_neighbours(lyrics, &mut lines);
     let credits = options
         .songwriters
@@ -165,7 +175,7 @@ fn join_names(names: &[String]) -> String {
     }
 }
 
-fn build_line(
+pub(crate) fn build_line(
     lyric: &Lyric,
     hung: &Hung,
     lang: &str,
@@ -601,7 +611,7 @@ fn inherit_instrumental_neighbours(lyrics: &[Lyric], lines: &mut [Line]) {
 }
 
 /// The `lang` of every line: the source language, unless a line's own script says otherwise.
-fn resolve_languages(lyrics: &[Lyric], source: Option<&str>) -> Vec<String> {
+pub(crate) fn resolve_languages(lyrics: &[Lyric], source: Option<&str>) -> Vec<String> {
     let language = match source.map(str::trim) {
         None | Some("") | Some("auto") | Some("und") => String::new(),
         Some(lang) => lang.to_string(),
