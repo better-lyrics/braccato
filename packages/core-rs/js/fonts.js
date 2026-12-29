@@ -239,6 +239,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 		stop() {
 			window.removeEventListener("online", update);
 			clearTimeout(hold);
+			renderer.container.removeAttribute("data-fonts-pending");
 			++songId;
 			++generation;
 			additions.clear();
