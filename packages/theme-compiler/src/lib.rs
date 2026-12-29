@@ -381,6 +381,17 @@ mod tests {
     }
 
     #[test]
+    fn song_switch_timing_is_separate_from_line_timing() {
+        let theme = compile("@lyrics { scroll { duration: 320ms; song-switch { enabled: false; duration: 940ms; easing: linear; } } }");
+        assert!(theme.errors.is_empty());
+        let rule = &theme.rules[0];
+        assert_eq!(rule.settings["blyrics-line-scroll-duration"], "320ms");
+        assert_eq!(rule.values["--blyrics-animate-song-switch"], "0");
+        assert_eq!(rule.values["--blyrics-song-switch-duration"], "940ms");
+        assert_eq!(rule.values["--blyrics-song-switch-easing"], "linear");
+    }
+
+    #[test]
     fn migration_values() {
         let plates=compile("@lyrics { line { stage-background: #262626; stage-radius: 0.4em; stage-border-width: 1px; stage-border-color: white; stage-corners: squircle; stage-hide-portrait: true; } instrumental { pulse-origin: bottom; pulse-glow-color: white; ring { stroke-width: 2; arc-color: red; delay: 1s; } } }");
         assert!(plates.errors.is_empty());

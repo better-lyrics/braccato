@@ -7,7 +7,10 @@ export { load } from "./renderer.js";
 export type { Lyric, LyricsLayout, StageBox, WasmSource };
 
 /** What the next `lyrics` write reads. */
-export type LyricsElementOptions = Pick<SetLyricsOptions, "noLyrics" | "language" | "songwriters" | "songKey">;
+export type LyricsElementOptions = Pick<
+	SetLyricsOptions,
+	"noLyrics" | "language" | "songwriters" | "songKey" | "slide"
+>;
 
 /** What the element passes to the renderer's clock. Offsets and trims are in seconds. */
 export interface LyricsElementTickOptions {

@@ -559,6 +559,7 @@ export function createLyricsRenderer(rendererOptions) {
 			language: normalizeLanguage(options.language) || undefined,
 			songwriters: options.songwriters ? [...options.songwriters] : undefined,
 			songKey: options.songKey,
+			slide: options.slide ?? false,
 		});
 	}
 

@@ -456,7 +456,7 @@ impl Renderer {
         self.shared.view.borrow_mut().cancel_preparation();
     }
 
-    /// The song. `lyrics` is a `Lyric[]`, `options` a `{ noLyrics?, language?, songwriters?, songKey? }`.
+    /// The song. `lyrics` is a `Lyric[]`, `options` a `{ noLyrics?, language?, songwriters?, songKey?, slide? }`.
     /// Returns whether it is another song rather than lyrics swapped into the one on screen, so a
     /// caller whose last snapshot was the old song's can forget it with `resetClock`.
     #[wasm_bindgen(js_name = setLyrics)]

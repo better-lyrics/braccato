@@ -4,6 +4,8 @@
 //! scroll, rasterizes any line that has come into view, and draws. When nothing is playing or
 //! moving, no frames are requested at all, so an idle view costs nothing.
 
+mod transition;
+
 use crate::clock::Clock;
 use crate::dom::{self, element, set_style};
 use crate::easing::Easing;
@@ -165,6 +167,11 @@ struct PaintWindow {
 }
 
 struct Row {
+    // The last placement also lets a visible line finish its motion after a song change.
+    placement: Placement,
+    y: f32,
+    blur: f32,
+    moment: Moment,
     line: usize,
     quads: usize,
     /// Whether the song moves it now.
@@ -473,6 +480,7 @@ struct Upcoming {
 }
 
 pub struct View {
+    transition: Option<transition::Transition>,
     upcoming: Option<Upcoming>,
     layout_width: f32,
     pub host: HtmlElement,
@@ -662,6 +670,7 @@ impl View {
             canvas,
             container,
             gpu,
+            transition: None,
             upcoming: None,
             layout_width: 0.,
             lyrics: Vec::new(),
@@ -825,6 +834,11 @@ impl View {
         if same_song && self.song.is_some() && !options.no_lyrics && !self.options.no_lyrics {
             self.swap(lyrics, options);
             return false;
+        }
+        if self.transition.is_some() {
+            self.finish_transition();
+        } else if options.slide && !same_song && !options.no_lyrics {
+            self.begin_transition();
         }
         if !same_song || self.options.no_lyrics != options.no_lyrics {
             self.empty_since = None;
@@ -1173,6 +1187,7 @@ impl View {
     }
 
     fn drop_song(&mut self) {
+        self.finish_transition();
         self.typesetter.clear();
         self.release_textures();
         self.song = None;
@@ -1979,6 +1994,7 @@ impl View {
         }
 
         if self.gpu.set_sampled_masks(sampled_masks) {
+            self.finish_transition();
             self.release_textures();
         }
         for state in &mut self.lines {
@@ -2259,6 +2275,7 @@ impl View {
     fn set_pixel_ratio(&mut self, dpr: f32) {
         if (dpr - self.dpr).abs() > 1e-3 {
             self.windows = Windows::default();
+            self.finish_transition();
             self.dpr = dpr;
             self.paint_epoch = self.paint_epoch.wrapping_add(1);
             self.release_textures();
@@ -2342,6 +2359,7 @@ impl View {
         let entering =
             !self.on_page && self.fresh_song && !self.stage && self.measured.is_none() && self.host_translation() > 0.0;
         if self.hidden || (!self.on_page && !entering) {
+            self.finish_transition();
             return Wake::Idle;
         }
         if self.alternate.is_some() && (self.needs_build || self.needs_layout || !ready) {
@@ -2360,6 +2378,7 @@ impl View {
             }
         }
         if !self.typesetter.has_fonts() {
+            self.finish_transition();
             return Wake::Idle;
         }
         let resized = std::mem::take(&mut self.resized);
@@ -2382,6 +2401,7 @@ impl View {
         }
         // A line came out larger than the line pages hold: every line is drawn again into larger ones.
         if self.gpu.needs_page_reset() {
+            self.finish_transition();
             self.release_textures();
             self.gpu.reset_pages();
         }
@@ -2891,10 +2911,13 @@ impl View {
             }
         }
         let rider_motion = self.draw_credits(song, tick, &scene, &mut pass);
+        let entering = self.slide(tick.now_ms);
+        pass.moving |= entering.is_some();
         self.profile.lap(profile::Phase::Paint);
         if !self.riders.is_empty() {
             let ((credits_dy, opacity), tail_dy) = rider_motion;
-            self.place_riders(credits_dy, opacity, tail_dy);
+            let dy = entering.unwrap_or_default();
+            self.place_riders(credits_dy + dy, opacity, tail_dy + dy);
         }
         self.profile.lap(profile::Phase::Riders);
 
@@ -3356,7 +3379,10 @@ impl View {
         let still = gap.zip(until).map(|(gap, until)| gap.1.min(until));
         let upload = state.texture.as_ref().unwrap().upload;
         let quads = self.compositor.line(over, still.is_some(), upload, dy, line_blur, self.dpr, painted.layers());
-        Some((Row { line: index, quads, moving: still.is_none() }, still.unwrap_or(f32::INFINITY)))
+        Some((
+            Row { line: index, quads, moving: still.is_none(), placement: at, y: dy, blur: line_blur, moment },
+            still.unwrap_or(f32::INFINITY),
+        ))
     }
 
     /// Draws the credits after the lines. Returns how far they are from where the page has them and

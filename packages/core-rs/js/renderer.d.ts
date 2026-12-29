@@ -117,6 +117,8 @@ export interface SetLyricsOptions {
 	songwriters?: readonly string[];
 	/** Lyrics given with the key of the song on screen are swapped into it. */
 	songKey?: string;
+	/** Slide a different song in while the outgoing visible words finish animating. */
+	slide?: boolean;
 	mount?: HTMLElement;
 }
 

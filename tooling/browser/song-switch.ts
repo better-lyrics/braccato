@@ -31,6 +31,53 @@ runCheck(async check => {
     return !old.isConnected && reads === before && view.lines[0].lyricElement.textContent.includes("First line");
   })()`);
   check.expect("preparation leaves the old view intact and the switch reuses the decoded lyrics", prepared);
+  const transition = await check.evaluate<number[]>(`(() => {
+    freeze();
+    const view = currentView();
+    view.setTheme("/* blyrics-line-scroll-active-duration = 150ms; */" +
+      ".blyrics-container { --blyrics-song-switch-duration: 1000ms; --blyrics-song-switch-easing: linear;" +
+      " --blyrics-lyric-inactive-color: transparent; --blyrics-animate-highlight-glow: 0; }");
+    const parts = [
+      { words: "II ", startTimeMs: 0, durationMs: 200 },
+      { words: "IIIIIIIIIIIIIIII", startTimeMs: 2000, durationMs: 1400 },
+    ];
+    view.setLyrics([{ words: parts.map(p => p.words).join(""), startTimeMs: 0, durationMs: 3400, parts }],
+      { songKey: "outgoing" });
+    const tick = time => view.tick(time, { isPlaying: true, eventCreationTime: Date.now() });
+    tick(1.3); // Between words. The second word starts while the new font loads.
+    snapshot();
+    view.setLyrics([{ words: "New song" }], { songKey: "incoming", slide: true });
+    view.container.setAttribute("data-fonts-pending", "");
+    tick(0);
+    const lit = () => {
+      const canvas = snapshot();
+      const top = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height / 2);
+      let pixels = 0;
+      for (let i = 3; i < top.data.length; i += 4) if (top.data[i] > 175) pixels++;
+      return pixels;
+    };
+    const before = lit();
+    passUndrawn(780);
+    const waiting = lit();
+    view.container.removeAttribute("data-fonts-pending");
+    snapshot();
+    passUndrawn(70);
+    const during = lit();
+    passUndrawn(700);
+    snapshot();
+    const active = () => Number(view.container.hasAttribute("data-song-transition"));
+    const late = active();
+    passUndrawn(250);
+    snapshot();
+    const done = active();
+    thaw();
+    return [before, waiting, during, late, done];
+  })()`);
+  check.expect(
+    "outgoing words keep lighting until the theme's slide ends",
+    transition[1] > transition[0] && transition[2] > transition[1] && transition[3] === 1 && transition[4] === 0,
+    transition.join(", ")
+  );
   // A provider can replace timed lines with plain ones before better timings arrive.
   const { positions, retained } = await check.evaluate<{ positions: number[]; retained: boolean }>(`(async () => {
     // Freeze mid-line before GPU startup can advance playback into a scroll.

@@ -130,6 +130,12 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
   and shape the next song in idle slices. Keep the array and its contents unchanged and pass that
   same array to `setLyrics` when playback switches. Call `cancel()` if the queue changes. Another
   preparation, setting lyrics or clearing the view also ends the job. Playback never waits for it.
+- Pass `slide: true` to `setLyrics` when switching songs in a scrolling view. The visible words
+  finish animating as the next song moves up with them. The new clock starts immediately.
+  The default is 600 ms with `cubic-bezier(0.22, 1, 0.36, 1)`.
+  Set `@lyrics { scroll { song-switch { duration: 940ms; easing: linear; } } }` to change
+  only the slide. Use `song-switch { enabled: false; }` or a zero duration to skip it.
+  Reduced motion and `scroll { enabled: false; }` also disable the slide.
 - Lyrics given with the `songKey` of the song on screen are swapped in: lines the two share keep their
   elements, state and decorations, a changed line is rebuilt in its old element, the line in view
   holds still and the others slide. A line keeps what was hung on it only while it is the same lyric:
@@ -157,7 +163,7 @@ The element takes the same `Lyric[]` as `@braccato/core` and keeps most of its s
 | Property        | Notes |
 | --------------- | ----- |
 | `lyrics`        | `Lyric[]`. Writing it builds the view. |
-| `lyricsOptions` | `{ noLyrics?, language?, songwriters?, songKey? }`, read by the next `lyrics` write. |
+| `lyricsOptions` | `{ noLyrics?, language?, songwriters?, songKey?, slide? }`, read by the next `lyrics` write. |
 | `source`        | A media element or a selector for one. It drives the clock. |
 | `currentTime`, `playing` | Drive the clock by hand when there is no `source`. |
 | `tickOptions`   | `{ lyricOffset?, globalLyricOffset?, richsyncOffsetTrim?, lineOffsetTrim?, playbackRate?, smoothScroll?, passiveScrollEnabled? }`. The trims, in seconds, come off the theme's lead (below). |

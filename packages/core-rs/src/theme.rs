@@ -193,6 +193,8 @@ pub struct Theme {
     pub scroll_offset_s: f32,
     /// How long each line's autoscroll glide takes, and its easing.
     pub line_scroll: LineScrollTimings,
+    /// Song changes have their own timing. A zero duration skips the slide.
+    pub song_switch: (f64, Easing),
     /// What the stylesheet paints behind romanizations.
     pub credits_hover_color: Option<[f32; 4]>,
     pub credits_hover_opacity: Option<f32>,
@@ -1076,6 +1078,14 @@ impl Theme {
             richsync_offset_s: time(&raw("--blyrics-richsync-timing-offset")).map(seconds).unwrap_or(0.150),
             line_offset_s: time(&raw("--blyrics-timing-offset")).map(seconds).unwrap_or(0.115),
             scroll_offset_s,
+            song_switch: (
+                if reduced_motion || !flag("--blyrics-animate-scroll") || !flag("--blyrics-animate-song-switch") {
+                    0.
+                } else {
+                    time(&raw("--blyrics-song-switch-duration")).unwrap_or(600.).max(0.)
+                },
+                ease("--blyrics-song-switch-easing", Easing::Bezier(0.22, 1., 0.36, 1.)),
+            ),
             line_scroll: if settings.line_scroll.is_empty()
                 && LINE_SCROLL_SETTINGS
                     .iter()

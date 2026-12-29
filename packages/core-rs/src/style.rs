@@ -78,6 +78,7 @@ pub const CSS: &str = r#"
 .brs-layout > .blyrics--line::after,
 .brs-layout .blyrics-credits__text::before {content:none !important;}
 .brs-layout > .blyrics--line[role="button"] {cursor:pointer;}
+.brs-layout[data-song-transition] > .blyrics--line {pointer-events:none !important;}
 .brs-layout > .blyrics--line:focus-visible {
     outline:2px solid var(--blyrics-lyric-active-color,white) !important;
     outline-offset:-2px;
@@ -97,7 +98,7 @@ pub const CSS: &str = r#"
 .brs-host > canvas.brs-canvas:has(+ .brs-strip) {
     content-visibility:hidden !important;
 }
-.brs-host > canvas.brs-canvas:has(~ [data-fonts-pending]) {
+.brs-host > canvas.brs-canvas:has(~ [data-fonts-pending]:not([data-song-transition])) {
     visibility:hidden !important;
 }
 .brs-host > canvas.brs-canvas:has(~ [data-waiting-for-fonts]) {
