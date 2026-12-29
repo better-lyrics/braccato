@@ -83,7 +83,7 @@ fn listen(
     Listener { target: target.clone(), name, closure }
 }
 
-const FONT_LIMIT_MS: i32 = 10_000;
+const FONT_LIMIT_MS: i32 = 12_000;
 
 impl Shared {
     fn wait_for_fonts(self: &Rc<Self>, failed: bool) {

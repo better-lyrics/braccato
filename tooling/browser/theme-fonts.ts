@@ -48,7 +48,7 @@ runReport(`
     const checks = { grace: transcript.textContent === "office" && !visible() };
     await new Promise(resolve => setTimeout(resolve, 1500));
     checks.patient = !visible();
-    await new Promise(resolve => setTimeout(resolve, 9000));
+    await new Promise(resolve => setTimeout(resolve, 11000));
     checks.waiting = bare.fontCount === 0 && !bare.stats().drawnFrames && visible();
     bare.setFonts([window.fixtureFont]);
     await drawn(bare);
@@ -118,9 +118,10 @@ runReport(`
     const slice = new Promise(resolve => { resolveSlice = resolve; });
     await core.load(undefined, {
       fonts: [{url: "test:default"}],
-      subsets: text => ["missing", "flaky", "stuck"].filter(id => text.includes(id)).concat(text.includes("second") ? ["slow"] : []),
+      subsets: text => ["missing", "flaky", "stuck"].filter(id => text.includes(id)).concat(text.includes("second") ? ["slow"] : [], text.includes("訳") ? ["missing"] : [], text.includes("遅") ? ["stuck"] : [], text.includes("壊") ? ["damaged"] : []),
       readSubset: async id => {
         if (id === "slow") return slice;
+        if (id === "damaged") return new Uint8Array(64);
         if (id === "stuck") return new Promise(() => {});
         if (id === "flaky" && flaky++) return bytes;
         throw new Error("offline");
@@ -139,7 +140,7 @@ runReport(`
     resolveSlice(bytes);
     await wait(8);
     checks.replaced = getComputedStyle(player.canvas).visibility === "visible" && player.fontCount === 2 && !fallback() && player.stats().drawnFrames > before;
-    changing.setLyrics([{...song[0], words: "missing"}]);
+    changing.setLyrics([{...song[0], words: "missing 歌詞歌詞歌詞歌詞"}]);
     await wait(2);
     checks.retrying = !fallback();
     await new Promise(resolve => setTimeout(resolve, 4500));
@@ -155,10 +156,27 @@ runReport(`
     checks.recovered = !sawText && player.fontCount === 2 && getComputedStyle(player.canvas).visibility === "visible";
     changing.setLyrics(song);
     await wait(8);
-    core.injectTranslation(document, changing.lines[0].lyricElement, "missing", "ja");
+    core.injectTranslation(document, changing.lines[0].lyricElement, "訳", "ja");
     await new Promise(resolve => setTimeout(resolve, 4500));
     checks.translationFailed = !sawText && getComputedStyle(player.canvas).visibility === "visible";
-    changing.setLyrics([{...song[0], words: "stuck"}]);
+    const shown = () => !sawText && player.fontCount === 1 && getComputedStyle(player.canvas).visibility === "visible";
+    for (const text of ["訳", "遅", "壊"]) {
+      changing.setLyrics([{...song[0], words: "office " + text.codePointAt(0)}]);
+      core.injectTranslation(document, changing.lines[0].lyricElement, text, "ja");
+      await new Promise(resolve => setTimeout(resolve, 1300));
+      checks["translation " + text] = shown();
+    }
+    window.dispatchEvent(new Event("online"));
+    const online = Object.getOwnPropertyDescriptor(Navigator.prototype, "onLine");
+    Object.defineProperty(Navigator.prototype, "onLine", { configurable: true, get: () => false });
+    changing.setLyrics([{...song[0], words: "missing 歌詞歌詞歌詞歌詞"}]);
+    await new Promise(resolve => setTimeout(resolve, 700));
+    checks.offlineWaits = !sawText;
+    Object.defineProperty(Navigator.prototype, "onLine", online);
+    changing.setLyrics([{...song[0], words: "missing one word"}]);
+    await new Promise(resolve => setTimeout(resolve, 4500));
+    checks.mostlyLatin = shown();
+    changing.setLyrics([{...song[0], words: "stuck 歌詞歌詞歌詞歌詞"}]);
     await new Promise(resolve => setTimeout(resolve, 5000));
     checks.stuckWaits = !sawText;
     await new Promise(resolve => setTimeout(resolve, 5500));
