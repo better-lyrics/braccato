@@ -163,7 +163,7 @@ export function backgroundSettings(input, video, overrides = {}) {
 		speed,
 		reactive: config.audioResponsive === true && (!video || config.videoAudioResponsive !== false),
 		beatSpeed: number(video ? "videoBeatSpeedMultiplier" : "audioSpeedMultiplier", 4, 1, 8),
-		beatZoom: number(video ? "videoBeatZoom" : "kawarpAudioScaleBoost", 2.5, 0, 10) / 100,
+		beatZoom: number(video ? "videoBeatZoom" : "kawarpAudioScaleBoost", video ? 4 : 2.5, 0, 10) / 100,
 		attack: video ? number("videoZoomAttack", 0.5, 0.01, 1) : 0.5,
 		release: video ? number("videoZoomRelease", 0.12, 0.01, 1) : 0.12,
 		saturation: mode("Saturation", 1.5, 0, 3),
