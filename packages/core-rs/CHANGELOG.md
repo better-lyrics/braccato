@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.45
+
+### Minor Changes
+
+- 6fce60e: Prepare the next song's lyrics during idle time with `view.prepareLyrics`. The current song keeps playing while the renderer decodes the next song and shapes its text. Pass `slide: true` to `setLyrics` to let the last visible words finish animating as the next song slides into view. In `@lyrics`, use `scroll { song-switch { duration: 940ms; easing: linear; } }` to customize that slide independently of line scrolling.
+
 ## 2.0.0-beta.44
 
 ### Patch Changes
