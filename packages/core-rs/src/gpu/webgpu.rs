@@ -268,6 +268,32 @@ use send_wrapper::SendWrapper;
 #[cfg(target_arch = "wasm32")]
 type Slot<T> = Rc<RefCell<Option<Result<T, String>>>>;
 
+#[cfg(target_arch = "wasm32")]
+const START_LIMIT_S: u32 = 10;
+
+// Counted in short timers: one long one would also count time the page was blocked or asleep.
+#[cfg(target_arch = "wasm32")]
+fn limit_start(
+    slot: std::rc::Weak<RefCell<Option<Result<Context, String>>>>,
+    win: web_sys::Window,
+    preference: wgpu::PowerPreference,
+    wake: Rc<dyn Fn()>,
+    seconds: u32,
+) {
+    use wasm_bindgen::{prelude::Closure, JsCast};
+    let timer = win.clone();
+    let tick = Closure::once_into_js(move || {
+        let Some(waiting) = slot.upgrade().filter(|slot| slot.borrow().is_none()) else { return };
+        if seconds > 1 {
+            return limit_start(slot, win, preference, wake, seconds - 1);
+        }
+        shared::abandon_stalled(preference);
+        *waiting.borrow_mut() = Some(Err("the GPU did not start in time".into()));
+        wake();
+    });
+    let _ = timer.set_timeout_with_callback_and_timeout_and_arguments_0(tick.unchecked_ref(), 1000);
+}
+
 pub struct Gpu {
     pub drawn: u64,
     pub(crate) uploads: u64,
@@ -1350,6 +1376,8 @@ impl Gpu {
         let Some(wake) = self.wake.clone() else { return };
         let slot = Slot::default();
         self.connecting = Some(slot.clone());
+        let win = crate::dom::win_of(&self.canvas);
+        limit_start(Rc::downgrade(&slot), win, self.preference, wake.clone(), START_LIMIT_S);
         let canvas = self.canvas.clone();
         let preference = self.preference;
         let wanted = self.wanted.clone();

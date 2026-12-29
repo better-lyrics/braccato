@@ -38,19 +38,31 @@ function createFace({ url, match, family }, read = readAsset) {
 	};
 }
 
-function songText(lyrics, decorations) {
+function songText(lyrics) {
 	const parts = [];
 	for (const line of lyrics) {
 		parts.push(line.words);
 		for (const part of line.parts ?? []) parts.push(part.words);
+	}
+	return parts.join(" ");
+}
+
+function decorationText(lyrics, decorations) {
+	const parts = [];
+	for (const line of lyrics) {
 		if (decorations?.translations) parts.push(line.translation?.text, ...Object.values(line.translations ?? {}));
 		if (decorations?.romanizations) {
 			parts.push(line.romanization);
 			for (const part of line.timedRomanization ?? []) parts.push(part.words);
 		}
 	}
-	return parts.join(" ");
+	return parts.join(" ").trim();
 }
+
+const EXTRA_FONT_WAIT_MS = 1000;
+const SONG_FONT_WAIT_MS = 3000;
+const FONT_LIMIT_MS = 10000;
+const FONT_RETRY_MS = [500, 1000, 2000];
 
 const dictionaries = new Map();
 
@@ -83,114 +95,147 @@ function automatic(renderer, faces, options, inspect, subset) {
 		}
 	}
 	let queued = false;
-	let source = "";
+	let song = "";
+	let decorations = "";
 	let language;
 	const additions = new Set();
 	let theme = {};
+	let retries = 0;
+	let limit;
+	let settle;
+	let songStart = 0;
+	let transcript = false;
+	const undrawn = () => !installed.length || renderer.container.hasAttribute("data-fonts-pending");
 	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
 
-	function apply(next) {
+	function apply(...choices) {
 		// Reading renderer.canvas opts into a single output surface. The
 		// transcript is a stable sibling of every presentation canvas.
+		const waiting = undrawn();
+		clearTimeout(limit);
 		if (options.readSubset) renderer.container.removeAttribute("data-fonts-pending");
-		if (next.length && same(installed, next)) return;
-		try {
-			renderer.setFonts(
-				next.map((face) => face.bytes),
-				true,
-				!next.length,
-			);
-			installed = next;
-		} catch (error) {
-			// A damaged file must never prevent the host from setting lyrics.
-			renderer.setFonts([], false, true);
-			installed = [];
-			options.onError?.(error);
+		for (const next of choices) {
+			if (!next.length) continue;
+			if (same(installed, next)) return;
+			try {
+				renderer.setFonts(
+					next.map((face) => face.bytes),
+					true,
+				);
+				installed = next;
+				transcript = false;
+				return;
+			} catch (error) {
+				// A damaged file must never prevent the host from setting lyrics.
+				options.onError?.(error);
+			}
 		}
+		if (!waiting) return;
+		renderer.setFonts([], false, true);
+		installed = [];
+		transcript = true;
 	}
 
 	// The generation belongs to both requests of a web font (stylesheet and
 	// binary). Never apply an old theme or touch a destroyed renderer.
-	async function update(retry = true) {
+	async function update() {
 		window.removeEventListener("online", update);
 		const ticket = ++generation;
-		if (!source || !subset) return;
-		try {
-			const matches = (face) => !face.match || face.match.test(source);
-			const next = faces.filter((face) => !face.family && matches(face));
-			if (theme.family) next.unshift(...faces.filter((face) => face.family === theme.family && matches(face)));
-			if (!options.readSubset && !installed.length && next.length && next.every((face) => face.bytes)) apply(next);
-			const ready = async (faces) => {
-				const results = await Promise.allSettled(faces.map((face) => face.load()));
-				if (ticket === generation)
-					for (const result of results) if (result.status === "rejected") options.onError?.(result.reason);
-				return faces.filter((face) => face.bytes);
-			};
-			const failed = (error) => {
-				if (ticket === generation) options.onError?.(error);
-				return [];
-			};
-			const packaged = ready(next);
-			const subsets = Promise.resolve(options.subsets?.(source, language))
-				.then(async (files) => {
-					const wanted = (files ?? []).slice(0, 256).map(subset);
-					if (options.readSubset) {
-						await Promise.all(wanted.map((face) => face.load()));
-						return wanted;
-					}
-					const loaded = await ready(wanted);
-					if (ticket === generation && loaded.length < wanted.length) {
-						window.addEventListener("online", update, { once: true });
-					}
-					return loaded;
-				})
-				.catch((error) => {
-					if (!options.readSubset) return failed(error);
-					if (ticket === generation) {
-						window.addEventListener("online", update, { once: true });
-						apply([]);
-						options.onError?.(error);
-					}
-					return null;
-				});
-			const external = Promise.resolve(theme.remote?.(source))
-				.then((faces) => ready(faces ?? []))
-				.catch(failed);
-			const local = await packaged;
-			if (ticket !== generation) return;
-			if (!options.readSubset && !installed.length && local.length) apply(local);
-			const selected = await subsets;
-			if (ticket !== generation) return;
-			if (!selected) {
-				if (retry && navigator.onLine) {
-					setTimeout(() => {
-						if (ticket === generation) void update(false);
-					}, 500);
-				}
-				return;
+		if (!song || !subset) return;
+		const text = song + decorations;
+		const current = () => ticket === generation;
+		const failed = (error) => {
+			if (current()) options.onError?.(error);
+		};
+		const load = (faces) => Promise.all(faces.map((face) => face.load().catch(failed)));
+		const loaded = (faces) => faces.filter((face) => face.bytes);
+		const choose = async (text) => {
+			try {
+				const files = text ? await options.subsets?.(text, language) : [];
+				return (files ?? []).slice(0, 256).map(subset);
+			} catch (error) {
+				failed(error);
 			}
-			const fallback = [...local, ...selected];
-			if (!theme.remote || (!installed.length && fallback.length)) apply(fallback);
-			const remote = await external;
-			if (ticket !== generation) return;
-			if (theme.remote && !remote.length) window.addEventListener("online", update, { once: true });
-			apply([...remote, ...fallback]);
-		} catch (error) {
-			if (ticket !== generation) return;
-			apply([]);
-			options.onError?.(error);
-		}
+		};
+		const matches = (face) => !face.match || face.match.test(text);
+		const packaged = faces.filter((face) => !face.family && matches(face));
+		const family = theme.family ? faces.filter((face) => face.family === theme.family && matches(face)) : [];
+		const { remote } = theme;
+		let themed = family;
+		let needed = null;
+		let extra = null;
+		const draw = () => {
+			const base = loaded([...packaged, ...(needed ?? [])]);
+			const styled = [...loaded(themed), ...base];
+			const translated = loaded(extra ?? []);
+			const all = [...new Set([...styled, ...translated])];
+			if (all.length) apply(all, styled, [...new Set([...base, ...translated])], base, loaded(packaged));
+		};
+		settle = (last) => {
+			if (undrawn()) draw();
+			if (last && undrawn()) apply();
+		};
+		const retry = () => {
+			window.addEventListener("online", update, { once: true });
+			if (retries === FONT_RETRY_MS.length) return settle(true);
+			setTimeout(() => {
+				if (current()) void update();
+			}, FONT_RETRY_MS[retries++]);
+		};
+		const eager = () => !options.readSubset && !installed.length && family.every((face) => face.bytes);
+		if (eager() && packaged.length && packaged.every((face) => face.bytes)) draw();
+		const familyLoad = load(family);
+		const external = (async () => {
+			try {
+				const remoteFaces = (await remote?.(text)) ?? [];
+				themed = [...family, ...remoteFaces];
+				await Promise.all([familyLoad, load(remoteFaces)]);
+			} catch (error) {
+				failed(error);
+			}
+		})();
+		const chosen = Promise.all([choose(song), choose(decorations)]);
+		await load(packaged);
+		if (!current()) return;
+		if (eager() && loaded(packaged).length) draw();
+		[needed, extra] = await chosen;
+		if (!current()) return;
+		const additional = load(extra ?? []);
+		await load(needed ?? []);
+		if (!current()) return;
+		const complete = !!needed && [...packaged, ...needed].every((face) => face.bytes);
+		if (!complete) retry();
+		const optional = Promise.all([additional, installed.length ? external : familyLoad]);
+		const wait = Math.max(0, songStart + EXTRA_FONT_WAIT_MS - performance.now());
+		await Promise.race([optional, new Promise((resolve) => setTimeout(resolve, wait))]);
+		if (!current()) return;
+		const outdated = loaded(needed ?? []).some((face) => !installed.includes(face));
+		if ((complete || !options.readSubset) && (undrawn() || outdated)) draw();
+		await Promise.all([additional, external]);
+		if (!current()) return;
+		if (complete || transcript || !undrawn()) draw();
+		if (remote && !loaded(themed).length) window.addEventListener("online", update, { once: true });
+		if (complete && !extra?.every((face) => face.bytes)) retry();
 	}
 
 	return {
-		song(lyrics, noLyrics, decorations, lang) {
+		song(lyrics, noLyrics, shown, lang) {
 			++songId;
 			requested.clear();
 			language = lang;
 			additions.clear();
-			source = noLyrics ? " " : songText(lyrics, decorations);
-			if (options.readSubset) renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
-			dictionariesFor(source);
+			song = noLyrics ? " " : songText(lyrics);
+			decorations = noLyrics ? "" : decorationText(lyrics, shown);
+			retries = 0;
+			clearTimeout(limit);
+			if (options.readSubset)
+				renderer.container.toggleAttribute("data-fonts-pending", !!((installed.length || transcript) && song));
+			songStart = performance.now();
+			limit = setTimeout(() => {
+				limit = setTimeout(() => settle?.(true), FONT_LIMIT_MS - SONG_FONT_WAIT_MS);
+				settle?.();
+			}, SONG_FONT_WAIT_MS);
+			dictionariesFor(song + decorations);
 			void update();
 		},
 		theme(css) {
@@ -200,6 +245,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 				theme = { blocked: true };
 				options.onError?.(error);
 			}
+			retries = 0;
 			void update();
 		},
 		decoration(text) {
@@ -213,7 +259,8 @@ function automatic(renderer, faces, options, inspect, subset) {
 				added += char;
 			}
 			if (added) {
-				source += added;
+				decorations += added;
+				retries = 0;
 				dictionariesFor(added);
 				if (!queued) {
 					queued = true;
@@ -226,10 +273,13 @@ function automatic(renderer, faces, options, inspect, subset) {
 		},
 		stop() {
 			window.removeEventListener("online", update);
+			clearTimeout(limit);
+			renderer.container.removeAttribute("data-fonts-pending");
 			++songId;
 			++generation;
 			additions.clear();
-			source = "";
+			song = "";
+			decorations = "";
 		},
 	};
 }
