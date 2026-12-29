@@ -126,6 +126,10 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
 - `covers(area)` says whether lyrics may show in an area of the window, given like a `DOMRect`. It is
   for things a host keeps over the lyrics, like a panel with a `backdrop-filter`, which it can drop
   while there is nothing to blur.
+- Near the end of a song, call `const cancel = view.prepareLyrics(nextLyrics, language)` to decode
+  and shape the next song in idle slices. Keep the array and its contents unchanged and pass that
+  same array to `setLyrics` when playback switches. Call `cancel()` if the queue changes. Another
+  preparation, setting lyrics or clearing the view also ends the job. Playback never waits for it.
 - Lyrics given with the `songKey` of the song on screen are swapped in: lines the two share keep their
   elements, state and decorations, a changed line is rebuilt in its old element, the line in view
   holds still and the others slide. A line keeps what was hung on it only while it is the same lyric:

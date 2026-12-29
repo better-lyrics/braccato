@@ -8,7 +8,7 @@ use crate::scroll::{LineScrollTimings, Side};
 pub use lyrics_values::{length, seconds, time, Motion};
 
 /// The `blyrics-key = value;` settings in a theme's comments.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CommentSettings {
     pub target_scroll_ratio: f32,

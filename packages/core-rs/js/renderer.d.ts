@@ -147,6 +147,8 @@ export interface LineData {
 }
 
 export interface LyricsRenderer {
+	/** Prepare an immutable lyric array for the next setLyrics call during idle time. Returns a cancellation function. */
+	prepareLyrics(lyrics: Lyric[], language?: string | null): () => void;
 	setLyrics(lyrics: Lyric[], options?: SetLyricsOptions): void;
 	setLanguage(language?: string | null): void;
 	/** Always false: the Rust renderer keeps the lyrics and rebuilds them itself. */

@@ -159,6 +159,7 @@ window.loadNextSong = ({ clear = false, slide = false, reset = false }) => {
   }
   return tickAt;
 };
+window.currentView = () => view;
 window.swapLyrics = lyrics => {
   view.setTheme("");
   view.setLyrics(lyrics, { songKey: "check" });

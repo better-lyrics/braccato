@@ -459,7 +459,22 @@ pub enum Event {
     },
 }
 
+/// Only the array the host prepares can consume this work. Never install a second
+/// transcript or change the active view's clock while waiting for the next song.
+struct Upcoming {
+    input: js_sys::Array,
+    language: Option<String>,
+    settings: CommentSettings,
+    decorations: Decorations,
+    lyrics: Vec<Lyric>,
+    langs: Vec<String>,
+    sync: SyncType,
+    lines: Vec<Line>,
+}
+
 pub struct View {
+    upcoming: Option<Upcoming>,
+    layout_width: f32,
     pub host: HtmlElement,
     /// The document and window the host is in, which need not be the ones this module loaded in.
     pub doc: Document,
@@ -647,6 +662,8 @@ impl View {
             canvas,
             container,
             gpu,
+            upcoming: None,
+            layout_width: 0.,
             lyrics: Vec::new(),
             hung: Vec::new(),
             time_overrides: Vec::new(),
@@ -727,11 +744,83 @@ impl View {
 
     // -- Inputs --------------------------------------------
 
+    pub fn cancel_preparation(&mut self) {
+        self.upcoming = None;
+    }
+
+    /// Give the current frame and its visible replacements priority. One decode or
+    /// one line at a time so even a short idle deadline can be useful.
+    pub fn prepare_lyrics(
+        &mut self,
+        input: js_sys::Array,
+        language: Option<String>,
+        deadline: &web_sys::IdleDeadline,
+    ) -> Result<bool, JsValue> {
+        if !self.on_page || self.hidden || self.layout_width <= 0. {
+            return Ok(true);
+        }
+        if self.needs_build || self.needs_layout || self.ink_queue.last().is_some_and(|&(_, visible)| visible) {
+            return Ok(false);
+        }
+        let start = self.now.ms();
+        let next = self.upcoming.get_or_insert_with(|| Upcoming {
+            input,
+            language,
+            settings: self.settings.clone(),
+            decorations: self.decorations,
+            lyrics: Vec::new(),
+            langs: Vec::new(),
+            sync: SyncType::None,
+            lines: Vec::new(),
+        });
+        let count = next.input.length() as usize;
+        while self.now.ms() - start < 0.75 && deadline.time_remaining() >= 1.5 {
+            if next.lyrics.len() < count {
+                let item = next.input.get(next.lyrics.len() as u32);
+                next.lyrics.push(serde_wasm_bindgen::from_value(item)?);
+            } else if next.langs.is_empty() && count > 0 {
+                next.sync = crate::model::detect_sync_type(&next.lyrics, next.settings.disable_richsync);
+                next.langs = song::resolve_languages(&next.lyrics, next.language.as_deref());
+            } else if next.lines.len() < count {
+                let i = next.lines.len();
+                let line = song::build_line(
+                    &next.lyrics[i],
+                    &Hung::default(),
+                    &next.langs[i],
+                    next.sync,
+                    &next.settings,
+                    next.decorations,
+                );
+                if !self.stage {
+                    self.typesetter.warm_line(self.layout_width, &line, &self.theme);
+                }
+                next.lines.push(line);
+            } else {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn take_prepared(&mut self, input: &JsValue, options: &LyricsOptions) -> Option<(Vec<Lyric>, Option<Song>)> {
+        let next = self.upcoming.take()?;
+        if next.input.as_ref() as &JsValue != input || next.lyrics.len() != next.input.length() as usize {
+            return None;
+        }
+        let ready = !options.no_lyrics
+            && next.language == options.language
+            && self.settings == next.settings
+            && self.decorations == next.decorations
+            && next.lines.len() == next.lyrics.len();
+        let song = ready.then(|| song::finish_song(&next.lyrics, next.lines, next.sync, options, &self.settings));
+        Some((next.lyrics, song))
+    }
+
     /// A new song, built at once so its elements exist when this returns. Lyrics given with the
     /// `song_key` of the song on screen are swapped into it instead (see `swap`). Answers whether
     /// they are another song, so a caller whose last snapshot was the old song's can forget it
     /// (`reset_clock`). A time set by hand stays: `<braccato-lyrics>` sets it before its lyrics.
-    pub fn set_lyrics(&mut self, lyrics: Vec<Lyric>, options: LyricsOptions) -> bool {
+    pub fn set_lyrics(&mut self, lyrics: Vec<Lyric>, options: LyricsOptions, prepared: Option<Song>) -> bool {
         let same_song = options.song_key.is_some() && options.song_key == self.options.song_key;
         if same_song && self.song.is_some() && !options.no_lyrics && !self.options.no_lyrics {
             self.swap(lyrics, options);
@@ -761,7 +850,7 @@ impl View {
         }
         self.started = false;
         self.clock.reset();
-        self.build(false);
+        self.build(false, prepared);
         !same_song
     }
 
@@ -1643,7 +1732,7 @@ impl View {
 
     /// Builds the lines from scratch. `keep_host` keeps what the host added to the container and to
     /// the credits; new lyrics clear it, as the DOM renderer does.
-    fn build(&mut self, keep_host: bool) {
+    fn build(&mut self, keep_host: bool, prepared: Option<Song>) {
         self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if !keep_host {
             // Another song: its lines may be put where no `pointerleave` was sent from.
@@ -1661,7 +1750,7 @@ impl View {
         // The theme is read with the container marked for this song (`data-sync`,
         // `data-no-lyrics`), so what a theme scopes by them applies. The no-lyrics message and icon
         // are part of the song, so a no-lyrics song is built again once they are read.
-        let mut song = self.build_song();
+        let mut song = prepared.unwrap_or_else(|| self.build_song());
         layout::mark_container(&self.container, &song);
         self.read_theme();
         if song.no_lyrics {
@@ -1823,6 +1912,7 @@ impl View {
         self.read_theme();
         let (Some(song), Some(dom_)) = (&self.song, &self.dom) else { return };
         let width = self.container.client_width();
+        self.layout_width = width as f32;
         let Some(mut measured) = self.typesetter.measure(width.max(1) as f32, self.stage, song, &self.theme) else {
             return;
         };
@@ -2260,7 +2350,7 @@ impl View {
         if self.needs_build {
             // The same lyrics again (a theme, a decoration setting): what the host put in the
             // container stays, as it does in the DOM renderer, which rebuilds nothing for a theme.
-            self.build(true);
+            self.build(true, None);
         }
         // Fold cached decorations into the first draw. For later batches, let the browser
         // lay out the new DOM between frames instead of forcing synchronous style and layout.

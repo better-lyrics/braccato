@@ -15,6 +15,22 @@ const CASES = [
 ];
 
 runCheck(async check => {
+  await check.start({ at: 40 });
+  const prepared = await check.evaluate<boolean>(`(async () => {
+    const view = currentView(), old = view.lines[0].lyricElement;
+    let reads = 0;
+    const lyrics = [{ words: "First line", get startTimeMs() { reads++; return 0 }, durationMs: 1500 }];
+    const cancel = view.prepareLyrics([{ words: "Skipped song" }]);
+    view.prepareLyrics(lyrics);
+    cancel();
+    const end = performance.now() + 3000;
+    while (!reads && performance.now() < end) await new Promise(requestAnimationFrame);
+    if (!reads || !old.isConnected) return false;
+    const before = reads;
+    view.setLyrics(lyrics, { songKey: "prepared" });
+    return !old.isConnected && reads === before && view.lines[0].lyricElement.textContent.includes("First line");
+  })()`);
+  check.expect("preparation leaves the old view intact and the switch reuses the decoded lyrics", prepared);
   // A provider can replace timed lines with plain ones before better timings arrive.
   const { positions, retained } = await check.evaluate<{ positions: number[]; retained: boolean }>(`(async () => {
     // Freeze mid-line before GPU startup can advance playback into a scroll.
