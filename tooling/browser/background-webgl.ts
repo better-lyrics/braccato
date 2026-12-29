@@ -24,10 +24,15 @@ runReport(`
   const gl = canvas.getContext("webgl2");
   const read = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
   const pixel = async () => {
-    await wait();
-    if (error) throw error;
-    read.drawImage(canvas, 0, 0);
-    return read.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data;
+    // A frame that drew nothing reads back as black.
+    for (let i = 0; i < 20; i++) {
+      await wait();
+      if (error) throw error;
+      read.drawImage(canvas, 0, 0);
+      const data = read.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data;
+      if (data[0] + data[1] + data[2]) return data;
+    }
+    return [0, 0, 0, 0];
   };
   const report = {};
   background.setSource(cover("red"));
@@ -46,6 +51,8 @@ runReport(`
   frame.getContext("2d").fillRect(0, 0, 64, 64);
   await playing;
   background.setSource(video);
+  await new Promise(done => setTimeout(done, 100));
+  background.resize();
   const green = await pixel();
   report["video switches blur and opacity"] = green[1] > 120 && green[0] < 30 && canvas.style.opacity === "0.6";
   video.pause();
