@@ -159,6 +159,10 @@ window.loadNextSong = ({ clear = false, slide = false, reset = false }) => {
   }
   return tickAt;
 };
+window.swapLyrics = lyrics => {
+  view.setTheme("");
+  view.setLyrics(lyrics, { songKey: "check" });
+};
 window.snapshot = () => view.renderer.snapshot();
 // Answers the furthest the scroll went before the new song had played two seconds, then plays on
 // from playOn seconds and answers where the scroll got to.

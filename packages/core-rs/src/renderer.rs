@@ -770,6 +770,21 @@ impl View {
     /// being followed, or the one a reader scrolled to, holds still while the rest slide to where
     /// they now are. A reader who scrolled away stays scrolled away.
     fn swap(&mut self, lyrics: Vec<Lyric>, options: LyricsOptions) {
+        // A host can select a different theme for the incoming sync type just before
+        // setLyrics. Consume it here: a second build on the next frame would discard
+        // the rows we hand back and the scroll anchor we just measured.
+        if self.needs_build {
+            if self.alternate.is_some() {
+                self.select_display();
+            }
+            self.read_theme();
+            self.needs_build = false;
+            if let Some(credits) = self.dom.as_ref().and_then(|dom| dom.credits.as_ref()) {
+                if let Ok(Some(label)) = credits.query_selector(".blyrics-credits__text > .brs-plain") {
+                    label.set_text_content(Some(&format!("{} ", self.theme.typography.credits_label)));
+                }
+            }
+        }
         // Matched as given, without what the host hung on them: a translation is not part of what
         // makes two lines the same line.
         let bare = |lyrics: &[Lyric], options: &LyricsOptions| {
@@ -1892,6 +1907,11 @@ impl View {
         }
         if prior.settle && !self.stage {
             self.settle(&prior, &measured);
+            // A replacement can lose its timing or change the length of the transcript.
+            // Start the drift at the anchor we just restored, even if playback is paused.
+            if !self.fresh_song && self.song.as_ref().is_some_and(|s| s.sync == SyncType::None && !s.no_lyrics) {
+                self.passive = (self.passive_time_at_scroll(measured.lines.len()), None);
+            }
         }
         self.riders = riders;
         self.outer_sizes = self.outer_sizes();
@@ -3385,6 +3405,15 @@ impl View {
         effect_strength(self.effects, now_ms)
     }
 
+    fn passive_time_at_scroll(&self, line_count: usize) -> f64 {
+        let max = self.viewport.max_scroll;
+        if max <= 0.0 {
+            return 0.0;
+        }
+        let down = line_count as f64 * self.settings.passive_seconds_per_line as f64;
+        (self.scroll_top() as f64 / max as f64).clamp(0., 1.) * down
+    }
+
     /// Down the lyrics at a fixed pace per line, a pause at the bottom, a quick return to the top, a
     /// pause there, and again. Only playback time counts, and a reader's scroll is picked up from.
     fn passive_scroll(&mut self, song: &Song, playing: bool, now_ms: f64) -> bool {
@@ -3398,7 +3427,7 @@ impl View {
         }
         if self.user_paused_until > now_ms {
             // Carry on from wherever the reader leaves it.
-            self.passive.0 = (self.scroll_top() as f64 / max) * down;
+            self.passive.0 = self.passive_time_at_scroll(song.lines.len());
             return true;
         }
         self.passive.0 += last.map(|l| ((now_ms - l) / 1000.0).min(0.5)).unwrap_or(0.0);
