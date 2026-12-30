@@ -64,6 +64,12 @@ importers:
       '@braccato/core-dom':
         specifier: workspace:*
         version: link:../core
+      '@webgpu/types':
+        specifier: ^0.1.74
+        version: 0.1.74
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
 
   packages/highlight:
     dependencies:
@@ -931,6 +937,9 @@ packages:
 
   '@vue/shared@3.5.40':
     resolution: {integrity: sha512-WxnBtruIqOoV3rA4jeKDWzrYI5h7Cp4+pjwDi8kWGHz+IslhiN+wguLVVhtv2l8VoU02rzDCVfDjgCl1lNpZVg==}
+
+  '@webgpu/types@0.1.74':
+    resolution: {integrity: sha512-lgiI4hbuLcI9unnm2cL/tvCaQU45dp0xcLWJh5uB/9MBGvIA4F8XIk7nSiBeg+K4xWGYwgZKn80LmERI5CxoTA==}
 
   acorn@8.18.0:
     resolution: {integrity: sha512-lGq+9yr1/GuAWaVYIHRjvvySG5/4VfKIvC8EWxStPdcDh/Ka7FG3twP6v4d5BkravUilhIAsG4Qj83t02LWUPQ==}
@@ -2099,6 +2108,8 @@ snapshots:
       typescript: 5.9.3
 
   '@vue/shared@3.5.40': {}
+
+  '@webgpu/types@0.1.74': {}
 
   acorn@8.18.0: {}
 

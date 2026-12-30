@@ -1,2 +1,11 @@
 target/
 pkg/
+
+# Browser modules emitted by scripts/web.mjs from web/*.ts
+/js/commands.js
+/js/element.js
+/js/fallback.js
+/js/fonts.js
+/js/pipelines.js
+/js/renderer.js
+/js/themeFonts.js

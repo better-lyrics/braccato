@@ -1,9 +1,22 @@
+import type { LyricsElementDecorations } from "../js/element.js";
+import type { FontOptions, Lyric } from "../js/renderer.js";
+import type { Renderer } from "../pkg/braccato_core_rs.js";
 import { decodeWebFont } from "../pkg/braccato_core_rs.js";
-import { downloadThemeFont, themeFonts } from "./themeFonts.js";
+import { type Theme, downloadThemeFont, themeFonts } from "./themeFonts.js";
+
+export type Face = ReturnType<typeof createFace>;
+export type AutomaticFonts = ReturnType<typeof automatic>;
+
+interface Catalog {
+	options: FontOptions;
+	faces: Face[];
+	inspect: ReturnType<typeof themeFonts>;
+	subset(url: string): Face;
+}
 
 // The host supplies fixed URLs for packaged faces. Theme faces have their
 // own transport, with an explicit origin policy and bounded downloads.
-async function readAsset(url) {
+async function readAsset(url: string) {
 	const response = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
 	if (!response.ok) throw new Error(`Asset request failed (${response.status})`);
 	const bytes = new Uint8Array(await response.arrayBuffer());
@@ -11,9 +24,12 @@ async function readAsset(url) {
 	return bytes;
 }
 
-function createFace({ url, match, family }, read = readAsset) {
-	let bytes;
-	let pending;
+function createFace(
+	{ url, match, family }: FontOptions["fonts"][number],
+	read: (url: string) => Promise<Uint8Array> = readAsset,
+) {
+	let bytes: Uint8Array | undefined;
+	let pending: Promise<Uint8Array> | undefined;
 	return {
 		match,
 		family: family?.trim().toLowerCase(),
@@ -38,7 +54,7 @@ function createFace({ url, match, family }, read = readAsset) {
 	};
 }
 
-function songText(lyrics, decorations) {
+function songText(lyrics: Lyric[], decorations?: LyricsElementDecorations) {
 	const parts = [];
 	for (const line of lyrics) {
 		parts.push(line.words);
@@ -52,9 +68,9 @@ function songText(lyrics, decorations) {
 	return parts.join(" ");
 }
 
-const dictionaries = new Map();
+const dictionaries = new Map<string, Promise<Uint8Array>>();
 
-function loadDictionary(renderer, name, options, current) {
+function loadDictionary(renderer: Renderer, name: string, options: Partial<FontOptions>, current: () => boolean) {
 	const url = options.dictionaryUrl?.(name) ?? new URL(`../pkg/dictionaries/${name}.bin`, import.meta.url).href;
 	const file = dictionaries.get(url) ?? readAsset(url);
 	dictionaries.set(url, file);
@@ -68,12 +84,18 @@ function loadDictionary(renderer, name, options, current) {
 		});
 }
 
-function automatic(renderer, faces, options, inspect, subset) {
-	let installed = [];
+function automatic(
+	renderer: Renderer,
+	faces: Face[],
+	options: Partial<FontOptions>,
+	inspect: Catalog["inspect"],
+	subset?: Catalog["subset"],
+) {
+	let installed: Face[] = [];
 	let generation = 0;
 	let songId = 0;
-	const requested = new Set();
-	function dictionariesFor(text) {
+	const requested = new Set<string>();
+	function dictionariesFor(text: string) {
 		if (!/[^\p{ASCII}]/u.test(text)) return;
 		const id = songId;
 		for (const name of renderer.missingDictionaries(text)) {
@@ -84,19 +106,19 @@ function automatic(renderer, faces, options, inspect, subset) {
 	}
 	let queued = false;
 	let source = "";
-	let language;
-	const additions = new Set();
-	let theme = {};
-	const same = (a, b) => a.length === b.length && a.every((face, i) => face === b[i]);
+	let language: string | null | undefined;
+	const additions = new Set<string>();
+	let theme: Theme = {};
+	const same = (a: Face[], b: Face[]) => a.length === b.length && a.every((face, i) => face === b[i]);
 
-	function apply(next) {
+	function apply(next: Face[]) {
 		// Reading renderer.canvas opts into a single output surface. The
 		// transcript is a stable sibling of every presentation canvas.
 		if (options.readSubset) renderer.container.removeAttribute("data-fonts-pending");
 		if (next.length && same(installed, next)) return;
 		try {
 			renderer.setFonts(
-				next.map((face) => face.bytes),
+				next.map((face) => face.bytes!),
 				true,
 				!next.length,
 			);
@@ -111,27 +133,29 @@ function automatic(renderer, faces, options, inspect, subset) {
 
 	// The generation belongs to both requests of a web font (stylesheet and
 	// binary). Never apply an old theme or touch a destroyed renderer.
-	async function update(retry = true) {
+	async function update(retry: boolean | Event = true) {
 		window.removeEventListener("online", update);
 		const ticket = ++generation;
 		if (!source || !subset) return;
 		try {
-			const matches = (face) => !face.match || face.match.test(source);
+			const matches = (face: Face) => !face.match || face.match.test(source);
 			const next = faces.filter((face) => !face.family && matches(face));
 			if (theme.family) next.unshift(...faces.filter((face) => face.family === theme.family && matches(face)));
 			if (!options.readSubset && !installed.length && next.length && next.every((face) => face.bytes)) apply(next);
-			const ready = async (faces) => {
+			const ready = async (faces: Face[]) => {
 				const results = await Promise.allSettled(faces.map((face) => face.load()));
 				if (ticket === generation)
 					for (const result of results) if (result.status === "rejected") options.onError?.(result.reason);
 				return faces.filter((face) => face.bytes);
 			};
-			const failed = (error) => {
+			const failed = (error: unknown) => {
 				if (ticket === generation) options.onError?.(error);
 				return [];
 			};
 			const packaged = ready(next);
-			const subsets = Promise.resolve(options.subsets?.(source, language))
+			// Existing hosts also receive an explicit null from SetLyricsOptions,
+			// even though the public callback only declares an optional string.
+			const subsets = Promise.resolve(options.subsets?.(source, language as string | undefined))
 				.then(async (files) => {
 					const wanted = (files ?? []).slice(0, 256).map(subset);
 					if (options.readSubset) {
@@ -183,7 +207,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 	}
 
 	return {
-		song(lyrics, noLyrics, decorations, lang) {
+		song(lyrics: Lyric[], noLyrics?: boolean, decorations?: LyricsElementDecorations, lang?: string | null) {
 			++songId;
 			requested.clear();
 			language = lang;
@@ -193,7 +217,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			dictionariesFor(source);
 			void update();
 		},
-		theme(css) {
+		theme(css: string) {
 			try {
 				theme = inspect(renderer, css, faces);
 			} catch (error) {
@@ -202,7 +226,7 @@ function automatic(renderer, faces, options, inspect, subset) {
 			}
 			void update();
 		},
-		decoration(text) {
+		decoration(text: string | null) {
 			// Remember late subsets across theme changes without retaining each
 			// version of a translation or scanning the entire song on every line.
 			if (!text) return;
@@ -234,8 +258,8 @@ function automatic(renderer, faces, options, inspect, subset) {
 	};
 }
 
-let catalog;
-export function configureFonts(options) {
+let catalog: Catalog | undefined;
+export function configureFonts(options: FontOptions) {
 	if (!options || options === catalog?.options) return;
 	const faces = options.fonts.map((face) => {
 		if (face.match?.global || face.match?.sticky) throw new Error("Font matchers must be stateless");
@@ -244,19 +268,23 @@ export function configureFonts(options) {
 	const inspect = themeFonts(options.themeFonts, (url) =>
 		createFace({ url }, (address) => options.readThemeFont?.(address) ?? downloadThemeFont(address)),
 	);
-	const cache = new Map();
-	function subset(url) {
+	const cache = new Map<string, Face>();
+	function subset(url: string) {
 		const face = cache.get(url) ?? createFace({ url }, options.readSubset);
 		cache.delete(url);
 		cache.set(url, face);
-		if (cache.size > 256) cache.delete(cache.keys().next().value);
+		if (cache.size > 256) cache.delete(cache.keys().next().value!);
 		return face;
 	}
 	catalog = { options, faces, inspect, subset };
 	for (const face of faces) if (!face.match && !face.family) void face.load().catch((e) => options.onError?.(e));
 }
 
-export function newView(Renderer, mount, fonts) {
+export function newView(
+	Renderer: typeof import("../pkg/braccato_core_rs.js").Renderer,
+	mount: HTMLElement,
+	fonts?: Uint8Array[],
+) {
 	const renderer = new Renderer(mount);
 	return {
 		renderer,

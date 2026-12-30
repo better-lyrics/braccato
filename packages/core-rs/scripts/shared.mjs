@@ -1,3 +1,4 @@
+import {buildWeb} from "./web.mjs";
 // Copies what @braccato/core publishes beside the renderer from the DOM renderer's build into dist/:
 // the leaf modules (`constants`, `text`, `themeSettings`, `util`) and the stylesheets. Consumers of
 // 1.x import them by these paths, and they are the same for both renderers. The leaves import
@@ -32,3 +33,4 @@ writeFileSync(
 	background.replace('"__BACKGROUND_WGSL__"', () => JSON.stringify(wgsl)),
 );
 cpSync(new URL("../js/background-gl.js", import.meta.url), `${to}background-gl.js`);
+buildWeb();

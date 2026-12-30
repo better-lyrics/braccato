@@ -1,8 +1,20 @@
+import type { FontOptions } from "../js/renderer.js";
+import type { Renderer } from "../pkg/braccato_core_rs.js";
+import type { Face } from "./fonts.js";
+
+export interface Theme {
+	family?: string;
+	blocked?: boolean;
+	remote?(text: string): Face[] | Promise<Face[]>;
+}
+
+type Rule = ReturnType<typeof fontRules>[number];
+
 const FONT_LIMIT = 4 * 1024 * 1024;
 const CSS_LIMIT = 256 * 1024;
 const MAX_SUBSETS = 4;
 
-function allowed(value, origins) {
+function allowed(value: string, origins: string[]) {
 	try {
 		const url = new URL(value);
 		if (url.protocol === "https:" && !url.username && !url.password && origins?.includes(url.origin)) {
@@ -14,7 +26,7 @@ function allowed(value, origins) {
 	return null;
 }
 
-async function download(url, limit) {
+async function download(url: string, limit: number) {
 	const response = await fetch(url, {
 		mode: "cors",
 		credentials: "omit",
@@ -43,7 +55,7 @@ async function download(url, limit) {
 	return new Uint8Array(await new Blob(chunks).arrayBuffer());
 }
 
-export async function downloadThemeFont(url) {
+export async function downloadThemeFont(url: string) {
 	const file = await download(url, FONT_LIMIT);
 	const header = new DataView(file.buffer);
 	const signature = header.getUint32(0);
@@ -55,14 +67,14 @@ export async function downloadThemeFont(url) {
 	return file;
 }
 
-function familyName(value) {
+function familyName(value: string) {
 	return value
 		.trim()
 		.replace(/^(['"])(.*)\1$/, "$2")
 		.toLowerCase();
 }
 
-function covers(range, codes) {
+function covers(range: string, codes: number[]) {
 	if (!range) return true;
 	for (const part of range.split(",")) {
 		const match = /^U\+([\da-f?]{1,6})(?:-([\da-f]{1,6}))?$/i.exec(part.trim());
@@ -78,11 +90,11 @@ function covers(range, codes) {
 
 // Only consume ordinary upright faces. Let CSS choose between ambiguous
 // sources (including local() fallbacks) and unsupported styles.
-function fontRules(rules) {
+function fontRules(rules: Iterable<CSSRule>) {
 	const result = [];
 	for (const rule of rules) {
 		if (rule.type !== CSSRule.FONT_FACE_RULE) continue;
-		const get = (key) => rule.style.getPropertyValue(key);
+		const get = (key: string) => (rule as CSSFontFaceRule).style.getPropertyValue(key);
 		if (get("font-style") && get("font-style") !== "normal") continue;
 		const src = /^url\(["']?([^"')]+)["']?\)/i.exec(get("src"));
 		if (!src) continue;
@@ -96,9 +108,9 @@ function fontRules(rules) {
 	return result;
 }
 
-function cached(map, key, create) {
-	if (map.has(key)) return map.get(key);
-	if (map.size >= 8) map.delete(map.keys().next().value);
+function cached<T>(map: Map<string, T>, key: string, create: () => T) {
+	if (map.has(key)) return map.get(key)!;
+	if (map.size >= 8) map.delete(map.keys().next().value!);
 	const value = create();
 	map.set(key, value);
 	return value;
@@ -106,10 +118,10 @@ function cached(map, key, create) {
 
 // Per host catalog, shared by its views. No lyric text, family name or
 // language tag is ever interpolated into a network request.
-export function themeFonts(policy, createFace) {
-	const sheets = new Map();
-	const faces = new Map();
-	function stylesheet(url) {
+export function themeFonts(policy: FontOptions["themeFonts"], createFace: (url: string) => Face) {
+	const sheets = new Map<string, Promise<Rule[]>>();
+	const faces = new Map<string, Face>();
+	function stylesheet(url: string) {
 		return cached(sheets, url, () =>
 			download(url, CSS_LIMIT)
 				.then((bytes) => {
@@ -125,13 +137,13 @@ export function themeFonts(policy, createFace) {
 		);
 	}
 
-	return (renderer, css, catalog) => {
+	return (renderer: Renderer, css: string, catalog: Face[]): Theme => {
 		const family = familyName(renderer.fontFamily.split(",")[0]);
 		if (!family) return {};
 		if (catalog.some((face) => face.family === family)) return { family };
 		if (!policy) return { blocked: true };
 		const weight = Number(renderer.fontWeight) || 700;
-		const imports = [];
+		const imports: string[] = [];
 		const sheet = new CSSStyleSheet();
 		const prefix = /(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*@import\s+(?:url\(\s*)?["']?([^"'\s);]+)["']?\s*\)?\s*;/iy;
 		let start = 0;
@@ -142,26 +154,26 @@ export function themeFonts(policy, createFace) {
 		}
 		sheet.replaceSync(css.slice(start));
 		const rules = Array.from(sheet.cssRules);
-		function matchingFaces(list) {
+		function matchingFaces(list: Rule[]) {
 			const candidates = list.filter((face) => face.family === family);
 			// A static face can still be used if the theme asks for a weight it
 			// lacks. Keep all unicode-range subsets of the closest available weight.
-			const distance = (face) => Math.max(face.min - weight, weight - face.max, 0);
+			const distance = (face: Rule) => Math.max(face.min - weight, weight - face.max, 0);
 			const closest = Math.min(...candidates.map(distance));
 			return candidates.filter((face) => distance(face) === closest);
 		}
 		let definitions = matchingFaces(fontRules(rules));
 		if (!definitions.length && (!imports.length || imports.length > 2)) return { blocked: true };
 
-		function select(text) {
-			const urls = new Set();
-			let codes;
+		function select(text: string) {
+			const urls = new Set<string>();
+			let codes: number[] | undefined;
 			for (const face of definitions) {
 				if (face.range) {
-					codes ??= Array.from(new Set(text), (char) => char.codePointAt(0));
+					codes ??= Array.from(new Set(text), (char) => char.codePointAt(0)!);
 					if (!covers(face.range, codes)) continue;
 				}
-				const url = allowed(face.url, policy.fontOrigins);
+				const url = allowed(face.url, policy!.fontOrigins);
 				if (!url) return [];
 				urls.add(url);
 				if (urls.size > MAX_SUBSETS) return [];
