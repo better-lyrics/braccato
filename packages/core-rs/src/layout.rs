@@ -39,11 +39,8 @@ pub enum Ink {
     Ring,
     /// The instrumental note, drawn from its SVG path.
     Note,
-    /// Three dots in the note's place (`--blyrics-instrumental-icon: dots`), filling the rect.
-    Dots {
-        radius: f32,
-        spacing: f32,
-    },
+    /// Procedural instrumental dots. Paint supplies the current radius and spacing.
+    Dots,
     /// The romanization's rounded background: a solid fill in the colour a theme set, or else
     /// the default's faint fill and border.
     Pill {

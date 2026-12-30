@@ -680,7 +680,7 @@ impl Typesetter {
             slots.push(Slot {
                 ink: match theme.instrumental_icon {
                     InstrumentalIcon::Ring => Ink::Ring,
-                    InstrumentalIcon::Dots => Ink::Dots { radius: theme.dot_radius, spacing: theme.dot_spacing },
+                    InstrumentalIcon::Dots => Ink::Dots,
                     _ => Ink::Note,
                 },
                 owner: Owner::Note,

@@ -111,8 +111,10 @@ impl Rasterizer {
         if layout.slots.is_empty() {
             return None;
         }
-        let native_only =
-            layout.slots.iter().all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Pill { .. }));
+        let native_only = layout
+            .slots
+            .iter()
+            .all(|slot| matches!(slot.ink, Ink::Native(..) | Ink::Ring | Ink::Dots | Ink::Pill { .. }));
         if native_only && gpu.is_ready() && self.masks.prepare(layout, dpr, true, None).is_some() {
             let (w, h) = pack(layout, dpr, page_width, packing);
             // The borrow checker would hold a returned batch past this block.
@@ -125,7 +127,7 @@ impl Rasterizer {
         let (w, h) = (width as u32, height as u32);
         let mut pixels = self.masks.draw(layout, w, h)?;
         for slot in &layout.slots {
-            if !matches!(slot.ink, Ink::Note | Ink::Dots { .. }) {
+            if slot.ink != Ink::Note {
                 continue;
             }
             let p = &slot.placement;
@@ -138,14 +140,9 @@ impl Rasterizer {
                 for x in x0.floor() as u32..((x0 + side).ceil() as u32).min(w) {
                     let u = (x as f32 + 0.5 - x0) * 24. / side;
                     let v = (y as f32 + 0.5 - y0) * 24. / side;
-                    let distance = if let Ink::Dots { radius, spacing } = slot.ink {
-                        let x = (u - 12.).abs();
-                        x.min((x - spacing).abs()).hypot(v - 12.) - radius
-                    } else {
-                        ((u - 10.).hypot(v - 17.) - 4.)
-                            .min((u - 13.).abs().max((v - 10.).abs() - 6.) - 1.)
-                            .min((u - 15.).abs().max((v - 5.).abs() + 1.) - 3.)
-                    };
+                    let distance = ((u - 10.).hypot(v - 17.) - 4.)
+                        .min((u - 13.).abs().max((v - 10.).abs() - 6.) - 1.)
+                        .min((u - 15.).abs().max((v - 5.).abs() + 1.) - 3.);
                     let alpha = ((0.5 - distance * side / 24.).clamp(0., 1.) * 255.) as u8;
                     let at = ((y * w + x) * 4) as usize;
                     pixels[at] = alpha;
@@ -169,8 +166,8 @@ enum Packing {
 fn pack(layout: &mut LineLayout, dpr: f32, page_width: u32, packing: Packing) -> (f32, f32) {
     let mut sizes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.slots.len());
     for slot in &mut layout.slots {
-        // Rounded backgrounds and rings are drawn by the GPU without a texture.
-        if matches!(slot.ink, Ink::Ring | Ink::Pill { .. }) {
+        // Rounded backgrounds, rings and dots are drawn by the GPU without a texture.
+        if matches!(slot.ink, Ink::Ring | Ink::Dots | Ink::Pill { .. }) {
             sizes.push((0., 0., 0., 0.));
             continue;
         }

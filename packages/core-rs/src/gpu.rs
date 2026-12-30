@@ -34,11 +34,13 @@ impl Quad {
     /// border already composited over the fill. Its `uv` runs over the box in device pixels, and
     /// `ramp` is its half width, half height, corner radius and border width in those pixels.
     pub const BOX: f32 = 0.0;
-    /// Procedural arc. UVs are centred in a 24-unit square.
     pub const GRADIENT: f32 = -4.;
     pub const PLATE: f32 = -6.;
     pub const RADIAL: f32 = -5.;
+    /// Procedural arc. UVs are centred in a 24-unit square.
     pub const RING: f32 = -3.0;
+    /// Procedural dots. UV holds radius, spacing and view-box units per device pixel.
+    pub const DOTS: f32 = -7.0;
 
     /// A placed text mask with a linear ramp and no sampled weight blend.
     pub(crate) fn plain_mask(&self) -> bool {
