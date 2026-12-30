@@ -4,7 +4,7 @@ import { runReport } from "./harness";
 runReport(`
     const view = new Renderer(mount);
     view.setFonts([window.fixtureFont]);
-    const theme = direction => view.setProgram("", {
+    const theme = (direction, overrides) => view.setProgram("", {
       rules: [{conditions: [], values: {
         "--blyrics-instrumental-icon": "dots",
         "--blyrics-font-size": "48px",
@@ -23,7 +23,8 @@ runReport(`
         "--blyrics-lyric-inactive-color": "blue",
         "--blyrics-timing-offset": "0ms",
         "--blyrics-scale": "1",
-        "--blyrics-active-scale": "1"
+        "--blyrics-active-scale": "1",
+        ...overrides
       }}], playing: false, sync: "synced", host: {mode: "scroll", root: 16}
     });
     theme("inline");
@@ -34,14 +35,16 @@ runReport(`
       await wait(10);
       const image = view.snapshot();
       const data = image.getContext("2d").getImageData(0,0,image.width,image.height).data;
+      const columns=new Float32Array(image.width);
       let left=image.width, right=-1, partial=0, area=0, red=0, blue=0, max=0;
       let rx=0, ry=0, bx=0, by=0;
       for(let i=3; i<data.length; i+=4) max=Math.max(max,data[i]);
       for(let i=0; i<data.length; i+=4) {
         const a=data[i+3]/max;
+        const x=(i/4)%image.width;
+        columns[x]+=a;
         if(a>0.1 && a<0.9) partial++;
         if(a>0.5) {
-          const x=(i/4)%image.width;
           left=Math.min(left,x);
           right=Math.max(right,x);
           area++;
@@ -53,14 +56,19 @@ runReport(`
       // The number of partly covered pixels should track the combined
       // circumference of the three circles, even when the icon grows.
       const perimeter=2*Math.sqrt(3*Math.PI*area);
-      return {width:right-left+1, edge:partial/perimeter, red, blue, dx:rx/red-bx/blue, dy:ry/red-by/blue};
+      const middle=columns[Math.floor((left+right)/2)]/Math.max(...columns);
+      return {middle, width:right-left+1, edge:partial/perimeter, red, blue, dx:rx/red-bx/blue, dy:ry/red-by/blue};
     };
     const first=await sample(1.9), rest=await sample(3.7), last=await sample(5.5);
     theme("up");
     const up=await sample(4.1);
+    // At this size the blur atlas samples each dot only three texels across.
+    theme("inline", {"--blyrics-font-size":"24px", "--blyrics-line-blur":"5px 5px"});
+    const blurred=await sample(3.7);
     view.destroy();
     view.free();
     return {
+      "blur keeps the middle dot as bright as its neighbors": blurred.middle>0.9,
       "dot edges stay within a pixel during the pulse": [first,rest,last].every(s=>s.edge>0.4 && s.edge<1.15),
       "pulse increases width by eight percent": Math.abs(first.width/rest.width-1.08)<0.02,
       "fill advances across the dots": first.blue>first.red && last.red>last.blue && first.dx<0,
