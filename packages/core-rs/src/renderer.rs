@@ -1282,11 +1282,13 @@ impl View {
     /// is drawn: a host ticks many times a second, and each frame asked for redraws the whole view.
     pub fn set_snapshot(&mut self, seconds: f64, playing: bool, event_ms: f64) -> bool {
         let flipped = playing != self.manual_playing;
-        let expected = self.manual_now();
+        let wall_ms =
+            (self.manual_playing && self.manual_event_ms >= 0. || playing && event_ms >= 0.).then(js_sys::Date::now);
+        let expected = self.manual_now(wall_ms);
         self.manual_time = seconds;
         self.manual_playing = playing;
         self.manual_event_ms = event_ms;
-        let time = self.manual_now();
+        let time = self.manual_now(wall_ms);
         let moved = (time - expected).abs();
         let Some(song) = &self.song else { return false };
         if self.stage && !(playing && song.sync != SyncType::None) {
@@ -1312,11 +1314,11 @@ impl View {
     }
 
     /// The time of the player a host reports, carried on from the last report.
-    fn manual_now(&self) -> f64 {
+    fn manual_now(&self, wall_ms: Option<f64>) -> f64 {
         if !self.manual_playing || self.manual_event_ms < 0. {
             return self.manual_time;
         }
-        let elapsed = (js_sys::Date::now() - self.manual_event_ms) / 1000.;
+        let elapsed = (wall_ms.unwrap_or_else(js_sys::Date::now) - self.manual_event_ms) / 1000.;
         self.manual_time + elapsed.max(0.) * self.tick_options.rate.max(0.)
     }
 
@@ -2322,6 +2324,10 @@ impl View {
     /// Draws the frame at `now_ms`, `clock_only` if nothing but the time has changed since the last.
     /// Returns when another is wanted.
     pub fn frame(&mut self, now_ms: f64, clock_only: bool) -> Wake {
+        self.frame_at(now_ms, clock_only, None)
+    }
+
+    pub(crate) fn frame_at(&mut self, now_ms: f64, clock_only: bool, wall_ms: Option<f64>) -> Wake {
         if let Some(paint) = self.windows.paint.as_mut().filter(|_| !clock_only) {
             paint.hold = None;
         }
@@ -2408,7 +2414,7 @@ impl View {
         self.profile.lap(profile::Phase::Prepare);
         let Some(song) = self.song.take() else { return Wake::Idle };
         self.gpu.set_hdr(self.theme.hdr_requested);
-        let wake = self.frame_with(&song, now_ms);
+        let wake = self.frame_with(&song, now_ms, wall_ms);
         self.song = Some(song);
         if let Some(settle) = self.pending_refresh.take() {
             self.refresh(settle);
@@ -2503,8 +2509,8 @@ impl View {
         redraw || self.gpu.needs_page_reset() || self.ink_queue.last().is_some_and(|&(_, visible)| visible)
     }
 
-    fn frame_with(&mut self, song: &Song, now_ms: f64) -> Wake {
-        let tick = self.read_clock(song, now_ms);
+    fn frame_with(&mut self, song: &Song, now_ms: f64, wall_ms: Option<f64>) -> Wake {
+        let tick = self.read_clock(song, now_ms, wall_ms);
         // The page can move the lines under a resting pointer without an event for it.
         let hovering = self.pointer.is_some() && self.tracks_hover();
         let pointed = |view: &Self| view.windows.paint.as_ref().and_then(|window| window.scene.pointed);
@@ -2562,7 +2568,7 @@ impl View {
         moved
     }
 
-    fn read_clock(&mut self, song: &Song, now_ms: f64) -> Tick {
+    fn read_clock(&mut self, song: &Song, now_ms: f64, wall_ms: Option<f64>) -> Tick {
         let (reported, playing, rate) = match &self.media {
             Some(media) => match self.media_read {
                 Some((time, playing, rate, read_ms)) if now_ms - read_ms < MEDIA_READ_MS && now_ms >= read_ms => {
@@ -2574,7 +2580,7 @@ impl View {
                     read
                 }
             },
-            None => (self.manual_now(), self.manual_playing, self.tick_options.rate),
+            None => (self.manual_now(wall_ms), self.manual_playing, self.tick_options.rate),
         };
         let reading = self.clock.sample(reported, playing, rate, now_ms);
         if playing || reported != 0.0 {

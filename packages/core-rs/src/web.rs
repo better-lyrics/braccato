@@ -13,7 +13,22 @@ pub fn decode_web_font(data: &[u8]) -> Result<Vec<u8>, JsValue> {
 }
 
 type IdleCallback = Closure<dyn FnMut(web_sys::IdleDeadline)>;
+#[cfg(feature = "webgl")]
 type FrameCallback = Closure<dyn FnMut(f64)>;
+
+#[cfg(not(feature = "webgl"))]
+#[wasm_bindgen(raw_module = "../js/commands.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = frameCallback)]
+    fn frame_callback(win: &web_sys::Window, run: &js_sys::Function) -> js_sys::Function;
+}
+
+#[cfg(not(feature = "webgl"))]
+struct FrameCallback {
+    callback: js_sys::Function,
+    // The browser wrapper only borrows this closure.
+    _run: Closure<dyn FnMut(f64, f64, f64)>,
+}
 type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut()>);
 type IntersectionWatch = (web_sys::IntersectionObserver, Closure<dyn FnMut(js_sys::Array)>);
 
@@ -134,7 +149,11 @@ impl Shared {
         }
         let frame = self.frame.borrow();
         if let Some(closure) = frame.as_ref() {
-            if let Ok(id) = self.win.request_animation_frame(closure.as_ref().unchecked_ref()) {
+            #[cfg(feature = "webgl")]
+            let callback = closure.as_ref().unchecked_ref();
+            #[cfg(not(feature = "webgl"))]
+            let callback = &closure.callback;
+            if let Ok(id) = self.win.request_animation_frame(callback) {
                 self.scheduled.set(Some(id));
             }
         }
@@ -156,11 +175,10 @@ impl Shared {
         }
     }
 
-    fn run_frame(self: &Rc<Self>, now_ms: f64) {
+    fn run_frame(self: &Rc<Self>, now_ms: f64, started: f64, wall_ms: Option<f64>) {
         self.scheduled.set(None);
         self.view.borrow_mut().profile.begin();
-        let started = self.now.ms();
-        let wake = self.view.borrow_mut().frame(now_ms, !self.dirty.take());
+        let wake = self.view.borrow_mut().frame_at(now_ms, !self.dirty.take(), wall_ms);
         {
             let mut view = self.view.borrow_mut();
             let spent = self.now.ms() - started;
@@ -278,11 +296,23 @@ impl Renderer {
             rewatch_pixel_ratio: Cell::new(false),
         });
         let weak = Rc::downgrade(&shared);
-        *shared.frame.borrow_mut() = Some(Closure::new(move |now: f64| {
+        // The standalone WebGL fallback has no imports from the WebGPU command module.
+        #[cfg(feature = "webgl")]
+        let callback = Closure::new(move |now: f64| {
             if let Some(shared) = weak.upgrade() {
-                shared.run_frame(now);
+                shared.run_frame(now, shared.now.ms(), None);
             }
-        }));
+        });
+        #[cfg(not(feature = "webgl"))]
+        let callback = {
+            let run = Closure::new(move |now: f64, started: f64, wall_ms: f64| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.run_frame(now, started, Some(wall_ms));
+                }
+            });
+            FrameCallback { callback: frame_callback(&win, run.as_ref().unchecked_ref()), _run: run }
+        };
+        *shared.frame.borrow_mut() = Some(callback);
 
         let weak = Rc::downgrade(&shared);
         *shared.wake.borrow_mut() = Some(Closure::new(move || {

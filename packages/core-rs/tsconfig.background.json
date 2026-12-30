@@ -1,0 +1,12 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"types": ["@webgpu/types"],
+		"rootDir": "js",
+		"outDir": "dist",
+		"sourceMap": false,
+		"declaration": false,
+		"declarationMap": false
+	},
+	"include": ["js/background*.ts", "background/target/web/engine.d.ts"]
+}

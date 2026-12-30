@@ -1,0 +1,16 @@
+{
+	"compilerOptions": {
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+		"strict": true,
+		"verbatimModuleSyntax": true,
+		"isolatedModules": true,
+		"types": ["@webgpu/types"],
+		"rootDir": "web",
+		"outDir": "js",
+		"noEmitOnError": true
+	},
+	"include": ["web/**/*.ts"]
+}

@@ -27,6 +27,7 @@ const WEBGL = [
 	"--features",
 	"webgl",
 ];
+const BACKGROUND = ["--manifest-path", "background/Cargo.toml"];
 const STEPS = {
 	build: {
 		needs: ["cargo", "wasm-pack"],
@@ -40,6 +41,8 @@ const STEPS = {
 		needs: ["cargo", "rustfmt", "cargo-clippy"],
 		run: [
 			["cargo", "fmt", "--check"],
+			["cargo", "fmt", ...BACKGROUND, "--check"],
+			["cargo", "clippy", ...BACKGROUND, "--all-targets", "--", "-D", "warnings"],
 			["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
 			[
 				"cargo",
@@ -58,7 +61,10 @@ const STEPS = {
 	},
 	test: {
 		needs: ["cargo"],
-		run: [["cargo", "test", "--lib"]],
+		run: [
+			["cargo", "test", "--lib"],
+			["cargo", "test", ...BACKGROUND, "--lib"],
+		],
 	},
 };
 

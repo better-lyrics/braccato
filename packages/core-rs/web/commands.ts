@@ -1,32 +1,54 @@
 // Record a common frame in one call from Wasm. Rust selects the work, supplies
 // the instance buffers, and acquires and presents the surface.
-import { canvasPipeline } from "./pipelines.js";
+import { type Programs, canvasPipeline } from "./pipelines.js";
+
+type TextBindings = ReturnType<typeof textBindings>;
+type GlowBindings = ReturnType<typeof glowBindings>;
+type MaskBindings = ReturnType<typeof maskBindings>;
+// commands.rs supplies alternating texture and uniform buffer pairs for strips.
+type Strips = (GPUTexture | GPUBuffer)[] | undefined;
+type Background = { buffer?: GPUCommandBuffer; submitted: boolean } | null | undefined;
+type Prepare = (encoder: GPUCommandEncoder) => Background;
+
+// Sample the two clocks on entry to the frame. The animation timestamp can
+// precede the callback by several milliseconds, so it cannot time CPU work.
+export function frameCallback(win: Window, run: (now: number, started: number, wallMs: number) => void) {
+	const perf = win.performance;
+	return (now: number) => run(now, perf.now(), Date.now());
+}
 
 // Backgrounds record before glow and text so both see the current palette.
 // Both are recorded and submitted in the same task (external video textures
 // expire at its end). Each surface retains its own RAF when the other sleeps.
-let backgrounds;
-export function joinPresentation(device, prepare) {
+let backgrounds: WeakMap<GPUDevice, Prepare> | undefined;
+export function joinPresentation(device: GPUDevice, prepare: Prepare) {
 	backgrounds ??= new WeakMap();
 	if (backgrounds.has(device)) return;
 	backgrounds.set(device, prepare);
-	return () => backgrounds.delete(device);
+	return () => backgrounds!.delete(device);
 }
 
-function bind(device, program, ...resources) {
+function bind(device: GPUDevice, program: GPURenderPipeline | GPUComputePipeline, ...resources: GPUBindingResource[]) {
 	return device.createBindGroup({
 		layout: program.getBindGroupLayout(0),
 		entries: resources.map((resource, binding) => ({ binding, resource })),
 	});
 }
 
-function begin(encoder, view, keep = false) {
+function begin(encoder: GPUCommandEncoder, view: GPUTexture | GPUTextureView, keep = false) {
 	return encoder.beginRenderPass({
 		colorAttachments: [{ view, loadOp: keep ? "load" : "clear", storeOp: "store" }],
 	});
 }
 
-function draw(pass, program, group, buffer, offset, count) {
+function draw(
+	pass: GPURenderPassEncoder,
+	program: GPURenderPipeline,
+	group: GPUBindGroup,
+	buffer: GPUBuffer,
+	offset: number,
+	count: number,
+) {
 	pass.setPipeline(program);
 	pass.setBindGroup(0, group);
 	pass.setVertexBuffer(0, buffer, offset);
@@ -35,18 +57,25 @@ function draw(pass, program, group, buffer, offset, count) {
 
 // The base canvas and the strips have separate uniforms. Their groups
 // live with the corresponding page bindings, including across strip moves.
-function paintTarget(groups, encoder, texture, globals, offset, count) {
+function paintTarget(
+	groups: TextBindings,
+	encoder: GPUCommandEncoder,
+	texture: GPUTexture,
+	globals: GPUBuffer,
+	offset: number,
+	count: number,
+) {
 	const { programs, pages, atlas, buffer, targets } = groups;
 	const { device, text, line, blur } = programs;
 	let target = targets.get(globals);
 	if (!target) {
-		target = bind(device, text, { buffer: globals }, pages, line, atlas, blur, { buffer: programs.palette });
+		target = bind(device, text!, { buffer: globals }, pages, line, atlas, blur, { buffer: programs.palette });
 		targets.set(globals, target);
 	}
 	// A texture attachment saves a JS view object on each presentation.
 	// Older implementations reject it during Web IDL conversion, before
 	// recording any commands. Retry on the same encoder, once per device.
-	let pass;
+	let pass: GPURenderPassEncoder;
 	try {
 		pass = begin(encoder, programs.needsView ? texture.createView() : texture);
 	} catch (error) {
@@ -54,15 +83,24 @@ function paintTarget(groups, encoder, texture, globals, offset, count) {
 		programs.needsView = true;
 		pass = begin(encoder, texture.createView());
 	}
-	draw(pass, text, target, buffer, offset, count);
+	draw(pass, text!, target, buffer, offset, count);
 	pass.end();
 }
 
-function present(groups, encoder, texture, globals, rest, offset, count, background) {
+function present(
+	groups: TextBindings,
+	encoder: GPUCommandEncoder,
+	texture: GPUTexture,
+	globals: GPUBuffer,
+	rest: Strips,
+	offset: number,
+	count: number,
+	background: Background,
+) {
 	paintTarget(groups, encoder, texture, globals, offset, count);
 	if (rest) {
 		for (let i = 0; i < rest.length; i += 2) {
-			paintTarget(groups, encoder, rest[i], rest[i + 1], offset, count);
+			paintTarget(groups, encoder, rest[i] as GPUTexture, rest[i + 1] as GPUBuffer, offset, count);
 		}
 	}
 	const { device } = groups.programs;
@@ -71,36 +109,59 @@ function present(groups, encoder, texture, globals, rest, offset, count, backgro
 	if (background) background.submitted = true;
 }
 
-export function textBindings(programs, pages, atlas, buffer) {
-	return { programs, pages, atlas, buffer, targets: new Map() };
+export function textBindings(programs: Programs, pages: GPUTextureView, atlas: GPUTextureView, buffer: GPUBuffer) {
+	return { programs, pages, atlas, buffer, targets: new Map<GPUBuffer, GPUBindGroup>() };
 }
 
 // The canvas samples `atlas`. If that isn't where the glows are written, `to`
 // is its texture and submitBatch gets the rectangles to copy there.
-export function glowBindings(programs, pages, atlas, buffer, plain, size, result, from, to) {
+export function glowBindings(
+	programs: Programs,
+	pages: GPUTextureView,
+	atlas: GPUTextureView,
+	buffer: GPUBuffer,
+	plain: boolean,
+	size: number,
+	result: GPUTextureView,
+	from: GPUTexture,
+	to?: GPUTexture,
+) {
 	const { device, line } = programs;
-	const glow = programs.glow[Number(plain)];
+	const glow = programs.glow[Number(plain)]!;
 	const source = bind(device, glow, { buffer, size }, pages, line, result, { buffer: programs.palette });
 	return { ...textBindings(programs, pages, atlas, buffer), glow, source, from, to };
 }
 
-function dispatchGlow(groups, encoder, tiles, copies) {
+function dispatchGlow(groups: GlowBindings, encoder: GPUCommandEncoder, tiles: number, copies?: Uint32Array) {
 	const { glow, source, from, to } = groups;
 	const compute = encoder.beginComputePass();
 	compute.setPipeline(glow);
 	compute.setBindGroup(0, source);
 	compute.dispatchWorkgroups(tiles);
 	compute.end();
-	for (let i = 0; i < copies?.length; i += 6) {
+	if (!copies) return;
+	for (let i = 0; i < copies.length; i += 6) {
 		encoder.copyTextureToTexture(
 			{ texture: from, origin: [copies[i], copies[i + 1]] },
-			{ texture: to, origin: [copies[i + 2], copies[i + 3]] },
+			{ texture: to!, origin: [copies[i + 2], copies[i + 3]] },
 			[copies[i + 4], copies[i + 5]],
 		);
 	}
 }
 
-export function submitBatch(groups, kind, hdr, texture, globals, rest, pointer, length, tiles, copies, count) {
+export function submitBatch(
+	groups: (TextBindings & { source?: never }) | GlowBindings,
+	kind: number,
+	hdr: boolean,
+	texture: GPUTexture,
+	globals: GPUBuffer,
+	rest: Strips,
+	pointer: number,
+	length: number,
+	tiles: number,
+	copies: Uint32Array | undefined,
+	count: number,
+) {
 	const { programs, buffer } = groups;
 	const { device, stride } = programs;
 	programs.text = canvasPipeline(programs, kind, hdr);
@@ -112,11 +173,22 @@ export function submitBatch(groups, kind, hdr, texture, globals, rest, pointer, 
 	device.queue.writeBuffer(buffer, 0, groups.programs.memory.buffer, pointer, length);
 	const encoder = device.createCommandEncoder();
 	const background = backgrounds?.get(device)?.(encoder);
-	if (tiles) dispatchGlow(groups, encoder, tiles, copies);
+	if (tiles) dispatchGlow(groups as GlowBindings, encoder, tiles, copies);
 	present(groups, encoder, texture, globals, rest, groups.source ? length - count * stride : 0, count, background);
 }
 
-export function maskBindings(programs, pages, buffer, edges, atlas, scratch, globals, empty, layers, pageTexture) {
+export function maskBindings(
+	programs: Programs,
+	pages: GPUTextureView,
+	buffer: GPUBuffer,
+	edges: GPUBuffer,
+	atlas: GPUTextureView,
+	scratch: GPUTextureView,
+	globals: GPUBuffer,
+	empty: GPUTextureView,
+	layers: GPUTextureView[][],
+	pageTexture: GPUTexture & { readonly format: keyof Programs["pages"] },
+) {
 	const { device, line, blur, compose, filter } = programs;
 	const { masks, reducer } = programs.pages[pageTexture.format];
 	const viewport = { buffer: globals };
@@ -136,13 +208,13 @@ export function maskBindings(programs, pages, buffer, edges, atlas, scratch, glo
 		pageTexture,
 		masks,
 		reducer,
-		finer: [],
+		finer: [] as GPUBindGroup[],
 	};
 }
 
 // After the layer/start/count triples, each mip update carries its
 // level, layer and scissor rectangle. Adjacent draws share one pass.
-function downsample(groups, encoder, ranges, start) {
+function downsample(groups: MaskBindings, encoder: GPUCommandEncoder, ranges: Uint32Array, start: number) {
 	let i = start;
 	const { programs, layers, pageTexture, reducer, finer } = groups;
 	const { device } = programs;
@@ -171,26 +243,26 @@ function downsample(groups, encoder, ranges, start) {
 }
 
 export function submitMasks(
-	groups,
-	kind,
-	hdr,
-	texture,
-	globals,
-	rest,
-	pointer,
-	length,
-	edgesPtr,
-	edgesLength,
-	offset,
-	ranges,
-	lineCount,
-	glow,
-	tiles,
-	copies,
-	count,
-	sources,
-	dirty,
-	partial,
+	groups: MaskBindings,
+	kind: number,
+	hdr: boolean,
+	texture: GPUTexture,
+	globals: GPUBuffer,
+	rest: Strips,
+	pointer: number,
+	length: number,
+	edgesPtr: number,
+	edgesLength: number,
+	offset: number,
+	ranges: Uint32Array,
+	lineCount: number,
+	glow: GlowBindings | undefined,
+	tiles: number,
+	copies: Uint32Array | undefined,
+	count: number,
+	sources: number,
+	dirty: number,
+	partial: boolean,
 ) {
 	const { programs, buffer, edges, atlas, scratch, masks, coverage, jobs, across, down } = groups;
 	const { device, stride, region, compose, clear, filter } = programs;

@@ -2,9 +2,19 @@
 // renderer, which owns the DOM, the canvas and the clock. Properties written before the element
 // connects (or before the wasm has loaded) are kept and applied once the renderer exists.
 
+import type {
+	Lyric,
+	BraccatoLyricsElement as LyricsElement,
+	LyricsElementDecorations,
+	LyricsElementHost,
+	LyricsElementOptions,
+	LyricsElementTickOptions,
+	LyricsErrorDetail,
+	LyricsLayout,
+} from "../js/element.js";
 import { Renderer } from "../pkg/braccato_core_rs.js";
 import { recoverGpu } from "./fallback.js";
-import { newView } from "./fonts.js";
+import { type AutomaticFonts, newView } from "./fonts.js";
 import { load } from "./renderer.js";
 
 export { load };
@@ -23,26 +33,26 @@ const UPGRADED = [
 	"layout",
 	"decorations",
 	"source",
-];
+] as const;
 
-export class BraccatoLyricsElement extends HTMLElement {
+export class BraccatoLyricsElement extends HTMLElement implements LyricsElement {
 	static observedAttributes = OBSERVED;
 
-	#renderer = null;
-	#lyrics = null;
-	#lyricsOptions = {};
-	#source = null;
-	#media = null;
+	#renderer: Renderer | null = null;
+	#lyrics: Lyric[] | null = null;
+	#lyricsOptions: LyricsElementOptions = {};
+	#source: LyricsElement["source"] = null;
+	#media: HTMLMediaElement | null = null;
 	#currentTime = 0;
 	#playing = false;
-	#tickOptions = {};
+	#tickOptions: LyricsElementTickOptions = {};
 	#theme = "";
-	#fonts;
-	#automatic;
-	#host = {};
+	#fonts: Uint8Array[] | undefined;
+	#automatic: AutomaticFonts | undefined;
+	#host: LyricsElementHost = {};
 	#decorations = { translations: true, romanizations: true };
-	#layout = "scroll";
-	#connecting = null;
+	#layout: LyricsLayout = "scroll";
+	#connecting: symbol | null = null;
 
 	connectedCallback() {
 		// A page that writes these before `customElements.define` (a lazily imported element) leaves
@@ -50,8 +60,8 @@ export class BraccatoLyricsElement extends HTMLElement {
 		for (const name of UPGRADED) {
 			if (!Object.hasOwn(this, name)) continue;
 			const value = this[name];
-			delete this[name];
-			this[name] = value;
+			delete (this as Partial<LyricsElement>)[name];
+			(this as Record<typeof name, unknown>)[name] = value;
 		}
 		// A disconnect, or a later connect, while the wasm loads makes this connect stale.
 		const generation = Symbol();
@@ -71,9 +81,9 @@ export class BraccatoLyricsElement extends HTMLElement {
 		);
 	}
 
-	#recover;
+	#recover: EventListener | undefined;
 
-	#create(Backend) {
+	#create(Backend: typeof Renderer) {
 		try {
 			const created = newView(Backend, this, this.#fonts);
 			this.#renderer = created.renderer;
@@ -87,7 +97,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 
 	disconnectedCallback() {
 		this.#connecting = null;
-		this.removeEventListener("braccato:error", this.#recover, true);
+		this.removeEventListener("braccato:error", this.#recover!, true);
 		this.#release();
 	}
 
@@ -99,7 +109,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 		this.#renderer = null;
 	}
 
-	attributeChangedCallback(name, _old, value) {
+	attributeChangedCallback(name: string, _old: string | null, value: string | null) {
 		switch (name) {
 			case "source":
 				this.source = value;
@@ -122,7 +132,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	}
 
 	#applyAll() {
-		const renderer = this.#renderer;
+		const renderer = this.#renderer!;
 		if (this.#fonts?.length) this.fonts = this.#fonts;
 		renderer.setLayout(this.#layout);
 		renderer.setScrollElement(this.#host.getScrollElement?.() ?? null);
@@ -148,8 +158,8 @@ export class BraccatoLyricsElement extends HTMLElement {
 		// The element's own document and window: in an iframe or a Picture-in-Picture window, a
 		// selector names that document's player, and its media elements are that window's class.
 		const view = this.ownerDocument.defaultView;
-		const isMedia = (node) => view !== null && node instanceof view.HTMLMediaElement;
-		let media = null;
+		const isMedia = (node: unknown): node is HTMLMediaElement => view !== null && node instanceof view.HTMLMediaElement;
+		let media: Element | null = null;
 		if (typeof this.#source === "string") {
 			media = this.isConnected ? this.ownerDocument.querySelector(this.#source) : null;
 			if (this.#source && !media) this.#emitError("source", new Error(`No element matches ${this.#source}`));
@@ -160,7 +170,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 		this.#renderer?.setMedia(this.#media);
 	}
 
-	#emitError(phase, error) {
+	#emitError(phase: LyricsErrorDetail["phase"], error: unknown) {
 		queueMicrotask(() =>
 			this.dispatchEvent(
 				new CustomEvent("braccato:error", { bubbles: true, composed: true, detail: { phase, error } }),
@@ -172,7 +182,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get lyrics() {
 		return this.#lyrics;
 	}
-	set lyrics(value) {
+	set lyrics(value: Lyric[] | null) {
 		this.#lyrics = value;
 		this.#applyLyrics();
 	}
@@ -181,7 +191,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get lyricsOptions() {
 		return this.#lyricsOptions;
 	}
-	set lyricsOptions(value) {
+	set lyricsOptions(value: LyricsElementOptions) {
 		this.#lyricsOptions = value ?? {};
 	}
 
@@ -189,7 +199,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get source() {
 		return this.#source;
 	}
-	set source(value) {
+	set source(value: LyricsElement["source"]) {
 		this.#source = value ?? null;
 		this.#bindSource();
 	}
@@ -202,7 +212,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get currentTime() {
 		return this.#currentTime;
 	}
-	set currentTime(value) {
+	set currentTime(value: number) {
 		this.#currentTime = Number(value) || 0;
 		this.#renderer?.setTime(this.#currentTime, this.#playing);
 	}
@@ -210,7 +220,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get playing() {
 		return this.#playing;
 	}
-	set playing(value) {
+	set playing(value: boolean) {
 		this.#playing = Boolean(value);
 		this.#renderer?.setTime(this.#currentTime, this.#playing);
 	}
@@ -222,7 +232,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get tickOptions() {
 		return this.#tickOptions;
 	}
-	set tickOptions(value) {
+	set tickOptions(value: LyricsElementTickOptions) {
 		this.#tickOptions = value ?? {};
 		this.#renderer?.setTickOptions(this.#tickOptions);
 	}
@@ -231,7 +241,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get theme() {
 		return this.#theme;
 	}
-	set theme(value) {
+	set theme(value: string) {
 		this.#theme = String(value ?? "");
 		this.#renderer?.setTheme(this.#theme);
 		this.#automatic?.theme(this.#theme);
@@ -241,16 +251,16 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get host() {
 		return this.#host;
 	}
-	set host(value) {
+	set host(value: LyricsElementHost) {
 		this.#host = value ?? {};
 		this.#renderer?.setScrollElement(this.#host.getScrollElement?.() ?? null);
 	}
 
 	/** `"stage"` shows only the lines being sung, bottom-anchored; anything else scrolls. */
-	get layout() {
+	get layout(): LyricsLayout {
 		return this.#layout;
 	}
-	set layout(value) {
+	set layout(value: string | null) {
 		this.#layout = value === "stage" ? "stage" : "scroll";
 		this.#renderer?.setLayout(this.#layout);
 	}
@@ -259,7 +269,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get decorations() {
 		return { ...this.#decorations };
 	}
-	set decorations(value) {
+	set decorations(value: LyricsElementDecorations) {
 		this.#decorations = { translations: Boolean(value?.translations), romanizations: Boolean(value?.romanizations) };
 		if (this.#lyrics) this.#automatic?.song(this.#lyrics, this.#lyricsOptions.noLyrics, this.#decorations);
 		this.#renderer?.setDecorations(this.#decorations.translations, this.#decorations.romanizations);
@@ -268,7 +278,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 	get fonts() {
 		return this.#fonts ?? [];
 	}
-	set fonts(files) {
+	set fonts(files: Uint8Array[]) {
 		try {
 			if (this.#renderer) {
 				this.#renderer.setFonts(files);
@@ -284,7 +294,7 @@ export class BraccatoLyricsElement extends HTMLElement {
 		return this.#renderer;
 	}
 
-	get status() {
+	get status(): LyricsElement["status"] {
 		return this.#renderer ? "rendering" : "idle";
 	}
 
@@ -300,5 +310,5 @@ export class BraccatoLyricsElement extends HTMLElement {
 /** Defines the element under `tag` (default `braccato-lyrics`) unless something already holds it. */
 export function defineLyricsElement(tag = "braccato-lyrics") {
 	if (!customElements.get(tag)) customElements.define(tag, class extends BraccatoLyricsElement {});
-	return customElements.get(tag);
+	return customElements.get(tag) as typeof BraccatoLyricsElement;
 }

@@ -44,7 +44,8 @@
 	"files": [
 		"EXPRESSIVE.md",
 		"fonts/OFL.txt",
-		"js",
+		"js/*.js",
+		"js/*.d.ts",
 		"pkg/*.js",
 		"pkg/*.wasm",
 		"pkg/*.d.ts",
@@ -59,11 +60,14 @@
 		"@braccato/types": "workspace:^"
 	},
 	"devDependencies": {
-		"@braccato/core-dom": "workspace:*"
+		"@braccato/core-dom": "workspace:*",
+		"@webgpu/types": "^0.1.74",
+		"typescript": "^5.7.3"
 	},
 	"scripts": {
 		"build": "node scripts/shared.mjs && node scripts/run.mjs build",
-		"build:profiling": "node scripts/run.mjs build:profiling",
+		"build:profiling": "node scripts/shared.mjs && node scripts/run.mjs build:profiling",
+		"typecheck": "tsc -p tsconfig.web.json --noEmit",
 		"lint": "node scripts/run.mjs lint",
 		"test": "node scripts/run.mjs test"
 	}

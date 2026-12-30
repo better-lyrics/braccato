@@ -5,8 +5,10 @@
 //
 // Runs without Rust, so a contributor without it still gets these; the wasm build after it skips.
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { buildBackground } from "./background.mjs";
+import { buildWeb } from "./web.mjs";
 
 const from = fileURLToPath(new URL("../../core/dist/", import.meta.url));
 const to = fileURLToPath(new URL("../dist/", import.meta.url));
@@ -23,12 +25,5 @@ for (const leaf of LEAVES) {
 }
 cpSync(`${from}styles`, `${to}styles`, { recursive: true });
 
-const background = readFileSync(new URL("../js/background.js", import.meta.url), "utf8");
-const wgsl = ["background", "color"]
-	.map((name) => readFileSync(new URL(`../src/shaders/${name}.wgsl`, import.meta.url), "utf8"))
-	.join("\n");
-writeFileSync(
-	`${to}background.js`,
-	background.replace('"__BACKGROUND_WGSL__"', () => JSON.stringify(wgsl)),
-);
-cpSync(new URL("../js/background-gl.js", import.meta.url), `${to}background-gl.js`);
+buildWeb();
+buildBackground();

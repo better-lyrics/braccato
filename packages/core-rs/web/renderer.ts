@@ -7,16 +7,31 @@
 // back to it; and decorations are hung on a line by this module's `injectTranslation` and
 // `injectRomanization` rather than written into its element.
 
+import type { LineClickDetail, ScrollStateDetail, StageLayoutDetail } from "../js/element.js";
+import type {
+	AnimationTickStatus,
+	FontOptions,
+	LineData,
+	Lyric,
+	LyricPart,
+	LyricSyncType,
+	LyricsRenderer,
+	LyricsRendererOptions,
+	PartData,
+	SetLyricsOptions,
+	TickOptions,
+	WasmSource,
+} from "../js/renderer.js";
 import init, { initSync, Renderer, acquireBackground } from "../pkg/braccato_core_rs.js";
 import { joinPresentation } from "./commands.js";
 import { configureFallback, recoverGpu } from "./fallback.js";
-import { configureFonts, newView } from "./fonts.js";
+import { type AutomaticFonts, configureFonts, newView } from "./fonts.js";
 
 export { decodeWebFont } from "../pkg/braccato_core_rs.js";
 
 // -- Loading --------------------------------------------
 
-let ready = null;
+let ready: Promise<void> | null = null;
 let loaded = false;
 
 /**
@@ -24,7 +39,7 @@ let loaded = false;
  * to this module), a `Response`, bytes or a compiled `WebAssembly.Module`. Resolves once renderers can
  * be created; later calls return the same promise.
  */
-export function load(source, fonts, webglModule) {
+export function load(source?: WasmSource, fonts?: FontOptions, webglModule?: string) {
 	configureFallback(webglModule);
 	ready ??= init(source === undefined ? undefined : { module_or_path: source }).then(() => {
 		loaded = true;
@@ -33,7 +48,7 @@ export function load(source, fonts, webglModule) {
 }
 
 /** Loads the wasm from bytes or a compiled module without waiting. */
-export function loadSync(module, fonts, webglModule) {
+export function loadSync(module: BufferSource | WebAssembly.Module, fonts?: FontOptions, webglModule?: string) {
 	configureFallback(webglModule);
 	if (!loaded) {
 		initSync({ module });
@@ -49,12 +64,32 @@ export function isLoaded() {
 }
 
 // The optional background module uses the same initialized Wasm instance.
-load.acquireBackground = Object.assign((canvas) => acquireBackground(canvas), { joinPresentation });
+load.acquireBackground = Object.assign((canvas: HTMLCanvasElement) => acquireBackground(canvas), { joinPresentation });
 
 // -- Module-wide state --------------------------------------------
 
 /** Every renderer not yet destroyed. */
-const live = new Set();
+const live = new Set<View>();
+
+interface View {
+	indexOf(element: Element): number;
+	timing(element: HTMLElement, part?: number): Float64Array | [number, number];
+	setStart(element: HTMLElement, part: number | undefined, value: number): void;
+	hangTranslation(index: number, text: string | null, language?: string): boolean;
+	hangRomanization(index: number, text: string | null, timed?: LyricPart[] | null): boolean;
+	resetClock(): void;
+	canvas(): HTMLCanvasElement | null;
+	ownsCanvas(canvas: HTMLCanvasElement): boolean;
+	container(): HTMLElement | null;
+	snapshot(): HTMLCanvasElement | null;
+	resumeAutoscroll(): void;
+}
+
+// Replayed in insertion order when the GPU backend changes.
+type Edit =
+	| ["setStart", number, number | undefined, number]
+	| ["hangTranslation", number, string | undefined, string | undefined]
+	| ["hangRomanization", number, string | undefined, LyricPart[] | null];
 
 /** The last player snapshot any renderer here was ticked with, as core keeps it. */
 const NO_SNAPSHOT = -1;
@@ -73,7 +108,7 @@ export function resumeAllAutoscroll() {
 	for (const view of live) view.resumeAutoscroll();
 }
 
-function owner(lyricElement) {
+function owner(lyricElement: Element) {
 	for (const view of live) {
 		const index = view.indexOf(lyricElement);
 		if (index >= 0) return { view, index };
@@ -86,7 +121,7 @@ function owner(lyricElement) {
  * renderer here draws on it. For a host that clones the page to animate it away: a WebGPU canvas
  * clones blank.
  */
-export function snapshotCanvas(canvas) {
+export function snapshotCanvas(canvas: HTMLCanvasElement) {
 	for (const view of live) {
 		if (view.ownsCanvas(canvas)) return view.snapshot();
 	}
@@ -94,7 +129,7 @@ export function snapshotCanvas(canvas) {
 }
 
 /** The canvas the renderer that built `container` draws on, or null. */
-export function canvasFor(container) {
+export function canvasFor(container: HTMLElement) {
 	for (const view of live) {
 		if (view.container() === container) return view.canvas();
 	}
@@ -102,13 +137,13 @@ export function canvasFor(container) {
 }
 
 /** Whether `lyricElement` is a line one of this module's renderers built. */
-export function ownsLine(lyricElement) {
+export function ownsLine(lyricElement: Element) {
 	return owner(lyricElement) !== null;
 }
 
 // -- Decorations --------------------------------------------
 
-function normalizeLanguage(language) {
+function normalizeLanguage(language?: string | null) {
 	if (!language || language === "auto" || language === "und") return "";
 	try {
 		return Intl.getCanonicalLocales(language.trim().replaceAll("_", "-"))[0] ?? "";
@@ -118,25 +153,31 @@ function normalizeLanguage(language) {
 }
 
 /** Hangs a translation on a line. A translation that only repeats the line is not shown. */
-export function injectTranslation(_doc, lyricElement, text, language) {
+export function injectTranslation(_doc: Document, lyricElement: HTMLElement, text: string, language?: string | null) {
 	const match = owner(lyricElement);
 	if (match) match.view.hangTranslation(match.index, text, normalizeLanguage(language));
 }
 
 /** Hangs a romanization on a line, swept by `timedRomanization` when it has timed parts. */
-export function injectRomanization(_doc, lyricElement, _lineData, text, timedRomanization = null) {
+export function injectRomanization(
+	_doc: Document,
+	lyricElement: HTMLElement,
+	_lineData: unknown,
+	text: string,
+	timedRomanization: LyricPart[] | null = null,
+) {
 	const match = owner(lyricElement);
 	if (match) match.view.hangRomanization(match.index, text, timedRomanization);
 }
 
 /** Takes a line's translation off. Answers whether it had one. */
-export function removeTranslation(lyricElement) {
+export function removeTranslation(lyricElement: HTMLElement) {
 	const match = owner(lyricElement);
 	return match ? match.view.hangTranslation(match.index, null) : false;
 }
 
 /** Takes a line's romanization off. Answers whether it had one. */
-export function removeRomanization(lyricElement, _lineData) {
+export function removeRomanization(lyricElement: HTMLElement, _lineData?: unknown) {
 	const match = owner(lyricElement);
 	return match ? match.view.hangRomanization(match.index, null) : false;
 }
@@ -147,15 +188,15 @@ export function removeRomanization(lyricElement, _lineData) {
 // `time` and `duration` read it, and writing `time` moves the line or part. The other fields exist
 // so code that sets them keeps working, and mean nothing to this renderer.
 
-class PartRecord {
-	#view;
-	#line;
-	#index;
-	#handle;
-	text;
-	animations = [];
+class PartRecord implements PartData {
+	#view: View;
+	#line: LineRecord;
+	#index: number;
+	#handle: HTMLSpanElement | undefined;
+	text: string;
+	animations: Animation[] = [];
 
-	constructor(view, line, index, text) {
+	constructor(view: View, line: LineRecord, index: number, text: string) {
 		this.#view = view;
 		this.#line = line;
 		this.#index = index;
@@ -175,7 +216,7 @@ class PartRecord {
 	get time() {
 		return this.#view.timing(this.#line.lyricElement, this.#index)[0];
 	}
-	set time(value) {
+	set time(value: number) {
 		this.#view.setStart(this.#line.lyricElement, this.#index, value);
 	}
 	get duration() {
@@ -183,10 +224,10 @@ class PartRecord {
 	}
 }
 
-class LineRecord {
-	#view;
-	lyricElement;
-	parts = [];
+class LineRecord implements LineData {
+	#view: View;
+	lyricElement: HTMLElement;
+	parts: PartRecord[] = [];
 	isScrolled = false;
 	isAnimationPlayStatePlaying = false;
 	accumulatedOffsetMs = 0;
@@ -195,15 +236,15 @@ class LineRecord {
 	isSelected = false;
 	height = -1;
 	position = -1;
-	decorations = new Map();
-	animations = [];
+	decorations = new Map<HTMLElement, number>();
+	animations: Animation[] = [];
 
-	constructor(view, element) {
+	constructor(view: View, element: HTMLElement) {
 		this.#view = view;
 		this.lyricElement = element;
 	}
 
-	setParts(words) {
+	setParts(words: string[]) {
 		for (let i = 0; i < words.length; i++) {
 			if (this.parts[i]?.text !== words[i]) this.parts[i] = new PartRecord(this.#view, this, i, words[i]);
 		}
@@ -213,7 +254,7 @@ class LineRecord {
 	get time() {
 		return this.#view.timing(this.lyricElement)[0];
 	}
-	set time(value) {
+	set time(value: number) {
 		this.#view.setStart(this.lyricElement, undefined, value);
 	}
 	get duration() {
@@ -228,14 +269,14 @@ const SCROLLABLE_OVERFLOW = new Set(["auto", "scroll"]);
 
 function noop() {}
 
-function findScrollElement(win, mount) {
+function findScrollElement(win: Window, mount: HTMLElement | null) {
 	for (let element = mount; element; element = element.parentElement) {
 		if (SCROLLABLE_OVERFLOW.has(win.getComputedStyle(element).overflowY)) return element;
 	}
 	return mount?.ownerDocument.scrollingElement ?? null;
 }
 
-function resolveTickOptions(options) {
+function resolveTickOptions(options: Partial<TickOptions>) {
 	return {
 		eventCreationTime: options.eventCreationTime ?? NO_SNAPSHOT,
 		isPlaying: Boolean(options.isPlaying),
@@ -253,55 +294,59 @@ function resolveTickOptions(options) {
  * A lyrics view with `@braccato/core`'s `LyricsRenderer` interface, drawn by the Rust renderer.
  * `load()` must have resolved first.
  */
-export function createLyricsRenderer(rendererOptions) {
+export function createLyricsRenderer(rendererOptions: LyricsRendererOptions): LyricsRenderer {
 	if (!loaded) throw new Error("@braccato/core: call load() before createLyricsRenderer()");
 	const doc = rendererOptions.document;
-	const win = rendererOptions.window;
+	const win = rendererOptions.window as Window & typeof globalThis;
 	const layout = rendererOptions.layout ?? "scroll";
 	const given = rendererOptions.host ?? {};
 	let mount = rendererOptions.mount ?? null;
-	let rust = null;
+	let rust: Renderer | null = null;
 	let Backend = Renderer;
-	let song;
-	let tickOptions;
-	const edits = new Map();
+	let song: { lyrics: Lyric[]; options: SetLyricsOptions } | null;
+	let tickOptions: ReturnType<typeof resolveTickOptions> | undefined;
+	const edits = new Map<string, Edit>();
 	const recover = recoverGpu((Fallback) => {
 		if (destroyed) return;
 		cancelPreparation();
 		Backend = Fallback;
 		automatic?.stop();
-		rust.destroy();
-		rust.free();
-		rust = null;
+		rust!.destroy();
+		rust!.free();
+		// ensure() below can assign a new renderer through the closure.
+		rust = null as Renderer | null;
 		recordsGeneration = -1;
 		if (!attached || !song) return;
-		ensure(mount);
+		ensure(mount!);
 		applySong();
-		for (const [method, ...args] of edits.values()) rust[method](...args);
-		if (tickOptions) rust.setTickOptions(tickOptions);
-		if (sent) rust.setSnapshot(sent.timeS, sent.isPlaying, sent.eventCreationTime);
-		rust.setHidden(!host.isViewVisible());
+		for (const [method, ...args] of edits.values()) {
+			// The tuple pairs each method with its arguments before destructuring.
+			(rust![method] as (...values: typeof args) => void)(...args);
+		}
+		if (tickOptions) rust!.setTickOptions(tickOptions);
+		if (sent) rust!.setSnapshot(sent.timeS, sent.isPlaying, sent.eventCreationTime);
+		rust!.setHidden(!host.isViewVisible());
 	});
-	let automatic;
+	let automatic: AutomaticFonts | undefined;
 
 	let attached = false;
 	let destroyed = false;
-	let listening = null;
-	let scrollElement;
+	let listening: HTMLElement | null = null;
+	let scrollElement: Element | null | undefined;
 	let tickKey = "";
-	let records = [];
+	let records: LineRecord[] = [];
 	let recordsGeneration = -1;
-	let pendingPosition = null;
-	let lastCss = null;
-	let program;
+	let pendingPosition: { isTicking: () => boolean; retick: () => void; frame: number } | null = null;
+	let lastCss: string | null = null;
+	let program: Parameters<LyricsRenderer["setTheme"]>[1];
 	function applyTheme() {
 		if (!rust || lastCss === null) return;
 		if (program) rust.setProgram(lastCss, program);
 		else rust.setTheme(lastCss);
 	}
 
-	let walkedMount;
-	let walkedScrollElement = null;
+	let walkedMount: HTMLElement | null | undefined;
+	let walkedScrollElement: Element | null = null;
 	const host = {
 		isViewVisible: given.isViewVisible ?? (() => true),
 		isLoaderActive: given.isLoaderActive ?? (() => false),
@@ -318,28 +363,28 @@ export function createLyricsRenderer(rendererOptions) {
 		setResumeAffordanceVisible: given.setResumeAffordanceVisible ?? noop,
 		seek:
 			given.seek ??
-			((timeS) => mount?.dispatchEvent(new win.CustomEvent(SEEK_EVENT, { detail: timeS, bubbles: true }))),
+			((timeS: number) => mount?.dispatchEvent(new win.CustomEvent(SEEK_EVENT, { detail: timeS, bubbles: true }))),
 		log: given.log ?? noop,
 		onStageLayout: given.onStageLayout,
 	};
 
-	const onEvent = (event) => {
-		const detail = event.detail ?? {};
+	const onEvent = (event: Event) => {
+		const detail = (event as CustomEvent<LineClickDetail | ScrollStateDetail | StageLayoutDetail>).detail ?? {};
 		switch (event.type) {
 			case "braccato:line-click":
-				host.seek(detail.timeS);
+				host.seek((detail as LineClickDetail).timeS);
 				break;
 			case "braccato:scroll-state":
-				host.setResumeAffordanceVisible(Boolean(detail.userScrolling));
+				host.setResumeAffordanceVisible(Boolean((detail as ScrollStateDetail).userScrolling));
 				break;
 			case "braccato:stage-layout":
-				host.onStageLayout?.(detail.box ?? null);
+				host.onStageLayout?.((detail as StageLayoutDetail).box ?? null);
 				break;
 		}
 	};
 	const EVENTS = ["braccato:line-click", "braccato:scroll-state", "braccato:stage-layout"];
 
-	function listenOn(element) {
+	function listenOn(element: HTMLElement) {
 		if (listening === element) return;
 		listening?.removeEventListener("braccato:error", recover, true);
 		for (const name of EVENTS) listening?.removeEventListener(name, onEvent);
@@ -352,11 +397,11 @@ export function createLyricsRenderer(rendererOptions) {
 		const element = host.getScrollElement() ?? null;
 		if (element !== scrollElement) {
 			scrollElement = element;
-			rust.setScrollElement(element);
+			rust!.setScrollElement(element);
 		}
 	}
 
-	function ensure(nextMount) {
+	function ensure(nextMount: HTMLElement) {
 		if (rust && nextMount.ownerDocument !== doc) {
 			throw new Error("@braccato/core: a renderer stays in the document it was created for");
 		}
@@ -400,7 +445,7 @@ export function createLyricsRenderer(rendererOptions) {
 		if (generation === recordsGeneration) return records;
 		recordsGeneration = generation;
 		const byElement = new Map(records.map((record) => [record.lyricElement, record]));
-		records = rust.lineElements().map(({ element, parts }) => {
+		records = rust.lineElements().map(({ element, parts }: { element: HTMLElement; parts: string[] }) => {
 			const record = byElement.get(element) ?? new LineRecord(view, element);
 			record.setParts(parts);
 			return record;
@@ -409,36 +454,36 @@ export function createLyricsRenderer(rendererOptions) {
 		return records;
 	}
 
-	function indexOf(lyricElement) {
+	function indexOf(lyricElement: Element) {
 		return rust && attached ? rust.lineIndex(lyricElement) : -1;
 	}
 
 	/** The snapshot last handed to Rust. */
-	let sent = null;
+	let sent: typeof snapshot | null = null;
 
 	// What the records and the module-level helpers reach this renderer through.
-	const view = {
+	const view: View = {
 		indexOf,
 		timing(lyricElement, part) {
 			const index = indexOf(lyricElement);
-			return (index >= 0 && rust.timing(index, part)) || [0, 0];
+			return (index >= 0 && rust!.timing(index, part)) || [0, 0];
 		},
 		setStart(lyricElement, part, value) {
 			const index = indexOf(lyricElement);
 			if (index >= 0 && Number.isFinite(value)) {
-				rust.setStart(index, part, value);
+				rust!.setStart(index, part, value);
 				edits.set(`time:${index}:${part}`, ["setStart", index, part, value]);
 			}
 		},
 		hangTranslation(index, text, language) {
 			automatic?.decoration(text);
 			edits.set(`hangTranslation:${index}`, ["hangTranslation", index, text ?? undefined, language ?? undefined]);
-			return rust.hangTranslation(index, text ?? undefined, language ?? undefined);
+			return rust!.hangTranslation(index, text ?? undefined, language ?? undefined);
 		},
 		hangRomanization(index, text, timed) {
 			automatic?.decoration(text);
 			edits.set(`hangRomanization:${index}`, ["hangRomanization", index, text ?? undefined, timed ?? null]);
-			return rust.hangRomanization(index, text ?? undefined, timed ?? null);
+			return rust!.hangRomanization(index, text ?? undefined, timed ?? null);
 		},
 		resetClock() {
 			sent = null;
@@ -462,7 +507,7 @@ export function createLyricsRenderer(rendererOptions) {
 	};
 	live.add(view);
 
-	function tick(currentTimeS, options) {
+	function tick(currentTimeS: number, options: TickOptions): AnimationTickStatus {
 		if (destroyed) return "lyrics-missing";
 		const resolved = resolveTickOptions(options ?? {});
 		snapshot.timeS = currentTimeS;
@@ -519,24 +564,26 @@ export function createLyricsRenderer(rendererOptions) {
 
 	// Only the next song may use idle time. Never force speculative work onto a
 	// busy frame with a timeout. setLyrics can consume a partially prepared song.
-	let pending = null;
+	type Preparation = { id: number | null };
+	let pending: Preparation | null = null;
 	function cancelPreparation() {
 		if (!pending) return;
 		if (pending.id !== null) win.cancelIdleCallback(pending.id);
 		pending = null;
-		rust.cancelPreparation();
+		rust?.cancelPreparation();
 	}
 
-	function prepareLyrics(lyrics, language) {
+	function prepareLyrics(lyrics: Lyric[], language?: string | null) {
 		cancelPreparation();
 		if (!rust || !attached || !lyrics.length || !win.requestIdleCallback) return noop;
-		const job = { id: null };
+		const job: Preparation = { id: null };
+		const renderer = rust;
 		pending = job;
-		const run = (deadline) => {
+		const run = (deadline: IdleDeadline) => {
 			if (pending !== job) return;
 			job.id = null;
 			try {
-				if (!rust.prepareLyrics(lyrics, normalizeLanguage(language) || undefined, deadline)) {
+				if (!renderer.prepareLyrics(lyrics, normalizeLanguage(language) || undefined, deadline)) {
 					job.id = win.requestIdleCallback(run);
 				}
 			} catch (error) {
@@ -551,10 +598,10 @@ export function createLyricsRenderer(rendererOptions) {
 	}
 
 	function applySong() {
-		const { lyrics, options } = song;
-		rust.container.dataset.loaderVisible = String(options.loaderVisible ?? false);
+		const { lyrics, options } = song!;
+		rust!.container.dataset.loaderVisible = String(options.loaderVisible ?? false);
 		automatic?.song(lyrics, options.noLyrics, undefined, options.language);
-		return rust.setLyrics(lyrics, {
+		return rust!.setLyrics(lyrics, {
 			noLyrics: options.noLyrics ?? false,
 			language: normalizeLanguage(options.language) || undefined,
 			songwriters: options.songwriters ? [...options.songwriters] : undefined,
@@ -658,7 +705,7 @@ export function createLyricsRenderer(rendererOptions) {
 			}
 			pendingPosition = { isTicking, retick, frame: 0 };
 			pendingPosition.frame = win.requestAnimationFrame(() => {
-				const { isTicking: ticking, retick: after } = pendingPosition;
+				const { isTicking: ticking, retick: after } = pendingPosition!;
 				pendingPosition = null;
 				if (destroyed || !ticking()) return;
 				rust?.relayout(true);
@@ -677,7 +724,7 @@ export function createLyricsRenderer(rendererOptions) {
 			return syncRecords();
 		},
 		get syncType() {
-			return rust && attached ? rust.syncType() : "none";
+			return rust && attached ? (rust.syncType() as LyricSyncType) : "none";
 		},
 		/** The Rust renderer underneath, for `setProfiling()`, `stats()` and `takeProfile()`; null before the first `setLyrics`. */
 		get renderer() {
