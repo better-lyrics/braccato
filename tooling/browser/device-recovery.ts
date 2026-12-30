@@ -41,13 +41,20 @@ runCheck(async check => {
       return d;
     };
     mount.addEventListener("braccato:error", onError);
+    await core.load(undefined, {
+      fonts: [],
+      subsets: () => ["delayed"],
+      readSubset: async () => {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return window.fixtureFont;
+      }
+    });
     let view = create();
     try {
       view.setTheme(".blyrics-container { --blyrics-font-size: 36px; }");
       view.setLyrics([{ words: "Paused", startTimeMs: 0, durationMs: 5000 }], {});
       view.tick(2, { isPlaying: false });
       await wait(() => view.renderer.fontCount > 0);
-      await new Promise(resolve => setTimeout(resolve, 300));
       const line = mount.querySelector(".blyrics--line");
       const readable = line.textContent === "Paused" && line.offsetHeight > 10 && getComputedStyle(line).opacity !== "0";
       release();
@@ -123,7 +130,7 @@ runCheck(async check => {
     }
   })()`);
   check.expect(
-    "A slow first device leaves the transcript readable until the first draw",
+    "Late fonts leave the transcript readable until the first device draws",
     result.readable && result.replaced
   );
   check.expect("Recovery keeps the transcript visually hidden", !result.flashed);

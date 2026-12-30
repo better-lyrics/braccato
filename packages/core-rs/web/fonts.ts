@@ -219,14 +219,13 @@ function automatic(
 			if (options.readSubset) {
 				renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
 			}
-			// Keep the outgoing song during a slide. Otherwise reveal the transcript
-			// if the new script or the first GPU device is taking time to arrive.
+			// Bound the wait even during a slide. Clearing unavailable fonts ends
+			// the slide and shows the new transcript until the subset arrives.
 			if (source && (options.readSubset || !renderer.backend)) {
 				fallbackTimer = setTimeout(() => {
 					const panel = renderer.container;
-					if (panel.hasAttribute("data-song-transition")) return;
 					if (panel.hasAttribute("data-fonts-pending")) apply([]);
-					else if (!renderer.backend && installed.length && !renderer.stats().drawnFrames) {
+					else if (!renderer.backend && !renderer.stats().drawnFrames) {
 						panel.setAttribute("data-waiting-for-fonts", "");
 						// The first layout on the ready device removes the fallback.
 						renderer.relayout(false);

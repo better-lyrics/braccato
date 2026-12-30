@@ -119,16 +119,17 @@ runReport(`
       readSubset: id => id === "slow" ? slice : Promise.reject(new Error("offline")),
     });
     const changing = make();
-    changing.setLyrics(song);
+    changing.setLyrics(song, { songKey: "first" });
     const player = changing.renderer;
     await drawn(player);
     await wait(10);
     const fallback = () => player.container.hasAttribute("data-waiting-for-fonts");
     const before = player.stats().drawnFrames;
-    changing.setLyrics([{...song[0], words: "second"}]);
+    changing.setLyrics([{...song[0], words: "second"}], { songKey: "second", slide: true });
+    checks.startedSlide = player.container.hasAttribute("data-song-transition");
     await new Promise(resolve => setTimeout(resolve, 450));
     const line = player.container.querySelector(".blyrics--line");
-    checks.slowSubset = before > 0 && fallback() && getComputedStyle(line).opacity !== "0" && line.textContent.includes("second");
+    checks.slowSubset = !player.container.hasAttribute("data-song-transition") && fallback() && getComputedStyle(line).opacity !== "0" && line.textContent.includes("second");
     resolveSlice(bytes);
     await wait(8);
     checks.replaced = getComputedStyle(player.canvas).visibility === "visible" && player.fontCount === 2 && !fallback() && player.stats().drawnFrames > before;
