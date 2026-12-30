@@ -11,6 +11,8 @@ declare module "*/pkg/braccato_core_rs.js" {
 	export class Renderer {
 		constructor(host: HTMLElement);
 		readonly canvas: HTMLCanvasElement;
+		readonly backend: string | null;
+		stats(): { drawnFrames: number };
 		readonly container: HTMLElement;
 		readonly fontFamily: string;
 		readonly fontWeight: string;

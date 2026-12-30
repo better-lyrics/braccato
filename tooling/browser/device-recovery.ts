@@ -10,7 +10,6 @@ runCheck(async check => {
     const observer = new MutationObserver(records => {
       flashed ||= records.some(record => record.oldValue !== null || record.target.hasAttribute("data-waiting-for-fonts"));
     });
-    observer.observe(mount, { attributes: true, attributeFilter: ["data-waiting-for-fonts"], attributeOldValue: true, subtree: true });
     const adapter = GPU.prototype.requestAdapter;
     const device = GPUAdapter.prototype.requestDevice;
     const choices = [], devices = [], failures = [], lose = [];
@@ -27,7 +26,10 @@ runCheck(async check => {
     const rejectCanvas = d => d.dispatchEvent(new GPUUncapturedErrorEvent("uncapturederror", {
       error: new GPUValidationError("Requested allocation size (3194880) is smaller than the image requires (3383296).")
     }));
-    GPU.prototype.requestAdapter = function(options) {
+    let release;
+    const startup = new Promise(resolve => { release = resolve; });
+    GPU.prototype.requestAdapter = async function(options) {
+      await startup;
       choices.push(options.powerPreference);
       return adapter.call(this, { ...options, powerPreference: "low-power" });
     };
@@ -39,12 +41,33 @@ runCheck(async check => {
       return d;
     };
     mount.addEventListener("braccato:error", onError);
+    await core.load(undefined, {
+      fonts: [],
+      themeFonts: { fontOrigins: ["https://fonts.example.invalid"] },
+      readThemeFont: () => new Promise(() => {}),
+      subsets: () => ["delayed"],
+      readSubset: async () => {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return window.fixtureFont;
+      }
+    });
     let view = create();
     try {
-      view.setTheme(".blyrics-container { --blyrics-font-size: 36px; }");
-      view.setLyrics([{ words: "Paused", startTimeMs: 0, durationMs: 5000 }], {});
+      view.setTheme('@font-face { font-family: Late; src: url("https://fonts.example.invalid/late.woff2"); }' +
+        '.blyrics-container { --blyrics-font-size: 36px; --blyrics-font-family: "Late", sans-serif; }');
+      view.setLyrics([{ words: "Paused", startTimeMs: 0, durationMs: 5000 }], { songKey: "first" });
       view.tick(2, { isPlaying: false });
+      await wait(() => view.renderer.fontCount > 0);
+      const line = mount.querySelector(".blyrics--line");
+      const readable = line.textContent === "Paused" && line.offsetHeight > 10 && getComputedStyle(line).opacity !== "0";
+      view.setLyrics([{ words: "Upgraded", startTimeMs: 0, durationMs: 5000 }], { songKey: "first" });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const upgraded = mount.querySelector(".blyrics--line");
+      const stillReadable = upgraded.textContent === "Upgraded" && getComputedStyle(upgraded).opacity !== "0";
+      release();
       await wait(() => view.renderer.stats().drawnFrames > 0);
+      const replaced = !view.container.hasAttribute("data-waiting-for-fonts");
+      observer.observe(mount, { attributes: true, attributeFilter: ["data-waiting-for-fonts"], attributeOldValue: true, subtree: true });
       freeze();
       frozenAt += 2000;
       await frame();
@@ -102,7 +125,7 @@ runCheck(async check => {
       await wait(() => failures.length);
       for (let i = 0; i < 5; i++) await frame();
       const terminal = failures.join() === "gpu" && view.renderer.backend === null;
-      return { flashed, lazy, unrelated, resumed, restored, stale, bounded, retry, switched, recovered, terminal };
+      return { readable, stillReadable, replaced, flashed, lazy, unrelated, resumed, restored, stale, bounded, retry, switched, recovered, terminal };
     } finally {
       observer.disconnect();
       view.destroy();
@@ -113,6 +136,11 @@ runCheck(async check => {
       GPUAdapter.prototype.requestDevice = device;
     }
   })()`);
+  check.expect(
+    "Late fonts leave the transcript readable until the first device draws",
+    result.readable && result.replaced
+  );
+  check.expect("A provider upgrade remains readable while both the GPU and theme font load", result.stillReadable);
   check.expect("Recovery keeps the transcript visually hidden", !result.flashed);
   check.expect("WebGPU needs no fallback assets", result.lazy);
   check.expect("Unrelated validation errors leave the device alone", result.unrelated);

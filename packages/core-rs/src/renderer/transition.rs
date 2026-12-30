@@ -3,7 +3,9 @@
 use super::*;
 
 pub(super) struct Transition {
-    started: Option<f64>,
+    last_frame: Option<f64>,
+    elapsed: f64,
+    pub(super) footer: Option<HtmlElement>,
     theme: Theme,
     rows: Vec<Outgoing>,
     credits: Option<(LineTexture, Vec<Quad>)>,
@@ -50,12 +52,35 @@ impl View {
         if rows.is_empty() && credits.is_none() {
             return;
         }
+        let footer = self.outgoing_footer(window.scene.canvas_top);
         dom::set_attr(&self.container, "data-song-transition", "");
-        self.transition = Some(Transition { started: None, theme: self.theme.clone(), rows, credits });
+        self.transition =
+            Some(Transition { last_frame: None, elapsed: 0., footer, theme: self.theme.clone(), rows, credits });
+    }
+
+    // Keep the footer in its styled container but out of the new song's layout.
+    // Preserve its position on the canvas across the scroll reset, including any
+    // unfinished line scroll. The footer can be zero-height with visible children.
+    fn outgoing_footer(&self, canvas_top: f32) -> Option<HtmlElement> {
+        let footer: HtmlElement = self.container.query_selector(":scope > .blyrics-footer").ok()??.unchecked_into();
+        let y = footer.offset_top() as f32 - canvas_top + dom::translated_y(&footer);
+        if y >= self.canvas_size.1 || footer.offset_width() == 0 {
+            return None;
+        }
+        dom::set_attr(&footer, "inert", "");
+        set_style(&footer, "position", "absolute");
+        set_style(&footer, "margin", "0");
+        set_style(&footer, "inset-inline", "0");
+        set_style(&footer, "top", &format!("{y}px"));
+        set_style(&footer, "translate", "none");
+        Some(footer)
     }
 
     pub(super) fn finish_transition(&mut self) {
         if let Some(old) = self.transition.take() {
+            if let Some(footer) = old.footer {
+                footer.remove();
+            }
             for row in old.rows {
                 self.gpu.release(row.texture);
             }
@@ -66,18 +91,26 @@ impl View {
         }
     }
 
-    pub(super) fn slide(&mut self, now: f64) -> Option<f32> {
+    pub(super) fn slide(&mut self, now: f64, canvas_top: f32) -> Option<f32> {
         let old = self.transition.as_mut()?;
         let (duration, easing) = self.theme.song_switch;
-        let waiting = old.started.is_none() && self.container.has_attribute("data-fonts-pending");
-        let start = if waiting { now } else { *old.started.get_or_insert(now) };
-        if now - start >= duration {
+        // A busy player can deliver the first frame with a timestamp from before the
+        // song changed. Limit catch-up on the slide alone, never on the lyric clock.
+        if old.last_frame.is_some() || !self.container.has_attribute("data-fonts-pending") {
+            if let Some(last) = old.last_frame.replace(now) {
+                old.elapsed += (now - last).clamp(0., 1000. / 30.);
+            }
+        }
+        if old.elapsed >= duration {
             self.finish_transition();
             return None;
         }
         let height = self.canvas_size.1;
-        let dy = -height * easing.at(((now - start) / duration) as f32).clamp(0., 1.);
+        let dy = -height * easing.at((old.elapsed / duration) as f32).clamp(0., 1.);
         self.compositor.translate(height + dy);
+        if let Some(footer) = &old.footer {
+            set_style(footer, "translate", &format!("0 {:.2}px", canvas_top + dy));
+        }
         for outgoing in &mut old.rows {
             let Outgoing { row, line, phase, ink, texture, painted } = outgoing;
             let y = row.y + dy;
