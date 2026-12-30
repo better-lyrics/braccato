@@ -43,6 +43,8 @@ runCheck(async check => {
     mount.addEventListener("braccato:error", onError);
     await core.load(undefined, {
       fonts: [],
+      themeFonts: { fontOrigins: ["https://fonts.example.invalid"] },
+      readThemeFont: () => new Promise(() => {}),
       subsets: () => ["delayed"],
       readSubset: async () => {
         await new Promise(resolve => setTimeout(resolve, 250));
@@ -51,12 +53,17 @@ runCheck(async check => {
     });
     let view = create();
     try {
-      view.setTheme(".blyrics-container { --blyrics-font-size: 36px; }");
-      view.setLyrics([{ words: "Paused", startTimeMs: 0, durationMs: 5000 }], {});
+      view.setTheme('@font-face { font-family: Late; src: url("https://fonts.example.invalid/late.woff2"); }' +
+        '.blyrics-container { --blyrics-font-size: 36px; --blyrics-font-family: "Late", sans-serif; }');
+      view.setLyrics([{ words: "Paused", startTimeMs: 0, durationMs: 5000 }], { songKey: "first" });
       view.tick(2, { isPlaying: false });
       await wait(() => view.renderer.fontCount > 0);
       const line = mount.querySelector(".blyrics--line");
       const readable = line.textContent === "Paused" && line.offsetHeight > 10 && getComputedStyle(line).opacity !== "0";
+      view.setLyrics([{ words: "Upgraded", startTimeMs: 0, durationMs: 5000 }], { songKey: "first" });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const upgraded = mount.querySelector(".blyrics--line");
+      const stillReadable = upgraded.textContent === "Upgraded" && getComputedStyle(upgraded).opacity !== "0";
       release();
       await wait(() => view.renderer.stats().drawnFrames > 0);
       const replaced = !view.container.hasAttribute("data-waiting-for-fonts");
@@ -118,7 +125,7 @@ runCheck(async check => {
       await wait(() => failures.length);
       for (let i = 0; i < 5; i++) await frame();
       const terminal = failures.join() === "gpu" && view.renderer.backend === null;
-      return { readable, replaced, flashed, lazy, unrelated, resumed, restored, stale, bounded, retry, switched, recovered, terminal };
+      return { readable, stillReadable, replaced, flashed, lazy, unrelated, resumed, restored, stale, bounded, retry, switched, recovered, terminal };
     } finally {
       observer.disconnect();
       view.destroy();
@@ -133,6 +140,7 @@ runCheck(async check => {
     "Late fonts leave the transcript readable until the first device draws",
     result.readable && result.replaced
   );
+  check.expect("A provider upgrade remains readable while both the GPU and theme font load", result.stillReadable);
   check.expect("Recovery keeps the transcript visually hidden", !result.flashed);
   check.expect("WebGPU needs no fallback assets", result.lazy);
   check.expect("Unrelated validation errors leave the device alone", result.unrelated);

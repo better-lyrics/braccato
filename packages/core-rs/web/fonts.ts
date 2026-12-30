@@ -227,7 +227,7 @@ function automatic(
 				fallbackTimer = setTimeout(() => {
 					const panel = renderer.container;
 					if (panel.hasAttribute("data-fonts-pending")) apply(fallback);
-					else if (!renderer.backend && !renderer.stats().drawnFrames) {
+					if (!renderer.backend && !renderer.stats().drawnFrames) {
 						panel.setAttribute("data-waiting-for-fonts", "");
 						// The first layout on the ready device removes the fallback.
 						renderer.relayout(false);
