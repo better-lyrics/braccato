@@ -169,7 +169,10 @@ under `@braccato/core/styles/` are 1.x's own. What is different underneath:
   preparation, setting lyrics or clearing the view also ends the job. Playback never waits for it.
 - Pass `slide: true` to `setLyrics` when switching songs in a scrolling view. The visible words
   finish animating as the next song moves up with them. The new clock starts immediately.
-  The default is 600 ms with `cubic-bezier(0.22, 1, 0.36, 1)`.
+  Leave a visible `.blyrics-footer` in the container to slide out with the old song. It becomes
+  inert during the slide and is removed at the end. A delayed frame advances the slide by at most
+  1/30 second, so a stall can extend the slide without delaying playback.
+  The default is 800 ms with `cubic-bezier(0.77, 0, 0.18, 1)`.
   Set `@lyrics { scroll { song-switch { duration: 940ms; easing: linear; } } }` to change
   only the slide. Use `song-switch { enabled: false; }` or a zero duration to skip it.
   Reduced motion and `scroll { enabled: false; }` also disable the slide.

@@ -92,6 +92,7 @@ function automatic(
 	subset?: Catalog["subset"],
 ) {
 	let installed: Face[] = [];
+	let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
 	let generation = 0;
 	let songId = 0;
 	const requested = new Set<string>();
@@ -112,6 +113,7 @@ function automatic(
 	const same = (a: Face[], b: Face[]) => a.length === b.length && a.every((face, i) => face === b[i]);
 
 	function apply(next: Face[]) {
+		if (renderer.backend) clearTimeout(fallbackTimer);
 		// Reading renderer.canvas opts into a single output surface. The
 		// transcript is a stable sibling of every presentation canvas.
 		if (options.readSubset) renderer.container.removeAttribute("data-fonts-pending");
@@ -213,7 +215,24 @@ function automatic(
 			language = lang;
 			additions.clear();
 			source = noLyrics ? " " : songText(lyrics, decorations);
-			if (options.readSubset) renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
+			clearTimeout(fallbackTimer);
+			if (options.readSubset) {
+				renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
+			}
+			// Keep the outgoing song during a slide. Otherwise reveal the transcript
+			// if the new script or the first GPU device is taking time to arrive.
+			if (source && (options.readSubset || !renderer.backend)) {
+				fallbackTimer = setTimeout(() => {
+					const panel = renderer.container;
+					if (panel.hasAttribute("data-song-transition")) return;
+					if (panel.hasAttribute("data-fonts-pending")) apply([]);
+					else if (!renderer.backend && installed.length && !renderer.stats().drawnFrames) {
+						panel.setAttribute("data-waiting-for-fonts", "");
+						// The first layout on the ready device removes the fallback.
+						renderer.relayout(false);
+					}
+				}, 150);
+			}
 			dictionariesFor(source);
 			void update();
 		},
@@ -249,6 +268,7 @@ function automatic(
 			}
 		},
 		stop() {
+			clearTimeout(fallbackTimer);
 			window.removeEventListener("online", update);
 			++songId;
 			++generation;

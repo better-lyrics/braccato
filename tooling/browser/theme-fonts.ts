@@ -127,7 +127,8 @@ runReport(`
     const before = player.stats().drawnFrames;
     changing.setLyrics([{...song[0], words: "second"}]);
     await new Promise(resolve => setTimeout(resolve, 450));
-    checks.held = before > 0 && getComputedStyle(player.canvas).visibility === "hidden" && !fallback();
+    const line = player.container.querySelector(".blyrics--line");
+    checks.slowSubset = before > 0 && fallback() && getComputedStyle(line).opacity !== "0" && line.textContent.includes("second");
     resolveSlice(bytes);
     await wait(8);
     checks.replaced = getComputedStyle(player.canvas).visibility === "visible" && player.fontCount === 2 && !fallback() && player.stats().drawnFrames > before;

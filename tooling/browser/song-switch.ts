@@ -45,7 +45,13 @@ runCheck(async check => {
       { songKey: "outgoing" });
     const tick = time => view.tick(time, { isPlaying: true, eventCreationTime: Date.now() });
     tick(1.3); // Between words. The second word starts while the new font loads.
+    const footer = document.createElement("div");
+    footer.className = "blyrics-footer";
+    footer.textContent = "Old source";
+    view.container.append(footer);
     snapshot();
+    const top = () => footer.getBoundingClientRect().top;
+    const original = top();
     view.setLyrics([{ words: "New song" }], { songKey: "incoming", slide: true });
     view.container.setAttribute("data-fonts-pending", "");
     tick(0);
@@ -57,25 +63,36 @@ runCheck(async check => {
       return pixels;
     };
     const before = lit();
+    const held = footer.inert && footer.isConnected && Math.abs(top() - original) < 1;
     passUndrawn(780);
     const waiting = lit();
     view.container.removeAttribute("data-fonts-pending");
     snapshot();
-    passUndrawn(70);
+    passUndrawn(240);
     const during = lit();
-    passUndrawn(700);
-    snapshot();
+    const moved = original - top();
+    const advance = frames => {
+      for (let i = 0; i < frames; i++) {
+        passUndrawn(32);
+        snapshot();
+      }
+    };
+    advance(29);
     const active = () => Number(view.container.hasAttribute("data-song-transition"));
     const late = active();
-    passUndrawn(250);
-    snapshot();
+    advance(2);
     const done = active();
     thaw();
-    return [before, waiting, during, late, done];
+    return [before, waiting, during, late, done, Number(held), moved, Number(footer.isConnected)];
   })()`);
   check.expect(
     "outgoing words keep lighting until the theme's slide ends",
     transition[1] > transition[0] && transition[2] > transition[1] && transition[3] === 1 && transition[4] === 0,
+    transition.join(", ")
+  );
+  check.expect(
+    "a delayed frame moves the outgoing footer only partway before it leaves with the lyrics",
+    transition[5] === 1 && transition[6] > 0 && transition[6] < 70 && transition[7] === 0,
     transition.join(", ")
   );
   // A provider can replace timed lines with plain ones before better timings arrive.

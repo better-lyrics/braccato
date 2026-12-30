@@ -1082,9 +1082,9 @@ impl Theme {
                 if reduced_motion || !flag("--blyrics-animate-scroll") || !flag("--blyrics-animate-song-switch") {
                     0.
                 } else {
-                    time(&raw("--blyrics-song-switch-duration")).unwrap_or(600.).max(0.)
+                    time(&raw("--blyrics-song-switch-duration")).unwrap_or(800.).max(0.)
                 },
-                ease("--blyrics-song-switch-easing", Easing::Bezier(0.22, 1., 0.36, 1.)),
+                ease("--blyrics-song-switch-easing", Easing::Bezier(0.77, 0., 0.18, 1.)),
             ),
             line_scroll: if settings.line_scroll.is_empty()
                 && LINE_SCROLL_SETTINGS

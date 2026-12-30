@@ -1791,6 +1791,9 @@ impl View {
             }
         }
         let dom_ = layout::build_dom(&self.doc, &self.container, &song, &self.theme, old_dom.is_some());
+        if let Some(footer) = self.transition.as_ref().and_then(|old| old.footer.as_ref()) {
+            dom::append(&self.container, footer);
+        }
         if let Some(credits) = &dom_.credits {
             for node in host_in_credits {
                 let _ = credits.append_child(&node);
@@ -2126,12 +2129,14 @@ impl View {
             );
         }
         if !self.stage {
+            let outgoing = self.transition.as_ref().and_then(|old| old.footer.as_ref());
             let children = dom_.container.children();
             riders.extend(
                 (0..children.length())
                     .filter_map(|i| children.item(i))
                     .filter(|child| {
                         !child.class_list().contains("blyrics--line")
+                            && outgoing.is_none_or(|footer| !footer.is_same_node(Some(child)))
                             && dom_.credits.as_ref().is_none_or(|c| !c.is_same_node(Some(child)))
                     })
                     .map(|child| Rider::new(child, false)),
@@ -2917,7 +2922,7 @@ impl View {
             }
         }
         let rider_motion = self.draw_credits(song, tick, &scene, &mut pass);
-        let entering = self.slide(tick.now_ms);
+        let entering = self.slide(tick.now_ms, scene.canvas_top);
         pass.moving |= entering.is_some();
         self.profile.lap(profile::Phase::Paint);
         if !self.riders.is_empty() {
