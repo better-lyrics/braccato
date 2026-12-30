@@ -32,6 +32,41 @@ When WebGPU or external video textures are unavailable, serve `dist/background-g
 
 The two surfaces normally schedule independently. For profiling, pass `batch: true` to `createBackground` to let the common WebGPU lyric pass submit a ready background command buffer alongside its own. Either surface can continue presenting on its own. A hidden document cancels frame and idle callbacks until it is visible again. Visibility follows each renderer’s own document, so a Picture-in-Picture window can keep playing. Where it can, it takes in a cover frame on a refresh that doesn’t paint, so that no refresh has all of the work. The background limits queued work to four unconfirmed submissions and waits for a completion before drawing again when full.
 
+## Use as a native Rust crate
+
+From this directory in a Braccato checkout, run `sh scripts/package-native.sh`. Copy
+`target/braccato-core-rs.tar.gz` to your application's root and unpack it there with
+`tar -xzf braccato-core-rs.tar.gz`. Add this entry under `[dependencies]` in the application's
+`Cargo.toml`.
+
+```toml
+braccato-core-rs = { path = "braccato-core-rs" }
+```
+
+The archive includes the private `lyrics-values` crate, shaders, fonts and licenses. Keep the
+extracted directory together. Cargo resolves the remaining Rust dependencies from its cache or
+crates.io. Native builds need no Node.js, npm, Wasm target or browser.
+
+Use `braccato_core_rs::layout::native::Typesetter::bundled()` for the included font.
+An app that already uses wgpu can pass its device and queue to
+`braccato_core_rs::offscreen::Renderer::with_device`. Call `render_texture(seconds)`
+to composite the lyrics on the GPU. Use `set_song(song)` to switch tracks while retaining
+the device, fonts and theme. The Rust documentation for `with_device` includes a compositor
+example.
+
+For artwork or decoded video on the same GPU, create a
+`braccato_core_rs::background::Renderer` with the same device and queue.
+Pass a sampleable RGBA8 or BGRA8 unorm texture containing sRGB values to
+`set_artwork` or `set_video_frame`, then call `render` on display ticks.
+Pass the host's monotonic time in milliseconds as `Tick::now_ms`. Supply a pulse
+from zero to one in `Tick::beat` to control speed and zoom together. Set `Tick::zoom`
+for an independent zoom pulse. Leave both fields at `None` to disable beat response. Sample `texture()` beneath the transparent lyrics.
+Call `invalidate()` on a video seek to discard the old frame history.
+
+For a standalone renderer, `offscreen::Renderer::from_program` creates a device.
+See [the native example](examples/render.rs) for a complete application. You can run the
+commands below from the extracted directory.
+
 ## Render a PNG without a browser
 
 From this directory, with a Rust toolchain and a wgpu adapter, run
@@ -503,11 +538,11 @@ generates the smaller texture levels on demand for blur jobs.
 | `src/shaders/*.wgsl` | The page, quad and blur shaders, in WGSL |
 | `build.rs` | Validates the WGSL with naga |
 | `src/gpu.rs`, `src/gpu/webgpu.rs` | Instance buffers, the line pages and their allocator, the blur atlas |
-| `src/gpu/webgpu/pipelines.rs`, `js/pipelines.js` | The pipelines, and compiling them without holding up a frame |
+| `src/gpu/webgpu/pipelines.rs`, `web/pipelines.ts` | The pipelines, and compiling them without holding up a frame |
 | `src/renderer.rs` | The view: state, a frame, events |
 | `src/profile.rs` | Per-frame timings by phase, for `takeProfile()` and `pnpm bench` |
 | `src/lib.rs` | The `Renderer` exported to JavaScript, and its event wiring |
-| `js/element.js` | The custom element |
+| `web/renderer.ts`, `web/element.ts` | The browser adapter and custom element, compiled into `js/` |
 
 ## Benchmarks and profiles
 
