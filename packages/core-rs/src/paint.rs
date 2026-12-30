@@ -1578,7 +1578,7 @@ fn draw_line<const EFFECTS: bool>(
                     out.push(q);
                 } else if slot.ink == Ink::Ring {
                     push_ring(out, affine.rect(slot.rect), layout, line, phase, moment, &placement, theme);
-                } else if matches!(slot.ink, Ink::Dots { .. }) {
+                } else if slot.ink == Ink::Dots {
                     push_dots(out, slot, layout, line, phase, moment, affine, &placement, theme);
                 } else {
                     push_note(out, blurs, slot, layout, line, phase, moment, affine, &placement, theme);
@@ -1849,65 +1849,48 @@ fn push_dots(
     placement: &Placement,
     theme: &Theme,
 ) {
-    let dpr = placement.dpr;
-    let rect = slot.rect;
-    let uv = uv_of(slot, rect, dpr);
-    let canvas_rect = to_canvas(affine.rect(rect), placement);
-    let base = premultiply(filtered(layout.inactive, placement), placement.opacity);
-    let quad = Quad {
-        rect: canvas_rect,
-        uv,
-        unlit: base,
-        lit: base,
-        ramp: [0.0, 0.0, 1.0, 0.0],
-        wave: [0.0, 0.0, Quad::TEXT, 0.0],
-    };
-    out.push(quad);
-    let (opacity, progress) = match phase {
-        Phase::Idle => return,
-        Phase::Exiting { since_ms, .. } => (1.0 - exit_fade(since_ms, moment, theme), 1.0),
-        Phase::Live => {
-            let t = moment.lyric - line.start_s;
-            if t < 0.0 {
-                return;
-            }
-            let progress =
-                if theme.animate_instrumental { (t / line.duration_s.max(0.001)).clamp(0.0, 1.0) } else { 1.0 };
-            (1.0, progress)
-        }
-    };
-    if opacity <= 0.0 || progress <= 0.0 {
+    let rect = to_canvas(affine.rect(slot.rect), placement);
+    if placement.opacity <= 0. || rect[2] == 0. || rect[3] == 0. {
         return;
     }
-    // How lit a texel is, as a ramp in the line's texels: 1 behind the edge, 0 a dot past it.
-    let unit = rect.w * dpr / 24.;
-    let soft = (rect.w * dpr * theme.dot_feather).max(1.);
-    let edge = (theme.dot_start + (theme.dot_end - theme.dot_start) * progress) * unit + soft * progress;
-    let range = if theme.dot_up {
-        [uv[3], uv[1]]
-    } else if line.rtl {
-        [uv[2], uv[0]]
-    } else {
-        [uv[0], uv[2]]
+    // The fill travels in the original 24-unit view box. Only the circle edges
+    // need the final pixel size after focus, row scale and pulse.
+    let pixel = 24. / placement.dpr;
+    let mut quad = Quad {
+        rect,
+        uv: [theme.dot_radius, theme.dot_spacing, pixel / rect[2].abs(), pixel / rect[3].abs()],
+        unlit: premultiply(filtered(layout.inactive, placement), placement.opacity),
+        wave: [0., 0., Quad::DOTS, 0.],
+        ..Default::default()
     };
-    let sign = (range[1] - range[0]).signum();
-    let slope = -sign / soft;
-    let mut ramp = [0., 0., (edge + sign * range[0]) / soft, 0.];
-    ramp[usize::from(theme.dot_up)] = slope;
-    let mut wave = [0., 0., Quad::TEXT, 0.];
+    let (opacity, progress) = match phase {
+        Phase::Idle => (0., 0.),
+        Phase::Exiting { since_ms, .. } => (1. - exit_fade(since_ms, moment, theme), 1.),
+        Phase::Live if moment.lyric < line.start_s => (0., 0.),
+        Phase::Live if !theme.animate_instrumental => (1., 1.),
+        Phase::Live => (1., ((moment.lyric - line.start_s) / line.duration_s.max(0.001)).clamp(0., 1.)),
+    };
+    if opacity <= 0. || progress <= 0. {
+        out.push(quad);
+        return;
+    }
+    let soft = (24. * theme.dot_feather).max(pixel / slot.rect.w);
+    let edge = theme.dot_start + (theme.dot_end - theme.dot_start) * progress + soft * progress;
+    let reverse = theme.dot_up || line.rtl;
+    let ramp = &mut quad.ramp;
+    ramp[usize::from(theme.dot_up)] = if reverse { 1. } else { -1. } / soft;
+    ramp[2] = (edge - if reverse { 24. } else { 0. }) / soft;
     if theme.dot_wave > 0. && !theme.reduced_motion {
         let cycle = theme
             .dot_progress
             .unwrap_or_else(|| ((moment.lyric - line.start_s) / theme.instrumental_oscillation_s).rem_euclid(1.));
         let swing = 2. * (2. * Easing::EASE_IN_OUT.at(cycle) - 1.).abs() - 1.;
-        ramp[3] = theme.dot_wave * unit * swing / soft;
-        if ramp[3] != 0. {
-            wave[0] = std::f32::consts::TAU / (theme.dot_wavelength * unit);
-            wave[1] = (if theme.dot_up { 4. * unit - uv[0] } else { 10. * unit - uv[1] }) * wave[0];
-        }
+        ramp[3] = theme.dot_wave * swing / soft;
+        quad.wave[0] = std::f32::consts::TAU / theme.dot_wavelength;
+        quad.wave[1] = if theme.dot_up { 4. } else { 10. } * quad.wave[0];
     }
-    let lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
-    out.push(Quad { unlit: [0.0; 4], lit, ramp, wave, ..quad });
+    quad.lit = premultiply(filtered(layout.active, placement), opacity * placement.opacity);
+    out.push(quad);
 }
 
 /// The note's lowest point in its 24-unit view box, which the fill rises from.

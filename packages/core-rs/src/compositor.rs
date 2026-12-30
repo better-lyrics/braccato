@@ -164,7 +164,11 @@ impl Atlas {
                 q.rect[2] * scale,
                 q.rect[3] * scale,
             ];
-            if q.wave[2] != Quad::RING {
+            if q.wave[2] == Quad::DOTS {
+                // Antialias over one atlas texel, which spans ds device pixels.
+                q.uv[2] *= ds;
+                q.uv[3] *= ds;
+            } else if q.wave[2] != Quad::RING {
                 q.wave[3] = mip;
             }
             q

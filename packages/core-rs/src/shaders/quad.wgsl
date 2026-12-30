@@ -84,6 +84,11 @@ fn project(instance: Instance, vertex: u32) -> Varyings {
     if globals.edge.r < 0. && instance.wave.y > 0. {
         out.edge = swatch_ink(u32(-globals.edge.r));
     }
+    if instance.wave.z == -7.0 {
+        // Dots use local coordinates and carry their geometry in place of the text edge tint.
+        out.texel = corner * 24.0;
+        out.edge = instance.uv;
+    }
     out.ramp = instance.ramp;
     out.wave = instance.wave;
     out.fade = vec2<f32>(pos.y, globals.viewport.y - pos.y) / max(globals.fade, vec2<f32>(1e-4));
@@ -324,13 +329,23 @@ fn shade(in: Varyings) -> vec4<f32> {
     if in.wave.z == -3.0 { return ring(in); }
     if in.wave.z == 0.0 { return panel(in); }
 
-    let texel = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
-
     var ramp = dot(in.texel, in.ramp.xy) + in.ramp.z;
     if in.ramp.w != 0.0 {
         ramp += in.ramp.w * sin(select(in.texel.x, in.texel.y, in.ramp.x != 0.0) * in.wave.x + in.wave.y);
     }
     let lit = clamp(ramp, 0.0, 1.0);
 
+    if in.wave.z == -7.0 {
+        // Nearest of three circles. Project one screen pixel onto the normal
+        // so independent horizontal and vertical scales keep a smooth edge.
+        let p = abs(in.texel - vec2<f32>(12.0));
+        let delta = vec2<f32>(min(p.x, abs(p.x - in.edge.y)), p.y);
+        let distance = length(delta);
+        let aa = length(delta * in.edge.zw) / max(distance, 0.0001);
+        let coverage = clamp(0.5 + (in.edge.x - distance) / max(aa, 0.0001), 0.0, 1.0);
+        let fill = in.lit * lit;
+        return (fill + in.unlit * (1.0 - fill.a)) * coverage;
+    }
+    let texel = textureSampleLevel(line_pages, line_sampler, in.texel / size, i32(layer), in.wave.w);
     return mix(in.unlit, in.lit, lit) * texel.r;
 }

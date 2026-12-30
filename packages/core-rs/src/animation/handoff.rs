@@ -167,13 +167,7 @@ impl Clips {
         if self.uses_cues() && clock.expression.is_some() {
             clock.inputs.cues = super::Inputs::channels(clock.expression, clock.elapsed / clock.duration.max(0.001));
         }
-        let samples = self.0.iter().map(|binding| match binding {
-            Binding::Keyframes(c) => c.active_sample(&clock),
-            Binding::Formula(p) if (0.0..=clock.duration).contains(&clock.elapsed) => {
-                clock.value(p).map(|v| p.with_value(v))
-            }
-            _ => None,
-        });
+        let samples = self.0.iter().map(|binding| binding.active_sample(&clock));
         plan.stack(samples, clock.weight, history, key, now, pose)
     }
 

@@ -383,6 +383,7 @@ impl Clip {
         Some(clip)
     }
 
+    #[cfg(test)]
     fn sample(&self, clock: &Clock<'_>) -> Pose {
         self.active_sample(clock).unwrap_or(Pose::REST)
     }
@@ -495,13 +496,25 @@ pub(crate) use paint_tracks::{Paint, PaintBlend, Property};
 #[derive(Clone, Debug)]
 enum Binding {
     Keyframes(Box<Clip>),
-    Formula(Program),
+    Formula { program: Program, persistent: bool },
 }
 
 impl Binding {
+    fn active_sample(&self, clock: &Clock<'_>) -> Option<Pose> {
+        match self {
+            Self::Keyframes(clip) => clip.active_sample(clock),
+            Self::Formula { program, persistent } => {
+                if !persistent && !(0.0..=clock.duration).contains(&clock.elapsed) {
+                    return None;
+                }
+                clock.value(program).map(|v| program.with_value(v))
+            }
+        }
+    }
+
     fn uses_cues(&self) -> bool {
         match self {
-            Self::Formula(p) => p.code.uses_cues,
+            Self::Formula { program, .. } => program.code.uses_cues,
             Self::Keyframes(clip) => clip
                 .timeline
                 .iter()
@@ -667,7 +680,7 @@ impl Clips {
         let mut span = (f32::INFINITY, f32::NEG_INFINITY);
         for binding in &self.0 {
             let (from, until) = match binding {
-                Binding::Formula(_) => (0., duration),
+                Binding::Formula { .. } => (0., duration),
                 Binding::Keyframes(clip) => {
                     if clip.timing.iter().chain([&clip.condition]).flatten().any(|p| !p.fixed()) {
                         return None;
@@ -749,16 +762,7 @@ impl Clips {
             if expression.is_some() && binding.uses_cues() {
                 clock.inputs.cues = Inputs::channels(expression.take(), clock.elapsed / clock.duration.max(0.001));
             }
-            let sample = match binding {
-                Binding::Keyframes(clip) => clip.sample(&clock),
-                Binding::Formula(program) => {
-                    if !(0.0..=clock.duration).contains(&clock.elapsed) {
-                        return pose;
-                    }
-                    clock.value(program).map_or(Pose::REST, |v| program.with_value(v))
-                }
-            };
-            pose.compose(sample)
+            binding.active_sample(&clock).map_or(pose, |sample| pose.compose(sample))
         })
     }
     pub fn uses_cues(&self) -> bool {
@@ -768,7 +772,7 @@ impl Clips {
     #[cfg(target_arch = "wasm32")]
     fn timed(&self) -> bool {
         self.0.iter().any(|binding| match binding {
-            Binding::Formula(program) => program.timed(),
+            Binding::Formula { program, .. } => program.timed(),
             Binding::Keyframes(clip) => {
                 let clocks = clip.timing.iter().chain([&clip.condition, &clip.timeline]).flatten();
                 clocks.chain(clip.formulas.iter().flat_map(|track| &track.values)).any(Program::timed)
@@ -783,7 +787,7 @@ impl Clips {
                     || !clip.weight.0.is_empty()
                     || clip.channels.iter().any(|(k, _)| *k == Channel::WeightDelta)
             }
-            Binding::Formula(program) => program.code.property == FormulaProperty::Weight,
+            Binding::Formula { program, .. } => program.code.property == FormulaProperty::Weight,
         })
     }
 
@@ -793,7 +797,9 @@ impl Clips {
                 clip.formulas.iter().any(|f| matches!(f.name.as_str(), "width" | "letter-spacing"))
                     || clip.channels.iter().any(|(k, _)| matches!(k, Channel::Width | Channel::Spacing(_)))
             }
-            Binding::Formula(p) => matches!(p.code.property, FormulaProperty::Advance | FormulaProperty::Spacing(_)),
+            Binding::Formula { program, .. } => {
+                matches!(program.code.property, FormulaProperty::Advance | FormulaProperty::Spacing(_))
+            }
         })
     }
     pub fn is_empty(&self) -> bool {
@@ -872,17 +878,26 @@ impl Animations {
             "instrumental",
             "line-hover",
         ];
-        let names = keys.map(|target| raw(&format!("--blyrics-{target}-animation")));
-        if names.iter().all(String::is_empty) {
+        let names = keys.map(|target| (target, raw(&format!("--blyrics-{target}-animation"))));
+        if names.iter().all(|(_, name)| name.is_empty()) {
             return Self::default();
         }
-        let mut targets = names.map(|names| {
+        let mut targets = names.map(|(target, names)| {
             Clips(
                 parts(&names, ',')
                     .take(16)
                     .filter_map(|spec| {
                         if spec.trim_start().starts_with("formula(") {
-                            return Program::parse(spec).map(Binding::Formula);
+                            // RICS emits even a plain `scale: 2` as a formula. It sizes the
+                            // icon at rest too, underneath any pulse or timed animation.
+                            let program = Program::parse(spec)?;
+                            let persistent = target == "instrumental"
+                                && matches!(
+                                    program.code.property,
+                                    FormulaProperty::Scale | FormulaProperty::ScaleX | FormulaProperty::ScaleY
+                                )
+                                && program.fixed();
+                            return Some(Binding::Formula { program, persistent });
                         }
                         let mut parts = spec.split("formula(");
                         let mut args = lyrics_values::parts(parts.next()?, ' ');
@@ -1090,9 +1105,40 @@ mod tests {
     }
 
     #[test]
+    fn instrumental_scale_holds_outside_the_break_while_timed_motion_ends() {
+        for layers in ["", "scale-x+scale-y scale-x"] {
+            let animations = Animations::read(16., &Keyframes::default(), |key| match key {
+                "--blyrics-instrumental-animation" => {
+                    "formula(scale number 2), formula(scale-x number 1 line.progress add)".into()
+                }
+                "--blyrics-instrumental-layers" => layers.into(),
+                "--blyrics-instrumental-handoff" => "0ms".into(),
+                _ => String::new(),
+            });
+            let clips = &animations.rows[0].1;
+            let history = History::default();
+            let at = |elapsed: f32| {
+                let clock = Clock {
+                    weight: 400.,
+                    elapsed,
+                    duration: 1.,
+                    index: 0,
+                    expression: None,
+                    inputs: Inputs { line: elapsed.clamp(0., 1.), ..Default::default() },
+                };
+                let pose = clips.resolve(clock, &history, (4, 0, 0), 0., Pose::REST);
+                (pose.motion.sx, pose.motion.sy)
+            };
+            assert_eq!(at(-1.), (2., 2.));
+            assert_eq!(at(0.5), (if layers.is_empty() { 3. } else { 1.5 }, 2.));
+            assert_eq!(at(2.), (2., 2.));
+        }
+    }
+
+    #[test]
     fn formulas_mix_independent_clocks_and_cues_on_seek() {
         let program = Program::parse("formula(translate-y em 1 neg line.progress mul word.progress mul syllable.progress mul expression.intensity mul expression.stretch add)").unwrap();
-        let clips = Clips(vec![Binding::Formula(program)], None);
+        let clips = Clips(vec![Binding::Formula { program, persistent: false }], None);
         let curve = Expression([("intensity".into(), vec![[0., 0.], [1., 1.]])].into());
         let at = |elapsed| {
             clips
