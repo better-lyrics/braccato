@@ -526,6 +526,7 @@ fn palette_buffer(device: &wgpu::Device) -> wgpu::Buffer {
 /// Everything made from the device: what a frame draws with, and what it draws from.
 struct Context {
     // Held for the surface's sake.
+    #[cfg(target_arch = "wasm32")]
     _instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -602,8 +603,12 @@ struct Context {
 struct Connected {
     #[cfg(target_arch = "wasm32")]
     owner: Rc<shared::Owner>,
+    #[cfg(target_arch = "wasm32")]
     instance: wgpu::Instance,
+    #[cfg(target_arch = "wasm32")]
     adapter: wgpu::Adapter,
+    #[cfg(not(target_arch = "wasm32"))]
+    half: wgpu::TextureFormatFeatures,
     device: wgpu::Device,
     queue: wgpu::Queue,
     #[cfg(target_arch = "wasm32")]
@@ -707,8 +712,12 @@ impl Context {
         #[cfg(target_arch = "wasm32")] wake: Rc<dyn Fn()>,
     ) -> Result<Context, String> {
         let Connected {
+            #[cfg(target_arch = "wasm32")]
             instance,
+            #[cfg(target_arch = "wasm32")]
             adapter,
+            #[cfg(not(target_arch = "wasm32"))]
+            half,
             device,
             queue,
             #[cfg(target_arch = "wasm32")]
@@ -745,6 +754,7 @@ impl Context {
             (caps, format, config)
         };
 
+        #[cfg(target_arch = "wasm32")]
         let half = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
         let half_float =
             half.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
@@ -817,6 +827,7 @@ impl Context {
             output: None,
             #[cfg(not(target_arch = "wasm32"))]
             config: OutputSize::default(),
+            #[cfg(target_arch = "wasm32")]
             _instance: instance,
             device,
             queue,
@@ -2189,9 +2200,8 @@ impl Gpu {
     pub async fn offscreen() -> Result<Self, String> {
         // Keep device and queue ownership local, but enter the native driver loader only once.
         static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-        let instance = INSTANCE
-            .get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
-            .clone();
+        let instance =
+            INSTANCE.get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()));
         let adapter =
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.map_err(|e| e.to_string())?;
         let (device, queue) = adapter
@@ -2202,8 +2212,25 @@ impl Gpu {
             })
             .await
             .map_err(|e| e.to_string())?;
+        let half = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        Self::from_connected(Connected { half, device, queue }).await
+    }
+
+    pub(crate) async fn with_device(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
+        if device.queue() != *queue {
+            return Err("Queue does not belong to the supplied device".into());
+        }
+        if !wgpu::Limits::downlevel_defaults().check_limits(&device.limits()) {
+            return Err("Braccato requires at least wgpu downlevel default limits".into());
+        }
+        // A host may no longer have its adapter. Use only capabilities guaranteed on the device.
+        let half = wgpu::TextureFormat::Rgba16Float.guaranteed_format_features(device.features());
+        Self::from_connected(Connected { half, device: device.clone(), queue: queue.clone() }).await
+    }
+
+    async fn from_connected(connected: Connected) -> Result<Self, String> {
         let mut gpu = Self::new()?;
-        gpu.context = Some(Context::new(Connected { instance, adapter, device, queue }, &gpu.wanted).await?);
+        gpu.context = Some(Context::new(connected, &gpu.wanted).await?);
         Ok(gpu)
     }
     pub fn set_hdr(&mut self, requested: bool) -> Result<(), String> {

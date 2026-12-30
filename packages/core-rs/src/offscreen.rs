@@ -7,6 +7,7 @@ use crate::{
     layout::{native::Typesetter, LineGeometry, LineLayout, Measured},
     model::SyncType,
     paint::{self, Moment, Phase, Placement},
+    program::{Host, ThemeProgram},
     raster::Rasterizer,
     scroll::{self, Side},
     song::Song,
@@ -30,7 +31,7 @@ struct Scroll {
     bounds: Option<(f32, f32)>,
 }
 impl Scroll {
-    fn new(song: &Song, measured: &Measured, theme: &Theme, host: &crate::program::Host, height: f32) -> Self {
+    fn new(song: &Song, measured: &Measured, theme: &Theme, host: &Host, height: f32) -> Self {
         let (lines, credits, params) = scroll::metrics(song, measured, theme, 0.);
         let (inset_top, inset_bottom) = host.insets(height);
         Self {
@@ -91,7 +92,7 @@ pub struct Renderer {
     scroll: Scroll,
     timeline: Option<crate::stage::Timeline>,
     visible: std::ops::Range<usize>,
-    source: Option<(crate::program::ThemeProgram, crate::program::Host)>,
+    source: Option<(ThemeProgram, Host)>,
     hdr: bool,
     playing: bool,
     measured: Measured,
@@ -102,16 +103,65 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Request a private device and retain the program for future resizes.
     pub async fn from_program(
         song: Song,
-        program: crate::program::ThemeProgram,
-        host: crate::program::Host,
+        program: ThemeProgram,
+        host: Host,
+        fonts: Typesetter,
+        size: (u32, u32),
+        hdr: bool,
+    ) -> Result<Self, String> {
+        Self::from_program_on(Gpu::offscreen().await?, song, program, host, fonts, size, hdr)
+    }
+
+    /// Share a native app's wgpu device and its queue. Both handles are cloned.
+    /// Request at least [`wgpu::Limits::downlevel_defaults`] when creating the device.
+    /// The app retains responsibility for device polling and recovery after device loss.
+    ///
+    /// ```no_run
+    /// # use braccato_core_rs::{layout::native::Typesetter, offscreen::Renderer, program::ThemeProgram, song::Song};
+    /// # async fn example(device: &wgpu::Device, queue: &wgpu::Queue, song: Song,
+    /// #                  target: &wgpu::TextureView, format: wgpu::TextureFormat) -> Result<(), String> {
+    /// let mut lyrics = Renderer::with_device(
+    ///     (device, queue), song, ThemeProgram::default(), Default::default(),
+    ///     Typesetter::bundled(), (640, 360), false,
+    /// ).await?;
+    /// let blit = wgpu::util::TextureBlitterBuilder::new(device, format)
+    ///     .blend_state(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
+    ///     .build();
+    ///
+    /// // Each frame, draw over the host's existing SDR image.
+    /// let view = lyrics.render_texture(1.25)?.create_view(&Default::default());
+    /// let mut encoder = device.create_command_encoder(&Default::default());
+    /// blit.copy(device, &mut encoder, &view, target);
+    /// queue.submit([encoder.finish()]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn with_device(
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        song: Song,
+        program: ThemeProgram,
+        host: Host,
+        fonts: Typesetter,
+        size: (u32, u32),
+        hdr: bool,
+    ) -> Result<Self, String> {
+        Self::from_program_on(Gpu::with_device(device, queue).await?, song, program, host, fonts, size, hdr)
+    }
+
+    fn from_program_on(
+        gpu: Gpu,
+        song: Song,
+        program: ThemeProgram,
+        host: Host,
         fonts: Typesetter,
         size: (u32, u32),
         hdr: bool,
     ) -> Result<Self, String> {
         let theme = host.resolve(&program, (size.0 as f32, size.1 as f32));
-        let mut renderer = Self::new_with_host(song, theme, fonts, size, &host, hdr).await?;
+        let mut renderer = Self::new_with_host(gpu, song, theme, fonts, size, &host, hdr)?;
         renderer.source = Some((program, host));
         Ok(renderer)
     }
@@ -122,19 +172,19 @@ impl Renderer {
         size: (u32, u32),
         root: f32,
     ) -> Result<Self, String> {
-        Self::new_with_host(song, theme, typesetter, size, &crate::program::Host { root, ..Default::default() }, false)
-            .await
+        let host = Host { root, ..Default::default() };
+        Self::new_with_host(Gpu::offscreen().await?, song, theme, typesetter, size, &host, false)
     }
-    async fn new_with_host(
+    fn new_with_host(
+        mut gpu: Gpu,
         song: Song,
         theme: Theme,
         mut typesetter: Typesetter,
         size: (u32, u32),
-        host: &crate::program::Host,
+        host: &Host,
         hdr: bool,
     ) -> Result<Self, String> {
         let root = host.root;
-        let mut gpu = Gpu::offscreen().await?;
         gpu.set_hdr(hdr)?;
         let measured = Self::layout(&mut gpu, &mut typesetter, &song, &theme, size, host)?;
         let timeline = host.mode.stage().then(|| crate::stage::Timeline::new(&song, &measured, size.1 as f32, &theme));
@@ -165,11 +215,12 @@ impl Renderer {
         song: &Song,
         theme: &Theme,
         size: (u32, u32),
-        host: &crate::program::Host,
+        host: &Host,
     ) -> Result<Measured, String> {
         let root = host.root;
         let (w, h) = size;
-        if w == 0 || h == 0 || w > 8192 || h > 8192 || !root.is_finite() || root <= 0. {
+        let limit = gpu.device_queue().map_or(8192, |(device, _)| device.limits().max_texture_dimension_2d.min(8192));
+        if w == 0 || h == 0 || w > limit || h > limit || !root.is_finite() || root <= 0. {
             return Err("Invalid dimensions".into());
         }
         gpu.resize(w as f32, h as f32, 1.);
@@ -189,14 +240,40 @@ impl Renderer {
         if size == self.size {
             return Ok(());
         }
-        let default_host = crate::program::Host { root: self.root, ..Default::default() };
-        let host = if let Some((program, host)) = &self.source {
-            self.theme = host.resolve(program, (size.0 as f32, size.1 as f32));
-            host
-        } else {
-            &default_host
-        };
-        self.measured = Self::layout(&mut self.gpu, &mut self.typesetter, &self.song, &self.theme, size, host)?;
+        self.relayout(size, None)
+    }
+
+    /// Replace the lyrics while keeping the fonts, theme, playback state and GPU resources.
+    /// Build the new song with the same theme settings. Call [`Self::render`] to show it.
+    pub fn set_song(&mut self, song: Song) -> Result<(), String> {
+        self.relayout(self.size, Some(song))
+    }
+
+    fn relayout(&mut self, size: (u32, u32), song: Option<Song>) -> Result<(), String> {
+        let default_host = Host { root: self.root, ..Default::default() };
+        let host = self.source.as_ref().map_or(&default_host, |(_, host)| host);
+        let resolved = self
+            .source
+            .as_ref()
+            .filter(|_| size != self.size)
+            .map(|(program, host)| host.resolve(program, (size.0 as f32, size.1 as f32)));
+        if song.is_some() {
+            self.typesetter.clear();
+        }
+        self.measured = Self::layout(
+            &mut self.gpu,
+            &mut self.typesetter,
+            song.as_ref().unwrap_or(&self.song),
+            resolved.as_ref().unwrap_or(&self.theme),
+            size,
+            host,
+        )?;
+        if let Some(song) = song {
+            self.song = song;
+        }
+        if let Some(theme) = resolved {
+            self.theme = theme;
+        }
         self.scroll = Scroll::new(&self.song, &self.measured, &self.theme, host, size.1 as f32);
         self.timeline = host
             .mode
@@ -204,10 +281,13 @@ impl Renderer {
             .then(|| crate::stage::Timeline::new(&self.song, &self.measured, size.1 as f32, &self.theme));
         self.size = size;
         self.visible = 0..0;
-        self.layouts.fill_with(|| None);
-        for texture in self.resident.iter_mut().filter_map(|line| line.take()?.texture) {
+        for texture in self.resident.drain(..).filter_map(|line| line?.texture) {
             self.gpu.release(texture);
         }
+        let n = self.song.lines.len() + usize::from(self.measured.credits.is_some());
+        self.layouts.clear();
+        self.layouts.resize_with(n, || None);
+        self.resident.resize_with(n, || None);
         Ok(())
     }
     pub fn geometry(&self) -> &Measured {
@@ -217,9 +297,19 @@ impl Renderer {
     pub fn device_queue(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
         self.gpu.device_queue()
     }
+    /// The last rendered target. Resizing or changing HDR can replace it on the next draw.
     pub fn texture(&self) -> Option<&wgpu::Texture> {
         self.gpu.output()
     }
+    /// Submit a frame at the given playback time in seconds. Sample or copy the returned
+    /// texture on the same queue before the next draw, which can overwrite it. No CPU readback
+    /// or GPU wait is needed. Pixels are premultiplied sRGB (`Rgba8Unorm`) or extended sRGB
+    /// (`Rgba16Float` in HDR). Treat the texture as read-only, since unchanged frames reuse it.
+    pub fn render_texture(&mut self, seconds: f32) -> Result<&wgpu::Texture, String> {
+        self.render(seconds)?;
+        self.texture().ok_or_else(|| "No output texture".into())
+    }
+
     pub fn set_playing(&mut self, playing: bool) {
         self.playing = playing;
     }
@@ -706,6 +796,79 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native wgpu adapter"]
+    fn host_composites_lyrics_across_song_changes() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let song = |lines: &[&str]| {
+            let lyrics: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, words)| Lyric {
+                    words: (*words).into(),
+                    start_time_ms: i as f64 * 2000.,
+                    duration_ms: 2000.,
+                    ..Default::default()
+                })
+                .collect();
+            build_song(&lyrics, &[], &Default::default(), &Default::default(), Default::default())
+        };
+        let mut renderer = pollster::block_on(Renderer::with_device(
+            (&device, &queue),
+            song(&["First light"]),
+            ThemeProgram::default(),
+            Host::default(),
+            Typesetter::bundled(),
+            (320, 180),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(renderer.device_queue(), Some((&device, &queue)));
+        let frame = renderer.render_texture(0.5).unwrap().clone();
+        assert_eq!(frame.format(), wgpu::TextureFormat::Rgba8Unorm);
+
+        // A real host render pass samples the lyrics on the app's queue without mapping any pixels.
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("host compositor"),
+            size: frame.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let blit = wgpu::util::TextureBlitterBuilder::new(&device, target.format())
+            .blend_state(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
+            .build();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        blit.copy(
+            &device,
+            &mut encoder,
+            &frame.create_view(&Default::default()),
+            &target.create_view(&Default::default()),
+        );
+        queue.submit([encoder.finish()]);
+
+        renderer.set_playing(false);
+        renderer.set_song(song(&["A new song", "Another cue"])).unwrap();
+        assert_eq!(renderer.geometry().lines.len(), 2);
+        assert_eq!(renderer.render_texture(2.5).unwrap(), &frame);
+        renderer.set_song(song(&["Last cue"])).unwrap();
+        assert_eq!(renderer.render_texture(0.25).unwrap(), &frame);
+        assert!(renderer.resize((device.limits().max_texture_dimension_2d + 1, 180)).is_err());
+        renderer.resize((360, 200)).unwrap();
+        assert_eq!(renderer.render_texture(0.25).unwrap().width(), 360);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
     fn renders_without_a_window() {
         let lyrics: Vec<Lyric>=serde_json::from_str(r#"[{"words":"First light","startTimeMs":0,"durationMs":1500,"parts":[{"words":"First ","startTimeMs":0,"durationMs":750},{"words":"light","startTimeMs":750,"durationMs":750}]}]"#).unwrap();
         let theme = ThemeProgram::default().theme(10.);
@@ -727,6 +890,18 @@ mod tests {
         assert!(first.iter().any(|&b| b != 0));
         assert!(frame(1.25) != first);
         assert!(frame(0.25) == first);
+        // The same frame time and texture must show the new song, including after switching back.
+        let original = renderer.song.clone();
+        let replacement = [Lyric { words: "Different words".into(), duration_ms: 1500., ..Default::default() }];
+        renderer
+            .set_song(build_song(&replacement, &[], &Default::default(), &renderer.theme.settings, Default::default()))
+            .unwrap();
+        renderer.render(0.25).unwrap();
+        let other = renderer.readback().unwrap();
+        assert!(other != first && other.iter().any(|&b| b != 0));
+        renderer.set_song(original).unwrap();
+        renderer.render(0.25).unwrap();
+        assert!(renderer.readback().unwrap() == first);
         renderer.theme.animate_line_scale = false;
         renderer.theme.rest_scale = 0.55;
         renderer.render(0.25).unwrap();
