@@ -1,5 +1,14 @@
 # @braccato/core
 
+## 2.0.0-beta.47
+
+### Patch Changes
+
+- 363d167: Native Rust apps can render lyrics on their own wgpu device and queue, composite the texture without copying pixels to the CPU, and switch songs while keeping the renderer and fonts.
+- 363d167: Native Rust applications can use the renderer as a local Cargo dependency with its bundled fonts, shaders and private theme values crate. No JavaScript toolchain is required.
+- 363d167: Run background animation, blur preparation and frame scheduling in Rust. Native hosts can render artwork and decoded frames with wgpu. WebGPU and WebGL2 keep their existing browser entry points.
+- 363d167: The browser renderer and custom element now build from TypeScript. Their JavaScript entry points and public types stay the same.
+
 ## 2.0.0-beta.46
 
 ### Minor Changes
