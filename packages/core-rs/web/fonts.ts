@@ -92,6 +92,7 @@ function automatic(
 	subset?: Catalog["subset"],
 ) {
 	let installed: Face[] = [];
+	let fallback: Face[] = [];
 	let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
 	let generation = 0;
 	let songId = 0;
@@ -138,6 +139,7 @@ function automatic(
 	async function update(retry: boolean | Event = true) {
 		window.removeEventListener("online", update);
 		const ticket = ++generation;
+		fallback = [];
 		if (!source || !subset) return;
 		try {
 			const matches = (face: Face) => !face.match || face.match.test(source);
@@ -195,7 +197,7 @@ function automatic(
 				}
 				return;
 			}
-			const fallback = [...local, ...selected];
+			fallback = [...local, ...selected];
 			if (!theme.remote || (!installed.length && fallback.length)) apply(fallback);
 			const remote = await external;
 			if (ticket !== generation) return;
@@ -219,12 +221,12 @@ function automatic(
 			if (options.readSubset) {
 				renderer.container.toggleAttribute("data-fonts-pending", !!(installed.length && source));
 			}
-			// Bound the wait even during a slide. Clearing unavailable fonts ends
-			// the slide and shows the new transcript until the subset arrives.
+			// Keep the slide running on packaged fonts if the theme font is late.
+			// If even those are missing, show the transcript instead.
 			if (source && (options.readSubset || !renderer.backend)) {
 				fallbackTimer = setTimeout(() => {
 					const panel = renderer.container;
-					if (panel.hasAttribute("data-fonts-pending")) apply([]);
+					if (panel.hasAttribute("data-fonts-pending")) apply(fallback);
 					else if (!renderer.backend && !renderer.stats().drawnFrames) {
 						panel.setAttribute("data-waiting-for-fonts", "");
 						// The first layout on the ready device removes the fallback.

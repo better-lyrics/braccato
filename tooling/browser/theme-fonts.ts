@@ -32,10 +32,6 @@ runReport(`
     });
     const make = () => core.createLyricsRenderer({ document, window, mount });
     const song = [{ words: "office", startTimeMs: 0, durationMs: 3000 }];
-    // How many frames a new device takes until it draws is up to the graphics driver.
-    const drawn = async renderer => {
-      for (let i = 0; i < 300 && !renderer.stats().drawnFrames; i++) await wait(1);
-    };
     const bare = new Renderer(mount);
     bare.setLyrics(song, {});
     bare.setTime(1, false);
@@ -49,7 +45,7 @@ runReport(`
     await new Promise(resolve => setTimeout(resolve, 450));
     checks.waiting = bare.fontCount === 0 && !bare.stats().drawnFrames && visible();
     bare.setFonts([window.fixtureFont]);
-    await drawn(bare);
+    await firstFrame(() => bare);
     checks.started = bare.fontCount === 1 && bare.stats().drawnFrames > 0;
     bare.setLayout("stage");
     bare.setFonts([]);
@@ -84,7 +80,7 @@ runReport(`
     checks.lazy = !requests.length;
     view.setLyrics(song);
     view.tick(1, { isPlaying: false });
-    await drawn(view.renderer);
+    await firstFrame(() => view.renderer);
     await wait(8);
     checks.subsets = requests.join() === cdn + "/slow" && !remote() && ink();
     view.setTheme(face("other", "", cdn + ".invalid") + family);
@@ -111,17 +107,20 @@ runReport(`
     await wait(8);
     checks.shared = next.renderer.fontCount===2 && requests.length === 6;
     next.destroy();
-    let resolveSlice;
+    let resolveSlice, resolveRemote;
+    const webFont = new Promise(resolve => { resolveRemote = resolve; });
     const slice = new Promise(resolve => { resolveSlice = resolve; });
     await core.load(undefined, {
       fonts: [{url: "test:default"}],
+      themeFonts: {fontOrigins: [cdn]},
+      readThemeFont: () => webFont,
       subsets: text => text.includes("missing") ? ["missing"] : text.includes("second") ? ["slow"] : [],
       readSubset: id => id === "slow" ? slice : Promise.reject(new Error("offline")),
     });
     const changing = make();
     changing.setLyrics(song, { songKey: "first" });
+    await firstFrame(() => changing.renderer);
     const player = changing.renderer;
-    await drawn(player);
     await wait(10);
     const fallback = () => player.container.hasAttribute("data-waiting-for-fonts");
     const before = player.stats().drawnFrames;
@@ -139,6 +138,14 @@ runReport(`
     changing.setLyrics(song);
     await wait(8);
     checks.fresh = !fallback() && player.fontCount === 1;
+    changing.setTheme(face("late", "unicode-range: U+005A;") + family);
+    changing.setLyrics([{...song[0], words: "Zero"}], { songKey: "third", slide: true });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    checks.slowTheme = player.container.hasAttribute("data-song-transition") &&
+      !player.container.hasAttribute("data-fonts-pending") && !fallback() && player.fontCount === 1;
+    resolveRemote(bytes);
+    await wait(8);
+    checks.themeArrived = player.fontCount === 2 && !fallback();
     changing.destroy();
     window.fetch = request;
     return checks;
