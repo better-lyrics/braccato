@@ -58,5 +58,25 @@ runReport(`
     background.destroy();
     canvas.remove();
   }
+  // A 30 Hz WebGL background should only ask the host for a beat on draws.
+  // Keep each timestamp frozen long enough to include repeated callbacks.
+  const canvas = document.createElement("canvas");
+  mount.append(canvas);
+  const beats = [];
+  const slow = createWebGLBackground(canvas, {
+    settings: { audioResponsive: true, backgroundFrameRate: 30 },
+    beat: now => { beats.push(now); return 0; }
+  });
+  time = 100;
+  slow.setSource(art);
+  await wait(2);
+  time += 1000 / 60;
+  await wait(2);
+  time += 1000 / 60;
+  await wait(2);
+  report["WebGL2 skips beat sampling between draws"] =
+    beats.length === 2 && beats[0] === 100 && beats[1] === time;
+  slow.destroy();
+  canvas.remove();
   return report;
 `);

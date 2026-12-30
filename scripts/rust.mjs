@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 
-export function runRust(steps) {
-	const step = steps[process.argv[2]];
+export function runRust(steps, commandName = process.argv[2]) {
+	const step = steps[commandName];
 	if (!step) {
 		console.error(`usage: node ${process.argv[1]} ${Object.keys(steps).join(" | ")}`);
 		process.exit(2);

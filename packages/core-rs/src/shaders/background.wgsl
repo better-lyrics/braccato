@@ -19,20 +19,13 @@ struct Params {
 @group(0) @binding(1) var source: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var history: texture_2d<f32>;
-@group(0) @binding(4) var frame: texture_external;
+
 
 // Where a dispatch writes its picture: the map, a step of the blur or the displacement.
 @group(0) @binding(8) var into: texture_storage_2d<rgba16float, write>;
 
 fn sampleAt(uv:vec2f) -> vec3f {
     return textureSampleLevel(source,linearSampler,uv,0.).rgb;
-}
-fn videoAt(uv:vec2f) -> vec3f {
-    return decode(textureSampleBaseClampToEdge(frame,linearSampler,uv).rgb);
-}
-// One pixel, unfiltered. Filtering often needs a second cache line.
-fn pixelAt(uv:vec2f) -> vec3f {
-    return decode(textureLoad(frame,vec2u(uv*vec2f(textureDimensions(frame)))).rgb);
 }
 fn blend(at:vec2u,c:vec3f) {
     let old = textureLoad(history,at,0).rgb;
@@ -288,7 +281,7 @@ fn analyze(@builtin(local_invocation_index) lane:u32) {
 }
 // Kawarp's blur averages four samples a few times over, further apart each time, at
 // 128 x 128. Every round is linear and treats the axes alike, so all of them together
-// are one matrix for each axis (see blurKernel in background.js). Its rows are smooth
+// are one matrix for each axis (see background/blur.rs). Its rows are smooth
 // enough to work with fewer texels in and out.
 struct Kernel {
     cells: f32, // texels of the input

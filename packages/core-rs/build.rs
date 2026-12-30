@@ -6,8 +6,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         dictionaries();
     }
-    for name in ["quad", "blur", "glow", "pages", "background", "glyphs", "glyphs_texture"] {
-        let shader = if name == "glyphs_texture" { "glyphs" } else { name };
+    for name in ["quad", "blur", "glow", "pages", "background", "background-native", "glyphs", "glyphs_texture"] {
+        let shader = match name {
+            "glyphs_texture" => "glyphs",
+            "background-native" => "background",
+            _ => name,
+        };
         let path = format!("src/shaders/{shader}.wgsl");
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).expect("read WGSL");
@@ -24,7 +28,22 @@ fn main() {
         } else if shader == "background" {
             let colors = "src/shaders/color.wgsl";
             println!("cargo:rerun-if-changed={colors}");
-            format!("{source}\n{}", std::fs::read_to_string(colors).unwrap())
+            let input = if name == "background" {
+                "src/shaders/background-web.wgsl"
+            } else {
+                "src/shaders/background-native.wgsl"
+            };
+            println!("cargo:rerun-if-changed={input}");
+            let combined = format!(
+                "{source}\n{}\n{}",
+                std::fs::read_to_string(input).unwrap(),
+                std::fs::read_to_string(colors).unwrap()
+            );
+            if name == "background-native" {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("background-native.wgsl"), &combined).unwrap();
+            }
+            combined
         } else if shader == "glyphs" {
             let input = if name == "glyphs" {
                 "@group(0) @binding(0) var<storage, read> records: array<vec4<u32>>;
@@ -45,7 +64,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &path)));
         Validator::new(
             ValidationFlags::all(),
-            if shader == "background" { Capabilities::TEXTURE_EXTERNAL } else { Capabilities::empty() },
+            if name == "background" { Capabilities::TEXTURE_EXTERNAL } else { Capabilities::empty() },
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &path)));
