@@ -1,5 +1,12 @@
 # @braccato/core
 
+## 2.0.0-beta.48
+
+### Patch Changes
+
+- 6afbbbe: Instrumental dots stay sharp as they scale and pulse, without changing the line height or spacing.
+- 6afbbbe: Keep the scale set on instrumental icons before and after a break so the dots no longer jump in size when their pulse starts or stops.
+
 ## 2.0.0-beta.47
 
 ### Patch Changes
