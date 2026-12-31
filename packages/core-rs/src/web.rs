@@ -46,6 +46,8 @@ struct Shared {
     waking: Cell<Option<i32>>,
     suspended: Cell<bool>,
     font_wait: Cell<u32>,
+    release: RefCell<Option<Closure<dyn FnMut()>>>,
+    release_id: Cell<Option<i32>>,
     /// A host or input change must paint even if a clock tick is already queued.
     dirty: Cell<bool>,
     idle: RefCell<Option<IdleCallback>>,
@@ -99,6 +101,38 @@ fn listen(
 }
 
 impl Shared {
+    // Reuse allocations across quick song changes. Keep at most one timer per
+    // cleared view and cancel it even if the PiP window closes first.
+    fn release_if_idle(self: &Rc<Self>) {
+        if self.release_id.get().is_some() {
+            return;
+        }
+        let mut release = self.release.borrow_mut();
+        let callback = release.get_or_insert_with(|| {
+            let weak = Rc::downgrade(self);
+            Closure::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.release_id.set(None);
+                    let mut view = shared.view.borrow_mut();
+                    if !view.has_song() {
+                        view.gpu.release_idle_resources();
+                        view.stats.texture_bytes = 0;
+                        view.stats.resident = 0;
+                    }
+                }
+            })
+        });
+        let id =
+            self.win.set_timeout_with_callback_and_timeout_and_arguments_0(callback.as_ref().unchecked_ref(), 15_000);
+        self.release_id.set(id.ok());
+    }
+
+    fn cancel_release(&self) {
+        if let Some(id) = self.release_id.take() {
+            self.win.clear_timeout_with_handle(id);
+        }
+    }
+
     fn wait_for_fonts(self: &Rc<Self>, failed: bool) {
         let ticket = self.font_wait.get().wrapping_add(1);
         self.font_wait.set(ticket);
@@ -285,6 +319,8 @@ impl Renderer {
             waking: Cell::new(None),
             suspended: Cell::new(document.hidden()),
             font_wait: Cell::new(0),
+            release: RefCell::new(None),
+            release_id: Cell::new(None),
             dirty: Cell::new(true),
             idle: RefCell::new(None),
             idle_id: Cell::new(None),
@@ -502,6 +538,7 @@ impl Renderer {
             None if lyrics.is_null() || lyrics.is_undefined() => (Vec::new(), None),
             None => (serde_wasm_bindgen::from_value(lyrics)?, None),
         };
+        self.shared.cancel_release();
         let other_song = self.shared.view.borrow_mut().set_lyrics(lyrics, options, song);
         self.shared.wait_for_fonts(false);
         self.observe_after_change();
@@ -950,12 +987,15 @@ impl Renderer {
     /// Takes the lines off the screen and keeps the container. Returns whether there were any.
     #[wasm_bindgen(js_name = clearOnScreen)]
     pub fn clear_on_screen(&self) -> bool {
-        self.shared.view.borrow_mut().clear_on_screen()
+        let had = self.shared.view.borrow_mut().clear_on_screen();
+        self.shared.release_if_idle();
+        had
     }
 
     /// Drops the song and takes the container out of the page; `setLyrics` puts both back.
     pub fn clear(&self) {
         self.shared.view.borrow_mut().clear();
+        self.shared.release_if_idle();
     }
 
     /// The host saw the reader scroll. Scrolls the renderer made itself are told apart and ignored.
@@ -1033,6 +1073,7 @@ impl Renderer {
 
     /// Detaches everything. The renderer is unusable afterwards.
     pub fn destroy(&self) {
+        self.shared.cancel_release();
         self.shared.cancel_work();
         self.shared.idle.borrow_mut().take();
         self.shared.listeners.borrow_mut().clear();

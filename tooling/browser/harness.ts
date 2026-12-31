@@ -302,6 +302,12 @@ export function runReport(body: string) {
       const wait = async (count = 1) => {
         for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);
       };
+      // Make the 15 s cache expiry run on the next turn, still cancellable by a quick switch.
+      const shortenCacheTimeout = action => {
+        const timeout = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 15000 ? 0 : ms, ...args);
+        try { action(); } finally { window.setTimeout = timeout; }
+      };
       const pixels = view => {
         const canvas = view.snapshot();
         return canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
