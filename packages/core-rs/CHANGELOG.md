@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.50
+
+### Patch Changes
+
+- 66e6dd7: Lyrics and translations keep a final dash, ellipsis or closing quote with the preceding word when they fit together.
+
 ## 2.0.0-beta.49
 
 ### Patch Changes
