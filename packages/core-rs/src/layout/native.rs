@@ -1326,6 +1326,12 @@ mod tests {
             let range = row.layout.lines().next().unwrap().text_range();
             text[range].trim_end()
         };
+        assert_eq!(first_line("en", "A girl like—", "A girl like"), "A girl");
+        assert_eq!(first_line("en", "Taking off—", "Taking off"), "Taking");
+        assert_eq!(first_line("en", "A girl like —", "A girl like"), "A girl");
+        assert_eq!(first_line("en", "A girl like …", "A girl like"), "A girl");
+        assert_eq!(first_line("en", "A girl like ”", "A girl like"), "A girl");
+        assert_eq!(first_line("en", "A girl like—wait", "A girl like"), "A girl like");
         assert_eq!(first_line("en", "Celebrate it, 초를 불어", "Celebrate it, 초"), "Celebrate it,");
         assert_eq!(first_line("ko", "Celebrate it, 3초를 불어", "Celebrate it, 3"), "Celebrate it,");
         assert_eq!(first_line("ko", "Celebrate it, 100%를", "Celebrate it, 100%"), "Celebrate it,");

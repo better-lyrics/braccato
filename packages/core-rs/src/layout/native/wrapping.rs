@@ -3,6 +3,7 @@
 //! parts use its UTF-8 offsets to find their glyphs.
 use crate::text::is_hangul;
 use parley::{StyleProperty, StyleRunBuilder, TextWrapMode};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) fn apply(builder: &mut StyleRunBuilder<'_, ()>, style: u16, text: &str, lang: &str) {
     if text.chars().any(|c| is_hangul(c) || c == '–') {
@@ -21,12 +22,12 @@ pub(super) fn apply(builder: &mut StyleRunBuilder<'_, ()>, style: u16, text: &st
         }));
     }
 
-    // Parley uses the preceding cluster's wrap mode at each boundary. Mark only
-    // the separator, so a word wider than the line still has emergency breaks.
+    let tail = trailing_cluster(text);
     let language = lang.split('-').next().unwrap_or_default();
-    let mut start = 0;
-    let mut protected = None;
-    for (i, separator) in text.match_indices([' ', '/']) {
+    let separators = text.match_indices([' ', '/']).filter_map(|(i, separator)| {
+        if tail.is_some_and(|(start, _)| i >= start) {
+            return None;
+        }
         // Stop at the next slash too when scanning a slash-delimited token.
         let boundary = |c: char| c.is_whitespace() || (separator == "/" && c == '/');
         let left = text[..i].rsplit(boundary).next().unwrap_or_default();
@@ -37,17 +38,39 @@ pub(super) fn apply(builder: &mut StyleRunBuilder<'_, ()>, style: u16, text: &st
         } else {
             !left.is_empty() && !right.is_empty() && keep_together(language, left, right, unit)
         };
-        if !keep {
-            continue;
-        }
+        keep.then_some((i, separator))
+    });
+
+    // Parley uses the preceding cluster's wrap mode at each boundary. Mark only
+    // that cluster, so a word wider than the line still has emergency breaks.
+    let mut start = 0;
+    let mut protected = None;
+    for (i, cluster) in separators.chain(tail) {
         let nowrap = *protected.get_or_insert_with(|| {
             builder.push_modified_style(style, None, [StyleProperty::TextWrapMode(TextWrapMode::NoWrap)])
         });
         builder.push_style_run(style, start..i);
-        builder.push_style_run(nowrap, i..i + 1);
-        start = i + 1;
+        builder.push_style_run(nowrap, i..i + cluster.len());
+        start = i + cluster.len();
     }
     builder.push_style_run(style, start..);
+}
+
+// Protect the boundary before final punctuation, leaving mid-line dashes to ICU.
+fn trailing_cluster(text: &str) -> Option<(usize, &str)> {
+    let text = text.trim_end();
+    let prefix = text.trim_end_matches(|c: char| "-–—….,!?;:’”»›)]}」』】。！？、\"'".contains(c));
+    if prefix.len() == text.len() {
+        return None;
+    }
+    // A ligature takes its first letter's wrap mode. Cover the common endings
+    // in Satoshi and Noto Sans without breaking the ligature to style it.
+    for ending in ["ffi", "ffl", "ff", "fi", "fl", "ft"] {
+        if prefix.ends_with(ending) {
+            return Some((prefix.len() - ending.len(), ending));
+        }
+    }
+    prefix.grapheme_indices(true).next_back()
 }
 
 fn keep_together(lang: &str, left: &str, right: &str, unit: &str) -> bool {
