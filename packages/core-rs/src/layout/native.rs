@@ -322,6 +322,7 @@ impl Typesetter {
             } else {
                 FontFamily::Source(format!("{family},{}", self.families).into())
             };
+            let breaks = wrapping::overrides(p.text, p.lang);
             let mut b = self.context.style_run_builder(&mut self.fonts, 1., true);
             #[cfg(target_arch = "wasm32")]
             if self.dictionaries.covers(p.text) {
@@ -346,7 +347,10 @@ impl Typesetter {
                 },
                 None,
             );
-            wrapping::apply(&mut b, style, p.text, p.lang);
+            if let Some(ref overrides) = breaks {
+                b.set_line_break_override(Some(overrides));
+            }
+            b.push_style_run(style, ..);
             b.build(p.text)
         };
         let shift = reflow(&mut layout);
@@ -1328,6 +1332,9 @@ mod tests {
         };
         assert_eq!(first_line("en", "A girl like—", "A girl like"), "A girl");
         assert_eq!(first_line("en", "Taking off—", "Taking off"), "Taking");
+        assert_eq!(first_line("en", "A girl like?—", "A girl like?"), "A girl");
+        assert_eq!(first_line("en", "A girl like ؟", "A girl like"), "A girl");
+        assert_eq!(first_line("en", "A girl like—wait like—", "A girl like"), "A girl like");
         assert_eq!(first_line("en", "A girl like —", "A girl like"), "A girl");
         assert_eq!(first_line("en", "A girl like …", "A girl like"), "A girl");
         assert_eq!(first_line("en", "A girl like ”", "A girl like"), "A girl");
@@ -1342,6 +1349,7 @@ mod tests {
         assert_eq!(first_line("sk", "Jednou v noci", "Jednou v"), "Jednou");
         assert_eq!(first_line("pl", "Jestem w domu", "Jestem w"), "Jestem");
         assert_eq!(first_line("en", "Jestem w domu", "Jestem w"), "Jestem w");
+        assert_eq!(first_line("en", "Another 10 ₹ today", "Another 10"), "Another");
         assert_eq!(first_line("en", "Another 10 km", "Another 10"), "Another");
         assert_eq!(first_line("en", "Another 10 km/h", "Another 10 km/"), "Another");
         assert_eq!(first_line("en", "Another 10–20 km", "Another 10–20"), "Another");

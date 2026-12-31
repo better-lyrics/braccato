@@ -21,6 +21,8 @@ wide = "1"
 serde = { version = "1", features = ["derive"] }
 color = "0.3"
 unicode-segmentation = "1"
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+parley_data = "0.14"
 parley = { version = "0.14", default-features = false, features = ["std"] }
 woff2-patched = "0.4"
 swash = "0.2"
@@ -42,8 +44,6 @@ icu_segmenter = { version = "~2.4.0", default-features = false, features = ["com
 icu_provider = { version = "2.4.0", features = ["alloc"] }
 crc32fast = "1"
 icu_collections = { version = "2.4.0", features = ["alloc"] }
-icu_properties = { version = "2.4.0", default-features = false }
-parley_data = "0.14"
 zerotrie = "0.2"
 zerovec = "0.11"
 naga = { version = "31", default-features = false, optional = true }
