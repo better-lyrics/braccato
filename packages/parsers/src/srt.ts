@@ -23,19 +23,16 @@ export const SRTParser: LyricParser = {
 			const lines = block.split(/\r?\n/);
 			if (lines.length < 2) continue;
 
-			const timeLine = lines.find((l) => l.includes("-->"));
-			if (!timeLine) continue;
+			const timeLineIndex = lines.findIndex((line) => line.includes("-->"));
+			if (timeLineIndex === -1) continue;
 
-			const [startStr, endStr] = timeLine.split("-->").map((s) => s.trim());
+			const [startStr, endStr] = lines[timeLineIndex].split("-->", 2);
 			const startTimeMs = parseSRTTime(startStr);
 			const endTimeMs = parseSRTTime(endStr);
 
-			const timeLineIndex = lines.indexOf(timeLine);
-			const text = lines
-				.slice(timeLineIndex + 1)
-				.join("\n")
-				.replace(/<[^>]+>/g, "")
-				.trim();
+			const content =
+				timeLineIndex + 2 === lines.length ? lines[timeLineIndex + 1] : lines.slice(timeLineIndex + 1).join("\n");
+			const text = content.replace(/<[^>]+>/g, "").trim();
 
 			if (text) {
 				lyrics.push({

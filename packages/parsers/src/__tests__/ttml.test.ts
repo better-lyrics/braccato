@@ -26,6 +26,11 @@ describe("parseTTMLTime", () => {
 		expect(parseTTMLTime("01:30.500")).toBe(90500);
 	});
 
+	it("keeps permissive clock fields and rejects extra separators", () => {
+		expect(parseTTMLTime("m1:2.345s")).toBe(62345);
+		expect(parseTTMLTime("1:2:3:4")).toBe(0);
+	});
+
 	it("handles undefined", () => {
 		expect(parseTTMLTime(undefined)).toBe(0);
 	});
@@ -47,6 +52,25 @@ describe("TTMLParser", () => {
 	});
 
 	describe("parse", () => {
+		it("strips prefixes on tags and attributes without treating namespace declarations as timing", () => {
+			const ttml = `<q:tt xml:lang="ja"><q:body><q:div>
+  <q:p q:begin="1s" q:end="2s" xmlns:begin="urn:time" i:key="A">
+    <q:span q:begin="1s" q:end="2s" amll:explicit="true">春</q:span>
+  </q:p>
+</q:div></q:body></q:tt>`;
+			const parsed = parseTTMLContent(ttml);
+			expect(parsed.language).toBe("ja");
+			expect(parsed.lyrics[0]).toMatchObject({ key: "A", startTimeMs: 1000, durationMs: 1000 });
+			expect(parsed.lyrics[0].parts).toContainEqual(expect.objectContaining({ words: "春", explicit: true }));
+		});
+
+		it("keeps timed lines with unrelated attributes named after object properties", () => {
+			const xml = `<tt><body><div>
+  <p constructor="X" q:prototype="Y" __proto__="Z" begin="1s" end="2s">A</p>
+</div></body></tt>`;
+			expect(TTMLParser.parse(xml)[0]).toMatchObject({ words: "A", startTimeMs: 1000, durationMs: 1000 });
+		});
+
 		it("parses line-synced TTML", () => {
 			const ttml = `<?xml version="1.0" encoding="UTF-8"?>
 <tt xmlns="http://www.w3.org/ns/ttml" xml:lang="en">
@@ -109,6 +133,12 @@ describe("TTMLParser", () => {
 
 			expect(nonInstrumental[0].words).toBe("It’s café & more…");
 			expect(nonInstrumental[1].parts!.map((p) => p.words)).toEqual(["don't", "naïve"]);
+		});
+
+		it("keeps entity declarations local to one document", () => {
+			const line = '<tt><body><div><p begin="0s" end="1s">&label;</p></div></body></tt>';
+			expect(TTMLParser.parse(`<!DOCTYPE tt [<!ENTITY label "Test">]>${line}`)[0].words).toBe("Test");
+			expect(TTMLParser.parse(line)[0].words).toBe("&label;");
 		});
 
 		it("detects language", () => {
@@ -568,6 +598,20 @@ describe("TTMLParser", () => {
 	});
 
 	describe("Apple dialect translations", () => {
+		it("keeps explicit translation keys separate from generated line numbers and object properties", () => {
+			const src = `<tt>
+  <head><metadata><translations><translation xml:lang="en">
+    <text for="0">A</text><text for="constructor">B</text>
+  </translation></translations></metadata></head>
+  <body><div>
+    <p begin="0s" end="1s">α</p>
+    <p begin="1s" end="2s" key="0">β</p>
+    <p begin="2s" end="3s" key="constructor">γ</p>
+  </div></body>
+</tt>`;
+			expect(parseTTMLContent(src).lyrics.map((line) => line.translations?.en)).toEqual([undefined, "A", "B"]);
+		});
+
 		it("reads a translation attached to an inner text element", () => {
 			const ttml = `<tt xmlns="http://www.w3.org/ns/ttml"
               xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xml:lang="ja">
@@ -646,6 +690,11 @@ describe("TTMLParser.metadata", () => {
 		const ttml = `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:composer="https://composer.boidu.dev/ns"><head><metadata><composer:meta key="artists" value="Someone"/><composer:meta key="songwriter" value="A"/><composer:meta key="songwriters" value="B"/></metadata></head>${body}</tt>`;
 
 		expect(TTMLParser.metadata(ttml).songwriters).toEqual(["A", "B"]);
+	});
+
+	it("reads a Composer credit whose key contains an entity", () => {
+		const ttml = '<tt><head><metadata><composer:meta key="songwrit&#101;r" value="A"/></metadata></head></tt>';
+		expect(TTMLParser.metadata(ttml).songwriters).toEqual(["A"]);
 	});
 
 	describe("edge cases", () => {

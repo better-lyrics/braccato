@@ -44,7 +44,7 @@ export function normalizeExpressions(nodes: Node[], parent = new Map<string, str
 					if (!channel) continue;
 					const curve = points(value, channel === "pitch");
 					if (curve) expression[channel] = curve;
-				} else normalized[`@_${name}`] = value;
+				} else normalized[name] = value;
 			}
 			if (Object.keys(expression).length) normalized.expression = expression;
 			node[":@"] = normalized;

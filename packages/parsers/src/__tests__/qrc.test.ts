@@ -169,6 +169,29 @@ describe("QRCParser", () => {
 	});
 
 	describe("singers", () => {
+		it("keeps the full text and spacing when singer names overlap object properties", () => {
+			const src =
+				"[0,1000]con(0,100)structor：  α (100,300)β(400,600)\n[1000,500]__proto__: (1000,200) γ(1200,300)\n[1500,500]constructor:δ(1500,500)";
+			const lines = parseQRC(src, 2000);
+			expect(lines.map((line) => [line.agent, line.words])).toEqual([
+				["v1", "α β"],
+				["v2", " γ"],
+				["v1", "δ"],
+			]);
+			expect(lines[0].parts?.map((part) => part.words)).toEqual(["α ", "β"]);
+		});
+
+		it("times a missing duration from the next sung line after removing a split singer prefix", () => {
+			const src =
+				"[0,0]Si(0,60)nger(60,100)：(160,120)A(280,0)\n[700,100]作曲：(700,100)B(800,300)\n[1100,100]C(1100,100)";
+			const lines = parseQRC(src, 1200);
+			expect(lines.map((line) => [line.agent, line.words, line.startTimeMs, line.durationMs])).toEqual([
+				["v1", "A", 280, 820],
+				["v1", "C", 1100, 100],
+			]);
+			expect(lines[0].parts?.[0].durationMs).toBe(820);
+		});
+
 		it("lifts a leading Name: into an agent and strips it from the text", () => {
 			const body = "[1000,2000]Alice:(1000,100)Hello (1100,900)there(2000,1000)";
 
