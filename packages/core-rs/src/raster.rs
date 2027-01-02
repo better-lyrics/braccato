@@ -18,7 +18,7 @@ pub struct Batch<'a> {
     layout: &'a LineLayout,
     stamps: &'a [native::Stamp],
     /// Those of every shape, of which this line needs some.
-    records: &'a [[u32; 4]],
+    records: &'a native::Records,
 }
 
 pub enum Pixels<'a> {

@@ -19,7 +19,7 @@ runReport(`
         view.setLyrics(["Glow صباح الخير 123","Under the moon","Hello again"].map(words => ({
           words, startTimeMs:0, durationMs:5000, parts:[{ words, startTimeMs:0, durationMs:2000 }]
         })), {});
-        for (let i=0;i<120 && !view.stats().drawnFrames;i++) await wait(1);
+        await firstFrame(() => view);
         const stats = view.stats();
         if (stats.backend !== "webgpu") throw Error("Expected WebGPU");
         const timed = view.setProfiling(true);
@@ -79,6 +79,26 @@ runReport(`
       results["forced redraw reuses the blurred line"] = passes > 0 && passes === blurs &&
         view.stats().drawnFrames > drawn && frame.some((v,i) => i%4===3 && v>100) &&
         frame.length === repeat.length && frame.every((v,i) => repeat[i] === v);
+      const clear = () => shortenCacheTimeout(() => view.clearOnScreen());
+      const resume = () => {
+        view.setLyrics([{words: "After the break", startTimeMs: 0, durationMs: 5000}], {});
+        view.setTime(1, false);
+      };
+      clear();
+      const warm = view.stats().textureBytes;
+      resume();
+      await wait(10);
+      const warmPixels = pixels(view);
+      results["a quick switch keeps the line pages"] = warm > 0 && view.stats().textureBytes === warm;
+      clear();
+      await wait(5);
+      results["an idle clear releases the line pages"] = view.stats().textureBytes === 0;
+      resume();
+      await wait(10);
+      const resumed = pixels(view);
+      results["a cleared renderer restores the same pixels"] =
+        view.stats().textureBytes > 0 && resumed.some((v,i) => i%4===3 && v>0) &&
+        resumed.length === warmPixels.length && resumed.every((v,i) => warmPixels[i] === v);
     } finally {
       GPURenderPassEncoder.prototype.setPipeline = pipeline;
 

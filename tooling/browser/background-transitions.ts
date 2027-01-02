@@ -115,8 +115,20 @@ runReport(`
     await sleep(600);
     seen = await during(view.canvas, 2500);
     expect("a loop that starts over keeps the picture", seen.every(c => c[0] + c[2] > 100) && jump(seen) < 125 && seen.some(c => c[0] > 150 && c[2] < 120) , seen);
-    view.end();
     video.pause();
+    if (kind === "WebGPU") {
+      const { background } = view;
+      const cached = background.metrics.textureBytes;
+      const detach = () => shortenCacheTimeout(() => background.setSource(null));
+      detach();
+      background.setSource(video);
+      await sleep(100);
+      expect("returning to the same cover keeps its loop", background.metrics.textureBytes >= cached);
+      detach();
+      await sleep(100);
+      expect("a discarded cover releases its loop", background.metrics.textureBytes < cached);
+    }
+    view.end();
 
     video = await clip(0.2);
     view = await show(video);

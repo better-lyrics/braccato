@@ -5,6 +5,7 @@ use super::Batch;
 use crate::layout::native::GlyphSource;
 use crate::layout::{Ink, LineLayout, Rect};
 use crate::weights::Stages;
+pub(super) use outline::Records;
 use std::{collections::HashMap, rc::Rc};
 use swash::{
     proxy::{MetricsProxy, VariationsProxy},
@@ -447,7 +448,7 @@ impl<'a> Batch<'a> {
             Some(Instance {
                 rect: [x as u32, y as u32, outline.placement.width, outline.placement.height],
                 shape: outline.stamp | 3,
-                records: &records[outline.records.start as usize..outline.records.end as usize],
+                records: records.get(outline.records),
                 info: channel | outline.info,
             })
         })
@@ -742,7 +743,7 @@ mod tests {
         layout.slots = vec![layout.slots[0].clone(); 3000];
         masks.prepare(&mut layout, 2., true, None).unwrap();
         let batch = masks.batch(&layout).unwrap();
-        assert_eq!((batch.len(), masks.outlines.records.len()), (3000, one));
+        assert_eq!((batch.len(), masks.outlines.records.len), (3000, one));
         let mut geometry = crate::raster::Geometry::default();
         geometry.append(&batch, (0, 0), (1024, 1024), &[]);
         assert_eq!(geometry.pending.len(), 1 + 3000 + one);

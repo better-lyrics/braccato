@@ -1,6 +1,8 @@
 //! Cuts the lines of an outline into the rows of its mask, as `glyphs.wgsl`
 //! reads them.
-use super::{Outlines, Record};
+#[cfg(test)]
+use super::Record;
+use super::{Records, Span};
 use wide::{f32x4, i32x4, u32x4};
 
 /// log2 of the horizontal steps the shader sees in one pixel. Wider masks have
@@ -124,8 +126,8 @@ impl Rows {
         &mut self,
         points: &Points,
         (width, height): (u32, u32),
-        records: &mut Vec<Record>,
-    ) -> Option<()> {
+        storage: &mut Records,
+    ) -> Option<Span> {
         let height = height as usize;
         self.lines.clear();
         let ends = points.starts.iter().skip(1).copied().chain([points.len]);
@@ -146,12 +148,10 @@ impl Rows {
         }
         // One more row, which stays empty.
         let head = height / 2 + 1;
+        let size = head + (parts as usize + height) / 2;
+        let records = storage.allocate(size)?;
         let start = records.len();
-        let size = start + head + (parts as usize + height) / 2;
-        if size > Outlines::MOST {
-            return None;
-        }
-        records.resize(size, [0; 4]);
+        records.resize(start + size, [0; 4]);
         let (rows, lines) = records[start..].split_at_mut(head);
         let [rows, lines] = [rows, lines].map(|records| records.as_flattened_mut().as_chunks_mut::<2>().0);
         let (mut end, mut count) = (head as i32, 0);
@@ -164,7 +164,8 @@ impl Rows {
         }
         self.place(lines);
         records.truncate(start + end as usize);
-        Some(())
+        storage.len += end as usize;
+        Some(Span { chunk: storage.current as u32, start: start as u32, end: start as u32 + end as u32 })
     }
 
     /// Four lines at a time. The last three points belong to other contours.
@@ -301,13 +302,14 @@ mod tests {
     use super::*;
 
     fn trace(width: u32, height: u32, contours: &[&[(f32, f32)]]) -> (Vec<Record>, Vec<u8>) {
-        let (mut points, mut records) = (Points::default(), Vec::new());
+        let (mut points, mut records) = (Points::default(), Records::default());
         for contour in contours {
             points.start(contour[0].into());
             contour[1..].iter().for_each(|&point| points.line(point.into()));
             points.line(contour[0].into());
         }
-        Rows::default().trace(&points, (width, height), &mut records).unwrap();
+        let span = Rows::default().trace(&points, (width, height), &mut records).unwrap();
+        let records = records.get(span).to_vec();
         let mask = coverage(&records, bits(width), 0., (width, height));
         (records, mask)
     }

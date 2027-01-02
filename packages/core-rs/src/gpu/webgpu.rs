@@ -1041,7 +1041,9 @@ impl Context {
         if self.glyph_data.as_ref().is_none_or(|(buffer, _)| buffer.size() < size) {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("glyph records"),
-                size: size.next_power_of_two().max(crate::raster::Geometry::CAPACITY as u64),
+                // The batch limit is not a minimum allocation. Each submission
+                // replaces all records, so growth never needs a GPU copy.
+                size: size.next_power_of_two().max(512 * 1024),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1761,6 +1763,24 @@ impl Gpu {
                 context.geometry.clear();
             }
             context.bindings = Bindings::default();
+        }
+    }
+
+    /// A cleared view can keep the device and pipelines warm without retaining
+    /// the previous song's page array, scratch textures or glyph buffer.
+    #[cfg(target_arch = "wasm32")]
+    pub fn release_idle_resources(&mut self) {
+        self.reset_presentation();
+        self.reset_pages();
+        self.pages_wanted = None;
+        if let Some(c) = self.context.as_mut() {
+            c.strips.clear();
+            c.atlas = None;
+            c.shown_atlas = None;
+            c.blur_cache = BlurCache::default();
+            c.glow_target = None;
+            c.tiled = false;
+            c.glyph_data = None;
         }
     }
 

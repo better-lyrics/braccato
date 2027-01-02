@@ -390,20 +390,36 @@ function start(
 	const rawGroup = analysisGroup(raw);
 	// An animated cover is a short loop. Bringing in its frames costs more than all the rest here,
 	// as Chrome copies them whole on some systems, so only the first time around does that. Then
-	// their maps are kept, until another loop comes: the next song on an album has the same cover.
+	// their maps stay warm across short gaps between songs with the same cover.
 	type Kept = { map: Texture; captures?: GPUBindGroup[]; analysis?: GPUBindGroup };
 	const loop = new Map<number, Kept>();
+	let loopExpiry: number | undefined;
 	let loopSrc: string | undefined;
 	let loopGrid: number | undefined;
 	let loopSquare: boolean | undefined;
 	const matchesLoop = (video: HTMLVideoElement) =>
 		loopSrc === video.currentSrc && loopGrid === config.grid && loopSquare === config.squareGrid;
+	function clearLoop() {
+		win.clearTimeout(loopExpiry);
+		loopExpiry = undefined;
+		for (const time of loop.keys()) drop(time);
+		loopSrc = undefined;
+	}
+	// Keep a cover across a brief gap between tracks on the same album.
+	function expireLoop() {
+		if (!loop.size) return;
+		win.clearTimeout(loopExpiry);
+		loopExpiry = win.setTimeout(() => {
+			loopExpiry = undefined;
+			if (!video?.loop || !matchesLoop(video)) clearLoop();
+		}, 15000);
+	}
 	function keep() {
 		if (!video || moment === undefined || !video.loop || !(video.duration < LONGEST_LOOP_S)) return;
 		if (!matchesLoop(video)) {
 			loopGrid = config.grid;
 			loopSquare = config.squareGrid;
-			for (const time of loop.keys()) drop(time);
+			clearLoop();
 			loopSrc = video.currentSrc;
 		}
 		if ((loop.size + 1) * 4 * raw.width * raw.height > KEPT_BYTES) return;
@@ -620,12 +636,16 @@ function start(
 		if (video)
 			for (const event of ["seeking", "seeked", "emptied", "loadeddata"]) video.removeEventListener(event, changed);
 		looping = false;
+		if (disposed) clearLoop();
+		else if (video) expireLoop();
 		art?.release();
 		art = artGroups = undefined;
 	}
 	function changed(e: Event) {
-		if (e.type === "emptied") restart(config.transition);
-		else if (e.type === "seeking" && video) {
+		if (e.type === "emptied") {
+			expireLoop();
+			restart(config.transition);
+		} else if (e.type === "seeking" && video) {
 			looping = loopsOver(video, position);
 			if (!looping) restart(config.response);
 		} else if (e.type === "seeked" && !looping) restart(config.response);

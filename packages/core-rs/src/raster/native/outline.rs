@@ -11,7 +11,6 @@ use skrifa::{
 use std::{
     collections::hash_map::Entry,
     hash::{BuildHasher, Hasher},
-    ops::Range,
 };
 use swash::{
     zeno::{Placement, Point},
@@ -24,11 +23,59 @@ use rows::{Points, Rows};
 /// Four words of what `glyphs.wgsl` reads.
 type Record = [u32; 4];
 
+/// Keep a glyph contiguous without moving earlier outlines when the cache grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Span {
+    chunk: u32,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Default, Clone)]
+pub(in crate::raster) struct Records {
+    chunks: Vec<Vec<Record>>,
+    current: usize,
+    pub(super) len: usize,
+}
+
+impl Records {
+    const CHUNK: usize = 256 * 1024 / size_of::<Record>();
+
+    fn allocate(&mut self, count: usize) -> Option<&mut Vec<Record>> {
+        if self.len + count > Outlines::MOST {
+            return None;
+        }
+        if self.chunks.get(self.current).is_some_and(|c| !c.is_empty() && c.len() + count > c.capacity()) {
+            self.current += 1;
+        }
+        if self.current == self.chunks.len() {
+            self.chunks.push(Vec::with_capacity(Self::CHUNK.max(count)));
+        }
+        Some(&mut self.chunks[self.current])
+    }
+
+    fn clear(&mut self) {
+        // Reuse ordinary chunks on the next pass. A single exceptionally
+        // large outline should not raise the cache's permanent footprint.
+        self.chunks.retain(|c| c.capacity() == Self::CHUNK);
+        self.chunks.truncate(Outlines::CAPACITY / Self::CHUNK);
+        for chunk in &mut self.chunks {
+            chunk.clear();
+        }
+        self.len = 0;
+        self.current = 0;
+    }
+
+    pub(super) fn get(&self, span: Span) -> &[Record] {
+        &self.chunks[span.chunk as usize][span.start as usize..span.end as usize]
+    }
+}
+
 /// One glyph's mask.
 #[derive(Clone, Debug)]
 pub(super) struct Outline {
     /// Its shape among all records.
-    pub(super) records: Range<u32>,
+    pub(super) records: Span,
     /// How the shader reads them: what `Batch::glyphs` adds to the channel.
     pub(super) info: u32,
     pub(super) placement: Placement,
@@ -84,7 +131,7 @@ impl Bounds {
 pub(super) struct Outlines {
     /// The records of every shape since the last start over. A weight on its
     /// way somewhere else often meets one that another letter had.
-    pub(super) records: Vec<Record>,
+    pub(super) records: Records,
     shapes: HashMap<u64, Shape>,
     /// Which shape a glyph has. Animated ones rarely come back exactly.
     glyphs: HashMap<Key, u64>,
@@ -96,13 +143,13 @@ pub(super) struct Outlines {
 }
 
 struct Shape {
-    records: Range<u32>,
+    records: Span,
     bounds: Bounds,
 }
 
 impl Outlines {
     const GLYPHS: usize = 8192;
-    /// Room for some thousand letters, and for one long line past the limit.
+    /// How much to keep warm after a very long line. Ordinary songs only use a few chunks.
     const CAPACITY: usize = 8 * 1024 * 1024 / size_of::<Record>();
     const LIMIT: usize = Self::CAPACITY / 8 * 7;
     /// The CPU draws lines which need more. A texture of the usual 2048 rows
@@ -111,14 +158,11 @@ impl Outlines {
 
     /// Starts a new line, which may drop the records of those before it.
     pub(super) fn clear(&mut self) {
-        if self.records.len() > Self::LIMIT || self.glyphs.len() > Self::GLYPHS {
+        if self.records.len > Self::LIMIT || self.glyphs.len() > Self::GLYPHS {
             self.records.clear();
-            self.records.shrink_to(Self::CAPACITY);
             self.shapes.clear();
             self.glyphs.clear();
         }
-        // Growing would copy megabytes in the middle of an animation.
-        self.records.reserve_exact(Self::CAPACITY.saturating_sub(self.records.len()));
     }
 
     /// The glyph's mask at a horizontal phase.
@@ -146,7 +190,7 @@ impl Outlines {
         let info = rows::bits(shape.bounds.width()) << 8 | ((shift + 3) as u32) << 16;
         // Zero marks a cell with more than one glyph, or none.
         let stamp = id << 3 | 4 | u64::from(phase);
-        Some(Outline { records: shape.records.clone(), info, placement, stamp })
+        Some(Outline { records: shape.records, info, placement, stamp })
     }
 
     /// Finds the glyph's shape, or cuts it into rows.
@@ -168,9 +212,8 @@ impl Outlines {
                 Some(_) => self.templates.flatten(key, &bounds, &mut self.points)?,
                 None => self.pen.path.flatten(&bounds, &mut self.points),
             }
-            let start = self.records.len() as u32;
-            self.rows.trace(&self.points, (bounds.width(), bounds.height()), &mut self.records)?;
-            entry.insert(Shape { records: start..self.records.len() as u32, bounds });
+            let records = self.rows.trace(&self.points, (bounds.width(), bounds.height()), &mut self.records)?;
+            entry.insert(Shape { records, bounds });
         }
         Some(id)
     }
@@ -321,9 +364,9 @@ impl OutlinePen for Pen {
 #[cfg(test)]
 impl Outline {
     /// The mask the shader draws, given all records.
-    pub(super) fn coverage(&self, records: &[Record]) -> Vec<u8> {
+    pub(super) fn coverage(&self, records: &Records) -> Vec<u8> {
         let (bits, shift) = (self.info >> 8 & 255, (self.info >> 16) as f32 * 0.25 - 0.75);
-        let records = &records[self.records.start as usize..self.records.end as usize];
+        let records = records.get(self.records);
         rows::coverage(records, bits, shift, (self.placement.width, self.placement.height))
     }
 }
@@ -341,12 +384,12 @@ mod tests {
             pen.line_to(width, height);
             pen.line_to(width, 0.);
             pen.close();
-            let (mut points, mut records) = (Points::default(), Vec::new());
+            let (mut points, mut records) = (Points::default(), Records::default());
             let (bounds, _) = pen.path.bounds()?;
             pen.path.flatten(&bounds, &mut points);
             let size = (bounds.width(), bounds.height());
-            Rows::default().trace(&points, size, &mut records)?;
-            Some((rows::coverage(&records, rows::bits(size.0), 0., (width as u32, size.1)), size))
+            let span = Rows::default().trace(&points, size, &mut records)?;
+            Some((rows::coverage(records.get(span), rows::bits(size.0), 0., (width as u32, size.1)), size))
         };
         for (width, height) in [(1023., 1.), (1., 1024.)] {
             assert!(draw(width, height).is_none());
@@ -369,10 +412,10 @@ mod tests {
             let (p, _) = bounds.place(phase);
             assert_eq!(p.height, 0);
         }
-        let (mut points, mut records) = (Points::default(), Vec::new());
+        let (mut points, mut records) = (Points::default(), Records::default());
         pen.path.flatten(&bounds, &mut points);
-        Rows::default().trace(&points, (bounds.width(), 0), &mut records).unwrap();
-        assert_eq!(records, [[1, 1, 0, 0]]);
+        let span = Rows::default().trace(&points, (bounds.width(), 0), &mut records).unwrap();
+        assert_eq!(records.get(span), [[1, 1, 0, 0]]);
         // Neither is there an end to the lines of an outline, only to its size.
         pen.reset();
         pen.move_to(0., 0.);
@@ -382,7 +425,7 @@ mod tests {
         pen.path.flatten(&bounds, &mut points);
         records.clear();
         assert!(Rows::default().trace(&points, (bounds.width(), bounds.height()), &mut records).is_none());
-        assert!(records.is_empty());
+        assert_eq!(records.len, 0);
     }
 
     #[test]
@@ -401,11 +444,13 @@ mod tests {
         };
         outlines.clear();
         let first = draw(&mut outlines, 0, 1000, true);
-        let one = outlines.records.len();
+        let one = outlines.records.len;
+        assert_eq!(outlines.records.chunks.len(), 1);
+        let original = outlines.records.get(first.records).as_ptr();
         let mut masks = Vec::new();
         for phase in 0..4 {
             let outline = draw(&mut outlines, phase, 1000, phase > 1);
-            assert_eq!((outline.records.clone(), outlines.records.len()), (0..one as u32, one));
+            assert_eq!((outline.records, outlines.records.len), (first.records, one));
             let sum: u32 = outline.coverage(&outlines.records).iter().map(|&v| u32::from(v)).sum();
             masks.push((outline.placement.left, sum));
         }
@@ -419,12 +464,18 @@ mod tests {
         // The next line finds both.
         outlines.clear();
         let again = draw(&mut outlines, 0, 2000, true);
-        assert_eq!((again.records, again.stamp), (other.records.clone(), other.stamp));
+        assert_eq!((again.records, again.stamp), (other.records, other.stamp));
         // Only a new line starts over, once little room is left.
-        outlines.records.resize(Outlines::LIMIT + 1, [0; 4]);
+        while outlines.records.len <= Outlines::LIMIT {
+            let chunk = outlines.records.allocate(Records::CHUNK).unwrap();
+            chunk.resize(Records::CHUNK, [0; 4]);
+            outlines.records.len += Records::CHUNK;
+        }
+        assert_eq!(outlines.records.get(first.records).as_ptr(), original);
         assert_eq!(draw(&mut outlines, 0, 2000, true).records, other.records);
         outlines.clear();
-        assert!(outlines.records.is_empty() && outlines.records.capacity() >= Outlines::CAPACITY);
+        assert_eq!(outlines.records.len, 0);
+        assert_eq!(outlines.records.chunks[0].as_ptr(), original);
         assert_eq!(draw(&mut outlines, 1, 2000, false).stamp, other.stamp + 1);
     }
 
@@ -465,9 +516,9 @@ mod tests {
                     scaler.pen.path.flatten(&bounds, &mut scaler.points);
                     let (size, shift) = ((bounds.width(), bounds.height()), f32::from(glyph % 4) * -0.25);
                     let [got, want] = [&points, &scaler.points].map(|points| {
-                        let mut records = Vec::new();
-                        rows.trace(points, size, &mut records).unwrap();
-                        rows::coverage(&records, rows::bits(size.0), shift, size)
+                        let mut records = Records::default();
+                        let span = rows.trace(points, size, &mut records).unwrap();
+                        rows::coverage(records.get(span), rows::bits(size.0), shift, size)
                     });
                     let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
                     assert!(worst <= Some(1), "{name} differs by {worst:?}");
