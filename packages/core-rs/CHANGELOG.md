@@ -1,5 +1,11 @@
 # @braccato/core
 
+## 2.0.0-beta.51
+
+### Patch Changes
+
+- 4f23f51: Reduce memory use for lyrics and animated artwork, especially when several views are open. Cleared views and old animated covers release their GPU caches after a short pause.
+
 ## 2.0.0-beta.50
 
 ### Patch Changes
