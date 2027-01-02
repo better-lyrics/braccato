@@ -353,10 +353,27 @@ export function parseTTMLContent(xml: string, options: ParseTTMLOptions = {}): P
 		const meta = line[":@"];
 		if (!meta?.["@_begin"]) continue;
 
-		const beginTimeMs = parseTime(meta["@_begin"]);
-		const endTimeMs = parseTime(meta["@_end"]);
+		let beginTimeMs = parseTime(meta["@_begin"]);
+		let endTimeMs = parseTime(meta["@_end"]);
 
 		const partParse = parseLyricPart(line.p, beginTimeMs);
+		// Spicy can send NaN for a line with an empty backing vocal even when its words are timed.
+		if (!Number.isFinite(beginTimeMs) || !Number.isFinite(endTimeMs)) {
+			let first = Number.POSITIVE_INFINITY;
+			let last = Number.NEGATIVE_INFINITY;
+			for (const { startTimeMs, durationMs } of partParse.parts) {
+				if (!Number.isFinite(startTimeMs) || !Number.isFinite(durationMs) || durationMs <= 0) continue;
+				first = Math.min(first, startTimeMs);
+				last = Math.max(last, startTimeMs + durationMs);
+			}
+			if (first === Number.POSITIVE_INFINITY) continue;
+			if (!Number.isFinite(beginTimeMs)) beginTimeMs = first;
+			if (!Number.isFinite(endTimeMs)) endTimeMs = last;
+			if (endTimeMs < beginTimeMs) continue;
+			for (const part of partParse.parts) {
+				if (part.durationMs === 0 && !Number.isFinite(part.startTimeMs)) part.startTimeMs = beginTimeMs;
+			}
+		}
 		if (partParse.isWordSynced) isWordSynced = true;
 
 		const rawAgent = meta["@_agent"];

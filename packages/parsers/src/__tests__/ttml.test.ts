@@ -345,13 +345,13 @@ describe("TTMLParser", () => {
 			expect(lines[0].romanization).toBeUndefined();
 		});
 
-		it("does not throw on timing attributes that are not times", () => {
-			// The line survives carrying times that are not numbers rather than being dropped. Pinned as
-			// it stands, since this is inherited behaviour and tightening it is the owner's call.
-			const ttml = '<tt><body dur="banana"><div><p begin="banana" end="pear" key="k">Hi</p></div></body></tt>';
+		it("recovers invalid line times from timed words and skips lines with no usable timing", () => {
+			const ttml = `<tt><body><div>
+  <p begin="banana" end="pear">Untimed</p>
+  <p begin="NaN" end="NaN"><span begin="2s" end="3s">One </span><span begin="3s" end="5s">two</span><span ttm:role="x-bg"/></p>
+</div></body></tt>`;
 
-			expect(() => TTMLParser.parse(ttml)).not.toThrow();
-			expect(TTMLParser.parse(ttml).map((l) => Number.isNaN(l.startTimeMs))).toEqual([true]);
+			expect(TTMLParser.parse(ttml)).toMatchObject([{ words: "One two", startTimeMs: 2000, durationMs: 3000 }]);
 		});
 	});
 
