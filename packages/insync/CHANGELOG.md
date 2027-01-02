@@ -1,5 +1,11 @@
 # @braccato/insync
 
+## 0.1.3
+
+### Patch Changes
+
+- f124384: Import TTML a little faster. What is read, and what is refused, stays the same.
+
 ## 0.1.2
 
 ### Patch Changes
