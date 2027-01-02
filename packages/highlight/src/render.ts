@@ -1,7 +1,7 @@
 import { detectFormat } from "@braccato/parsers/format";
 import { prettyTtml } from "./pretty.js";
 import { tokenize } from "./tokenize.js";
-import type { LyricFormat, Token } from "./types.js";
+import type { LyricFormat } from "./types.js";
 
 export interface HighlightOptions {
 	format?: LyricFormat;
@@ -9,25 +9,22 @@ export interface HighlightOptions {
 	pretty?: boolean;
 }
 
-function tokenNode(doc: Document, { type, text }: Token): ChildNode {
-	if (type === "text") return doc.createTextNode(text);
-	const span = doc.createElement("span");
-	span.className = `bh-${type}`;
-	span.textContent = text;
-	return span;
-}
-
-export function appendTokens(parent: DocumentFragment | HTMLElement, tokens: readonly Token[]): void {
-	const doc = parent.ownerDocument as Document;
-	for (const token of tokens) parent.append(tokenNode(doc, token));
-}
-
 export function highlightInto(el: HTMLElement, src: string, options: HighlightOptions = {}): LyricFormat {
 	const format = options.format ?? detectFormat(src);
-	const text = options.pretty && format === "ttml" ? prettyTtml(src) : src;
+	const source = options.pretty && format === "ttml" ? prettyTtml(src) : src;
 	el.classList.add("bh");
-	const fragment = el.ownerDocument.createDocumentFragment();
-	appendTokens(fragment, tokenize(text, format));
+	const doc = el.ownerDocument;
+	const fragment = doc.createDocumentFragment();
+	for (const { type, text } of tokenize(source, format)) {
+		if (type === "text") {
+			fragment.appendChild(doc.createTextNode(text));
+		} else {
+			const span = doc.createElement("span");
+			span.className = `bh-${type}`;
+			span.textContent = text;
+			fragment.appendChild(span);
+		}
+	}
 	el.replaceChildren(fragment);
 	return format;
 }

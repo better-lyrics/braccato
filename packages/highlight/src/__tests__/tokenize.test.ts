@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { tokenize } from "../tokenize.js";
+import { type XmlCheckpoint, tokenize, tokenizeXml } from "../tokenize.js";
 import type { Token } from "../types.js";
 
 const pairs = (tokens: Token[]) => tokens.map((t) => `${t.type}:${t.text}`);
@@ -471,4 +471,15 @@ describe("performance", () => {
 		expect(joined(tokens)).toBe(src);
 		expect(pairs(tokens)).toContain("timestamp:00:01.00");
 	});
+});
+
+it("bounds TTML work on adjacent tags and resumes inside the same element", () => {
+	const src = `<head>${"<br/>".repeat(4_000)}name</head>lyric`;
+	const points: XmlCheckpoint[] = [];
+	const end = "<head>".length + 500 * 5;
+	const tokens = tokenizeXml(src, undefined, end, points);
+	expect(joined(tokens).length).toBeLessThanOrEqual(end + 5);
+	expect(tokens.at(-3)).toEqual({ type: "punct", text: "/><" });
+	expect(points.length).toBeGreaterThan(0);
+	expect(pairs(tokenizeXml(src, points.at(-1)))).toContain("meta:name");
 });

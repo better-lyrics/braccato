@@ -1,16 +1,17 @@
 import { detectFormat } from "@braccato/parsers/format";
-import { changedRange, lineText, sameTokens, splitLines } from "./lines.js";
+import { changedRange, editedLine, sameRanges, splitLines } from "./lines.js";
 import {
 	EVERYTHING,
 	NOTHING,
 	type StyleWindow,
+	firstChange,
 	firstIndex,
 	projectLine,
 	shiftWindow,
 	visibleWindow,
 } from "./styleWindow.js";
-import { type PaintedToken, tokenPainter } from "./tokenHighlights.js";
-import { tokenize } from "./tokenize.js";
+import { type PaintedLine, tokenPainter } from "./tokenHighlights.js";
+import { type XmlCheckpoint, tokenizeLines, tokenizeXml } from "./tokenize.js";
 import type { LyricFormat, Token } from "./types.js";
 
 export const SYNCED_BOX_PROPERTIES = [
@@ -157,107 +158,147 @@ export function attachEditor(textarea: HTMLTextAreaElement, options: EditorOptio
 		layer.scrollLeft = textarea.scrollLeft;
 	};
 	let editedSinceMeasure = 0;
-	let lines: Token[][] = [];
-	let shown: (readonly Token[])[] = [];
+	let lines: string[] = [];
+	const checkpoints: XmlCheckpoint[] = [];
 	let starts: number[] = [];
-	let lineEls: HTMLElement[] = [];
-	let lineTexts: Text[] = [];
-	let painted: PaintedToken[][] = [];
+	type Row = { element: HTMLElement; node: Text; shown: readonly Token[]; painted: PaintedLine };
+	const noTokens: readonly Token[] = [];
+	let rows: Row[] = [];
 	let source = "";
+	let sourceFormat: LyricFormat = "plain";
 	let styled = EVERYTHING;
 	const painter = tokenPainter(view);
-	const paintLine = (index: number) => {
-		if (!painter) return;
-		painter.clear(painted[index]);
-		painted[index] = painter.paint(lineTexts[index], shown[index]);
-	};
+
+	// A large insertion can expand the old window to cover the whole paste. Wait for
+	// the scheduled measurement before creating ranges for the changed lines.
+	const needsMeasure = () => editedSinceMeasure > (styled.to - styled.from) * REMEASURE_SHARE;
 	const replaceLines = (start: number, prevEnd: number, nextEnd: number) => {
-		for (let k = start; k < prevEnd; k++) painter?.clear(painted[k]);
-		const tokens = lines.slice(start, nextEnd).map((line, k) => projectLine(line, starts[start + k], styled));
-		const texts = lines.slice(start, nextEnd).map((line) => doc.createTextNode(lineText(line)));
-		const els = texts.map((text) => {
-			const el = doc.createElement("span");
-			el.className = "bh-line";
-			el.append(text);
-			return el;
-		});
+		for (let k = start; k < prevEnd; k++) {
+			painter?.clear(rows[k].painted);
+			rows[k].element.remove();
+		}
 		const fragment = doc.createDocumentFragment();
-		for (const el of els) fragment.append(el);
-		for (const el of lineEls.slice(start, prevEnd)) el.remove();
-		layer.insertBefore(fragment, lineEls[prevEnd] ?? null);
-		lineEls = lineEls.slice(0, start).concat(els, lineEls.slice(prevEnd));
-		lineTexts = lineTexts.slice(0, start).concat(texts, lineTexts.slice(prevEnd));
-		shown = shown.slice(0, start).concat(tokens, shown.slice(prevEnd));
-		painted = painted.slice(0, start).concat(
-			texts.map((text, k) => painter?.paint(text, tokens[k]) ?? []),
-			painted.slice(prevEnd),
-		);
+		const added: Row[] = [];
+		for (let k = start; k < nextEnd; k++) {
+			const element = doc.createElement("span");
+			element.className = "bh-line";
+			const node = doc.createTextNode(lines[k]);
+			element.appendChild(node);
+			fragment.appendChild(element);
+			added.push({ element, node, shown: noTokens, painted: undefined });
+		}
+		layer.insertBefore(fragment, rows[prevEnd]?.element ?? null);
+		rows = rows.length ? rows.slice(0, start).concat(added, rows.slice(prevEnd)) : added;
 	};
 	const clearPaint = () => {
-		for (const line of painted) painter?.clear(line);
-		painted = [];
+		for (const row of rows) painter?.clear(row.painted);
+		rows = [];
 	};
-	// A whole-string data write measured faster than replaceData in Blink.
-	const patchLine = (index: number) => {
-		const text = lineText(lines[index]);
-		const textChanged = lineTexts[index].data !== text;
-		if (textChanged) lineTexts[index].data = text;
-		restyleLine(index, textChanged);
+	// Blink reuses wrapped text after a small replacement on a long line. Gecko is
+	// faster with a whole-node write on shorter TTML and word-timed lines.
+	const gecko = view.CSS?.supports?.("-moz-appearance", "none");
+	const patchLine = (index: number, offset?: number) => {
+		const text = lines[index];
+		const { node } = rows[index];
+		const prev = node.data;
+		if (offset !== undefined && !gecko && prev.length > 4096 && prev !== text) {
+			const limit = Math.min(text.length, prev.length) - offset;
+			let tail = 0;
+			while (tail < limit && prev.charCodeAt(prev.length - tail - 1) === text.charCodeAt(text.length - tail - 1))
+				tail++;
+			node.replaceData(offset, prev.length - offset - tail, text.slice(offset, text.length - tail));
+		} else if (prev !== text) node.data = text;
+		if (needsMeasure()) restyleLine(index);
 	};
-	const restyleLine = (index: number, textChanged = false) => {
-		const prev = shown[index];
-		const tokens = projectLine(lines[index], starts[index], styled);
-		shown[index] = tokens;
-		if (!textChanged && (tokens === prev || sameTokens(prev, tokens))) return;
-		paintLine(index);
+	const restyleLine = (index: number, tokens: readonly Token[] = noTokens) => {
+		const row = rows[index];
+		const prev = row.shown;
+		row.shown = tokens;
+		if (!painter || sameRanges(prev, tokens)) return;
+		painter.clear(row.painted);
+		row.painted = painter.paint(row.node, tokens);
 	};
-	const lineStarts = (next: Token[][]) => {
-		const out: number[] = [];
-		let at = 0;
-		for (const line of next) {
-			out.push(at);
-			for (const token of line) at += token.text.length;
+	const lineAt = (offset: number) => Math.max(0, firstIndex(starts.length, (k) => starts[k] > offset) - 1);
+	const linesIn = ({ from, to }: StyleWindow) => [lineAt(from), lineAt(Math.max(from, to - 1))];
+	const paint = (onlyLine?: number) => {
+		if (!painter || !rows.length || styled.to <= styled.from || needsMeasure()) return;
+		const { from, to } = styled;
+		const [first, last] = linesIn(styled);
+		if (sourceFormat !== "ttml") {
+			if (onlyLine !== undefined && (onlyLine < first || onlyLine > last)) return;
+			for (let k = onlyLine ?? first; k <= (onlyLine ?? last); k++) {
+				const tokens = tokenizeLines(lines[k], sourceFormat, starts[k], styled);
+				restyleLine(k, projectLine(tokens, starts[k], styled, lines[k]));
+			}
+			return;
 		}
-		return out;
+		// A checkpoint before "<" or "</" can split punctuation. Resume two characters
+		// before the window and pad the first line to preserve text-node offsets.
+		const point = checkpoints[firstIndex(checkpoints.length, (k) => checkpoints[k].at + 2 > from) - 1];
+		const at = point?.at ?? 0;
+		const start = lineAt(at);
+		const tokens = tokenizeXml(source, point, to, checkpoints);
+		if (at > starts[start]) tokens.unshift({ type: "text", text: source.slice(starts[start], at) });
+		const fresh = lines.length === 1 ? [tokens] : splitLines(tokens);
+		for (let k = first; k <= last; k++) restyleLine(k, projectLine(fresh[k - start], starts[k], styled, lines[k]));
 	};
 	const render = (full: boolean) => {
 		if (full) boxValues.clear();
 		const boxChanged = syncBox();
 		const src = textarea.value;
 		const text = layerText(src);
-		const next = splitLines(tokenize(text, format ?? detectFormat(src)));
+		const nextFormat = painter ? (format ?? detectFormat(src)) : "plain";
+		if (!full && !boxChanged && text === source && nextFormat === sourceFormat) return;
 		const prevLines = lines;
-		const prevLength = source.length;
-		if (!full) styled = shiftWindow(styled, source, text);
-		lines = next;
-		starts = lineStarts(next);
+		const delta = text.length - source.length;
+		const edit = full ? 0 : firstChange(source, text);
+		const index = lineAt(edit);
+		const end = starts[index + 1] ?? source.length;
+		const nextEnd = end + delta;
+		while (checkpoints.length && checkpoints.at(-1)!.at >= edit) checkpoints.pop();
+		const local =
+			!full &&
+			lines.length &&
+			nextFormat === sourceFormat &&
+			nextEnd > starts[index] &&
+			typeof structuredClone === "function" &&
+			text.indexOf("\n", starts[index]) === (index + 1 < lines.length ? nextEnd - 1 : -1) &&
+			text.endsWith(source.slice(end));
+		const patch =
+			local && nextFormat === "ttml"
+				? editedLine(source, text, rows[index].shown, starts[index], edit, styled)
+				: undefined;
+		if (!full) styled = shiftWindow(styled, source, text, edit);
+		editedSinceMeasure += Math.abs(delta);
 		source = text;
-		if (full) {
-			clearPaint();
-			lineEls = [];
-			lineTexts = [];
-			shown = [];
-			layer.replaceChildren();
-			replaceLines(0, 0, next.length);
+		sourceFormat = nextFormat;
+		if (local) {
+			// A slice would keep a previous textarea value alive for every edited line.
+			lines[index] = lines.length === 1 ? text : structuredClone(text.slice(starts[index], nextEnd));
+			if (delta) for (let i = index + 1; i < starts.length; i++) starts[i] += delta;
+			patchLine(index, edit - starts[index]);
+			if (patch && !needsMeasure()) restyleLine(index, patch);
+			else paint(index);
 		} else {
-			const { start, prevEnd, nextEnd } = changedRange(prevLines, next);
-			if (prevEnd - start === nextEnd - start) for (let k = start; k < prevEnd; k++) patchLine(k);
-			else replaceLines(start, prevEnd, nextEnd);
+			lines = text.match(/[^\n]*\n|[^\n]+/g) ?? [];
+			starts = lines.length ? [0] : [];
+			for (let i = 1; i < lines.length; i++) starts.push(starts[i - 1] + lines[i - 1].length);
+			if (full) {
+				clearPaint();
+				layer.replaceChildren();
+				replaceLines(0, 0, lines.length);
+			} else {
+				const { start, prevEnd, nextEnd } = changedRange(prevLines, lines);
+				if (prevEnd === nextEnd) for (let k = start; k < prevEnd; k++) patchLine(k);
+				else replaceLines(start, prevEnd, nextEnd);
+			}
+			paint();
 		}
+		painter?.flush();
 		if (full) syncScroll();
-		editedSinceMeasure += Math.abs(text.length - prevLength);
-		if (
-			full ||
-			boxChanged ||
-			!Number.isFinite(styled.to) ||
-			next.length !== prevLines.length ||
-			editedSinceMeasure > (styled.to - styled.from) * REMEASURE_SHARE
-		)
+		if (full || boxChanged || !Number.isFinite(styled.to) || lines.length !== prevLines.length || needsMeasure())
 			scheduleRestyle();
 	};
-	const lineAt = (offset: number) => Math.max(0, firstIndex(starts.length, (k) => starts[k] > offset) - 1);
-	const linesIn = ({ from, to }: StyleWindow) => [lineAt(from), lineAt(Math.max(from, to - 1))];
-	const rendered = () => ({ layer, lineEls, lineTexts, starts, length: source.length });
 	let measuredAt = Number.NaN;
 	let settle = 0;
 	// Restyling relays out the rest of a long line, so while the visible text is still styled it waits for scrolling to stop.
@@ -272,15 +313,16 @@ export function attachEditor(textarea: HTMLTextAreaElement, options: EditorOptio
 			return;
 		}
 		const prev = styled;
-		styled = visibleWindow(rendered(), WINDOW_MARGIN);
+		const deferred = needsMeasure();
+		styled = visibleWindow({ layer, rows, starts, length: source.length }, WINDOW_MARGIN);
 		measuredAt = Number.isFinite(styled.to) ? scrolledTo : Number.NaN;
 		editedSinceMeasure = 0;
-		if (lines.length === 0) return;
+		if (!lines.length || (!deferred && prev.from === styled.from && prev.to === styled.to)) return;
 		const [prevFirst, prevLast] = linesIn(prev);
 		const [first, last] = linesIn(styled);
-		for (let k = prevFirst; k <= prevLast; k++) restyleLine(k);
-		for (let k = Math.max(first, prevLast + 1); k <= last; k++) restyleLine(k);
-		for (let k = first; k <= Math.min(last, prevFirst - 1); k++) restyleLine(k);
+		for (let k = prevFirst; k <= prevLast; k++) if (k < first || k > last) restyleLine(k);
+		paint();
+		painter?.flush();
 	};
 	let frame = 0;
 	const scheduleRestyle = () => {
@@ -312,7 +354,7 @@ export function attachEditor(textarea: HTMLTextAreaElement, options: EditorOptio
 	textarea.addEventListener("input", update);
 	textarea.addEventListener("scroll", onScroll, { passive: true });
 	doc.fonts?.addEventListener("loadingdone", scheduleRestyle);
-	if (layer.clientHeight) styled = NOTHING;
+	if (layer.clientHeight || layer.offsetParent === null) styled = NOTHING;
 	refresh();
 
 	const handle: EditorHandle = {
@@ -332,6 +374,7 @@ export function attachEditor(textarea: HTMLTextAreaElement, options: EditorOptio
 			view.cancelAnimationFrame(frame);
 			view.clearTimeout(settle);
 			clearPaint();
+			painter?.flush();
 			textarea.removeEventListener("input", update);
 			textarea.removeEventListener("scroll", onScroll);
 			doc.fonts?.removeEventListener("loadingdone", scheduleRestyle);

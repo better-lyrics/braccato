@@ -1,3 +1,4 @@
+import { lineText } from "./lines.js";
 import { pushToken } from "./tokenize.js";
 import type { Token } from "./types.js";
 
@@ -10,23 +11,34 @@ export interface StyleWindow {
 export const EVERYTHING: StyleWindow = { from: 0, to: Number.POSITIVE_INFINITY };
 export const NOTHING: StyleWindow = { from: 0, to: 0 };
 
-export function projectLine(tokens: readonly Token[], lineStart: number, window: StyleWindow): readonly Token[] {
-	let length = 0;
-	for (const token of tokens) length += token.text.length;
-	if (window.from <= lineStart && window.to >= lineStart + length) return tokens;
+export function projectLine(
+	tokens: readonly Token[],
+	lineStart: number,
+	window: StyleWindow,
+	text = lineText(tokens),
+): readonly Token[] {
+	const from = window.from - lineStart;
+	const to = window.to - lineStart;
+	if (!tokens.length || (from <= 0 && to >= text.length)) return tokens;
+	if (to <= 0 || from >= text.length) return [{ type: "text", text }];
+	// One slice per unstyled side avoids joining thousands of pieces of a minified document.
 	const out: Token[] = [];
-	let at = lineStart;
-	for (const token of tokens) {
-		const end = at + token.text.length;
-		pushToken(out, end > window.from && at < window.to ? token.type : "text", token.text);
-		at = end;
+	let i = 0;
+	let at = 0;
+	while (i < tokens.length && at + tokens[i].text.length <= from) at += tokens[i++].text.length;
+	pushToken(out, "text", text.slice(0, at));
+	while (i < tokens.length && at < to) {
+		const token = tokens[i++];
+		pushToken(out, token.type, token.text);
+		at += token.text.length;
 	}
+	pushToken(out, "text", text.slice(at));
 	return out;
 }
 
 const PREFIX_BLOCK = 1024;
 
-export function shiftWindow(window: StyleWindow, prev: string, next: string): StyleWindow {
+export function firstChange(prev: string, next: string): number {
 	const shorter = Math.min(prev.length, next.length);
 	let edit = 0;
 	while (
@@ -35,17 +47,25 @@ export function shiftWindow(window: StyleWindow, prev: string, next: string): St
 	)
 		edit += PREFIX_BLOCK;
 	while (edit < shorter && prev.charCodeAt(edit) === next.charCodeAt(edit)) edit++;
+	return edit;
+}
+
+export function shiftWindow(
+	window: StyleWindow,
+	prev: string,
+	next: string,
+	edit = firstChange(prev, next),
+): StyleWindow {
 	const delta = next.length - prev.length;
 	const shift = (bound: number) => (bound > edit ? Math.max(edit, bound + delta) : bound);
-	return { from: shift(window.from), to: shift(window.to) };
+	return { from: shift(window.from), to: window.to === prev.length ? next.length : shift(window.to) };
 }
 
 // -- Measuring --------------------------
 
 export interface RenderedLines {
 	layer: HTMLElement;
-	lineEls: readonly HTMLElement[];
-	lineTexts: readonly Text[];
+	rows: readonly { element: HTMLElement; node: Text }[];
 	starts: readonly number[];
 	length: number;
 }
@@ -63,11 +83,11 @@ export function firstIndex(count: number, passes: (index: number) => boolean): n
 
 /** The first source offset, within the line laid out across y, whose box reaches below y ("bottom") or starts at or below it ("top"). */
 function offsetAtY(rendered: RenderedLines, range: Range, y: number, edge: "bottom" | "top"): number {
-	const { lineEls, lineTexts, starts, length } = rendered;
+	const { rows, starts, length } = rendered;
 	const passes = (box: DOMRect) => (edge === "bottom" ? box.bottom > y : box.top >= y);
-	const line = firstIndex(lineEls.length, (k) => lineEls[k].getBoundingClientRect().bottom > y);
-	if (line === lineEls.length) return length;
-	const text = lineTexts[line];
+	const line = firstIndex(rows.length, (k) => rows[k].element.getBoundingClientRect().bottom > y);
+	if (line === rows.length) return length;
+	const text = rows[line].node;
 	const chars = text.data.endsWith("\n") ? text.data.length - 1 : text.data.length;
 	return (
 		starts[line] +
@@ -84,7 +104,8 @@ function offsetAtY(rendered: RenderedLines, range: Range, y: number, edge: "bott
 export function visibleWindow(rendered: RenderedLines, margin: number): StyleWindow {
 	const { layer } = rendered;
 	const height = layer.clientHeight;
-	if (!height || rendered.lineEls.length === 0) return EVERYTHING;
+	if (!height) return EVERYTHING;
+	if (rendered.rows.length === 0) return NOTHING;
 	const top = layer.getBoundingClientRect().top + layer.clientTop;
 	const range = layer.ownerDocument.createRange();
 	return {

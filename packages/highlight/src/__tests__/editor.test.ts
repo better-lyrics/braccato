@@ -1,5 +1,5 @@
 import { detectFormat } from "@braccato/parsers/format";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SYNCED_BOX_PROPERTIES, attachEditor, layerText } from "../editor.js";
 import { splitLines } from "../lines.js";
 import { pushToken, tokenize } from "../tokenize.js";
@@ -624,6 +624,27 @@ describe("attachEditor highlights", () => {
 		expect(doc.defaultView.CSS?.highlights.size).toBe(0);
 	});
 
+	it("keeps ranges at unchanged offsets when editing timestamps and trailing lyrics", () => {
+		const { layer, input, rendered, expected } = mountWith("[00:01.00]one");
+		const before = rangesOf(layer.children[0]);
+		input("[00:02.00]one more");
+		expect(rangesOf(layer.children[0]).every((range, i) => range === before[i])).toBe(true);
+		expect(rendered()).toEqual(expected());
+		input("[00:02.123]one more");
+		expect(rendered()).toEqual(expected());
+	});
+
+	it("keeps other ranges even if a shared highlight has the same size as the old line", () => {
+		const { doc, editor } = mountWith("[00:01.00]one");
+		const timestamps = doc.defaultView.CSS?.highlights.get("bh-timestamp");
+		const text = doc.createTextNode("other");
+		const range = { startContainer: text, startOffset: 0, endContainer: text, endOffset: 5 };
+		timestamps?.clear();
+		timestamps?.add(range);
+		editor.destroy();
+		expect(doc.defaultView.CSS?.highlights.get("bh-timestamp")?.has(range)).toBe(true);
+	});
+
 	it("drops the colours of lines an edit removes", () => {
 		const { doc, input } = mountWith("[00:01.00]a\n[00:02.00]b");
 		input("plain");
@@ -649,6 +670,27 @@ describe("attachEditor highlights", () => {
 });
 
 describe("attachEditor incremental rendering", () => {
+	it("keeps a byte order mark inside the document through line edits and joins", () => {
+		const src = "[00:00.00]one\n[00:01.00]two\n[00:02.00]three";
+		const { input, rendered, expected } = mountWith(src);
+		const marked = src.replace("[00:01", "\uFEFF[00:01");
+		for (const next of [marked, marked.replace("two", "二"), src, src.replace("two\n", ""), src]) {
+			input(next);
+			expect(rendered()).toEqual(expected());
+		}
+	});
+
+	it("rechecks TTML state when a timestamp or word edit turns into markup", () => {
+		const src = '<tt><body><span begin="1s" ttm:role="x-bg">one<br/>\n<p>two</p></span></body></tt>';
+		const { input, rendered, expected } = mountWith(src);
+		const timed = src.replace("1s", "2.500s");
+		const plain = timed.replace(" ttm:role", "x ttm:role");
+		for (const next of [timed, timed.replace("one", "一"), timed, timed.replace("one", "</span>"), timed, plain]) {
+			input(next);
+			expect(rendered()).toEqual(expected());
+		}
+	});
+
 	it("keeps the nodes and colours of lines an edit did not touch", () => {
 		const { layer, input, leaves } = mountWith(TTML);
 		const lineEls = [...layer.children];
@@ -789,6 +831,16 @@ describe("attachEditor incremental rendering", () => {
 
 // -- Style window --------------------------
 
+function characterTypes(tokens: readonly Token[]): TokenType[] {
+	const types = new Array<TokenType>(tokens.reduce((length, token) => length + token.text.length, 0));
+	let offset = 0;
+	for (const { type, text } of tokens) {
+		types.fill(type, offset, offset + text.length);
+		offset += text.length;
+	}
+	return types;
+}
+
 function mountWindowed(value: string, rows = 3, charsPerRow = 0) {
 	const doc = createFakeDocument();
 	doc.rowHeight = 10;
@@ -815,10 +867,8 @@ function mountWindowed(value: string, rows = 3, charsPerRow = 0) {
 		textarea.scrollTop = top;
 		textarea.dispatch("scroll");
 	};
-	const charTypes = (line: number) =>
-		lineTypes(line).flatMap((token) => Array.from({ length: token.text.length }, () => token.type));
-	const expectedCharTypes = (line: number) =>
-		expectedTypes(line).flatMap((token) => Array.from({ length: token.text.length }, () => token.type));
+	const charTypes = (line: number) => characterTypes(lineTypes(line));
+	const expectedCharTypes = (line: number) => characterTypes(expectedTypes(line));
 	return {
 		doc,
 		textarea,
@@ -854,8 +904,12 @@ describe("attachEditor style window", () => {
 	});
 
 	it("styles the rows a scroll brings into view before the next paint", () => {
-		const { isPlain, lineTypes, expectedTypes, scrollTo, layer } = mountWindowed(LRC_LINES);
+		const { doc, isPlain, lineTypes, expectedTypes, scrollTo, layer } = mountWindowed(LRC_LINES);
+		const timestamps = doc.defaultView.CSS?.highlights.get("bh-timestamp");
+		if (!timestamps) throw new Error("missing timestamp highlight");
+		const remove = vi.spyOn(timestamps, "delete");
 		scrollTo(1000);
+		expect(remove).not.toHaveBeenCalled();
 		expect(layer.scrollTop).toBe(1000);
 		for (const line of [99, 100, 102]) expect(lineTypes(line)).toEqual(expectedTypes(line));
 		expect(isPlain(0)).toBe(true);
@@ -886,6 +940,15 @@ describe("attachEditor style window", () => {
 		expect(isPlain(7)).toBe(true);
 		doc.defaultView.flushFrames();
 		expect(isPlain(7)).toBe(false);
+	});
+
+	it("colours short appends while the document end is still visible", () => {
+		const initial = '<tt><body><p begin="1s" end="2s">one</p></body>';
+		const { input, lineTypes, expectedTypes } = mountWindowed(initial);
+		for (const text of [`${initial}</tt>`, initial, `${initial}</tt>`]) {
+			input(text);
+			expect(lineTypes(0)).toEqual(expectedTypes(0));
+		}
 	});
 
 	it("measures no layout for a keystroke or a scroll that stays well inside the window", () => {
@@ -951,9 +1014,12 @@ describe("attachEditor style window", () => {
 		}
 	});
 
-	it("regression: windows a document typed into an editor attached empty", () => {
-		const { input, isPlain, lineTypes, expectedTypes } = mountWindowed("");
-		input(LRC_LINES);
+	it.each(["", "[00:01.00]old"])("windows a paste before the first paint over %j", (initial) => {
+		const { textarea, doc, isPlain, lineTypes, expectedTypes } = mountWindowed(initial);
+		textarea.value = LRC_LINES;
+		textarea.dispatch("input");
+		expect(isPlain(150)).toBe(true);
+		doc.defaultView.flushFrames();
 		expect(isPlain(150)).toBe(true);
 		expect(lineTypes(1)).toEqual(expectedTypes(1));
 	});
@@ -1054,11 +1120,48 @@ describe("attachEditor style window on one wrapped line", () => {
 			const got = charTypes(0);
 			const want = expectedCharTypes(0);
 			const [from, to] = visibleChars(layer);
-			for (let at = from; at < Math.min(to, want.length); at++) expect(got[at]).toBe(want[at]);
+			expect(got.slice(from, to)).toEqual(want.slice(from, to));
 			const margin = 3 * ROWS * PER_ROW;
-			for (let at = 0; at < got.length; at++) if (at < from - margin || at >= to + margin) expect(got[at]).toBe("text");
+			const before = got.slice(0, Math.max(0, from - margin));
+			const after = got.slice(to + margin);
+			expect(before).toEqual(Array(before.length).fill("text"));
+			expect(after).toEqual(Array(after.length).fill("text"));
 		}
 	});
+
+	it("rechecks open tags above the viewport after changes to the text and markup", () => {
+		const opening = '<span ttm:role="x-bg">';
+		const source = `<tt><body>${opening}${"<p>sample</p>".repeat(400)}</span></body></tt>`;
+		const { layer, input, scrollTo, doc, charTypes, expectedCharTypes } = mountWindowed(source, ROWS, PER_ROW);
+		for (const [row, next] of [
+			[95, source],
+			[101, source.replace("sample", "longer sample")],
+			[98, source.replace("x-bg", "main")],
+			[53, source.replace(opening, "<!--")],
+			[64, source.replace(opening, "<head>")],
+			[90, source],
+		] as const) {
+			input(next);
+			scrollTo(row * 10);
+			doc.defaultView.flushFrames();
+			const [from, to] = visibleChars(layer);
+			expect(charTypes(0).slice(from, to)).toEqual(expectedCharTypes(0).slice(from, to));
+		}
+	});
+
+	it.each(["[00:00.00]<00:01.00><00:02.00>", "[1000,200](1000,100)(1100,100)"])(
+		"keeps timestamps touching a window boundary in %s",
+		(stamp) => {
+			const src = stamp.repeat(25);
+			const { scrollTo, doc, charTypes, expectedCharTypes } = mountWindowed(src, 1, 7);
+			const expected = expectedCharTypes(0);
+			for (let row = 4; row < 26; row += 3) {
+				scrollTo(row * 10);
+				doc.defaultView.flushFrames();
+				expect(charTypes(0).slice(row * 7, row * 7 + 7)).toEqual(expected.slice(row * 7, row * 7 + 7));
+			}
+		},
+	);
 
 	it("regression: keeps the visible characters styled through many small deletions", () => {
 		const { layer, input, textarea, charTypes, expectedCharTypes } = mountWindowed(LONG_ONE_LINE, ROWS, PER_ROW);
