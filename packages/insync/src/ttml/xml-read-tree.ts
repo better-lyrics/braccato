@@ -38,24 +38,30 @@ class XmlReadElement {
 		readonly parentElement: XmlReadElement | null,
 	) {}
 
+	// Read many times per element, so the reads below are plain loops.
 	getAttribute(name: string): string | null {
-		return this.attributes.find((attr) => attr.name === name)?.value ?? null;
+		for (const attr of this.attributes) if (attr.name === name) return attr.value;
+		return null;
 	}
 
 	getAttributeNS(namespaceURI: string, localName: string): string | null {
-		return (
-			this.attributes.find((attr) => attr.namespaceURI === namespaceURI && attr.localName === localName)?.value ?? null
-		);
+		for (const attr of this.attributes) {
+			if (attr.localName === localName && attr.namespaceURI === namespaceURI) return attr.value;
+		}
+		return null;
 	}
 
 	hasAttribute(name: string): boolean {
-		return this.attributes.some((attr) => attr.name === name);
+		return this.getAttribute(name) !== null;
 	}
 
 	get textContent(): string {
-		return this.childNodes
-			.map((child) => (child.kind === "element" ? child.textContent : child.kind === "comment" ? "" : child.text))
-			.join("");
+		let text = "";
+		for (const child of this.childNodes) {
+			if (child.kind === "element") text += child.textContent;
+			else if (child.kind !== "comment") text += child.text;
+		}
+		return text;
 	}
 
 	// Descendants in document order, not the element itself.
@@ -90,26 +96,31 @@ class XmlReadElement {
 }
 
 class XmlReadDocument {
+	private elements: readonly XmlReadElement[] | undefined;
+
 	constructor(readonly documentElement: XmlReadElement) {
 		documentOfRoot.set(documentElement, this);
 	}
 
 	getElementsByTagName(name: string): XmlReadElement[] {
-		return this.withRoot((element) => element.tagName === name);
+		return this.allElements().filter((element) => element.tagName === name);
 	}
 
 	getElementsByTagNameNS(namespaceURI: string, localName: string): XmlReadElement[] {
-		return this.withRoot((element) => element.namespaceURI === namespaceURI && element.localName === localName);
+		return this.allElements().filter(
+			(element) => element.namespaceURI === namespaceURI && element.localName === localName,
+		);
 	}
 
 	// The first element, the root included, holding an attribute with this value.
 	firstWithAttribute(name: string, value: string): XmlReadElement | undefined {
-		return this.withRoot((element) => element.getAttribute(name) === value)[0];
+		return this.allElements().find((element) => element.getAttribute(name) === value);
 	}
 
-	private withRoot(test: (element: XmlReadElement) => boolean): XmlReadElement[] {
-		const root = this.documentElement;
-		return root.descendants(test, test(root) ? [root] : []);
+	// Every element in document order, the root included, listed once: the reader looks many names up.
+	private allElements(): readonly XmlReadElement[] {
+		this.elements ??= this.documentElement.descendants(() => true, [this.documentElement]);
+		return this.elements;
 	}
 }
 
